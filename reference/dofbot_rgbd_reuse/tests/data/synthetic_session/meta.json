@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-09-05T09:33:41+00:00",
+  "frame_count": 5,
+  "color_shape": [
+    64,
+    96,
+    3
+  ],
+  "depth_shape": [
+    64,
+    96
+  ],
+  "depth_scale": 1.0,
+  "depth_scale_unit": "mm",
+  "intrinsics": {
+    "width": 96,
+    "height": 64,
+    "fx": 80.0,
+    "fy": 80.0,
+    "cx": 48.0,
+    "cy": 32.0,
+    "distortion_model": "none",
+    "distortion_coeffs": [],
+    "stream": "color_aligned"
+  },
+  "is_depth_aligned_to_color": true,
+  "alignment_verified": false,
+  "alignment_method": "software",
+  "source": {
+    "backend": "synthetic_fixture",
+    "note": "committed test fixture"
+  },
+  "config": {
+    "synthetic": true
+  }
+}

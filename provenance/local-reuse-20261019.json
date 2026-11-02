@@ -1,0 +1,223 @@
+{
+  "source": "D:/CV/DofbotPro",
+  "copied_on": "2026-10-19",
+  "path": "reference/dofbot_rgbd_reuse",
+  "scope": "RGB-D perception and offline tests only; no actuator drivers, hand-eye calibration or virtual environments",
+  "files": [
+    {
+      "path": "configs/default.yaml",
+      "size": 3274,
+      "sha256": "2c5a233595b0277b653fa0190d1de03eb23414a4dccb10f89a3cc31d643f81cb"
+    },
+    {
+      "path": "pyproject.toml",
+      "size": 1160,
+      "sha256": "63e965823481f0e41e7d1038c1c4c4a7cbbd25a2b973f6adaf91d737221d7b34"
+    },
+    {
+      "path": "src/dofbot_rgbd/__init__.py",
+      "size": 404,
+      "sha256": "46c71d3ad97a0d77a111168bdbccc5148213884087c6e45b9a5c2f6d4449fa52"
+    },
+    {
+      "path": "src/dofbot_rgbd/__main__.py",
+      "size": 110,
+      "sha256": "ac05aed899fed7ed2e4a18225cbe72ddece59bfac7f002af821bd87982687509"
+    },
+    {
+      "path": "src/dofbot_rgbd/camera/__init__.py",
+      "size": 273,
+      "sha256": "44286cd1d3271e68e0908764545ca0850138c0afdc8fb37862810a67e78b8653"
+    },
+    {
+      "path": "src/dofbot_rgbd/camera/base.py",
+      "size": 1438,
+      "sha256": "928648da696fb3e24503d6bff36d5e437b109040cc70825477866a8a13d054df"
+    },
+    {
+      "path": "src/dofbot_rgbd/camera/orbbec.py",
+      "size": 22627,
+      "sha256": "48f4cb8eb4603bf96f36c25c67537a1d1dbac09169960aee7aa0f76a9e89a7f0"
+    },
+    {
+      "path": "src/dofbot_rgbd/camera/replay.py",
+      "size": 7488,
+      "sha256": "97882a7a3b1e10d9fb356896817147b42e3c99803c12bf107a80456ca99e6d90"
+    },
+    {
+      "path": "src/dofbot_rgbd/cli.py",
+      "size": 24144,
+      "sha256": "86bdcf92434e57733d7eb688db9c189413601974ba60ae36a2a013957e03a798"
+    },
+    {
+      "path": "src/dofbot_rgbd/config.py",
+      "size": 16080,
+      "sha256": "4c98bbf2a0f64090c4f00426cdd948de33f67fb9bec03c5909ac03ea0ef8d0c0"
+    },
+    {
+      "path": "src/dofbot_rgbd/depth/__init__.py",
+      "size": 55,
+      "sha256": "0f27f52cc5a5414858babdbe4ded25781b4bbc75bcd5599c97cd3a30aa700a66"
+    },
+    {
+      "path": "src/dofbot_rgbd/depth/estimator.py",
+      "size": 6172,
+      "sha256": "362acdf503288b4777de3b176ebe1f95d1a8cf6249b5c2526f5212fcd0e9433b"
+    },
+    {
+      "path": "src/dofbot_rgbd/geometry/__init__.py",
+      "size": 59,
+      "sha256": "a3a18e029183a5fb34728480c1a9659600233404e1942426599729e4be3c5cd8"
+    },
+    {
+      "path": "src/dofbot_rgbd/geometry/deproject.py",
+      "size": 3282,
+      "sha256": "c160cc7f14f7733610e9fa05b8e31b45287203d9920d343e715e32536790a9fa"
+    },
+    {
+      "path": "src/dofbot_rgbd/io/__init__.py",
+      "size": 58,
+      "sha256": "904d35937a77e0a17de48f1c1ff62339a022b5342db0a89d5e98ddbe3cf29ccc"
+    },
+    {
+      "path": "src/dofbot_rgbd/io/jsonl_writer.py",
+      "size": 1782,
+      "sha256": "e109fee1d25431b42885be4e69d4bbb1ec32c485e550333e5fdbab4f6f254a40"
+    },
+    {
+      "path": "src/dofbot_rgbd/io/recorder.py",
+      "size": 4245,
+      "sha256": "41bf9baad8892867ca361d0358418338715db0abe65f59ee58cdfc43bc5b1cf0"
+    },
+    {
+      "path": "src/dofbot_rgbd/models.py",
+      "size": 7721,
+      "sha256": "7043deb5c7c5a374bbbd2965fbd078b29f4c4860a29b592be7b5162bc2b6f99c"
+    },
+    {
+      "path": "src/dofbot_rgbd/pipeline.py",
+      "size": 15585,
+      "sha256": "e25b36174241aaea09a471f03a52fbeab323199578f120be242be1e847f8668a"
+    },
+    {
+      "path": "src/dofbot_rgbd/vision/__init__.py",
+      "size": 60,
+      "sha256": "acd85a939a94255a6df821fcedaa1c2a29bd6b9ff9a55e8f5e5e1edb91ac53ee"
+    },
+    {
+      "path": "src/dofbot_rgbd/vision/annotate.py",
+      "size": 3203,
+      "sha256": "dfa3fda94fc17c69e824161030a34bb408389ed7cbb603e42b29b4268adc0968"
+    },
+    {
+      "path": "src/dofbot_rgbd/vision/red_detector.py",
+      "size": 5644,
+      "sha256": "f366218b3194ea1edccdef155fe10443f78036f7f38a6beda2f486c0b4ffdb2f"
+    },
+    {
+      "path": "tests/conftest.py",
+      "size": 4631,
+      "sha256": "934c049afa8bb9803b6cd9d2ed5a082e1747aa8d71321d47e5ff764ef223a6ed"
+    },
+    {
+      "path": "tests/data/synthetic_session/color/000000.png",
+      "size": 435,
+      "sha256": "98e959db8d97edb6e4c729fd73aa3f228991d58b0cbc4107e5d4ba54edb6d57a"
+    },
+    {
+      "path": "tests/data/synthetic_session/color/000001.png",
+      "size": 435,
+      "sha256": "98e959db8d97edb6e4c729fd73aa3f228991d58b0cbc4107e5d4ba54edb6d57a"
+    },
+    {
+      "path": "tests/data/synthetic_session/color/000002.png",
+      "size": 435,
+      "sha256": "98e959db8d97edb6e4c729fd73aa3f228991d58b0cbc4107e5d4ba54edb6d57a"
+    },
+    {
+      "path": "tests/data/synthetic_session/color/000003.png",
+      "size": 435,
+      "sha256": "364ebfe27d312af2bf31c5be16de50e7cb82e33c5dd40201771a4c82ac9b4e8f"
+    },
+    {
+      "path": "tests/data/synthetic_session/color/000004.png",
+      "size": 435,
+      "sha256": "364ebfe27d312af2bf31c5be16de50e7cb82e33c5dd40201771a4c82ac9b4e8f"
+    },
+    {
+      "path": "tests/data/synthetic_session/depth/000000.png",
+      "size": 408,
+      "sha256": "d8f6297fd7fb9d0d0458cbae28c9bc7b2467b3abd2c54544cd566cb0f438ebc6"
+    },
+    {
+      "path": "tests/data/synthetic_session/depth/000001.png",
+      "size": 408,
+      "sha256": "d8f6297fd7fb9d0d0458cbae28c9bc7b2467b3abd2c54544cd566cb0f438ebc6"
+    },
+    {
+      "path": "tests/data/synthetic_session/depth/000002.png",
+      "size": 408,
+      "sha256": "d8f6297fd7fb9d0d0458cbae28c9bc7b2467b3abd2c54544cd566cb0f438ebc6"
+    },
+    {
+      "path": "tests/data/synthetic_session/depth/000003.png",
+      "size": 407,
+      "sha256": "3f67cb0c81fb202dc347819ecb8dbfa06eae80ddffea0ac076083af6c336a51a"
+    },
+    {
+      "path": "tests/data/synthetic_session/depth/000004.png",
+      "size": 407,
+      "sha256": "3f67cb0c81fb202dc347819ecb8dbfa06eae80ddffea0ac076083af6c336a51a"
+    },
+    {
+      "path": "tests/data/synthetic_session/frames.jsonl",
+      "size": 745,
+      "sha256": "606227f2fba5e95f962e9e1481b724feb055ca2f1ef924d345f7f66e3135fadc"
+    },
+    {
+      "path": "tests/data/synthetic_session/meta.json",
+      "size": 710,
+      "sha256": "b7bec0e8b6ccb782914df48faafd6a89dd29d48f1349eeb65a9398cae110d68e"
+    },
+    {
+      "path": "tests/make_synthetic_recording.py",
+      "size": 2799,
+      "sha256": "3db15e50f35f678bbf2e9159a94d8f01b35092faaf3d921c144c0cf8a11c8e7b"
+    },
+    {
+      "path": "tests/test_cli.py",
+      "size": 5206,
+      "sha256": "f6a0b69141440ba51d2770bc29bbe0919c4ff2741aae0c5a908e6d968ac435cd"
+    },
+    {
+      "path": "tests/test_config.py",
+      "size": 3662,
+      "sha256": "944cc113512682aa1909e08687e24ee34363f9848de0a9b1d13a7473510a842f"
+    },
+    {
+      "path": "tests/test_deproject.py",
+      "size": 3638,
+      "sha256": "1be5450fd30c4086bbe489a35fcbf10e568ea928b6658dcf065e73c7ce63ea5f"
+    },
+    {
+      "path": "tests/test_depth_estimator.py",
+      "size": 5642,
+      "sha256": "4b5e0f6da2589f762fdf770dfb23732a67e090b90e9b72fef07900edea21c83c"
+    },
+    {
+      "path": "tests/test_pipeline_states.py",
+      "size": 7006,
+      "sha256": "607e63f1b21a18ca45b2e721ba0d781eeada4d39af8eef1a3c3538edcb483a4e"
+    },
+    {
+      "path": "tests/test_red_detector.py",
+      "size": 4057,
+      "sha256": "6c48d583f67d5808d4bba286094b3febfa85f203ecda50e0c4f8728cacbae671"
+    },
+    {
+      "path": "tests/test_replay.py",
+      "size": 5429,
+      "sha256": "50f7066cff0b81eb469c3feb762d3fa896aa9940276dfe51a8176016f7917d4a"
+    }
+  ]
+}

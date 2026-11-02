@@ -1,0 +1,4 @@
+# Linux x86_64 / Python 3.12, no display; use as reference, not a Jetson lock.
+numpy==2.5.3
+PyYAML==6.0.3
+opencv-python-headless==5.0.0.93

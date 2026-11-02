@@ -1,0 +1,180 @@
+"""Read-only environment check for the reBot RS project.
+
+Reports mount state, symlink health, conda envs, key python deps, camera
+devices, CAN interface, model resources and git status. Sends nothing to
+motors, opens no cameras, touches no network. Exit 0 when everything needed
+for OFFLINE work is present; exit 2 when the project volume is missing.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+GREEN, YELLOW, RED, DIM = '\033[32m', '\033[33m', '\033[31m', '\033[2m'
+RST = '\033[0m' if sys.stdout.isatty() else ''
+
+VOLUME = Path('/media/knox/新加卷')
+# When run inside the project (tools/), the project root is our grandparent;
+# otherwise fall back to the fixed volume path.
+_SELF = Path(__file__).resolve()
+PROJECT = _SELF.parents[1] if _SELF.parent.name == 'tools' else VOLUME / 'rebotRS'
+STAGING = Path('/home/knox/rebot_kinematics_staging')
+ROS2_WS = Path('/home/knox/rebot_ros2_ws')
+CAMERA_TOOLS = Path('/home/knox/camera_tools')
+CAM3VIEW = Path('/home/knox/cam3view.sh')
+ENVS = Path('/home/knox/miniforge3/envs')
+RS_URDF = (ROS2_WS / 'install/rebotarm_bringup/share/rebotarm_bringup'
+           '/description/RS/urdf/ReBot_Arm_RS.urdf')
+
+rows = []
+
+
+def row(group, item, state, detail=''):
+    rows.append((group, item, state, detail))
+
+
+def exists(p):
+    try:
+        return Path(p).exists()
+    except OSError:
+        return False
+
+
+def sh(cmd, timeout=4):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout, shell=isinstance(cmd, str))
+        return out.returncode, (out.stdout + out.stderr).strip()
+    except Exception as e:
+        return -1, str(e)
+
+
+def volume_mounted():
+    """Verify an ACTUAL mount source covers the project dir, not merely a
+    non-empty directory on the root fs — plus sentinel files that must exist
+    inside the real project."""
+    if not PROJECT.is_dir():
+        return False
+    rc, out = sh(['findmnt', '-T', str(PROJECT), '-no', 'SOURCE,TARGET'])
+    covering_mount = rc == 0 and bool(out.strip())
+    sentinels = all((PROJECT / p).exists() for p in (
+        'scripts/rs_bringup.py', 'config/rs_lift_path.json',
+        'reference/reBotArm_control_py'))
+    return covering_mount and sentinels
+
+
+def main():
+    # ---------- mounts ----------
+    mounted = volume_mounted()
+    row('mount', 'project volume', 'ok' if mounted else 'missing',
+        str(PROJECT) if mounted else
+        'no real mount covers /media/knox/新加卷 or project files are '
+        'missing — unlock in Files (Nautilus), NEVER put the BitLocker '
+        'password on a command line. NOTHING here recreates the volume.')
+    row('mount', 'staging dir', 'ok' if STAGING.is_dir() else 'missing', str(STAGING))
+
+    # ---------- ROS2 workspace ----------
+    src = ROS2_WS / 'src'
+    if src.is_dir():
+        links = list(src.iterdir())
+        for l in links:
+            if l.is_symlink():
+                tgt = os.readlink(l)
+                state = 'ok' if l.exists() else 'broken'
+                note = tgt if l.exists() else f'{tgt} (target unreachable — volume down)'
+            else:
+                state, note = 'ok', 'real dir'
+            row('ros2', f'src/{l.name}', state, note)
+        if not links:
+            row('ros2', 'src', 'warn', 'empty')
+    row('ros2', 'install/', 'ok' if (ROS2_WS / 'install').is_dir() else 'missing',
+        'build products (self-contained for reading)')
+    row('ros2', 'RS URDF', 'ok' if exists(RS_URDF) else 'missing', str(RS_URDF))
+
+    # ---------- conda envs + deps ----------
+    deps = {
+        'rebot': ('pyorbbecsdk', 'motorbridge', 'cv2'),
+        'rebot-ros': ('pinocchio', 'rclpy', 'matplotlib'),
+        'rebot-sam': ('torch',),
+    }
+    for env, mods in deps.items():
+        py = ENVS / env / 'bin/python'
+        if not py.exists():
+            row('conda', env, 'missing', '')
+            continue
+        bad = []
+        for m in mods:
+            rc, _ = sh(f'"{py}" -c "import {m}"')
+            if rc != 0:
+                bad.append(m)
+        row('conda', env, 'ok' if not bad else 'warn',
+            'deps ok' if not bad else f'missing: {", ".join(bad)}')
+
+    # ---------- cameras / CAN ----------
+    byid = Path('/dev/v4l/by-id')
+    insta = gem = None
+    if byid.is_dir():
+        for d in byid.iterdir():
+            if 'Insta360' in d.name:
+                insta = str(d)
+            if 'Gemini' in d.name or 'Orbbec' in d.name:
+                gem = str(d)
+    row('hw', 'Insta360 (global)', 'ok' if insta else 'missing', insta or '')
+    row('hw', 'Gemini 305 (wrist)', 'ok' if gem else 'missing', gem or '')
+    rc, out = sh('ip -d link show can0 2>/dev/null')
+    can_up = 'state UP' in out
+    row('hw', 'can0', 'ok' if can_up else ('warn' if rc == 0 and out else 'missing'),
+        'UP 1Mbps' if can_up else (out.splitlines()[0] if out else 'no CAN iface'))
+
+    # ---------- camera tools / launcher ----------
+    row('aux', 'camera_tools/', 'ok' if CAMERA_TOOLS.is_dir() else 'missing',
+        'backup copies made during volume outage')
+    row('aux', 'cam3view.sh', 'ok' if CAM3VIEW.exists() else 'missing',
+        'gstreamer 3-view (no python env needed)')
+    row('aux', 'sam2 weights', 'ok' if exists('/home/knox/models/sam2/sam2.1_hiera_tiny.pt')
+        else 'missing', 'sam2 package NOT installed in any env')
+
+    # ---------- git ----------
+    for d in (PROJECT if mounted else None, STAGING, CAMERA_TOOLS, ROS2_WS):
+        if d is None:
+            continue
+        # -c safe.directory avoids global-config writes on NTFS mounts while
+        # still letting us distinguish "no repo" from "ownership-blocked".
+        rc, out = sh(['git', '-c', f'safe.directory={d}',
+                      '-C', str(d), 'rev-parse', '--is-inside-work-tree'])
+        if rc == 0:
+            rc2, st = sh(['git', '-c', f'safe.directory={d}', '-C', str(d),
+                          'status', '--porcelain=v2', '--branch'], timeout=8)
+            head = next((l for l in st.splitlines()
+                         if l.startswith('# branch.oid')), '')
+            note = ('repo, commits pending (initial)' if 'initial' in head
+                    else 'repo')
+            row('git', d.name, 'ok', note)
+        elif (d / '.git').is_dir():
+            row('git', d.name, 'warn', '.git exists but git cannot read it')
+        else:
+            row('git', d.name, 'plain', 'not a repo')
+
+    # ---------- print ----------
+    print(f'{"group":8} {"item":24} {"state":8} detail')
+    print('-' * 96)
+    worst = 0
+    for g, i, s, det in rows:
+        mark = {'ok': f'{GREEN}ok{RST}', 'warn': f'{YELLOW}warn{RST}',
+                'missing': f'{RED}missing{RST}', 'broken': f'{RED}BROKEN{RST}',
+                'plain': f'{DIM}plain{RST}'}[s]
+        print(f'{g:8} {i:24} {mark:17} {det}')
+        if s in ('missing', 'broken'):
+            worst = max(worst, 1)
+        elif s == 'warn':
+            worst = max(worst, 0)
+    print('-' * 96)
+    if not mounted:
+        print('project volume DOWN: offline work possible (staging + ROS2 '
+              'install products); hardware & project-source commands disabled.')
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,39 @@
+# ROS 2 hardware selection for the reBot Arm B601-RS on SocketCAN.
+#
+# Copy of the official RS model (rebotarm_bringup/config/rebotarm_hardware.yaml)
+# with one deliberate change: gripper.position_limits.open is 2.27 rad (~130
+# deg), the value verified safe on this rig. The official default 5.0 rad asks
+# for ~286 deg — past the ~270 deg mechanical end, where the fingers reach the
+# printed part next to the gripper and keep pushing.
+#
+# Use it with:
+#   ros2 launch rebotarm_bringup driver.launch.py \
+#     hardware_config:=/media/knox/新加卷/rebotRS/config/rebotarm_hardware_rs.yaml
+
+default_model: rs
+
+models:
+  rs:
+    sdk_config: rebotarm_rs.yaml
+    overrides:
+      name: reBotArm-RS
+      urdf_path: package://rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf
+      end_effector_frame: gripper_end
+      channel: can0
+      rate: 500
+      groups:
+        arm:
+          joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+        gripper:
+          joints: [gripper]
+      gripper:
+        position_limits:
+          open: 2.27
+          close: 0.0
+      control:
+        arm_control_mode: mit
+        mit_kp: [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]
+        mit_kd: [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
+      gravity_compensation:
+        kp: 2.0
+        kd: 1.0

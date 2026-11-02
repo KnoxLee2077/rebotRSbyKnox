@@ -1,0 +1,3810 @@
+{
+  "format_version": 1,
+  "repos": [
+    {
+      "name": "motorbridge",
+      "path": "third_party/motorbridge",
+      "repository": "https://github.com/motorbridge/motorbridge",
+      "commit": "e2607dc1063bbcfa5ce8433644e6eb6fe8267525",
+      "retrieved_on": "2026-10-14",
+      "archive_sha256": "5AD7AE0D79B1025EDAF848242CB023995F8B1792E3D2D6524FAB0221173BC941",
+      "files": [
+        {
+          "path": ".editorconfig",
+          "sha": "d6635041ad7510b02913dd549d7be15e19570d87",
+          "size": 211
+        },
+        {
+          "path": ".gitattributes",
+          "sha": "fe1868573235a4a068857b3d5a7fc9428a547978",
+          "size": 111
+        },
+        {
+          "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
+          "sha": "76b1b8fba3289a1d1747a275125fa2498600378c",
+          "size": 594
+        },
+        {
+          "path": ".github/ISSUE_TEMPLATE/feature_request.yml",
+          "sha": "c81e596537107f1ff5e664da408a20beb424b1df",
+          "size": 510
+        },
+        {
+          "path": ".github/pull_request_template.md",
+          "sha": "f17069f15af8f58d932de5338f33d2e24a93a1a3",
+          "size": 129
+        },
+        {
+          "path": ".github/workflows/apt-repo-publish.yml",
+          "sha": "76166755a299f0961dd9901e65a60d7850f59c1a",
+          "size": 3868
+        },
+        {
+          "path": ".github/workflows/build-abi.yml",
+          "sha": "a021953f995724925dd5bee08e2c83f563773c2a",
+          "size": 17275
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "sha": "a117ddac689c30af423be08d935a721e0221b680",
+          "size": 2433
+        },
+        {
+          "path": ".github/workflows/pypi-publish.yml",
+          "sha": "70d8775bd50709a7367bafb5ea0ea8039199a20a",
+          "size": 7282
+        },
+        {
+          "path": ".gitignore",
+          "sha": "1a377a00527c1a440534974b443cc9f248ffb62b",
+          "size": 163
+        },
+        {
+          "path": "CHANGELOG.md",
+          "sha": "0ddc6d391779ec3a201f9ec7b67bb57c55278013",
+          "size": 35708
+        },
+        {
+          "path": "CODE_OF_CONDUCT.md",
+          "sha": "190f64d20ea224c7e3308c1b632970e153465452",
+          "size": 2179
+        },
+        {
+          "path": "CONTRIBUTING.md",
+          "sha": "d35a9ba7da4f6a5e356c71ea9f5794544371b7e3",
+          "size": 894
+        },
+        {
+          "path": "Cargo.lock",
+          "sha": "08e77ad47d29cb9b567baebd101dd0a85fae7561",
+          "size": 19784
+        },
+        {
+          "path": "Cargo.toml",
+          "sha": "e60fa4f661b267e58a50a24e5f930aac634b4d2d",
+          "size": 698
+        },
+        {
+          "path": "LICENSE",
+          "sha": "a7732951cc4b9af736e43b017ae480a1200d5999",
+          "size": 1068
+        },
+        {
+          "path": "README.md",
+          "sha": "2ab091c238a599861bc5a75ab304a1e667e9e53c",
+          "size": 38759
+        },
+        {
+          "path": "README.zh-CN.md",
+          "sha": "06d20c8a0366a477e3ca618cf13059aad5e92023",
+          "size": 30130
+        },
+        {
+          "path": "SECURITY.md",
+          "sha": "1ac4db21a315c66545b5944007ec532d6311decf",
+          "size": 333
+        },
+        {
+          "path": "bindings/api_surface.json",
+          "sha": "24a3297d3773a54ce0159b691212aa050cfa0b0b",
+          "size": 6255
+        },
+        {
+          "path": "bindings/cpp/.gitignore",
+          "sha": "2a1601753ac7d254268848415911b0fc4e413160",
+          "size": 130
+        },
+        {
+          "path": "bindings/cpp/CMakeLists.txt",
+          "sha": "affa3cc2cc0779f039f35d18e6a9c31262385ebd",
+          "size": 3371
+        },
+        {
+          "path": "bindings/cpp/README.md",
+          "sha": "9de11a8c3c01e5d2d1928f3d068cc4761c4624d4",
+          "size": 7312
+        },
+        {
+          "path": "bindings/cpp/README.zh-CN.md",
+          "sha": "db4dc80df12315a8eaf046c0bfb280bc682c58b3",
+          "size": 7366
+        },
+        {
+          "path": "bindings/cpp/cmake/motorbridge-config.cmake.in",
+          "sha": "a74a1d344ce3726210ad73fed6e8c358733b689d",
+          "size": 1098
+        },
+        {
+          "path": "bindings/cpp/examples/README.md",
+          "sha": "c8ccf98030e46922e9084be1b7ff0086f72222f8",
+          "size": 2182
+        },
+        {
+          "path": "bindings/cpp/examples/README.zh-CN.md",
+          "sha": "928c2871902717fbf5531fb519ca4f6f6fa77ac8",
+          "size": 2193
+        },
+        {
+          "path": "bindings/cpp/examples/cpp_wrapper_demo.cpp",
+          "sha": "dac5a821fc258b492176836c213a9666cb071f52",
+          "size": 903
+        },
+        {
+          "path": "bindings/cpp/examples/full_modes_demo.cpp",
+          "sha": "e34d94c09f726775c89864d39d4e885dcf74252e",
+          "size": 6487
+        },
+        {
+          "path": "bindings/cpp/examples/hexfellow_canfd_demo.cpp",
+          "sha": "8626ce30c7e503d572290f0e2afaa2f107a57de0",
+          "size": 2697
+        },
+        {
+          "path": "bindings/cpp/examples/pid_register_tune_demo.cpp",
+          "sha": "166ea12b63ffbd54f6e4bc07733c547db5aade15",
+          "size": 5427
+        },
+        {
+          "path": "bindings/cpp/examples/pos_ctrl_demo.cpp",
+          "sha": "1320c53067d9a8721edab47af1045de3648beb6c",
+          "size": 3723
+        },
+        {
+          "path": "bindings/cpp/examples/pos_repl_demo.cpp",
+          "sha": "0babff2a55dcd43eade65eab9a31f39ce2887392",
+          "size": 4217
+        },
+        {
+          "path": "bindings/cpp/examples/robstride_wrapper_demo.cpp",
+          "sha": "b4b5f84379f806b490bff557d19dc2e65cbcdbc8",
+          "size": 2228
+        },
+        {
+          "path": "bindings/cpp/examples/scan_ids_demo.cpp",
+          "sha": "d145d3aff53d411986cfc0b43f298a47a936618c",
+          "size": 4130
+        },
+        {
+          "path": "bindings/cpp/include/motorbridge/motorbridge.hpp",
+          "sha": "610dbeda50563620d970350b128c8f4f93122c44",
+          "size": 18299
+        },
+        {
+          "path": "bindings/python/.gitignore",
+          "sha": "6691a50784ebe193d21aeeca7e7e9eab5b38b748",
+          "size": 56
+        },
+        {
+          "path": "bindings/python/DAMIAO_API.md",
+          "sha": "5e311a1d25dc491f67df6b2cc3e9625d4a73c272",
+          "size": 2984
+        },
+        {
+          "path": "bindings/python/DAMIAO_API.zh-CN.md",
+          "sha": "f153eb9e7c8b13f0490a473f4b04d6feb327bcbe",
+          "size": 2875
+        },
+        {
+          "path": "bindings/python/DAMIAO_PYTHON_REFERENCE.zh-CN.md",
+          "sha": "1e371f91cf4b095c9371ae28f94624485ffcb2b3",
+          "size": 14932
+        },
+        {
+          "path": "bindings/python/DAMIAO_binding.md",
+          "sha": "69b2216753b31bf05cdfb0cf0553a78e533c2ec5",
+          "size": 8276
+        },
+        {
+          "path": "bindings/python/README.md",
+          "sha": "bdfd7f68d6bcdae611f4faef5883655d6f779f22",
+          "size": 24023
+        },
+        {
+          "path": "bindings/python/README.zh-CN.md",
+          "sha": "72053312b13fe591e97582624dafa104bbbe6b90",
+          "size": 24701
+        },
+        {
+          "path": "bindings/python/examples/README.md",
+          "sha": "ec2ecf238521d100b58ef217884bf7c6fb492be3",
+          "size": 16881
+        },
+        {
+          "path": "bindings/python/examples/READMEzh_cn.md",
+          "sha": "4d8da277928ef467c11a6ab59e0f0ca91227bcfc",
+          "size": 16692
+        },
+        {
+          "path": "bindings/python/examples/damiao_dm_serial_demo.py",
+          "sha": "a7cac610f56e92cd1ca6054009bceeacb266422a",
+          "size": 3152
+        },
+        {
+          "path": "bindings/python/examples/damiao_maintenance_demo.py",
+          "sha": "cafa227203b7ca79aaeb940726f25f6edb5a21d3",
+          "size": 2167
+        },
+        {
+          "path": "bindings/python/examples/damiao_register_rw_demo.py",
+          "sha": "dbd0db90a466cf56e74745027ea2e28b351d5dbb",
+          "size": 2634
+        },
+        {
+          "path": "bindings/python/examples/dm_pcan_tele.py",
+          "sha": "d8d31d1fa6a84f37c2286bd3650037609f846533",
+          "size": 5285
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_01_calibration_demo.py",
+          "sha": "e4dd61365d20a63487cdf80a3d3019d1ccfa53a3",
+          "size": 2259
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_02_control_modes_demo.py",
+          "sha": "3ebd08e9b09134cbfaf9588c9302108484558191",
+          "size": 3452
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_03_status_demo.py",
+          "sha": "70b736a6d65c7b639e74440513e545867689fbae",
+          "size": 2027
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_04_enable_setzero_no_delay_demo.py",
+          "sha": "78b7d51a21696d02178a0287b303ae7db324b89f",
+          "size": 3341
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_05_setzero_timing_ab_test.py",
+          "sha": "2378ee364f35b50ab87c248174f11e5fd5bed0fb",
+          "size": 2843
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_06_recover_no_reboot_demo.py",
+          "sha": "7e22ee99c306d2f9856e0fd0522ae67963d3690a",
+          "size": 3686
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_07_enable_setzero_enable_rotate_demo.py",
+          "sha": "8645f5f3989d3946a0d6bcbb9cca8205ce64e675",
+          "size": 4258
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_08_negative_enable_setzero_guard_demo.py",
+          "sha": "e23194ab02b3efff23fba757fe365f19eed30f9e",
+          "size": 2134
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_leader_monitor_demo.py",
+          "sha": "2ae8916f63d04022cbf03f31606b491dd4d9ffef",
+          "size": 6542
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_mode_switch_200_demo.py",
+          "sha": "07dfa828b052ffdd7255ac17e13f0226e03803e4",
+          "size": 3828
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_query_ber_demo.py",
+          "sha": "ce34399a623625ee28c5c21689c2bbef018b7852",
+          "size": 4575
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_status_like_cli_demo.py",
+          "sha": "a68163379f99450e2a6e70da3868c134fd98141c",
+          "size": 3699
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_tele_multi.py",
+          "sha": "f421c35a3127a56062eeb9307042c570fc7ab6a2",
+          "size": 8663
+        },
+        {
+          "path": "bindings/python/examples/dm_serial_tele_single.py",
+          "sha": "42109f54872924a114b13c5a4b8fc11af32f6647",
+          "size": 5385
+        },
+        {
+          "path": "bindings/python/examples/full_modes_demo.py",
+          "sha": "1e61b4f09c0c3aa9136a9b3ebe1c2ee0619b1789",
+          "size": 3837
+        },
+        {
+          "path": "bindings/python/examples/hexfellow_canfd_demo.py",
+          "sha": "ab849e850caa61aae2763ad61cc0110ac21510ee",
+          "size": 2525
+        },
+        {
+          "path": "bindings/python/examples/mit_pos_switch_demo.py",
+          "sha": "3c6d7c1bf284f06b6fa59d4b4a22b31546c71851",
+          "size": 6314
+        },
+        {
+          "path": "bindings/python/examples/multi_motor_ctrl_demo.py",
+          "sha": "a7609d64944c001bfd5fdb1fe929c3c2d39d6941",
+          "size": 11521
+        },
+        {
+          "path": "bindings/python/examples/pid_register_tune_demo.py",
+          "sha": "430674f863a2efe722dd4f2354da7d6a49e05e86",
+          "size": 2761
+        },
+        {
+          "path": "bindings/python/examples/pos_ctrl_demo.py",
+          "sha": "6cea6e2be47ad33eae65a1dbf7d83e88e7d18f80",
+          "size": 2062
+        },
+        {
+          "path": "bindings/python/examples/pos_repl_demo.py",
+          "sha": "b71741841b825b9851ec6d28413f551c8317b4c2",
+          "size": 2671
+        },
+        {
+          "path": "bindings/python/examples/python_wrapper_demo.py",
+          "sha": "571a231690b4f9387b4c2689ca22b7287bd6e08c",
+          "size": 2018
+        },
+        {
+          "path": "bindings/python/examples/quad_vendor_binding_ws_demo.html",
+          "sha": "8284d1316641e8965dbcc73b2d0125ec35e8dd67",
+          "size": 17741
+        },
+        {
+          "path": "bindings/python/examples/quad_vendor_binding_ws_demo.py",
+          "sha": "8acc5d031ba8a45ec8216bc2fe12af6e4d7369da",
+          "size": 11208
+        },
+        {
+          "path": "bindings/python/examples/quad_vendor_pos_binding_demo.py",
+          "sha": "e06e576a8f57343111a23a444c8748b6858d271d",
+          "size": 4319
+        },
+        {
+          "path": "bindings/python/examples/robstride_all_interfaces_demo.py",
+          "sha": "392e08c1b8f0b122f1eb1da9612a66d47cc2f8db",
+          "size": 10562
+        },
+        {
+          "path": "bindings/python/examples/robstride_posvel_timing_demo.py",
+          "sha": "0fcacf8ea3bccd374ef326b2bb6cdf793de54e16",
+          "size": 9685
+        },
+        {
+          "path": "bindings/python/examples/robstride_wrapper_demo.py",
+          "sha": "a86a2f30944fd4505bdaf6f9f6ccf37db2a2eebf",
+          "size": 5709
+        },
+        {
+          "path": "bindings/python/examples/scan_ids_demo.py",
+          "sha": "adff0c987bfe492b2521fd14472498410a92fa18",
+          "size": 3097
+        },
+        {
+          "path": "bindings/python/examples/simple_01_motor_control.py",
+          "sha": "9012b71c24e3dc0b8aaa0fb3bfc1854cb1b99765",
+          "size": 3718
+        },
+        {
+          "path": "bindings/python/examples/simple_02_quad_motor_control.py",
+          "sha": "f1563811c7e8cbbc65bb8ae0a82655e3bfe3cb37",
+          "size": 4782
+        },
+        {
+          "path": "bindings/python/get_started/README.md",
+          "sha": "d3da41928222bc2f9cbb5126d4932caac1faa83e",
+          "size": 4092
+        },
+        {
+          "path": "bindings/python/get_started/README.zh-CN.md",
+          "sha": "f7000b4f143c0cc655d480400ae4dd8d1941f004",
+          "size": 4876
+        },
+        {
+          "path": "bindings/python/get_started/courses/00-enable-and-status.md",
+          "sha": "80b9b11f2246301794c27400ea769b7382a6b583",
+          "size": 1038
+        },
+        {
+          "path": "bindings/python/get_started/courses/00-enable-and-status.py",
+          "sha": "d864253e6cfc9d49145baf53ed41d828c5ae322c",
+          "size": 2416
+        },
+        {
+          "path": "bindings/python/get_started/courses/01-scan.md",
+          "sha": "84ca65ab0a3380b64a7276df4cd79315beab4684",
+          "size": 268
+        },
+        {
+          "path": "bindings/python/get_started/courses/01-scan.py",
+          "sha": "03a5bf81b7966846448659716dfbf381a6085c13",
+          "size": 1488
+        },
+        {
+          "path": "bindings/python/get_started/courses/02-register-rw.md",
+          "sha": "d92045ae4e76538a8ba67f7427a89562ebc162c8",
+          "size": 309
+        },
+        {
+          "path": "bindings/python/get_started/courses/02-register-rw.py",
+          "sha": "ae0def6ca2f51f5762f3eb8985a4cd49f123a1c6",
+          "size": 2018
+        },
+        {
+          "path": "bindings/python/get_started/courses/03-mode-switch-method.md",
+          "sha": "7a1685dc5e6733bd5efc0cc13bf9826091d3cff8",
+          "size": 286
+        },
+        {
+          "path": "bindings/python/get_started/courses/03-mode-switch-method.py",
+          "sha": "2d74d5d118793823a7b760e9b0998461581d3baf",
+          "size": 1589
+        },
+        {
+          "path": "bindings/python/get_started/courses/04-mode-mit.md",
+          "sha": "c40436138be54e14eaa72f1a25d1f6fde5a22400",
+          "size": 219
+        },
+        {
+          "path": "bindings/python/get_started/courses/04-mode-mit.py",
+          "sha": "c5852a8518de8931157c77272d1416ccebe0ab75",
+          "size": 1445
+        },
+        {
+          "path": "bindings/python/get_started/courses/05-mode-pos-vel.md",
+          "sha": "c09c615db09f1bf76aaeedfebc9fdd8fa87ab2cd",
+          "size": 199
+        },
+        {
+          "path": "bindings/python/get_started/courses/05-mode-pos-vel.py",
+          "sha": "f920f537dfa6221a9d401cb69dc727d5f3f6c76b",
+          "size": 1397
+        },
+        {
+          "path": "bindings/python/get_started/courses/06-mode-vel.md",
+          "sha": "05a0f1ac8d88c6949374774833e171132ea52acc",
+          "size": 193
+        },
+        {
+          "path": "bindings/python/get_started/courses/06-mode-vel.py",
+          "sha": "4860b69e36929c2a74dda568744bd3d0b5dc37fc",
+          "size": 1355
+        },
+        {
+          "path": "bindings/python/get_started/courses/07-mode-force-pos.md",
+          "sha": "0630aed41e6ee6284ae382932e4d7a883c2aafa9",
+          "size": 210
+        },
+        {
+          "path": "bindings/python/get_started/courses/07-mode-force-pos.py",
+          "sha": "640c22760baa4dc4acab7b11a882e7248ad56e11",
+          "size": 1419
+        },
+        {
+          "path": "bindings/python/get_started/courses/08-mode-mixed-switch.md",
+          "sha": "19cc4d3fce6cac009a591185d0c80483c53f6602",
+          "size": 292
+        },
+        {
+          "path": "bindings/python/get_started/courses/08-mode-mixed-switch.py",
+          "sha": "cb20aea75e04fdb890dbc3c96e03a6a613f27105",
+          "size": 1747
+        },
+        {
+          "path": "bindings/python/get_started/courses/09-multi-motor.md",
+          "sha": "13f000fbf9be04f0324943c8dfe080b0345c52be",
+          "size": 2366
+        },
+        {
+          "path": "bindings/python/get_started/courses/09-multi-motor.py",
+          "sha": "964a3d8ce3ab0759648c95d16cce86b5db1e1337",
+          "size": 4518
+        },
+        {
+          "path": "bindings/python/get_started/courses/README.zh-CN.md",
+          "sha": "ba8cd6a06cc824ba138c320881f433279b5b7239",
+          "size": 4478
+        },
+        {
+          "path": "bindings/python/pyproject.toml",
+          "sha": "ce94bc78d7bb0521d31444dd34c8d57f3ac663bb",
+          "size": 1413
+        },
+        {
+          "path": "bindings/python/robostride_binding.md",
+          "sha": "7b31077f40d617983e2f3f3d96c2b6a15a1dc168",
+          "size": 13360
+        },
+        {
+          "path": "bindings/python/setup.py",
+          "sha": "6be0cf8af41ef9ce2f4dab56decd04dabce8b0d5",
+          "size": 6396
+        },
+        {
+          "path": "bindings/python/src/motorbridge/__init__.py",
+          "sha": "e58beab830b04bfcc70650009fd724d660d0228e",
+          "size": 1409
+        },
+        {
+          "path": "bindings/python/src/motorbridge/__main__.py",
+          "sha": "2f05ddc225577125ac018702cfe4de55a1aacd71",
+          "size": 62
+        },
+        {
+          "path": "bindings/python/src/motorbridge/_version.py",
+          "sha": "8e220351d4877e61a098a41c93f104cf3f208495",
+          "size": 18
+        },
+        {
+          "path": "bindings/python/src/motorbridge/abi.py",
+          "sha": "4452df13a367c9f4392f2ad9a9effc48a6a7b7e2",
+          "size": 11814
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/__init__.py",
+          "sha": "a99364bd11305590180d1dba4335526cc2690ab1",
+          "size": 92
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/__main__.py",
+          "sha": "bcbfde6d69f52d488a6d7a150d2f1f264e55925b",
+          "size": 63
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/common.py",
+          "sha": "737d052fbcf4b0a30f96a2746ae7f75dd87a6271",
+          "size": 8439
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/damiao.py",
+          "sha": "86604c3fae54bdf763725270b7fbbc824e92d35a",
+          "size": 6175
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/id_ops.py",
+          "sha": "7741b5c5c23fbc9dbb6d6e0cd1d1d7019b1f259c",
+          "size": 4630
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/main.py",
+          "sha": "d334c90cc2e688f4abba715d36fa04b53ae08e2a",
+          "size": 11804
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/robstride.py",
+          "sha": "4c2ae7377e0013b8c331e8b287d4fc26733a576a",
+          "size": 5710
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/run.py",
+          "sha": "4e651cc62a1fca53d09e1aafd59c412ea89b549c",
+          "size": 11783
+        },
+        {
+          "path": "bindings/python/src/motorbridge/cli/scan.py",
+          "sha": "59ec9c711e1fd4afc054fe19edff5f5fec0ef934",
+          "size": 11929
+        },
+        {
+          "path": "bindings/python/src/motorbridge/core.py",
+          "sha": "f779fd724ab197ef2d9f98f3995f096aa375b854",
+          "size": 16933
+        },
+        {
+          "path": "bindings/python/src/motorbridge/damiao_registers.py",
+          "sha": "b5bab138558d481ab1193db2f71ba7fae1895170",
+          "size": 3132
+        },
+        {
+          "path": "bindings/python/src/motorbridge/dm_device_runtime.py",
+          "sha": "96429ea5fa75786755c8ac4269519445dd3d854d",
+          "size": 8550
+        },
+        {
+          "path": "bindings/python/src/motorbridge/errors.py",
+          "sha": "7994d307af80043e9f717803042c437e7fd82619",
+          "size": 282
+        },
+        {
+          "path": "bindings/python/src/motorbridge/gateway.py",
+          "sha": "808aca98aaecff69044bb530ac0bff5259d50ae7",
+          "size": 2892
+        },
+        {
+          "path": "bindings/python/src/motorbridge/models.py",
+          "sha": "6b933f648cb135370f2e4a74ef2a2990d0eca5f0",
+          "size": 357
+        },
+        {
+          "path": "bindings/python/src/motorbridge/platform_hints.py",
+          "sha": "d3b4c5a6e3d063a99ac2f4cfcfc283e8caf3b3dd",
+          "size": 6497
+        },
+        {
+          "path": "bindings/python/tests/test_api_surface.py",
+          "sha": "58a42506a3653548564e220bddfbf8dd611b7c1c",
+          "size": 997
+        },
+        {
+          "path": "bindings/python/tests/test_feedback_sequence.py",
+          "sha": "ec2bfa056fef6d003240a43476b605fc4cdad41d",
+          "size": 1353
+        },
+        {
+          "path": "bindings/python/tests/test_import.py",
+          "sha": "4d1336750204a89da1de69419f4fca85b0bce341",
+          "size": 189
+        },
+        {
+          "path": "bindings/python/tests/test_platform_transport.py",
+          "sha": "dd64c34e727ca635b98c328ee73bfb5a463284a9",
+          "size": 4759
+        },
+        {
+          "path": "bindings/python/tests/test_scan.py",
+          "sha": "d1abc97a729cd7e87917b608d45edff656b2a34c",
+          "size": 2460
+        },
+        {
+          "path": "docs/README.md",
+          "sha": "5569931d4d8af5e1ce7716bcd6ba2d96e2141e15",
+          "size": 1864
+        },
+        {
+          "path": "docs/en/abi.md",
+          "sha": "1b8555344b1e5d5acb0e8f6d7791ca1f846a8f27",
+          "size": 4959
+        },
+        {
+          "path": "docs/en/architecture.md",
+          "sha": "76b8118d4f23b4cc10222402b65c986c965976d4",
+          "size": 4304
+        },
+        {
+          "path": "docs/en/can_debugging.md",
+          "sha": "9f6041a5605cbcb2a66a24c2d9ef623c4bd6d7ab",
+          "size": 3774
+        },
+        {
+          "path": "docs/en/cli.md",
+          "sha": "c9e5c2a13e562bc687b1dcb363ebb71d86b0af32",
+          "size": 6070
+        },
+        {
+          "path": "docs/en/devices.md",
+          "sha": "0493fdd6613f97d7f4013d06ae9f08363560f77a",
+          "size": 3343
+        },
+        {
+          "path": "docs/en/distribution_channels.md",
+          "sha": "072c34a74c03e0a0b23d2d5a775f1300289bfcb2",
+          "size": 1703
+        },
+        {
+          "path": "docs/en/examples.md",
+          "sha": "99eebf8e128af6a79b0dfcbdaa45a5b415b33203",
+          "size": 2535
+        },
+        {
+          "path": "docs/en/extending.md",
+          "sha": "cae4b499c3522dffd185a0323c3586551b79517d",
+          "size": 1726
+        },
+        {
+          "path": "docs/en/index.md",
+          "sha": "5f7d2352b4821dd188d070094633e87e3cf65592",
+          "size": 2135
+        },
+        {
+          "path": "docs/en/testing.md",
+          "sha": "f53b6769becd9935de39c2009a2b6da86a46a1f6",
+          "size": 2654
+        },
+        {
+          "path": "docs/en/windows_distribution.md",
+          "sha": "21f5fb06d0731b6807413983b7f7b49e8cad8b42",
+          "size": 3587
+        },
+        {
+          "path": "docs/motorbridge_platform_vision.svg",
+          "sha": "cc1b7be57c6113b23df04a41811d7515b2dbc8c9",
+          "size": 5608
+        },
+        {
+          "path": "docs/zh/abi.md",
+          "sha": "8f92b5d175dd36016204c200119d4f900642c067",
+          "size": 4898
+        },
+        {
+          "path": "docs/zh/architecture.md",
+          "sha": "ec9433acd38a83279cf76bfdb8c4ff3ea3d47832",
+          "size": 4028
+        },
+        {
+          "path": "docs/zh/can_debugging.md",
+          "sha": "5c19d0de3e06f3dc65304614337b046a9b2b61a6",
+          "size": 3658
+        },
+        {
+          "path": "docs/zh/cli.md",
+          "sha": "e4e2c92426e66cc047cdd22519e69aefe2326c27",
+          "size": 6099
+        },
+        {
+          "path": "docs/zh/devices.md",
+          "sha": "8725761c1666d7a99a60365fb2158682dc8a313f",
+          "size": 3143
+        },
+        {
+          "path": "docs/zh/distribution_channels.md",
+          "sha": "7e8466b93c6c594322ce54edc1084d816c450296",
+          "size": 1579
+        },
+        {
+          "path": "docs/zh/examples.md",
+          "sha": "136b648c1425b85bca021ac9504e21c8b4c72c80",
+          "size": 2538
+        },
+        {
+          "path": "docs/zh/extending.md",
+          "sha": "600ab2fbe19bc5d212d899030c1b723d993a0f30",
+          "size": 1709
+        },
+        {
+          "path": "docs/zh/hightorque_protocol_analysis.md",
+          "sha": "f8e93f69d73f26c2abe9cebfbfadb4548d7b6bf4",
+          "size": 3261
+        },
+        {
+          "path": "docs/zh/index.md",
+          "sha": "444a786aed722152a674f1538501ff300e8fe0c8",
+          "size": 2496
+        },
+        {
+          "path": "docs/zh/operation_manual.md",
+          "sha": "1d6a4ac1581b3b70264fb3f6be91a6621462a529",
+          "size": 5600
+        },
+        {
+          "path": "docs/zh/pcan_reinit_limit.md",
+          "sha": "18893ee65b7a6a70de417898043be76a26e91d5e",
+          "size": 6659
+        },
+        {
+          "path": "docs/zh/testing.md",
+          "sha": "35326b1d337221c0ce7a64c14218ab8b4585cd41",
+          "size": 2646
+        },
+        {
+          "path": "docs/zh/windows_distribution.md",
+          "sha": "6a68b6d8967cde6b483771d33bd1ab89ad27bf96",
+          "size": 3896
+        },
+        {
+          "path": "examples/README.md",
+          "sha": "e855da0f173d8ef747a7e908f066e574d858ad74",
+          "size": 7808
+        },
+        {
+          "path": "examples/README.zh-CN.md",
+          "sha": "847a7a3a30215514bec3d6e8a2a65298710f18f1",
+          "size": 7702
+        },
+        {
+          "path": "examples/c/README.md",
+          "sha": "295b1d890e6f16232902c58047cb0e449ff948b0",
+          "size": 2905
+        },
+        {
+          "path": "examples/c/README.zh-CN.md",
+          "sha": "a4f0ada48b4bb15ba37f815cc6fe2b7235eb94ba",
+          "size": 2871
+        },
+        {
+          "path": "examples/c/c_abi_demo.c",
+          "sha": "7869b3a131f9351f89c150beb6c35f8e598faee7",
+          "size": 15427
+        },
+        {
+          "path": "examples/c/hexfellow_canfd_demo.c",
+          "sha": "9c694bcfd84aac6571ca3e8b88ff6b5ff4a1ddce",
+          "size": 4695
+        },
+        {
+          "path": "examples/cpp/README.md",
+          "sha": "0ff281cfe9ccfc67afdc4164c55d3cfd7262dcfd",
+          "size": 1868
+        },
+        {
+          "path": "examples/cpp/README.zh-CN.md",
+          "sha": "05419558842a9c447c0537ec085ad4ce869624da",
+          "size": 1805
+        },
+        {
+          "path": "examples/cpp/cpp_abi_demo.cpp",
+          "sha": "bf79ae340838c0cdf192b1ca19fba0ac82119779",
+          "size": 14169
+        },
+        {
+          "path": "examples/damiao_controll_all_in_one.md",
+          "sha": "5334de12d665e1a90332f8067468b7334b7d23a3",
+          "size": 16486
+        },
+        {
+          "path": "examples/http_quad_control_demo/README.zh-CN.md",
+          "sha": "23641e892a344cf2eb56671e5b79b1f4cab6afe4",
+          "size": 2525
+        },
+        {
+          "path": "examples/http_quad_control_demo/index.html",
+          "sha": "66828e84493e53db67b83786ad1645cb0d3bbd9d",
+          "size": 15317
+        },
+        {
+          "path": "examples/http_quad_control_demo/server.py",
+          "sha": "3e762fdbe598c3d3d60d7f44880ebdf79f32b652",
+          "size": 1016
+        },
+        {
+          "path": "examples/python/README.md",
+          "sha": "b658e8660f018f7997be21ccff902e72b6f70d8f",
+          "size": 2834
+        },
+        {
+          "path": "examples/python/README.zh-CN.md",
+          "sha": "6dea5f2796bdaa0be72f96ada25036172bf7268c",
+          "size": 2747
+        },
+        {
+          "path": "examples/python/four_vendor_pos_sync.py",
+          "sha": "375299bd6ceef9b1fc0e7db25dc40b081cacdfdb",
+          "size": 10023
+        },
+        {
+          "path": "examples/python/python_ctypes_demo.py",
+          "sha": "db3478bd6f1be16ab50a99212a121e7e3d8deb2c",
+          "size": 15131
+        },
+        {
+          "path": "examples/web/README.md",
+          "sha": "130bf84efa36a85bb014b10a43ca112a0f42e17b",
+          "size": 2009
+        },
+        {
+          "path": "examples/web/README.zh-CN.md",
+          "sha": "38e78516f03023efc923ab292f4a12b9549ceffa",
+          "size": 3626
+        },
+        {
+          "path": "examples/web/ws_quad_sync_hmi.html",
+          "sha": "516517efad58df2839d3e1730906d06d1d6dd918",
+          "size": 10827
+        },
+        {
+          "path": "examples/web/ws_quad_sync_hmi_rs.html",
+          "sha": "37b2dbb62284c5d934c5f2afd530bca970d14754",
+          "size": 10838
+        },
+        {
+          "path": "integrations/README.md",
+          "sha": "cabc3207c31c360e8d565ff2659aa66b7354a02c",
+          "size": 1693
+        },
+        {
+          "path": "integrations/ros2_bridge/README.md",
+          "sha": "0a776450a5fc0209af2e46562a5c56b026643d92",
+          "size": 3268
+        },
+        {
+          "path": "integrations/ros2_bridge/README.zh-CN.md",
+          "sha": "83a62024fb8d0204be1ea2945b9e8ae00e4a2943",
+          "size": 3233
+        },
+        {
+          "path": "integrations/ros2_bridge/config/default.yaml",
+          "sha": "f3fd70e4390a06230cb142a7130a8ac5aaaf8775",
+          "size": 70
+        },
+        {
+          "path": "integrations/ros2_bridge/python/.gitignore",
+          "sha": "7a60b85e148f80966a550e5ab6a762a907c69ca6",
+          "size": 19
+        },
+        {
+          "path": "integrations/ros2_bridge/python/motorbridge_ros2_bridge.py",
+          "sha": "ddb38a9dfc8f399cb18c49ba86f5bb2098103608",
+          "size": 11221
+        },
+        {
+          "path": "integrations/ws_gateway/Cargo.toml",
+          "sha": "fc5b7d02f93839b94806d35e6cf664f2289cab95",
+          "size": 738
+        },
+        {
+          "path": "integrations/ws_gateway/PROTOCOL.zh-CN.md",
+          "sha": "b0f2725ad79d5a1550b2a1a10e5f542574a27016",
+          "size": 39147
+        },
+        {
+          "path": "integrations/ws_gateway/README.md",
+          "sha": "e4506f19b8771d131b7d7431ddaddb625187f227",
+          "size": 16488
+        },
+        {
+          "path": "integrations/ws_gateway/README.zh-CN.md",
+          "sha": "db3c160c0e149631ce1be7fd7afd8b3f68370c4d",
+          "size": 16133
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/args.rs",
+          "sha": "74bede985c1fd738c42d9574c92bf6d81e2e00f7",
+          "size": 6534
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/common.rs",
+          "sha": "c008f8692d216c16630e98661b4af1d3966e8e98",
+          "size": 2674
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/mod.rs",
+          "sha": "ad9a5d376230757ccb771f989bdead69de045344",
+          "size": 677
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/parse.rs",
+          "sha": "b5632432d319c4ed4692b34dde9ff3d45f460100",
+          "size": 2457
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/scan.rs",
+          "sha": "d3703bb38643e236f9c4fc020253561ad8b76ca7",
+          "size": 16896
+        },
+        {
+          "path": "integrations/ws_gateway/src/commands/vendor_ops.rs",
+          "sha": "fef4e38669a4e8d6053bbd642c721ccb70dca019",
+          "size": 11877
+        },
+        {
+          "path": "integrations/ws_gateway/src/main.rs",
+          "sha": "e3c62c1238a3e73729c8b2a7e3b6223d33b1bd80",
+          "size": 1863
+        },
+        {
+          "path": "integrations/ws_gateway/src/model.rs",
+          "sha": "0e176f5b66042dfb736125c029bc2abe78943a61",
+          "size": 3708
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/dispatch.rs",
+          "sha": "ef252371ee4fddeaac57e3012bfe38285aef860c",
+          "size": 4566
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/handlers/connection.rs",
+          "sha": "3f407a7490c8e5109dff0a5c1728e8500aba8c6c",
+          "size": 22220
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/handlers/control.rs",
+          "sha": "558b4d3c761b4d74f40480b04fc303025fb93c8d",
+          "size": 13072
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/handlers/control_aux.rs",
+          "sha": "a485bea49b4ce8194b61c59ab6d056b1ce17a76f",
+          "size": 4188
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/handlers/mod.rs",
+          "sha": "069ce15dbdd2e029c8f0354336a3618393c7c4b7",
+          "size": 104
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/handlers/register.rs",
+          "sha": "2ddee52b81cba4df7a7bf4356a47d9ec151210fa",
+          "size": 20667
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/mod.rs",
+          "sha": "bbee28d65e91209e22e39935209006127c34fdf1",
+          "size": 14946
+        },
+        {
+          "path": "integrations/ws_gateway/src/router/stream.rs",
+          "sha": "c14c6358d9b9803ae597f719be328a4aed1394ed",
+          "size": 5963
+        },
+        {
+          "path": "integrations/ws_gateway/src/session/connect.rs",
+          "sha": "8df179c77bdc16ac8d21c1953db55851e57e6c7a",
+          "size": 10798
+        },
+        {
+          "path": "integrations/ws_gateway/src/session/mod.rs",
+          "sha": "3ca4597be9cbe067f176daef6c7c83c083248d0d",
+          "size": 1907
+        },
+        {
+          "path": "integrations/ws_gateway/src/session/runtime.rs",
+          "sha": "9de2a917d1069b22df3228a88f11b8bc817fb6bc",
+          "size": 20322
+        },
+        {
+          "path": "integrations/ws_gateway/src/vendors/damiao_ws.rs",
+          "sha": "29ddd563a624fe50a556ebceca06f929d1ad14c9",
+          "size": 9649
+        },
+        {
+          "path": "integrations/ws_gateway/src/vendors/hightorque_ws.rs",
+          "sha": "ac4efd0221efba1728c51f06786bd414d14d25af",
+          "size": 3995
+        },
+        {
+          "path": "integrations/ws_gateway/src/vendors/mod.rs",
+          "sha": "ead19b94023c53e851829a15f18b0ef90d883994",
+          "size": 114
+        },
+        {
+          "path": "integrations/ws_gateway/src/vendors/robstride_ws.rs",
+          "sha": "1a3ff274c22b2024abd323ee4b299331dbb626a5",
+          "size": 4120
+        },
+        {
+          "path": "integrations/ws_gateway/src/vendors/transport_ws.rs",
+          "sha": "af30157d2abf1316d0062e3ae301b5d67daf9f97",
+          "size": 6212
+        },
+        {
+          "path": "integrations/ws_gateway/tools/compare_cli_ws_scan.sh",
+          "sha": "1c0547dd8da2f26a4644ea2dc6bc7ccf48fe0cd8",
+          "size": 1340
+        },
+        {
+          "path": "integrations/ws_gateway/tools/ws_smoke_test.sh",
+          "sha": "cf1d824b1b2f78a9fb7c9e2114cbf524f804c8f0",
+          "size": 1427
+        },
+        {
+          "path": "integrations/ws_gateway/tools/ws_test_client.html",
+          "sha": "66401cea31eb37cc7594ec900f33c88ae4774374",
+          "size": 17342
+        },
+        {
+          "path": "media/README.md",
+          "sha": "f868b8ad55226ca3043d5b81b07b6770d6459262",
+          "size": 640
+        },
+        {
+          "path": "media/adapters/DM-LinkX-4C.jpg",
+          "sha": "3f69889ccf2669901a6650b13a7c37794259ab1b",
+          "size": 32174
+        },
+        {
+          "path": "media/adapters/canable.png",
+          "sha": "b958fecea2b8c11ff1ef91a953da2a07dec0ad35",
+          "size": 4359
+        },
+        {
+          "path": "media/adapters/dm-usb2can.jpg",
+          "sha": "4a8aa9656be309c2c2e6c4c31773c2dd1d677095",
+          "size": 58118
+        },
+        {
+          "path": "media/adapters/dm-usb2canfd-dual.jpg",
+          "sha": "2a09f4383c82b63705f5bdba8a9f364d8345d84c",
+          "size": 26642
+        },
+        {
+          "path": "media/adapters/dm-usb2canfd.jpg",
+          "sha": "085022fbe7ae1ec2667041f2b914f56df6ecb715",
+          "size": 48580
+        },
+        {
+          "path": "media/adapters/pcan.png",
+          "sha": "20852a227c0bab93503195f90a9d013114896e77",
+          "size": 13261
+        },
+        {
+          "path": "motor_abi/Cargo.toml",
+          "sha": "38db7bc83ed444e56305a4b7d14ea1b6c12ff390",
+          "size": 667
+        },
+        {
+          "path": "motor_abi/include/motor_abi.h",
+          "sha": "b4f0f7368c9e042d513fcf3f76fba83276174c86",
+          "size": 7401
+        },
+        {
+          "path": "motor_abi/src/controller_add_motor_ffi.rs",
+          "sha": "1e13e6994d1fd7de228b4806a73f7569a47cb604",
+          "size": 2086
+        },
+        {
+          "path": "motor_abi/src/controller_lifecycle_ffi.rs",
+          "sha": "b075d469075a350c0acb8125bad7310fdf17e160",
+          "size": 8177
+        },
+        {
+          "path": "motor_abi/src/lib.rs",
+          "sha": "eb107e9be7f61887c24dbb0ed9c58a93b8c0682a",
+          "size": 10387
+        },
+        {
+          "path": "motor_abi/src/motor_control_ffi.rs",
+          "sha": "89707cd3fea93f09c8861eae12d86e0ae6c81a69",
+          "size": 12576
+        },
+        {
+          "path": "motor_abi/src/motor_lifecycle_ffi.rs",
+          "sha": "29d911b026fb79a0f0cdfa1d1f10371217749845",
+          "size": 3051
+        },
+        {
+          "path": "motor_abi/src/motor_register_ffi.rs",
+          "sha": "d5d7aebdde8f8a1844ae8ce299e462178cf3ce64",
+          "size": 9591
+        },
+        {
+          "path": "motor_abi/src/param_ffi/common.rs",
+          "sha": "25c7189a3ee53281ff3a85a958611244685865b1",
+          "size": 1345
+        },
+        {
+          "path": "motor_abi/src/param_ffi/damiao/get_ffi.rs",
+          "sha": "93702060b9b10d75f291bb13025e7b4737179d34",
+          "size": 653
+        },
+        {
+          "path": "motor_abi/src/param_ffi/damiao/mod.rs",
+          "sha": "10c94050dc4f3cf7928ce70a050fc60c8ebde1d4",
+          "size": 28
+        },
+        {
+          "path": "motor_abi/src/param_ffi/damiao/write_ffi.rs",
+          "sha": "dcc1e10ee68be66ad64cbb129c6462480cc86ce6",
+          "size": 537
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hexfellow/get_ffi.rs",
+          "sha": "baba8f681b4d2778a6bff6c7f88fc589b539c03f",
+          "size": 289
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hexfellow/mod.rs",
+          "sha": "10c94050dc4f3cf7928ce70a050fc60c8ebde1d4",
+          "size": 28
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hexfellow/write_ffi.rs",
+          "sha": "f051debb892436434f64773f43db686697d35ab3",
+          "size": 301
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hightorque/get_ffi.rs",
+          "sha": "bea7d3802ae4de0386c7d370ad4afe15b8cdde1f",
+          "size": 296
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hightorque/mod.rs",
+          "sha": "10c94050dc4f3cf7928ce70a050fc60c8ebde1d4",
+          "size": 28
+        },
+        {
+          "path": "motor_abi/src/param_ffi/hightorque/write_ffi.rs",
+          "sha": "ecca3f49c91bc38981a04a8dea45af0b3c3c6122",
+          "size": 308
+        },
+        {
+          "path": "motor_abi/src/param_ffi/mod.rs",
+          "sha": "895973ead3f46217bb4c1f36412b8385d47a8358",
+          "size": 3710
+        },
+        {
+          "path": "motor_abi/src/param_ffi/myactuator/get_ffi.rs",
+          "sha": "cba401de0fae70a15b4d5ec0111c7a2810dd8da3",
+          "size": 296
+        },
+        {
+          "path": "motor_abi/src/param_ffi/myactuator/mod.rs",
+          "sha": "10c94050dc4f3cf7928ce70a050fc60c8ebde1d4",
+          "size": 28
+        },
+        {
+          "path": "motor_abi/src/param_ffi/myactuator/write_ffi.rs",
+          "sha": "de9e5a04697354cbb3893dfdcb25e6c7e2c4efde",
+          "size": 308
+        },
+        {
+          "path": "motor_abi/src/param_ffi/robstride/compat_ffi.rs",
+          "sha": "657360f7da704d66c5c720d9efc20092633ec1aa",
+          "size": 2632
+        },
+        {
+          "path": "motor_abi/src/param_ffi/robstride/get_ffi.rs",
+          "sha": "b6ac51ad8019d618d619965534d970991e6cdefb",
+          "size": 289
+        },
+        {
+          "path": "motor_abi/src/param_ffi/robstride/mod.rs",
+          "sha": "a06a292ed03b6dbc130e0d004c15e16e6817fbd7",
+          "size": 44
+        },
+        {
+          "path": "motor_abi/src/param_ffi/robstride/write_ffi.rs",
+          "sha": "e257f5ae0de97a30be900feaad208b7c2eb4f031",
+          "size": 301
+        },
+        {
+          "path": "motor_abi/src/state_ffi.rs",
+          "sha": "ff43c0cbaa43d926d607e64ceb2dd9490e5e04a0",
+          "size": 8703
+        },
+        {
+          "path": "motor_abi/src/vendor_params/damiao.rs",
+          "sha": "726e93fb27de882dbba59998c6065dd4c1a0994f",
+          "size": 1891
+        },
+        {
+          "path": "motor_abi/src/vendor_params/hexfellow.rs",
+          "sha": "19081cea6c74746294a6428dd42483e3d2ea7e5c",
+          "size": 1902
+        },
+        {
+          "path": "motor_abi/src/vendor_params/hightorque.rs",
+          "sha": "9e39d4b5227f050c699777e1e8b0dbe4e7f8ed7e",
+          "size": 1912
+        },
+        {
+          "path": "motor_abi/src/vendor_params/mod.rs",
+          "sha": "210a1e372e8f3678cbbb2335b5c74141beea3e1a",
+          "size": 129
+        },
+        {
+          "path": "motor_abi/src/vendor_params/myactuator.rs",
+          "sha": "528ddb4b232724555a2784dbaaedcb72d8480485",
+          "size": 1912
+        },
+        {
+          "path": "motor_abi/src/vendor_params/robstride.rs",
+          "sha": "ad027a55f71e517467d0af68fb8916877ec35717",
+          "size": 3119
+        },
+        {
+          "path": "motor_cli/Cargo.toml",
+          "sha": "93b02352c3ec3a535bee551c2ecda02d5ff6790e",
+          "size": 668
+        },
+        {
+          "path": "motor_cli/DAMIAO_API.md",
+          "sha": "463d1cae7320431b9b044499eb4c6ac02454e311",
+          "size": 5794
+        },
+        {
+          "path": "motor_cli/DAMIAO_API.zh-CN.md",
+          "sha": "8cca9189f4e3d5d23cd3ef0c432cb8a5e1d37be7",
+          "size": 5379
+        },
+        {
+          "path": "motor_cli/MYACTUATOR_API.md",
+          "sha": "496105e6607fc1af07861132dfa76a29bf9f6e50",
+          "size": 4497
+        },
+        {
+          "path": "motor_cli/MYACTUATOR_API.zh-CN.md",
+          "sha": "fe48d282e7c6958746957b955cddb66f883b1353",
+          "size": 4429
+        },
+        {
+          "path": "motor_cli/README.md",
+          "sha": "fee6bfc9d2853aa5a1ff0854f59c05e2391caa81",
+          "size": 28027
+        },
+        {
+          "path": "motor_cli/README.zh-CN.md",
+          "sha": "3ea1316afe1bf27af3b0aca5ba1558b98ddf02df",
+          "size": 31754
+        },
+        {
+          "path": "motor_cli/ROBSTRIDE_API.md",
+          "sha": "7a47708d1e9f705302fbcdf4a1857dedbb2881bd",
+          "size": 12212
+        },
+        {
+          "path": "motor_cli/ROBSTRIDE_API.zh-CN.md",
+          "sha": "e5517adea4816be13f1b8fdfa5c5f150674f141a",
+          "size": 13040
+        },
+        {
+          "path": "motor_cli/src/args.rs",
+          "sha": "10338048c17f3f99c4761810517b18ddbc77b165",
+          "size": 14964
+        },
+        {
+          "path": "motor_cli/src/damiao_cli.rs",
+          "sha": "00e870d9d600f96b66278a5b0cc4b1146b524e45",
+          "size": 27129
+        },
+        {
+          "path": "motor_cli/src/hexfellow_cli.rs",
+          "sha": "5be686b318102f1117ffc6ca7dfbce7b815ba354",
+          "size": 5977
+        },
+        {
+          "path": "motor_cli/src/hightorque_cli.rs",
+          "sha": "bd756ab858c6346829805ca9809ec3f275b47dcb",
+          "size": 13614
+        },
+        {
+          "path": "motor_cli/src/main.rs",
+          "sha": "845a6733c88d197c3b93b47f12cb049b34739423",
+          "size": 7452
+        },
+        {
+          "path": "motor_cli/src/myactuator_cli.rs",
+          "sha": "f88684bf1d00b6db1c871377be307a3384c1bf40",
+          "size": 7027
+        },
+        {
+          "path": "motor_cli/src/robstride_cia402_cli.rs",
+          "sha": "5d1fa61d1a8918b0685c72d92721c3c8eb60b846",
+          "size": 12355
+        },
+        {
+          "path": "motor_cli/src/robstride_cli.rs",
+          "sha": "76e7c84d26202535f58f63da247cafc06881f708",
+          "size": 36150
+        },
+        {
+          "path": "motor_cli/src/robstride_mit_cli.rs",
+          "sha": "dc31def474ef1c3f4a811aa9ea3ae00b067125c4",
+          "size": 13590
+        },
+        {
+          "path": "motor_core/Cargo.toml",
+          "sha": "f457b744809e8707358edb246dc071d53c61fe4f",
+          "size": 498
+        },
+        {
+          "path": "motor_core/build.rs",
+          "sha": "185051f6f1c39bcb21725607add61202007ab2a8",
+          "size": 2239
+        },
+        {
+          "path": "motor_core/src/bus.rs",
+          "sha": "0ed84fcd375a084ad9716ed76463209abcdc5902",
+          "size": 5333
+        },
+        {
+          "path": "motor_core/src/controller.rs",
+          "sha": "2edc14ec114598efad68cb183ff5525174753b7f",
+          "size": 16943
+        },
+        {
+          "path": "motor_core/src/device.rs",
+          "sha": "083a7d77fcd8c9dff0b44c58bb85f3da4d099c30",
+          "size": 423
+        },
+        {
+          "path": "motor_core/src/dm_device.rs",
+          "sha": "670124208094498864704ecc81b6360c9bd36f48",
+          "size": 16676
+        },
+        {
+          "path": "motor_core/src/dm_device_shim.cpp",
+          "sha": "80119bffe9f874cae51a5bd22df9728d0e1e6284",
+          "size": 12578
+        },
+        {
+          "path": "motor_core/src/dm_serial.rs",
+          "sha": "cc03459733f93eb24e137cb1cb4fc99da765ef7f",
+          "size": 6257
+        },
+        {
+          "path": "motor_core/src/error.rs",
+          "sha": "232cc94085016f3ca0764958d983e04bfeed974d",
+          "size": 1159
+        },
+        {
+          "path": "motor_core/src/lib.rs",
+          "sha": "2a2f41f11ba7837bff70c3c37b3a354948329896",
+          "size": 675
+        },
+        {
+          "path": "motor_core/src/mcu_serial.rs",
+          "sha": "71e2a048950210e00b3dbefb6db75f8f80578b38",
+          "size": 18573
+        },
+        {
+          "path": "motor_core/src/model.rs",
+          "sha": "97ce6ee5c068f9b136b51babb7bd8ffc5786c594",
+          "size": 1150
+        },
+        {
+          "path": "motor_core/src/pcan.rs",
+          "sha": "1f52bdec1b6a43f6ea89368c479a8f3ec2bce757",
+          "size": 16731
+        },
+        {
+          "path": "motor_core/src/socketcan.rs",
+          "sha": "8779c9e9f88870d39781e7223755fe77e7af57c2",
+          "size": 8837
+        },
+        {
+          "path": "motor_core/src/socketcanfd.rs",
+          "sha": "dc57336b3bfc261de37d68a894e08f861164ec11",
+          "size": 11046
+        },
+        {
+          "path": "motor_core/src/test_support.rs",
+          "sha": "d6f6045dbc5a3e5b2a3ed620cc4fea33d5403cdc",
+          "size": 1698
+        },
+        {
+          "path": "motor_core/src/vendor_controller.rs",
+          "sha": "10f1a0e70d0f9e0b830d63bb22064d938ad3331c",
+          "size": 2085
+        },
+        {
+          "path": "motor_vendors/damiao/Cargo.toml",
+          "sha": "54df5c9a6120b0f50450bd2921ea3d6fcc10e451",
+          "size": 372
+        },
+        {
+          "path": "motor_vendors/damiao/examples/test_4340.rs",
+          "sha": "0442818581c06182e27c6774fc8ff8e546feae19",
+          "size": 1107
+        },
+        {
+          "path": "motor_vendors/damiao/examples/test_4340p.rs",
+          "sha": "6cfe9023625253894213404d93f10a738d91230f",
+          "size": 1921
+        },
+        {
+          "path": "motor_vendors/damiao/src/controller.rs",
+          "sha": "d4d5f0275d3d34e9597ba828eeaf9cffc4266969",
+          "size": 2011
+        },
+        {
+          "path": "motor_vendors/damiao/src/lib.rs",
+          "sha": "7d34d519c925a242f860c62e4a10f2a42d24bb85",
+          "size": 536
+        },
+        {
+          "path": "motor_vendors/damiao/src/motor.rs",
+          "sha": "8c438b4b52e37cde2bc3d28aeb9e78b8d0596c69",
+          "size": 55741
+        },
+        {
+          "path": "motor_vendors/damiao/src/protocol.rs",
+          "sha": "0864d0ed70ffcf215f15291bfe264639ae87e635",
+          "size": 7794
+        },
+        {
+          "path": "motor_vendors/damiao/src/registers.rs",
+          "sha": "9779f46f899e14b4343ab22d8544e82faf50da5c",
+          "size": 5797
+        },
+        {
+          "path": "motor_vendors/hexfellow/Cargo.toml",
+          "sha": "6e943b1ae0f5a716e7e4b35e92785a92de595e38",
+          "size": 286
+        },
+        {
+          "path": "motor_vendors/hexfellow/src/controller.rs",
+          "sha": "4025166b39f703f515a805dce0e183cef105ffaa",
+          "size": 5922
+        },
+        {
+          "path": "motor_vendors/hexfellow/src/lib.rs",
+          "sha": "c1396e7ec4f092a014e7c11255a3b1b7035bcea3",
+          "size": 172
+        },
+        {
+          "path": "motor_vendors/hexfellow/src/motor.rs",
+          "sha": "c5f5bfdde81a007a5f9af30c56bac6ca6dec0845",
+          "size": 12615
+        },
+        {
+          "path": "motor_vendors/hightorque/Cargo.toml",
+          "sha": "b50b172ae08ae93fde23affea07e828df46837c0",
+          "size": 288
+        },
+        {
+          "path": "motor_vendors/hightorque/README.md",
+          "sha": "ee9c1e5cf6ec0399a10a13e272cf6daf1500ba12",
+          "size": 600
+        },
+        {
+          "path": "motor_vendors/hightorque/src/controller.rs",
+          "sha": "de6463fad0cfa1192b9b9a3ada9b838fb30894f3",
+          "size": 1604
+        },
+        {
+          "path": "motor_vendors/hightorque/src/lib.rs",
+          "sha": "7e55aa179a8c7a4f1796564d8c442d0864f58fd5",
+          "size": 171
+        },
+        {
+          "path": "motor_vendors/hightorque/src/motor.rs",
+          "sha": "8630c1b02d3cddae9f9982eafbcd846aa77c5c05",
+          "size": 6586
+        },
+        {
+          "path": "motor_vendors/hightorque/src/protocol.rs",
+          "sha": "b8c2dc2b06a8702c14c2d6f1a94ac859583e2d2d",
+          "size": 1734
+        },
+        {
+          "path": "motor_vendors/myactuator/Cargo.toml",
+          "sha": "095f00830619a204c3cd6f5858b09f04135d575a",
+          "size": 288
+        },
+        {
+          "path": "motor_vendors/myactuator/src/controller.rs",
+          "sha": "9fe01aac5dc1c74216b3832cff72403337ab079f",
+          "size": 1554
+        },
+        {
+          "path": "motor_vendors/myactuator/src/lib.rs",
+          "sha": "0c1479080e19ad35d41d722c50846578c15d6550",
+          "size": 214
+        },
+        {
+          "path": "motor_vendors/myactuator/src/motor.rs",
+          "sha": "70eb3f672468087b6681f0757c01dd39a681db04",
+          "size": 7125
+        },
+        {
+          "path": "motor_vendors/myactuator/src/protocol.rs",
+          "sha": "0d25b71fb70ef67504844b232c94f4cffc19b63d",
+          "size": 5130
+        },
+        {
+          "path": "motor_vendors/myactuator/src/registers.rs",
+          "sha": "96947949170aba012d3a987cb7f3985936bf3313",
+          "size": 251
+        },
+        {
+          "path": "motor_vendors/robstride/Cargo.toml",
+          "sha": "b96e9f1690e652972beac8a6d33818bb7add0421",
+          "size": 378
+        },
+        {
+          "path": "motor_vendors/robstride/src/controller.rs",
+          "sha": "47ddc4af71046bb3622d03e891461b922ed6dbb1",
+          "size": 1547
+        },
+        {
+          "path": "motor_vendors/robstride/src/lib.rs",
+          "sha": "29f9db13837345226edba85400d555820ef8a1ce",
+          "size": 814
+        },
+        {
+          "path": "motor_vendors/robstride/src/motor.rs",
+          "sha": "fc90b4474e34be031f8042ea96314316cfca59e4",
+          "size": 54244
+        },
+        {
+          "path": "motor_vendors/robstride/src/protocol.rs",
+          "sha": "ef1a6726f09d369070c8fde1066e1adc40e28b4a",
+          "size": 16588
+        },
+        {
+          "path": "motor_vendors/robstride/src/registers.rs",
+          "sha": "18353639da2dc11aa16a0aea2334c9f005370c4b",
+          "size": 9454
+        },
+        {
+          "path": "motor_vendors/robstride_cia402/Cargo.toml",
+          "sha": "75d05305e0e766b6c008ff95454fdefaf93ab31a",
+          "size": 392
+        },
+        {
+          "path": "motor_vendors/robstride_cia402/src/controller.rs",
+          "sha": "1f122a88b10faa6c9c194777061714c9e1153207",
+          "size": 7639
+        },
+        {
+          "path": "motor_vendors/robstride_cia402/src/lib.rs",
+          "sha": "4f21fc6dca5fa5db3e950d860d0cddb7da70e4ea",
+          "size": 245
+        },
+        {
+          "path": "motor_vendors/robstride_cia402/src/motor.rs",
+          "sha": "776e1450ddb977502a06befa969256b5fe8e46e1",
+          "size": 21685
+        },
+        {
+          "path": "motor_vendors/robstride_cia402/src/objects.rs",
+          "sha": "969b647f813e1620fb6c5cba622de5f9c7be8529",
+          "size": 3413
+        },
+        {
+          "path": "motor_vendors/robstride_mit/Cargo.toml",
+          "sha": "bc1292a06f009edb8b2e2079e22ba39fea17ceb3",
+          "size": 386
+        },
+        {
+          "path": "motor_vendors/robstride_mit/src/controller.rs",
+          "sha": "e3b3f41a8223e61cdafa3ed92937a1dcb6ffdde6",
+          "size": 3642
+        },
+        {
+          "path": "motor_vendors/robstride_mit/src/lib.rs",
+          "sha": "d3efa9464ada44ac0dc9dc250d38a5e01eb0bbfc",
+          "size": 210
+        },
+        {
+          "path": "motor_vendors/robstride_mit/src/motor.rs",
+          "sha": "6afa639b17d1ae9b3dc78d492e851a66842f177a",
+          "size": 14883
+        },
+        {
+          "path": "motor_vendors/robstride_mit/src/objects.rs",
+          "sha": "b3e6aabdfd23446e8694f713c4bbae1bc7f9fad2",
+          "size": 6688
+        },
+        {
+          "path": "motor_vendors/template/Cargo.toml",
+          "sha": "c97d5f2f1d176e5417c5197c9020d5b00be69db8",
+          "size": 284
+        },
+        {
+          "path": "motor_vendors/template/src/controller.rs",
+          "sha": "a3182fadef53dcf6f98cd823f7accd99edda7060",
+          "size": 1318
+        },
+        {
+          "path": "motor_vendors/template/src/lib.rs",
+          "sha": "faa9686a56311d1691418dddc5646235c3749b65",
+          "size": 165
+        },
+        {
+          "path": "motor_vendors/template/src/motor.rs",
+          "sha": "13956d6b889741adb00f6dc2b9242586dd1d7c92",
+          "size": 3323
+        },
+        {
+          "path": "motor_vendors/template/src/protocol.rs",
+          "sha": "147d4419924d7c3986e87da7a1b914cc93440721",
+          "size": 682
+        },
+        {
+          "path": "motor_vendors/template/src/registers.rs",
+          "sha": "4f1162503e1178b67f851ae0e563fb986dd401a4",
+          "size": 523
+        },
+        {
+          "path": "release_test_notes/0.2.6.md",
+          "sha": "ce74ae13ad7d25312ecb722932066224912c0da7",
+          "size": 24428
+        },
+        {
+          "path": "release_test_notes/0.2.8.md",
+          "sha": "b72890f855b200dccdd49987608eeae475f7f7bf",
+          "size": 24882
+        },
+        {
+          "path": "release_test_notes/0.2.9.md",
+          "sha": "5146cb2874703187637a54d60a799a6aa53ea67f",
+          "size": 25227
+        },
+        {
+          "path": "release_test_notes/0.3.0.md",
+          "sha": "1e54037c59477bd60856ba07be6e0a7e0717d5f9",
+          "size": 3428
+        },
+        {
+          "path": "release_test_notes/0.3.1.md",
+          "sha": "8f1777f8f726f216c7ca92de0b0799453f3c003e",
+          "size": 1935
+        },
+        {
+          "path": "release_test_notes/0.3.2.md",
+          "sha": "4bd82aa1303f027189258f4ebfaf5e96c5e5f4e8",
+          "size": 1639
+        },
+        {
+          "path": "release_test_notes/0.3.3.md",
+          "sha": "fd74a21425bb26d6aacf36a701cce9ea44d877da",
+          "size": 2112
+        },
+        {
+          "path": "release_test_notes/0.3.4.md",
+          "sha": "9bacbe936c3bf8b450e5d31d42b20f3cb939c1c2",
+          "size": 3251
+        },
+        {
+          "path": "release_test_notes/0.3.5.md",
+          "sha": "7912fd6f4c31ad299a8aeb8d9e6e8b4fbfb83eb6",
+          "size": 4494
+        },
+        {
+          "path": "release_test_notes/0.3.6.md",
+          "sha": "30ddecdb624df465f75de1010029e2405f55ebaf",
+          "size": 3639
+        },
+        {
+          "path": "release_test_notes/0.3.7.md",
+          "sha": "ec56109cc5d7003ff556911a04c8e025b9613809",
+          "size": 3934
+        },
+        {
+          "path": "release_test_notes/0.3.8.md",
+          "sha": "9e24dbdeca6dcf99de7cf7a2040a8dbaaaec9fd1",
+          "size": 3156
+        },
+        {
+          "path": "release_test_notes/0.3.9.md",
+          "sha": "742473007b83a59077cc57879d318c2631d2d3d6",
+          "size": 2646
+        },
+        {
+          "path": "release_test_notes/0.4.0.md",
+          "sha": "08d04706a99e37b3f28d6427e37e25dbc6d0af07",
+          "size": 2988
+        },
+        {
+          "path": "release_test_notes/0.4.1.md",
+          "sha": "3ee2baf2ccd59a16e53f53a874f63144f240bdac",
+          "size": 2472
+        },
+        {
+          "path": "release_test_notes/0.5.3.md",
+          "sha": "dedd4c93a8a5c25c855cd152ceb0ce267ee2d407",
+          "size": 1891
+        },
+        {
+          "path": "release_test_notes/0.5.4.md",
+          "sha": "9e79dee0c86ace3b01af6dc76b91f5b255061031",
+          "size": 1067
+        },
+        {
+          "path": "release_test_notes/0.5.5.md",
+          "sha": "e18512b4079b69f7a61ba1be63ebbd75545c8aa9",
+          "size": 1552
+        },
+        {
+          "path": "release_test_notes/0.5.6.md",
+          "sha": "57a4275af3c8abba50c186572bbc89c2e483b9d4",
+          "size": 1940
+        },
+        {
+          "path": "release_test_notes/ROBSTRIDE_CLI_MANUAL_TEST_COMMANDS.md",
+          "sha": "b35d44e14e2fdad7fd23d9815ba5ce9223510147",
+          "size": 12634
+        },
+        {
+          "path": "scripts/README.md",
+          "sha": "8c20f4286dae976a0317e4e842452d0c66695bef",
+          "size": 5738
+        },
+        {
+          "path": "scripts/bump_version.py",
+          "sha": "ba769091ee03a918ea721529b9ce644669e4524f",
+          "size": 9946
+        },
+        {
+          "path": "scripts/can_restart.sh",
+          "sha": "949bbdb9bf88d9a75271c5f9b4d37948faa3e46c",
+          "size": 1831
+        },
+        {
+          "path": "scripts/canable_restart.sh",
+          "sha": "9df3281aef78a669d29c1a354d5fe0b2ee15e3ce",
+          "size": 2044
+        },
+        {
+          "path": "scripts/canfd_restart.sh",
+          "sha": "a432b1f8b8e1c7c76bd3828d9f0645ba251473e6",
+          "size": 3821
+        },
+        {
+          "path": "scripts/four_vendor_pos_sync.py",
+          "sha": "a5923e5121d0820cd2a3b0df33ad0b1a30020424",
+          "size": 495
+        },
+        {
+          "path": "scripts/release_python_package.sh",
+          "sha": "eaab96341bea17e289265a7dfaad1790c5a3e641",
+          "size": 3413
+        },
+        {
+          "path": "scripts/setup_pcbusb_macos.sh",
+          "sha": "6b7b229b1f03db4d8e005880e1b570ea725987ee",
+          "size": 3664
+        },
+        {
+          "path": "third_party/dm_device/README.md",
+          "sha": "c84d8f4e78355c9a4850a16bd62c3069bc7b5f2a",
+          "size": 11151
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/dmcan.h",
+          "sha": "6c910ab663e9d3bb8ff6084c455aca93e6d0878e",
+          "size": 5338
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/linux/arm64/libdm_device.so",
+          "sha": "eb4f0a26b9107d6dbe3d1eaef7ce9a4b39d0f0e0",
+          "size": 117912
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/linux/x86_64/libdm_device.so",
+          "sha": "52db55cd308002d9457e98518ac653d6d6de4937",
+          "size": 132032
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/macos/arm64/libdm_device.dylib",
+          "sha": "aca009308e921f1f95061499d43ecf9377b23250",
+          "size": 218736
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/macos/x86_64/libdm_device.dylib",
+          "sha": "49b44e6c9c8f192097996d5e5d549f46644ff403",
+          "size": 198896
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/windows/mingw/libdm_device.dll",
+          "sha": "dbcaf575d83bfe9b40518ae428af9eb46bee04da",
+          "size": 204579
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/windows/mingw/libdm_device.dll.a",
+          "sha": "c332e9925a13b1a2a35a12205d395d00193fd9f8",
+          "size": 20732
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/windows/msvc/dm_device.dll",
+          "sha": "8380a36c6c1483f834d10330596954b3c96f9532",
+          "size": 128000
+        },
+        {
+          "path": "third_party/dm_device/v1.1.0/windows/msvc/dm_device.lib",
+          "sha": "d83abc72f65601111e79659d5788b92d6368472d",
+          "size": 8756
+        },
+        {
+          "path": "third_party/pcan/macos/macOS_Library_for_PCANUSB_v0.13.tar.gz",
+          "sha": "fa413d770fbeceab467ae219ab0528232baaa70a",
+          "size": 443430
+        },
+        {
+          "path": "tools/docs/check_channel_docs.py",
+          "sha": "18547fc17229a5cef443680393226980fc3fa1d6",
+          "size": 1617
+        },
+        {
+          "path": "tools/reliability/README.md",
+          "sha": "a6af43d50d0212ddfc8f4da5dc9bf710ecbe914c",
+          "size": 3715
+        },
+        {
+          "path": "tools/reliability/README.zh-CN.md",
+          "sha": "cff927fd592e96157ac6c121c13d042ab268a53f",
+          "size": 3609
+        },
+        {
+          "path": "tools/reliability/reliability_runner.py",
+          "sha": "42e5b2eed0e84f21c432681fb14997f2f8f8610e",
+          "size": 9119
+        },
+        {
+          "path": "tools/reliability/templates/linux_socketcan_endurance_4340p.json",
+          "sha": "0cb501b8d9e0d8ca1196570a90cca75232fa69b6",
+          "size": 480
+        },
+        {
+          "path": "tools/reliability/templates/linux_socketcan_endurance_rs00_vel.json",
+          "sha": "63e026c5222cb945b9dfe740946c7e2240edfafa",
+          "size": 470
+        }
+      ]
+    },
+    {
+      "name": "DM_Motor_Control",
+      "path": "reference/DM_Motor_Control",
+      "repository": "https://github.com/cmjang/DM_Motor_Control",
+      "commit": "e1e508ebacae57e252580b9bb119d62e5d6f6dda",
+      "retrieved_on": "2026-10-14",
+      "archive_sha256": "8B8E293BA7E845C198B19B820F982A123027487246CE07ECB957ACF970991120",
+      "files": [
+        {
+          "path": "CMakeLists.txt",
+          "sha": "e1ac13114f7143c7cee10c73b0401159f4371c39",
+          "size": 171
+        },
+        {
+          "path": "README.md",
+          "sha": "df9fdfc486244af49bb3b7873619d41c20c0db30",
+          "size": 8165
+        },
+        {
+          "path": "SerialPort.h",
+          "sha": "e057dae7a1ee415b1fd4ec801e450437a6c929cc",
+          "size": 3055
+        },
+        {
+          "path": "damiao.h",
+          "sha": "cfb71bb29cfbd1d9e5a9d5a36e55f1b5edef05bc",
+          "size": 28764
+        },
+        {
+          "path": "test_damiao.cpp",
+          "sha": "5832142d3473c9bc24870e70bb2c7d22125c3d59",
+          "size": 2508
+        }
+      ]
+    },
+    {
+      "name": "reBotArm_control_py",
+      "path": "reference/reBotArm_control_py",
+      "repository": "https://github.com/Seeed-Projects/reBotArm_control_py",
+      "commit": "6415d43130d1e143c70dc106096a857ac5556f81",
+      "retrieved_on": "2026-10-14",
+      "archive_sha256": "65987B094C1EA11B8BB324AD7F2FFBE0876C7E47F1C70570EE45917A773A38EC",
+      "files": [
+        {
+          "path": ".gitignore",
+          "sha": "877f6cbbff6ef23502c46b0767e3d2f5a40d89f1",
+          "size": 272
+        },
+        {
+          "path": ".python-version",
+          "sha": "c8cfe3959183f8e9a50f83f54cd723f2dc9c252d",
+          "size": 5
+        },
+        {
+          "path": "README.md",
+          "sha": "59c1916e2e75ccbaade8c7ec1feec5ba1899a2f9",
+          "size": 744
+        },
+        {
+          "path": "README_Fr.md",
+          "sha": "abd0b0bf5f94e9e6c7318575529b7b83fcd9884e",
+          "size": 764
+        },
+        {
+          "path": "README_JP.md",
+          "sha": "f3c74286be9a847c638909e3a7ab9115ee5df828",
+          "size": 781
+        },
+        {
+          "path": "README_es.md",
+          "sha": "2c816afc914c42bd2ea57aace6729fde6e378c0b",
+          "size": 759
+        },
+        {
+          "path": "README_zh.md",
+          "sha": "08bde675dfdba3a1194435d6ae5de59be7cad90c",
+          "size": 729
+        },
+        {
+          "path": "config/rebotarm.yaml",
+          "sha": "0bc097730ada0765b74a31d37972affc0bdcb91b",
+          "size": 205
+        },
+        {
+          "path": "config/rebotarm_dm.yaml",
+          "sha": "6e184262a863a055b139dcf500f256af739db5d8",
+          "size": 3259
+        },
+        {
+          "path": "config/rebotarm_rs.yaml",
+          "sha": "782e44b06aba488f789e43255d2880c6e59296cb",
+          "size": 3917
+        },
+        {
+          "path": "docs/gravity_calibration_rs_2026-07-17.md",
+          "sha": "64949c192164b0dcdd016fda64ff5a87ba1daa79",
+          "size": 3666
+        },
+        {
+          "path": "example/0x01damiao_test.py",
+          "sha": "4b090f7e1a4f040928c56cc74f601c13bd8db76a",
+          "size": 9367
+        },
+        {
+          "path": "example/0x01rs06_test.py",
+          "sha": "7d8cbbb2ab29806adc9d1314e26f743afdfbb019",
+          "size": 17146
+        },
+        {
+          "path": "example/10_gravity_compensation_lock.py",
+          "sha": "4802e8e648bb83fa2acc403132ed9226b01dc445",
+          "size": 13028
+        },
+        {
+          "path": "example/2_zero_and_read.py",
+          "sha": "bcabc98eebce32b3639fb5955ed203cc098f9da3",
+          "size": 3155
+        },
+        {
+          "path": "example/3_mit_control.py",
+          "sha": "1095b25dc8f1817c1f9913140a83820523f0f5ac",
+          "size": 3554
+        },
+        {
+          "path": "example/4_pos_vel_control.py",
+          "sha": "0378e46129e02276f53ef80a54d3d4ef5203e65e",
+          "size": 2408
+        },
+        {
+          "path": "example/5_fk_test.py",
+          "sha": "8c1632697bfcf4a962b5e13ffbd08385da079fbe",
+          "size": 4221
+        },
+        {
+          "path": "example/6_ik_test.py",
+          "sha": "a3aebbd4e669c2e6eecd13d7e21500f739c2caba",
+          "size": 4636
+        },
+        {
+          "path": "example/7_arm_ik_control.py",
+          "sha": "0e516c75153aa1bd673f7ecd3a2e03534ca66482",
+          "size": 3124
+        },
+        {
+          "path": "example/8_arm_traj_control.py",
+          "sha": "c50a187397ab25888a3b6d36182c08edabd81eea",
+          "size": 3212
+        },
+        {
+          "path": "example/9_gravity_compensation.py",
+          "sha": "3d0a1257178e3538963d147e518d77c25ad02ffe",
+          "size": 4318
+        },
+        {
+          "path": "example/sim/__init__.py",
+          "sha": "ba6f67c07e69270f34cc2019b6174aba0976daff",
+          "size": 135
+        },
+        {
+          "path": "example/sim/fk_sim.py",
+          "sha": "f457c1ec4a1571c280987f2bc6ae2e3217f76f0c",
+          "size": 2035
+        },
+        {
+          "path": "example/sim/ik_sim.py",
+          "sha": "fc65ebffb47a638f788628d36604cbc46acf9ece",
+          "size": 4334
+        },
+        {
+          "path": "example/sim/traj_sim.py",
+          "sha": "cbf543585b176ade3dbe90052c015365881bdd06",
+          "size": 7874
+        },
+        {
+          "path": "example/sim/visualizer.py",
+          "sha": "c05b0395befc83043c44ebd82271da0432f7f938",
+          "size": 9401
+        },
+        {
+          "path": "pyproject.toml",
+          "sha": "3ec1309fa1ab7145f666807809b0c422715f08ae",
+          "size": 306
+        },
+        {
+          "path": "reBotArm_control_py/__init__.py",
+          "sha": "f95d30f86ee6425c8080026f4e3f6419fdabf0ad",
+          "size": 194
+        },
+        {
+          "path": "reBotArm_control_py/actuator/__init__.py",
+          "sha": "0ca7b9e5c525d2dd4ab19920cd3f497e6ad277db",
+          "size": 982
+        },
+        {
+          "path": "reBotArm_control_py/actuator/rebotarm.py",
+          "sha": "3c6be3edda9be9d7e728874c236da0c9f85b84c4",
+          "size": 29038
+        },
+        {
+          "path": "reBotArm_control_py/controllers/__init__.py",
+          "sha": "eeb8d4e6adc5999741e4ea716dc194e0fc1f1df3",
+          "size": 211
+        },
+        {
+          "path": "reBotArm_control_py/controllers/gravity_compensation.py",
+          "sha": "cedd119a49a243b3f60e9cf6cbc0a88e654c9fa8",
+          "size": 13820
+        },
+        {
+          "path": "reBotArm_control_py/controllers/rebotarm_endpose_controller.py",
+          "sha": "adbf068f9d6eeaea67bd3e1759209d6f9fedce0c",
+          "size": 12768
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/__init__.py",
+          "sha": "d8878f639df5e33a6feaf6f8c61e19e2bbea0205",
+          "size": 2078
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/centroidal.py",
+          "sha": "64d82901657e227f86bbc91470f8ea9698b9b5ab",
+          "size": 6717
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/derivatives.py",
+          "sha": "ae336b4f650b29e1d6caa5a33b23557f7c5160c6",
+          "size": 7415
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/energy.py",
+          "sha": "a4a1f2fe526dfe4bed4c9c9eff37d20195a01111",
+          "size": 3634
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/forward_dynamics.py",
+          "sha": "97e471a199dde68479c7e48f1825a0bb0007ca07",
+          "size": 4471
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/inertia.py",
+          "sha": "ef41b18569a021a7fc1c00f916ae54d090ea2735",
+          "size": 8906
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/inverse_dynamics.py",
+          "sha": "c75784355caf1b908c5ca38b9a526e60e9b90502",
+          "size": 5894
+        },
+        {
+          "path": "reBotArm_control_py/dynamics/robot_model.py",
+          "sha": "180c03f169829c2a30309ac7a214c314085f86ab",
+          "size": 1603
+        },
+        {
+          "path": "reBotArm_control_py/kinematics/__init__.py",
+          "sha": "b26ae29f722fc42d388fb9f2fd6ccc0d98c81d03",
+          "size": 1026
+        },
+        {
+          "path": "reBotArm_control_py/kinematics/forward_kinematics.py",
+          "sha": "16a2776469943d224d86de89a04b398909836a8e",
+          "size": 2577
+        },
+        {
+          "path": "reBotArm_control_py/kinematics/inverse_kinematics.py",
+          "sha": "ad68667d420caf2a10f71238c0916867e85bbf9d",
+          "size": 13119
+        },
+        {
+          "path": "reBotArm_control_py/kinematics/robot_model.py",
+          "sha": "05b315c1bb08e015a932b2ab88923a310cb0b225",
+          "size": 3313
+        },
+        {
+          "path": "reBotArm_control_py/trajectory/__init__.py",
+          "sha": "8ed8014deec9dee6e6f73475035dbaea3f9cefcf",
+          "size": 906
+        },
+        {
+          "path": "reBotArm_control_py/trajectory/clik_tracker.py",
+          "sha": "b4af3306890e589aec6425a6203f416333f4904a",
+          "size": 4349
+        },
+        {
+          "path": "reBotArm_control_py/trajectory/sampler.py",
+          "sha": "431ef9c586515b6030622e7b10e9f3305a5de1c8",
+          "size": 3268
+        },
+        {
+          "path": "reBotArm_control_py/trajectory/trajectory_planner.py",
+          "sha": "70bd5b4579bb18c5225a6bd2f4fc97ade6254fea",
+          "size": 3989
+        },
+        {
+          "path": "tools/gravity_calibration/README.md",
+          "sha": "386c5d60c9cbb9c11011419d6863cbca8532e3de",
+          "size": 2813
+        },
+        {
+          "path": "tools/gravity_calibration/auto_float_test.py",
+          "sha": "59c34269612a7b122fc4a2152b7b86863bad28a9",
+          "size": 9633
+        },
+        {
+          "path": "tools/gravity_calibration/data/autofloat_joint3_vendor_1784313276.json",
+          "sha": "f9219c105f639e99faeafcefc9a894c67a53b32f",
+          "size": 70577
+        },
+        {
+          "path": "tools/gravity_calibration/data/final_clean_fits.json",
+          "sha": "996c8a1aa0bbec613edfdf8fecac974873e93837",
+          "size": 721
+        },
+        {
+          "path": "tools/gravity_calibration/data/pdsweep_joint2_Lpose_1784316253.json",
+          "sha": "71b965bc2d1fd0cb892111bb6cb11696e55941bf",
+          "size": 261413
+        },
+        {
+          "path": "tools/gravity_calibration/data/pdsweep_joint3_1784312640.json",
+          "sha": "cf5f9c756cbfe10b3a61525917f1f3d3b0d2a404",
+          "size": 325376
+        },
+        {
+          "path": "tools/gravity_calibration/data/pdsweep_joint4_clear_1784315996.json",
+          "sha": "cf5c6dd6d9e837081f7bbefe0a8ddaf8152916c2",
+          "size": 162217
+        },
+        {
+          "path": "tools/gravity_calibration/data/pdsweep_joint5_clear_1784316109.json",
+          "sha": "2ffa655f6b2cd0769fcd96c7d4760e411b9cd855",
+          "size": 163271
+        },
+        {
+          "path": "tools/gravity_calibration/fit_sweeps.py",
+          "sha": "3350d28ced0ea6f1fc13b5b0023dcab8d1a44fdc",
+          "size": 2534
+        },
+        {
+          "path": "tools/gravity_calibration/pd_sweep_id.py",
+          "sha": "b43f8ad40cb4fa46cbc29829b1c8e08c4dee427b",
+          "size": 8809
+        },
+        {
+          "path": "tools/gravity_calibration/phase_a_sign_probe.py",
+          "sha": "d560b1536843b5c103222310456fd3f662626bb9",
+          "size": 1878
+        },
+        {
+          "path": "urdf/DM/README.md",
+          "sha": "fe59b5baba3969502be5509c2073279c749ac690",
+          "size": 1350
+        },
+        {
+          "path": "urdf/DM/meshes/collision/base_link.STL",
+          "sha": "5e3cf71e55980d9c341c01129b58f3a58e47d5c5",
+          "size": 3898684
+        },
+        {
+          "path": "urdf/DM/meshes/collision/gripper_base.stl",
+          "sha": "ab1e06c5afa921358c1b0e40d0dcaeff4711238b",
+          "size": 592384
+        },
+        {
+          "path": "urdf/DM/meshes/collision/left_finger.stl",
+          "sha": "47948af4ca86f410b0490ca5a34674c8baadf663",
+          "size": 238584
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link1.STL",
+          "sha": "bd19e3d9f2ca178aee6bf8e8733fe2a4b4c25d29",
+          "size": 499084
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link2.STL",
+          "sha": "0794ff8d38c05cb892e89969119e42f485a3f396",
+          "size": 5992184
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link3.STL",
+          "sha": "175e3e58230c9b747f5032bc040269fa8790914a",
+          "size": 4209984
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link4.STL",
+          "sha": "db46418fa64d0c6412f084d80918de5de2dd9f15",
+          "size": 2579684
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link5.STL",
+          "sha": "abb43e5fc8acf10ed64a62b9821696301cac7713",
+          "size": 2119384
+        },
+        {
+          "path": "urdf/DM/meshes/collision/link6.STL",
+          "sha": "0e334a68df45a3d924907bc42df115f6dae1b0b7",
+          "size": 1248184
+        },
+        {
+          "path": "urdf/DM/meshes/collision/right_finger.stl",
+          "sha": "93a4df1492471377a199bddc52358e3bd2dd0424",
+          "size": 238584
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/left_finger_front.stl",
+          "sha": "af1c2926ed8e5d03a830857f15a0eb4c31d892b0",
+          "size": 6684
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/left_finger_mid.stl",
+          "sha": "a06760a9f43a645fe0ca97a545dda2de4961834c",
+          "size": 1984
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/left_finger_rear.stl",
+          "sha": "fb9863a02b8d8549c5319b17ee63fb6fb9be07b5",
+          "size": 3084
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/right_finger_front.stl",
+          "sha": "73a662fca9cd90baa69aee766a231e785c26fe00",
+          "size": 6784
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/right_finger_mid.stl",
+          "sha": "3803b6ce3f587edf9fcd2bbe2d112d602f7f2ce8",
+          "size": 3184
+        },
+        {
+          "path": "urdf/DM/meshes/mujoco_collision/right_finger_rear.stl",
+          "sha": "04ecba4e4c4bbfb167c215b4585a747006c8d115",
+          "size": 3984
+        },
+        {
+          "path": "urdf/DM/meshes/shared/colored_left_finger_carriage_grey.stl",
+          "sha": "90c41205be86becbf964215270504fd31006b1aa",
+          "size": 20084
+        },
+        {
+          "path": "urdf/DM/meshes/shared/colored_left_finger_travel_stop_yellow.stl",
+          "sha": "945636920b62f65976e86f74a4cb179c71abbd65",
+          "size": 54084
+        },
+        {
+          "path": "urdf/DM/meshes/shared/colored_right_finger_carriage_grey.stl",
+          "sha": "3aab6095e844cd2f68dea352589a59ca037ffdcf",
+          "size": 20084
+        },
+        {
+          "path": "urdf/DM/meshes/shared/colored_right_finger_travel_stop_yellow.stl",
+          "sha": "706d44addb750b370c97622304ebda47413e9922",
+          "size": 54084
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_base_link_hardware_black.stl",
+          "sha": "135bdde70c49416c234427bcaba2cd8b321fc7b7",
+          "size": 1698884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_base_link_matte_black.stl",
+          "sha": "5801c7054c776b820b1baa52609664350dcd4257",
+          "size": 1993184
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_base_link_silver_trim.stl",
+          "sha": "0153157081673b3c3b5e5a0a8f3d170a14e6b618",
+          "size": 387884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_gripper_base_hardware_black.stl",
+          "sha": "2f220b40d9bb6c4046e73a5adfbd530d9ef097ce",
+          "size": 124284
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_gripper_base_metal.stl",
+          "sha": "4731e27b8bd22356067573b5cea58a43305b861d",
+          "size": 131484
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_gripper_base_seeed_yellow.stl",
+          "sha": "8ad8f0cf103c1880e71a48fede87bfc87114b32e",
+          "size": 336784
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_left_finger_finger_black.stl",
+          "sha": "1f108c22bd0607f1134f34e5d31cba681a3d02d0",
+          "size": 57184
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_left_finger_rack_metal.stl",
+          "sha": "22d1df7e085104d4dc2959ee8ef22ee00b7b7774",
+          "size": 107484
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link1_anodized_grey.stl",
+          "sha": "8d2d521ee7d2ac3db4ab3d9282d69eb9dd2495c9",
+          "size": 123184
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link1_hardware_black.stl",
+          "sha": "baa0938b61ebff7a781764a6bd530cb5f704b9b9",
+          "size": 17884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link1_matte_black.stl",
+          "sha": "0e1c066dc318318a329e83e270e533347a5b558c",
+          "size": 196284
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link2_anodized_grey.stl",
+          "sha": "c8c1f87d033d9008d759f7f447a4b9b42033a9fa",
+          "size": 477684
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link2_hardware_black.stl",
+          "sha": "87af82ab92ec1bc8d00af3c25ec802be995b0133",
+          "size": 731984
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link2_matte_black.stl",
+          "sha": "f58a54dd345101d3adc88acf5508287b5f2d089a",
+          "size": 3785384
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link2_seeed_yellow.stl",
+          "sha": "cb8023d1cc05ebac07894aa4527f5c6b1a8eca3f",
+          "size": 97084
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link3_anodized_grey.stl",
+          "sha": "0f1ce49878610e50623fe793568981da414f6518",
+          "size": 608584
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link3_hardware_black.stl",
+          "sha": "df9c1c015c854ef2eabc566eed19a3b2acb90289",
+          "size": 990684
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link3_matte_black.stl",
+          "sha": "6ab4a010bcff8fb322cdab499d252a15b863bb98",
+          "size": 1997834
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link3_seeed_yellow.stl",
+          "sha": "cd1b983faba1a888b58a18fe58e7e3d48815f1aa",
+          "size": 258234
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link4_anodized_grey.stl",
+          "sha": "98136eccd5560591e5fb6fe5fed9b147bb1257ea",
+          "size": 294084
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link4_hardware_black.stl",
+          "sha": "9397cca2b3b4cfc478a3dc73332b45163f900394",
+          "size": 605884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link4_matte_black.stl",
+          "sha": "b7664468c2439aa4bd10183225d1e5d2906dfee2",
+          "size": 1891684
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link4_seeed_yellow.stl",
+          "sha": "eac933b1f17822764c59f058db4fb77a2dd99eaa",
+          "size": 67884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link5_anodized_grey.stl",
+          "sha": "a14c54517640b17169b77f58982b9d0a1279833f",
+          "size": 179984
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link5_hardware_black.stl",
+          "sha": "0e67ae21acee5644d9394235b54c48991c5299e1",
+          "size": 352484
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link5_matte_black.stl",
+          "sha": "cc5bf9474e786f55c4d91c58e34ca245266474c3",
+          "size": 1726884
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link6_hardware_black.stl",
+          "sha": "18cc4952211188b790971d53c3d231691d814a38",
+          "size": 146384
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_link6_matte_black.stl",
+          "sha": "fdd15d5a025067b093850a54cb96aa8d04485e8c",
+          "size": 1848184
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_right_finger_finger_black.stl",
+          "sha": "496b4f9658d716a6479669e7c2b0acf299c94ea2",
+          "size": 57184
+        },
+        {
+          "path": "urdf/DM/meshes/visual/colored_right_finger_rack_metal.stl",
+          "sha": "2f86d3aa208d9dc5a6f0ce92b46bfe857db8de27",
+          "size": 107484
+        },
+        {
+          "path": "urdf/DM/urdf/ReBot_Arm_DM.csv",
+          "sha": "deb38ddbcb6eca8d6a89cbb5770258b61d422fae",
+          "size": 28586
+        },
+        {
+          "path": "urdf/DM/urdf/ReBot_Arm_DM.urdf",
+          "sha": "a3ed1d985fd5eab70adc4e45e0bba8c1272c7a5a",
+          "size": 16189
+        },
+        {
+          "path": "urdf/RS/README.md",
+          "sha": "21413fb4839f3e769430da57d6ef9e841ad394e7",
+          "size": 1288
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/colored_left_finger_carriage_grey.stl",
+          "sha": "90c41205be86becbf964215270504fd31006b1aa",
+          "size": 20084
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/colored_left_finger_travel_stop_yellow.stl",
+          "sha": "945636920b62f65976e86f74a4cb179c71abbd65",
+          "size": 54084
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/colored_right_finger_carriage_grey.stl",
+          "sha": "3aab6095e844cd2f68dea352589a59ca037ffdcf",
+          "size": 20084
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/colored_right_finger_travel_stop_yellow.stl",
+          "sha": "706d44addb750b370c97622304ebda47413e9922",
+          "size": 54084
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/left_finger_front.stl",
+          "sha": "af1c2926ed8e5d03a830857f15a0eb4c31d892b0",
+          "size": 6684
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/left_finger_mid.stl",
+          "sha": "a06760a9f43a645fe0ca97a545dda2de4961834c",
+          "size": 1984
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/left_finger_rear.stl",
+          "sha": "fb9863a02b8d8549c5319b17ee63fb6fb9be07b5",
+          "size": 3084
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/right_finger_front.stl",
+          "sha": "73a662fca9cd90baa69aee766a231e785c26fe00",
+          "size": 6784
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/right_finger_mid.stl",
+          "sha": "3803b6ce3f587edf9fcd2bbe2d112d602f7f2ce8",
+          "size": 3184
+        },
+        {
+          "path": "urdf/RS/meshes/mujoco_collision/right_finger_rear.stl",
+          "sha": "04ecba4e4c4bbfb167c215b4585a747006c8d115",
+          "size": 3984
+        },
+        {
+          "path": "urdf/RS/meshes/shared/base_link.STL",
+          "sha": "d91aac9cb500116a7b06841effb7d93156a7ac1e",
+          "size": 4090884
+        },
+        {
+          "path": "urdf/RS/meshes/shared/gripper_end.STL",
+          "sha": "36eab64ec041a3c7de347746c050e9bfff0c6461",
+          "size": 4037884
+        },
+        {
+          "path": "urdf/RS/meshes/shared/gripper_left.STL",
+          "sha": "e0dae721076ed05127d634eaa32f6a25354ac9f1",
+          "size": 862384
+        },
+        {
+          "path": "urdf/RS/meshes/shared/gripper_right.STL",
+          "sha": "c18e8139a1af784f65bdff9d5e4af42036fb0910",
+          "size": 862384
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link1.STL",
+          "sha": "18c31cbf708661efa9784383a8dead12b2ce943e",
+          "size": 1582084
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link2.STL",
+          "sha": "f78cc2b9a62c2d915e903ae2b567fb80b270779d",
+          "size": 6477584
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link3.STL",
+          "sha": "e5f241cf76e96f299f3833d57ec7daa2c1ec2ee1",
+          "size": 8212984
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link4.STL",
+          "sha": "ab9103daf614f6ed3ad665030e45ec28604dcaa7",
+          "size": 5179084
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link5.STL",
+          "sha": "305fc0de99f46d50daeca28f75a536ca63f7f627",
+          "size": 4043384
+        },
+        {
+          "path": "urdf/RS/meshes/shared/link6.STL",
+          "sha": "3df039e5f3f8e3ab7a4d58f0d784f64d23b5737f",
+          "size": 1224984
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc2.STL",
+          "sha": "6f003b370073edddb1e737a3c0c85e2099511ba7",
+          "size": 1147884
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc3.STL",
+          "sha": "08434cd09b9c8bedcdad539477f2fa0c72c155cf",
+          "size": 3364484
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc4.STL",
+          "sha": "94a86f6fb845ad43eefc56aa0b5e90a3bff298de",
+          "size": 1431284
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc5.STL",
+          "sha": "725d5f3245c8fb0f0897b5329ae852aa385d2e6d",
+          "size": 305384
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc7.STL",
+          "sha": "2dc8e9c1e4c1a67c619e73b5310e1d32f14501d9",
+          "size": 204384
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc_left.STL",
+          "sha": "a0a12edca6d3b8e7e2a90b9153eee714bd97b238",
+          "size": 127284
+        },
+        {
+          "path": "urdf/RS/meshes/visual/cnc_right.STL",
+          "sha": "d83d030e7a10b387b2e6a6dc75afcc769c971cf0",
+          "size": 127284
+        },
+        {
+          "path": "urdf/RS/meshes/visual/motor_2_3.STL",
+          "sha": "28a8f85aba11e5f99781257ffcff0122f4cfe6a6",
+          "size": 4571184
+        },
+        {
+          "path": "urdf/RS/meshes/visual/motor_4.STL",
+          "sha": "3e29f8487bc5f5130bb8bc8ad7e26f59e4244d02",
+          "size": 4205884
+        },
+        {
+          "path": "urdf/RS/meshes/visual/motor_5.STL",
+          "sha": "0d2b1a097412e6b43fc190ba6e25513cc985a594",
+          "size": 3770584
+        },
+        {
+          "path": "urdf/RS/meshes/visual/motor_6.STL",
+          "sha": "c10ecdd0e76894c2895f93561a2ed9274a337605",
+          "size": 3679784
+        },
+        {
+          "path": "urdf/RS/meshes/visual/motor_7.STL",
+          "sha": "56688795ab9fa759222f560a4e4b9a4d37a2f689",
+          "size": 3783084
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla2_black.STL",
+          "sha": "71e39112171ab1e714ac43ed174e34332870931d",
+          "size": 655884
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla2_green.STL",
+          "sha": "b680dfa34ed9a48d9967e844a4c7b60915e21ed4",
+          "size": 102884
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla3_black_without_seeed_badge.STL",
+          "sha": "e859a5a697a0e9d37a748aec36726ea369d2da35",
+          "size": 243284
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla3_green.STL",
+          "sha": "67b2e22a160245fd713acf909df94c9166f8cdfe",
+          "size": 102884
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla3_seeed_badge_with_counters.STL",
+          "sha": "8f0e6f228596596c5bae66e953660d0b45fb7740",
+          "size": 296784
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla3_seeed_wordmark_backing.STL",
+          "sha": "964bdacf539539628821ab3d4762a88b6ebd0c8d",
+          "size": 20084
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla5_green.STL",
+          "sha": "ac5d4888a8c1c209fecab547d998c079a4b1acf6",
+          "size": 58384
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla7_green.STL",
+          "sha": "4f7079467aaa8e617d0a4415eabbd5f843b4e72c",
+          "size": 50584
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla_left.STL",
+          "sha": "2bdb6ede01b35f1a921b016ba08a43e0aa577125",
+          "size": 735184
+        },
+        {
+          "path": "urdf/RS/meshes/visual/pla_right.STL",
+          "sha": "6da0443e5d1360d68f48ca3126a1d9820035a775",
+          "size": 735184
+        },
+        {
+          "path": "urdf/RS/urdf/ReBot_Arm_RS.csv",
+          "sha": "99cfe5e82263099a37b40f177be6f7385ff209fa",
+          "size": 40254
+        },
+        {
+          "path": "urdf/RS/urdf/ReBot_Arm_RS.urdf",
+          "sha": "b0a1fce2eaa35fed43a8fcab25e2d38bc1ee0478",
+          "size": 18078
+        },
+        {
+          "path": "uv.lock",
+          "sha": "c87e1e0ef6ebc498cc107597ddaf78ec4ae3e2c2",
+          "size": 179392
+        }
+      ]
+    },
+    {
+      "name": "reBotArmController_ROS2",
+      "path": "reference/reBotArmController_ROS2",
+      "repository": "https://github.com/Seeed-Projects/reBotArmController_ROS2",
+      "commit": "7506dc0fc5c2a7787dcb974d89d13f9f49d16d61",
+      "retrieved_on": "2026-10-14",
+      "archive_sha256": "D1BDA8F6F6CB8EEE56092F7B4A59BE9E7A1F9634CB6C03F62F8BEDB6579968A7",
+      "files": [
+        {
+          "path": ".gitignore",
+          "sha": "f56ecefbc66c12c33bd1e7892b8de4f4a64bbad0",
+          "size": 91
+        },
+        {
+          "path": "API_zh.md",
+          "sha": "c24d2c5475fb1fda61830573956527e256f0110b",
+          "size": 22075
+        },
+        {
+          "path": "README.md",
+          "sha": "1e13194d4159a649f7fad8686bb410b719ab26f7",
+          "size": 20337
+        },
+        {
+          "path": "README_zh.md",
+          "sha": "26aa95277e9585bfa53bd5c6c492bae6aaee291f",
+          "size": 20537
+        },
+        {
+          "path": "cn_reBot_Arm_B601_DM_ROS2_Integration.md",
+          "sha": "8f1c46c2ba573f1a65f5dbbda73f34801505c614",
+          "size": 29130
+        },
+        {
+          "path": "cn_reBot_Arm_B601_RS_ROS2_Integration.md",
+          "sha": "b4dd20dbbcdbbcb5c55ca884a427a4718fcb6d64",
+          "size": 27459
+        },
+        {
+          "path": "media/rebot_arm_b601.png",
+          "sha": "496f49e1d824d64f5dd4d3995a136c9238993c94",
+          "size": 1908242
+        },
+        {
+          "path": "src/rebotarm_agent/README.md",
+          "sha": "2fa1f961f6fee62187d4e5df2ca3fa5bf55e9f21",
+          "size": 1715
+        },
+        {
+          "path": "src/rebotarm_agent/launch/rebotarm_mcp.launch.py",
+          "sha": "d7c15bd467194939aad651eddb5ce578479b85b6",
+          "size": 2095
+        },
+        {
+          "path": "src/rebotarm_agent/launch/rebotarm_text_agent.launch.py",
+          "sha": "ad9ff5c9c0ac0df8063e792ef31ac60ff4456ec2",
+          "size": 2426
+        },
+        {
+          "path": "src/rebotarm_agent/package.xml",
+          "sha": "cf1c54c22b08b7f5dc2a62e0cad351693e7d8dab",
+          "size": 949
+        },
+        {
+          "path": "src/rebotarm_agent/rebotarm_agent/__init__.py",
+          "sha": "ef8dc8b7bd72c40b7e156558d97939e4f9bb66cd",
+          "size": 52
+        },
+        {
+          "path": "src/rebotarm_agent/rebotarm_agent/rebotarm_mcp_server.py",
+          "sha": "e001de74cc11fdd54e67a6f7bba51903b897796f",
+          "size": 55297
+        },
+        {
+          "path": "src/rebotarm_agent/rebotarm_agent/rebotarm_text_agent.py",
+          "sha": "fa9a0f822bdfcdf04ff2c007507efd00389d9f6d",
+          "size": 67667
+        },
+        {
+          "path": "src/rebotarm_agent/resource/rebotarm_agent",
+          "sha": "8b137891791fe96927ad78e64b0aad7bded08bdc",
+          "size": 1
+        },
+        {
+          "path": "src/rebotarm_agent/setup.cfg",
+          "sha": "e7bd164b89df93d436355b9fbc7f35ec11b41436",
+          "size": 97
+        },
+        {
+          "path": "src/rebotarm_agent/setup.py",
+          "sha": "8a94257c4a584908c8c4ba96b37f6fdbf8078136",
+          "size": 918
+        },
+        {
+          "path": "src/rebotarm_bringup/config/driver_params.yaml",
+          "sha": "f1c38398916dceb719501705878d5140e26a29e8",
+          "size": 227
+        },
+        {
+          "path": "src/rebotarm_bringup/config/rebotarm_hardware.yaml",
+          "sha": "b34d5994fdeb0ff2b4f2ad5abe0e3631e8d3d831",
+          "size": 1601
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/README.md",
+          "sha": "fe59b5baba3969502be5509c2073279c749ac690",
+          "size": 1350
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/base_link.STL",
+          "sha": "7175ca67501920fb9b9cdcb04130bf65e53c44df",
+          "size": 4079784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/gripper_base.stl",
+          "sha": "ab1e06c5afa921358c1b0e40d0dcaeff4711238b",
+          "size": 592384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/left_finger.stl",
+          "sha": "47948af4ca86f410b0490ca5a34674c8baadf663",
+          "size": 238584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link1.STL",
+          "sha": "b69ef48da4705cc5bb2e1e457f4c712026499b81",
+          "size": 337184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link2.STL",
+          "sha": "e2b4e9ed4a6563cb5585f0fe6bd47b2dfe03ee65",
+          "size": 5091884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link3.STL",
+          "sha": "5b990e4f9311c6c7ac83b8d19ae3a8aef04a957c",
+          "size": 3855084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link4.STL",
+          "sha": "d1d766ab4aaa09640577c4ccfb421460b609fde3",
+          "size": 2859284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link5.STL",
+          "sha": "8b17509603fd7332a63235a11c878a0b9c58bb65",
+          "size": 2259184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/link6.STL",
+          "sha": "1179aaa835f3949b8a0738dbd9e02d7656bd59cd",
+          "size": 1994484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/collision/right_finger.stl",
+          "sha": "93a4df1492471377a199bddc52358e3bd2dd0424",
+          "size": 238584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/left_finger_front.stl",
+          "sha": "af1c2926ed8e5d03a830857f15a0eb4c31d892b0",
+          "size": 6684
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/left_finger_mid.stl",
+          "sha": "a06760a9f43a645fe0ca97a545dda2de4961834c",
+          "size": 1984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/left_finger_rear.stl",
+          "sha": "fb9863a02b8d8549c5319b17ee63fb6fb9be07b5",
+          "size": 3084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/right_finger_front.stl",
+          "sha": "73a662fca9cd90baa69aee766a231e785c26fe00",
+          "size": 6784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/right_finger_mid.stl",
+          "sha": "3803b6ce3f587edf9fcd2bbe2d112d602f7f2ce8",
+          "size": 3184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/mujoco_collision/right_finger_rear.stl",
+          "sha": "04ecba4e4c4bbfb167c215b4585a747006c8d115",
+          "size": 3984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/shared/colored_left_finger_carriage_grey.stl",
+          "sha": "90c41205be86becbf964215270504fd31006b1aa",
+          "size": 20084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/shared/colored_left_finger_travel_stop_yellow.stl",
+          "sha": "945636920b62f65976e86f74a4cb179c71abbd65",
+          "size": 54084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/shared/colored_right_finger_carriage_grey.stl",
+          "sha": "3aab6095e844cd2f68dea352589a59ca037ffdcf",
+          "size": 20084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/shared/colored_right_finger_travel_stop_yellow.stl",
+          "sha": "706d44addb750b370c97622304ebda47413e9922",
+          "size": 54084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_base_link_hardware_black.stl",
+          "sha": "135bdde70c49416c234427bcaba2cd8b321fc7b7",
+          "size": 1698884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_base_link_matte_black.stl",
+          "sha": "5801c7054c776b820b1baa52609664350dcd4257",
+          "size": 1993184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_base_link_silver_trim.stl",
+          "sha": "0153157081673b3c3b5e5a0a8f3d170a14e6b618",
+          "size": 387884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_gripper_base_hardware_black.stl",
+          "sha": "2f220b40d9bb6c4046e73a5adfbd530d9ef097ce",
+          "size": 124284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_gripper_base_metal.stl",
+          "sha": "4731e27b8bd22356067573b5cea58a43305b861d",
+          "size": 131484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_gripper_base_seeed_yellow.stl",
+          "sha": "8ad8f0cf103c1880e71a48fede87bfc87114b32e",
+          "size": 336784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_left_finger_finger_black.stl",
+          "sha": "1f108c22bd0607f1134f34e5d31cba681a3d02d0",
+          "size": 57184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_left_finger_rack_metal.stl",
+          "sha": "22d1df7e085104d4dc2959ee8ef22ee00b7b7774",
+          "size": 107484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link1_anodized_grey.stl",
+          "sha": "8d2d521ee7d2ac3db4ab3d9282d69eb9dd2495c9",
+          "size": 123184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link1_hardware_black.stl",
+          "sha": "baa0938b61ebff7a781764a6bd530cb5f704b9b9",
+          "size": 17884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link1_matte_black.stl",
+          "sha": "0e1c066dc318318a329e83e270e533347a5b558c",
+          "size": 196284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link2_anodized_grey.stl",
+          "sha": "c8c1f87d033d9008d759f7f447a4b9b42033a9fa",
+          "size": 477684
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link2_hardware_black.stl",
+          "sha": "87af82ab92ec1bc8d00af3c25ec802be995b0133",
+          "size": 731984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link2_matte_black.stl",
+          "sha": "f58a54dd345101d3adc88acf5508287b5f2d089a",
+          "size": 3785384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link2_seeed_yellow.stl",
+          "sha": "cb8023d1cc05ebac07894aa4527f5c6b1a8eca3f",
+          "size": 97084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link3_anodized_grey.stl",
+          "sha": "0f1ce49878610e50623fe793568981da414f6518",
+          "size": 608584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link3_hardware_black.stl",
+          "sha": "df9c1c015c854ef2eabc566eed19a3b2acb90289",
+          "size": 990684
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link3_matte_black.stl",
+          "sha": "6ab4a010bcff8fb322cdab499d252a15b863bb98",
+          "size": 1997834
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link3_seeed_yellow.stl",
+          "sha": "cd1b983faba1a888b58a18fe58e7e3d48815f1aa",
+          "size": 258234
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link4_anodized_grey.stl",
+          "sha": "98136eccd5560591e5fb6fe5fed9b147bb1257ea",
+          "size": 294084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link4_hardware_black.stl",
+          "sha": "9397cca2b3b4cfc478a3dc73332b45163f900394",
+          "size": 605884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link4_matte_black.stl",
+          "sha": "b7664468c2439aa4bd10183225d1e5d2906dfee2",
+          "size": 1891684
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link4_seeed_yellow.stl",
+          "sha": "eac933b1f17822764c59f058db4fb77a2dd99eaa",
+          "size": 67884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link5_anodized_grey.stl",
+          "sha": "a14c54517640b17169b77f58982b9d0a1279833f",
+          "size": 179984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link5_hardware_black.stl",
+          "sha": "0e67ae21acee5644d9394235b54c48991c5299e1",
+          "size": 352484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link5_matte_black.stl",
+          "sha": "cc5bf9474e786f55c4d91c58e34ca245266474c3",
+          "size": 1726884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link6_hardware_black.stl",
+          "sha": "18cc4952211188b790971d53c3d231691d814a38",
+          "size": 146384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_link6_matte_black.stl",
+          "sha": "fdd15d5a025067b093850a54cb96aa8d04485e8c",
+          "size": 1848184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_right_finger_finger_black.stl",
+          "sha": "496b4f9658d716a6479669e7c2b0acf299c94ea2",
+          "size": 57184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/meshes/visual/colored_right_finger_rack_metal.stl",
+          "sha": "2f86d3aa208d9dc5a6f0ce92b46bfe857db8de27",
+          "size": 107484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf",
+          "sha": "22a3715cc43f3bcfce161b60e903b2ded1117e9d",
+          "size": 17979
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/README.md",
+          "sha": "21413fb4839f3e769430da57d6ef9e841ad394e7",
+          "size": 1288
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/colored_left_finger_carriage_grey.stl",
+          "sha": "90c41205be86becbf964215270504fd31006b1aa",
+          "size": 20084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/colored_left_finger_travel_stop_yellow.stl",
+          "sha": "945636920b62f65976e86f74a4cb179c71abbd65",
+          "size": 54084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/colored_right_finger_carriage_grey.stl",
+          "sha": "3aab6095e844cd2f68dea352589a59ca037ffdcf",
+          "size": 20084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/colored_right_finger_travel_stop_yellow.stl",
+          "sha": "706d44addb750b370c97622304ebda47413e9922",
+          "size": 54084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/left_finger_front.stl",
+          "sha": "af1c2926ed8e5d03a830857f15a0eb4c31d892b0",
+          "size": 6684
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/left_finger_mid.stl",
+          "sha": "a06760a9f43a645fe0ca97a545dda2de4961834c",
+          "size": 1984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/left_finger_rear.stl",
+          "sha": "fb9863a02b8d8549c5319b17ee63fb6fb9be07b5",
+          "size": 3084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/right_finger_front.stl",
+          "sha": "73a662fca9cd90baa69aee766a231e785c26fe00",
+          "size": 6784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/right_finger_mid.stl",
+          "sha": "3803b6ce3f587edf9fcd2bbe2d112d602f7f2ce8",
+          "size": 3184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/mujoco_collision/right_finger_rear.stl",
+          "sha": "04ecba4e4c4bbfb167c215b4585a747006c8d115",
+          "size": 3984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/base_link.STL",
+          "sha": "d91aac9cb500116a7b06841effb7d93156a7ac1e",
+          "size": 4090884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/gripper_end.STL",
+          "sha": "36eab64ec041a3c7de347746c050e9bfff0c6461",
+          "size": 4037884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/gripper_left.STL",
+          "sha": "e0dae721076ed05127d634eaa32f6a25354ac9f1",
+          "size": 862384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/gripper_right.STL",
+          "sha": "c18e8139a1af784f65bdff9d5e4af42036fb0910",
+          "size": 862384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link1.STL",
+          "sha": "18c31cbf708661efa9784383a8dead12b2ce943e",
+          "size": 1582084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link2.STL",
+          "sha": "f78cc2b9a62c2d915e903ae2b567fb80b270779d",
+          "size": 6477584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link3.STL",
+          "sha": "e5f241cf76e96f299f3833d57ec7daa2c1ec2ee1",
+          "size": 8212984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link4.STL",
+          "sha": "ab9103daf614f6ed3ad665030e45ec28604dcaa7",
+          "size": 5179084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link5.STL",
+          "sha": "305fc0de99f46d50daeca28f75a536ca63f7f627",
+          "size": 4043384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/shared/link6.STL",
+          "sha": "3df039e5f3f8e3ab7a4d58f0d784f64d23b5737f",
+          "size": 1224984
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc2.STL",
+          "sha": "6f003b370073edddb1e737a3c0c85e2099511ba7",
+          "size": 1147884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc3.STL",
+          "sha": "08434cd09b9c8bedcdad539477f2fa0c72c155cf",
+          "size": 3364484
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc4.STL",
+          "sha": "94a86f6fb845ad43eefc56aa0b5e90a3bff298de",
+          "size": 1431284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc5.STL",
+          "sha": "725d5f3245c8fb0f0897b5329ae852aa385d2e6d",
+          "size": 305384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc7.STL",
+          "sha": "2dc8e9c1e4c1a67c619e73b5310e1d32f14501d9",
+          "size": 204384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc_left.STL",
+          "sha": "a0a12edca6d3b8e7e2a90b9153eee714bd97b238",
+          "size": 127284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/cnc_right.STL",
+          "sha": "d83d030e7a10b387b2e6a6dc75afcc769c971cf0",
+          "size": 127284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/motor_2_3.STL",
+          "sha": "28a8f85aba11e5f99781257ffcff0122f4cfe6a6",
+          "size": 4571184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/motor_4.STL",
+          "sha": "3e29f8487bc5f5130bb8bc8ad7e26f59e4244d02",
+          "size": 4205884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/motor_5.STL",
+          "sha": "0d2b1a097412e6b43fc190ba6e25513cc985a594",
+          "size": 3770584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/motor_6.STL",
+          "sha": "c10ecdd0e76894c2895f93561a2ed9274a337605",
+          "size": 3679784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/motor_7.STL",
+          "sha": "56688795ab9fa759222f560a4e4b9a4d37a2f689",
+          "size": 3783084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla2_black.STL",
+          "sha": "71e39112171ab1e714ac43ed174e34332870931d",
+          "size": 655884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla2_green.STL",
+          "sha": "b680dfa34ed9a48d9967e844a4c7b60915e21ed4",
+          "size": 102884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla3_black_without_seeed_badge.STL",
+          "sha": "e859a5a697a0e9d37a748aec36726ea369d2da35",
+          "size": 243284
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla3_green.STL",
+          "sha": "67b2e22a160245fd713acf909df94c9166f8cdfe",
+          "size": 102884
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla3_seeed_badge_with_counters.STL",
+          "sha": "8f0e6f228596596c5bae66e953660d0b45fb7740",
+          "size": 296784
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla3_seeed_wordmark_backing.STL",
+          "sha": "964bdacf539539628821ab3d4762a88b6ebd0c8d",
+          "size": 20084
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla5_green.STL",
+          "sha": "ac5d4888a8c1c209fecab547d998c079a4b1acf6",
+          "size": 58384
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla7_green.STL",
+          "sha": "4f7079467aaa8e617d0a4415eabbd5f843b4e72c",
+          "size": 50584
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla_left.STL",
+          "sha": "2bdb6ede01b35f1a921b016ba08a43e0aa577125",
+          "size": 735184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/meshes/visual/pla_right.STL",
+          "sha": "6da0443e5d1360d68f48ca3126a1d9820035a775",
+          "size": 735184
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.csv",
+          "sha": "99cfe5e82263099a37b40f177be6f7385ff209fa",
+          "size": 40254
+        },
+        {
+          "path": "src/rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf",
+          "sha": "9ed3a847d4bf52896074854158c71ba30b707394",
+          "size": 19716
+        },
+        {
+          "path": "src/rebotarm_bringup/launch/bringup.launch.py",
+          "sha": "eea7efb21c6fda9f360800b3307f3e3520213c7f",
+          "size": 5407
+        },
+        {
+          "path": "src/rebotarm_bringup/launch/driver.launch.py",
+          "sha": "324728617f1fe5075fb79e294838b705b7f0bd70",
+          "size": 2350
+        },
+        {
+          "path": "src/rebotarm_bringup/launch/fake_rs_bringup.launch.py",
+          "sha": "9bd4c4c9edf42aed663edbba7e0d1296edacb1e8",
+          "size": 3027
+        },
+        {
+          "path": "src/rebotarm_bringup/launch/rviz_urdf_compat.py",
+          "sha": "dc72e0c801e931e00824fb7fb149670215dfb5b0",
+          "size": 4675
+        },
+        {
+          "path": "src/rebotarm_bringup/package.xml",
+          "sha": "1f359a2f506d98289fa96191e0d060a02e4d5888",
+          "size": 805
+        },
+        {
+          "path": "src/rebotarm_bringup/resource/rebotarm_bringup",
+          "sha": "8b137891791fe96927ad78e64b0aad7bded08bdc",
+          "size": 1
+        },
+        {
+          "path": "src/rebotarm_bringup/rviz/rebotarm.rviz",
+          "sha": "ba6dd78bba07813f01d8d74370947760b3aa600d",
+          "size": 825
+        },
+        {
+          "path": "src/rebotarm_bringup/setup.cfg",
+          "sha": "89c6f314544c7694cac0107d9c8b6a11b93ef1c4",
+          "size": 101
+        },
+        {
+          "path": "src/rebotarm_bringup/setup.py",
+          "sha": "3175be5baf8c86656834f9783530958e3dce17d7",
+          "size": 1606
+        },
+        {
+          "path": "src/rebotarm_moveit_config/.setup_assistant",
+          "sha": "22ebd58da92aeb6c8a32251b5da9a365dfc31fd3",
+          "size": 310
+        },
+        {
+          "path": "src/rebotarm_moveit_config/CMakeLists.txt",
+          "sha": "50b669212bbeb841faaf2e96720b3864402eb6c6",
+          "size": 263
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/initial_positions.yaml",
+          "sha": "da6d31877f3a28fb5f6b88b5ab534d284dd258fd",
+          "size": 248
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/joint_limits.yaml",
+          "sha": "fc1e06a3511247ecaa60f44105b6345ee2234c07",
+          "size": 953
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/joint_limits_rs.yaml",
+          "sha": "b6bfceacc073ed7ed28aa03a835bfe43a1d978a9",
+          "size": 1085
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/kinematics.yaml",
+          "sha": "603c9ad77f6fef875e53a903744d09753f76f8d9",
+          "size": 173
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/moveit_controllers.yaml",
+          "sha": "82bf036887cdf2569327b03b3329b2eb6cf123b2",
+          "size": 727
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/moveit_controllers_rs.yaml",
+          "sha": "685c0ba6771ea5d8cf890040716b4c95c2671945",
+          "size": 753
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/moveit_hardware_controllers.yaml",
+          "sha": "e907558d8f9c7651bbc52005a88a85e8bdc921c9",
+          "size": 535
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/ompl_planning.yaml",
+          "sha": "6935b5939a297716c697dc1dd3c69919a69d7753",
+          "size": 683
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm.ros2_control.xacro",
+          "sha": "320fc299013380e77fc5f5f4b6e7404054ed19e6",
+          "size": 3262
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm.srdf",
+          "sha": "3a6968c90b7a7c097ce7b44aa9eb3f72f78b4d35",
+          "size": 1916
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm.urdf.xacro",
+          "sha": "cc97f73071f3be5270ea332808ac2c72c6c82be2",
+          "size": 713
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm_rs.ros2_control.xacro",
+          "sha": "7cbbb1757feecc47fafba31056bc6271776f933a",
+          "size": 3320
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm_rs.srdf",
+          "sha": "f42c8203d63b0f358bf5113412cde748fad2cac8",
+          "size": 1528
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/rebotarm_rs.urdf.xacro",
+          "sha": "e3c70cfcf26b0fbb365a4658c16d1ce93b2c988d",
+          "size": 722
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/ros2_controllers.yaml",
+          "sha": "d61e95684a9bcba43354c81b55ff259f09a4c660",
+          "size": 842
+        },
+        {
+          "path": "src/rebotarm_moveit_config/config/ros2_controllers_rs.yaml",
+          "sha": "8b0d2dda5bd46fb0d9c0cd30d9afc9b2f6be42ff",
+          "size": 868
+        },
+        {
+          "path": "src/rebotarm_moveit_config/launch/demo.launch.py",
+          "sha": "58aa70c70f8ec3b7bf85154602847fc1eac6abae",
+          "size": 6974
+        },
+        {
+          "path": "src/rebotarm_moveit_config/launch/demo_view.rviz",
+          "sha": "3da3fc1d2e0e52709db2b2246df7d9b5f08437de",
+          "size": 1415
+        },
+        {
+          "path": "src/rebotarm_moveit_config/launch/hardware.launch.py",
+          "sha": "09023a51a8e64c9820b30266a4ae1f66da0a9c82",
+          "size": 5369
+        },
+        {
+          "path": "src/rebotarm_moveit_config/launch/moveit.rviz",
+          "sha": "53ebacbfc073dfb93c895e08d467a0e0434271be",
+          "size": 1937
+        },
+        {
+          "path": "src/rebotarm_moveit_config/launch/moveit_launch_common.py",
+          "sha": "c5de156d211f2f779b26fbbdd0abdc878b41587d",
+          "size": 1472
+        },
+        {
+          "path": "src/rebotarm_moveit_config/package.xml",
+          "sha": "b3ec72e5c4373516d0747bc650e38fc9ff850a2a",
+          "size": 1371
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/config/draw_square.yaml",
+          "sha": "fd9a0461c5686828907ae3bda9c5b36de81bc835",
+          "size": 729
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/config/draw_square_rs.yaml",
+          "sha": "8f18280da235d538f436e5d2432f8830ccc888a4",
+          "size": 731
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/config/pick_place.yaml",
+          "sha": "4f6b2001be368d98ee4dd4656cf0f8d0390b2dd4",
+          "size": 1281
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/config/pick_place_rs.yaml",
+          "sha": "ed0a8fe491cafceddf231ebabec69710d675ef7c",
+          "size": 1295
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/launch/draw_square.launch.py",
+          "sha": "c64edc49e3fb5b827a06650c28a13713e76e2814",
+          "size": 1740
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/launch/pick_place.launch.py",
+          "sha": "2016bf01995b1583cf1ff3bd6bf4f48f56e0f437",
+          "size": 1736
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/package.xml",
+          "sha": "6bdc9e004989b2f568a5933a6e4fc18e858649eb",
+          "size": 1085
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/rebotarm_moveit_demos/__init__.py",
+          "sha": "72768a3755618a8abf33380adbfe8b489c836bef",
+          "size": 47
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/rebotarm_moveit_demos/demo_common.py",
+          "sha": "de8857bfef4e6818ccd314f0b8fabdd89d1ce035",
+          "size": 8258
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/rebotarm_moveit_demos/draw_square.py",
+          "sha": "3fdd064b87943a6ca7f0f4f638700319e864337d",
+          "size": 10117
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/rebotarm_moveit_demos/pick_place.py",
+          "sha": "d17e719e377c32d1c4506a257ac0bfb3e6d2bccf",
+          "size": 22056
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/resource/rebotarm_moveit_demos",
+          "sha": "8b137891791fe96927ad78e64b0aad7bded08bdc",
+          "size": 1
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/setup.cfg",
+          "sha": "4c64fcfa523862745ea4a4e8412cd97a8b9f3f8a",
+          "size": 111
+        },
+        {
+          "path": "src/rebotarm_moveit_demos/setup.py",
+          "sha": "1d5cc94793952f733f48faf14fb16b157246a6f5",
+          "size": 896
+        },
+        {
+          "path": "src/rebotarm_msgs/CMakeLists.txt",
+          "sha": "2a441f90c221d435cbaa16c5ddd5ba95eb71e004",
+          "size": 650
+        },
+        {
+          "path": "src/rebotarm_msgs/action/MoveToPose.action",
+          "sha": "c915eadeb1b677fa9705502499c4b939ad0a037e",
+          "size": 184
+        },
+        {
+          "path": "src/rebotarm_msgs/msg/ArmStatus.msg",
+          "sha": "d63aa6e586a7f622f74da3ce168bf82762ce3d6c",
+          "size": 166
+        },
+        {
+          "path": "src/rebotarm_msgs/msg/JointMitCmd.msg",
+          "sha": "2d5789f17d5768c4eb38996c1392c1e547f5fe2f",
+          "size": 88
+        },
+        {
+          "path": "src/rebotarm_msgs/msg/JointMotorState.msg",
+          "sha": "e2ea42de3351037f5c83d5a0694ea6d6fe6f0ad1",
+          "size": 108
+        },
+        {
+          "path": "src/rebotarm_msgs/msg/JointPosVelCmd.msg",
+          "sha": "028f8a803de849fce71f55e5d773794b9d1d5db4",
+          "size": 55
+        },
+        {
+          "path": "src/rebotarm_msgs/package.xml",
+          "sha": "05cba420e5b8a25928b15c0084f37885a700176f",
+          "size": 815
+        },
+        {
+          "path": "src/rebotarm_msgs/srv/GripperCommand.srv",
+          "sha": "79177e505cd9c96ce1214a437d8367e87135b852",
+          "size": 90
+        },
+        {
+          "path": "src/rebotarm_msgs/srv/MoveToPoseIK.srv",
+          "sha": "8b8fd9a4b7c16d37ba3b900461525094471bbc75",
+          "size": 84
+        },
+        {
+          "path": "src/rebotarm_msgs/srv/SetGripper.srv",
+          "sha": "9c5a73a17974b1cb41d169619add4b13681736cd",
+          "size": 78
+        },
+        {
+          "path": "src/rebotarm_msgs/srv/SetZero.srv",
+          "sha": "ff052ed7e3d461690aa94cc957d329947d199d92",
+          "size": 50
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/README.md",
+          "sha": "90714a1cea1fa3b3b90da8dcd0e31ae8f4f0ccbd",
+          "size": 1355
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/launch/mujoco_rs.launch.py",
+          "sha": "3ace03a95fbb005ba744b146ac8e2a4d900b65b6",
+          "size": 4646
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/models/rs_grasp_scene.xml",
+          "sha": "3e5f084e0414f8f67ff87d1a177c850dd3109e9d",
+          "size": 3199
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/package.xml",
+          "sha": "fce346c713be6c24667e80dce313d4fa0d48832e",
+          "size": 946
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/rebotarm_mujoco_rs/__init__.py",
+          "sha": "2a4840177e8ab8d6a9b12fc6720c1b031c5e49fa",
+          "size": 55
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/rebotarm_mujoco_rs/mujoco_sync.py",
+          "sha": "acf11a3653b60bd28cafedf2284b130895a99236",
+          "size": 14274
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/rebotarm_mujoco_rs/scene_camera.py",
+          "sha": "0152f95816a96700fa927b14af05efa724cdcd99",
+          "size": 9554
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/rebotarm_mujoco_rs/scene_detector.py",
+          "sha": "014bd25a124a678900b1275d9d247ae022f62ef8",
+          "size": 6545
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/rebotarm_mujoco_rs/task_server.py",
+          "sha": "933f465fafa1396dbc0283e466a6a8d9cefad867",
+          "size": 24457
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/resource/rebotarm_mujoco_rs",
+          "sha": "8b137891791fe96927ad78e64b0aad7bded08bdc",
+          "size": 1
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/setup.cfg",
+          "sha": "d82fc9e863889061db44121b352b885c01433bd7",
+          "size": 106
+        },
+        {
+          "path": "src/rebotarm_mujoco_rs/setup.py",
+          "sha": "5fe6322adebb18512921034617905afa12f1cc77",
+          "size": 1084
+        },
+        {
+          "path": "src/rebotarmcontroller/package.xml",
+          "sha": "786f2c16fa85991130fa5a762c885e577bb61264",
+          "size": 949
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/__init__.py",
+          "sha": "dea0a278378cbd5777f8c123c833d036ccf32cdc",
+          "size": 37
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/conversions.py",
+          "sha": "5a9015bc6ad9caf139cbd6e0e02d2c1439b92681",
+          "size": 1115
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/examples/__init__.py",
+          "sha": "e606de04a2cd4df49e1ba63a447ec8f6b7ec66ef",
+          "size": 56
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py",
+          "sha": "6b47fa41a23ceaeb11c1d8eb77eb0426916714f0",
+          "size": 3202
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/examples/gripper_control.py",
+          "sha": "de5e546e7f0ee2cbdbc2501d794e83d3a89149e3",
+          "size": 3963
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/examples/move_to.py",
+          "sha": "e1f06db14f57966d3044eeb1dd068b7234d2c24d",
+          "size": 7088
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/examples/move_to_pose.py",
+          "sha": "7fb18ec26994e873f27c6cb6013b93ccfa7e3590",
+          "size": 3950
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/fake_rs_driver.py",
+          "sha": "2093602a76a011a7ef754ee8a4c9f098bf3293e1",
+          "size": 13820
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/hardware_config.py",
+          "sha": "627a306cd4a27f5ceebc8fbc6dc89796a958a218",
+          "size": 8891
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py",
+          "sha": "c613496cd5c8f637608bfcfcb8d454cd7dcb1cfb",
+          "size": 29824
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/motor_passthrough.py",
+          "sha": "677b1e6a3ac8687d148004cba97fa65f9d1f5fd3",
+          "size": 4615
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/rebotarm_controller.py",
+          "sha": "3522885f6e754183a7077dd74ff4a99e7352bf62",
+          "size": 3589
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/ros_actions.py",
+          "sha": "47f92b29d0fc42a0f53d242d7baf2318e2ddc2d1",
+          "size": 11870
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/ros_publishers.py",
+          "sha": "9f5fee424ca40795b6a319818dee0b55553fd51b",
+          "size": 5498
+        },
+        {
+          "path": "src/rebotarmcontroller/rebotarmcontroller/ros_services.py",
+          "sha": "85db5577c5395c40f82ed3f0e39147da8b5f303f",
+          "size": 5645
+        },
+        {
+          "path": "src/rebotarmcontroller/resource/rebotarmcontroller",
+          "sha": "8b137891791fe96927ad78e64b0aad7bded08bdc",
+          "size": 1
+        },
+        {
+          "path": "src/rebotarmcontroller/setup.cfg",
+          "sha": "12458a7212c26b925fbb235877a67f9f7095fa9b",
+          "size": 105
+        },
+        {
+          "path": "src/rebotarmcontroller/setup.py",
+          "sha": "ff8704063cc22e5c70f99f74375c26a5ba3a51bb",
+          "size": 1088
+        },
+        {
+          "path": "src/rebotarmcontroller/test/test_hardware_manager.py",
+          "sha": "a746d9095e5dcaa56d771465c63e655bb9e4fd29",
+          "size": 2276
+        }
+      ]
+    }
+  ]
+}

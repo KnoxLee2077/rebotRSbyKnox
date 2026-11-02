@@ -1,0 +1,150 @@
+[11/01 18:37:36.776049][info][49223][LinuxUsbPal.cpp:335] Create PollingDeviceWatcher!
+[11/01 18:37:36.776424][info][49223][DeviceManager.cpp:25] Current found device(s): (1)
+[11/01 18:37:36.776476][info][49223][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:37:36.776501][info][49223][DeviceManager.cpp:339] Enable net device enumeration: true
+[11/01 18:37:38.783655][info][49223][DeviceManager.cpp:25] Current device(s) list: (1)
+[11/01 18:37:38.783783][info][49223][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:37:38.798951][info][49223][DeviceBase.cpp:651] key: AppSlot,value:1
+[11/01 18:37:38.799067][info][49223][DeviceBase.cpp:651] key: HwType,value:S1
+[11/01 18:37:38.799088][info][49223][DeviceBase.cpp:651] key: HwVer,value:V1.3
+[11/01 18:37:38.799105][info][49223][DeviceBase.cpp:651] key: IspFwVer,value:20260424
+[11/01 18:37:38.799119][info][49223][DeviceBase.cpp:651] key: IspNeedVer,value:20250920
+[11/01 18:37:38.799165][info][49223][DeviceBase.cpp:651] key: PresetVer,value:0.0.9
+[11/01 18:37:38.997271][info][49223][DeviceManager.cpp:194] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X FW: 1.0.70
+[11/01 18:37:38.997514][info][49223][Pipeline.cpp:42] [CV2A9610012X] Pipeline created with device: {name: Gemini 305, sn: CV2A9610012X}, @0x79460C1339F0
+[11/01 18:37:39.094592][info][49223][Pipeline.cpp:216] [CV2A9610012X] Check and set config done!
+[11/01 18:37:39.096151][info][49223][Pipeline.cpp:254] [CV2A9610012X] Try to start streams!
+[11/01 18:37:39.096180][info][49223][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:37:39.096205][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Color
+[11/01 18:37:39.096244][info][49223][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:37:39.097839][info][49223][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Depth, format: Y16, width: 848, height: 530, fps: 30}
+[11/01 18:37:39.113087][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Depth
+[11/01 18:37:39.113168][info][49223][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Depth, format: Z16, width: 848, height: 530, fps: 30}
+[11/01 18:37:39.114112][info][49223][Pipeline.cpp:270] [CV2A9610012X] Start streams done!
+[11/01 18:37:39.114142][info][49223][Pipeline.cpp:238] [CV2A9610012X] Pipeline start done!
+[11/01 18:37:39.614661][warning][49223][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500
+[11/01 18:37:39.654967][info][49263][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STREAMING@Depth
+[11/01 18:37:39.716624][info][49262][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STREAMING@Color
+[11/01 18:37:41.621402][info][49223][Pipeline.cpp:336] [CV2A9610012X] Try to stop pipeline!
+[11/01 18:37:41.621514][info][49223][Pipeline.cpp:312] [CV2A9610012X] Try to stop streams!
+[11/01 18:37:41.621567][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STOPPING@Depth
+[11/01 18:37:41.641941][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STOPPED@Depth
+[11/01 18:37:41.642066][info][49223][Pipeline.cpp:326] [CV2A9610012X] Sensor stream stopped, sensorType=Depth
+[11/01 18:37:41.642087][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STOPPING@Color
+[11/01 18:37:41.661944][info][49223][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STOPPED@Color
+[11/01 18:37:41.662031][info][49223][Pipeline.cpp:326] [CV2A9610012X] Sensor stream stopped, sensorType=Color
+[11/01 18:37:41.662058][info][49223][Pipeline.cpp:332] [CV2A9610012X] Stop streams done!
+[11/01 18:37:41.681997][info][49223][Pipeline.cpp:356] [CV2A9610012X] Stop pipeline done!
+[11/01 18:37:41.682055][info][49223][Pipeline.cpp:53] [CV2A9610012X] Pipeline destroyed! @0x79460C1339F0
+[11/01 18:37:41.682188][info][49223][SensorBase.cpp:47] [CV2A9610012X] SensorBase is destroyed
+[11/01 18:37:41.683813][info][49223][ObLibuvcDevicePort.cpp:87] uvc_close done.
+[11/01 18:37:41.683828][info][49223][ObLibuvcDevicePort.cpp:88] ~ObLibuvcDevicePort done
+[11/01 18:37:41.683943][info][49223][SensorBase.cpp:47] [CV2A9610012X] SensorBase is destroyed
+[11/01 18:37:41.685663][info][49223][ObLibuvcDevicePort.cpp:87] uvc_close done.
+[11/01 18:37:41.685709][info][49223][ObLibuvcDevicePort.cpp:88] ~ObLibuvcDevicePort done
+[11/01 18:55:52.291347][info][52946][LinuxUsbPal.cpp:335] Create PollingDeviceWatcher!
+[11/01 18:55:52.291486][info][52946][DeviceManager.cpp:25] Current found device(s): (1)
+[11/01 18:55:52.291507][info][52946][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:55:52.291528][info][52946][DeviceManager.cpp:339] Enable net device enumeration: true
+[11/01 18:55:54.295611][info][52946][DeviceManager.cpp:25] Current device(s) list: (1)
+[11/01 18:55:54.295825][info][52946][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:55:54.302063][info][52946][DeviceBase.cpp:651] key: AppSlot,value:1
+[11/01 18:55:54.302164][info][52946][DeviceBase.cpp:651] key: HwType,value:S1
+[11/01 18:55:54.302181][info][52946][DeviceBase.cpp:651] key: HwVer,value:V1.3
+[11/01 18:55:54.302197][info][52946][DeviceBase.cpp:651] key: IspFwVer,value:20260424
+[11/01 18:55:54.302211][info][52946][DeviceBase.cpp:651] key: IspNeedVer,value:20250920
+[11/01 18:55:54.302223][info][52946][DeviceBase.cpp:651] key: PresetVer,value:0.0.9
+[11/01 18:55:54.491380][info][52946][DeviceManager.cpp:194] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X FW: 1.0.70
+[11/01 18:55:54.491670][info][52946][Pipeline.cpp:42] [CV2A9610012X] Pipeline created with device: {name: Gemini 305, sn: CV2A9610012X}, @0x7A6810134BC0
+[11/01 18:55:54.590854][info][52946][Pipeline.cpp:216] [CV2A9610012X] Check and set config done!
+[11/01 18:55:54.592327][info][52946][Pipeline.cpp:254] [CV2A9610012X] Try to start streams!
+[11/01 18:55:54.592480][info][52946][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:55:54.592540][info][52946][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Color
+[11/01 18:55:54.592567][info][52946][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:55:54.594224][info][52946][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Depth, format: Y16, width: 848, height: 530, fps: 30}
+[11/01 18:55:54.596993][info][52946][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Depth
+[11/01 18:55:54.597062][info][52946][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Depth, format: Z16, width: 848, height: 530, fps: 30}
+[11/01 18:55:54.598009][info][52946][Pipeline.cpp:270] [CV2A9610012X] Start streams done!
+[11/01 18:55:54.598039][info][52946][Pipeline.cpp:238] [CV2A9610012X] Pipeline start done!
+[11/01 18:55:55.098621][warning][52946][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500
+[11/01 18:56:00.710118][info][53028][LinuxUsbPal.cpp:335] Create PollingDeviceWatcher!
+[11/01 18:56:00.710284][info][53028][DeviceManager.cpp:25] Current found device(s): (1)
+[11/01 18:56:00.710312][info][53028][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:00.710338][info][53028][DeviceManager.cpp:339] Enable net device enumeration: true
+[11/01 18:56:02.713984][info][53028][DeviceManager.cpp:25] Current device(s) list: (1)
+[11/01 18:56:02.714130][info][53028][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:02.719645][info][53028][DeviceBase.cpp:651] key: AppSlot,value:1
+[11/01 18:56:02.719809][info][53028][DeviceBase.cpp:651] key: HwType,value:S1
+[11/01 18:56:02.719944][info][53028][DeviceBase.cpp:651] key: HwVer,value:V1.3
+[11/01 18:56:02.719962][info][53028][DeviceBase.cpp:651] key: IspFwVer,value:20260424
+[11/01 18:56:02.719975][info][53028][DeviceBase.cpp:651] key: IspNeedVer,value:20250920
+[11/01 18:56:02.719989][info][53028][DeviceBase.cpp:651] key: PresetVer,value:0.0.9
+[11/01 18:56:02.909276][info][53028][DeviceManager.cpp:194] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X FW: 1.0.70
+[11/01 18:56:02.909393][info][53028][Pipeline.cpp:42] [CV2A9610012X] Pipeline created with device: {name: Gemini 305, sn: CV2A9610012X}, @0x76B754134D00
+[11/01 18:56:03.021840][info][53028][Pipeline.cpp:216] [CV2A9610012X] Check and set config done!
+[11/01 18:56:03.023180][info][53028][Pipeline.cpp:254] [CV2A9610012X] Try to start streams!
+[11/01 18:56:03.023209][info][53028][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:03.023237][info][53028][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Color
+[11/01 18:56:03.023255][info][53028][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:03.024911][info][53028][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Depth, format: Y16, width: 848, height: 530, fps: 30}
+[11/01 18:56:03.027583][info][53028][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Depth
+[11/01 18:56:03.027613][info][53028][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Depth, format: Z16, width: 848, height: 530, fps: 30}
+[11/01 18:56:03.028993][info][53028][Pipeline.cpp:270] [CV2A9610012X] Start streams done!
+[11/01 18:56:03.029038][info][53028][Pipeline.cpp:238] [CV2A9610012X] Pipeline start done!
+[11/01 18:56:03.529767][warning][53028][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500
+[11/01 18:56:12.643070][info][53067][LinuxUsbPal.cpp:335] Create PollingDeviceWatcher!
+[11/01 18:56:12.643208][info][53067][DeviceManager.cpp:25] Current found device(s): (1)
+[11/01 18:56:12.643231][info][53067][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:12.643250][info][53067][DeviceManager.cpp:339] Enable net device enumeration: true
+[11/01 18:56:14.647491][info][53067][DeviceManager.cpp:25] Current device(s) list: (1)
+[11/01 18:56:14.647645][info][53067][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:14.653553][info][53067][DeviceBase.cpp:651] key: AppSlot,value:1
+[11/01 18:56:14.653626][info][53067][DeviceBase.cpp:651] key: HwType,value:S1
+[11/01 18:56:14.653659][info][53067][DeviceBase.cpp:651] key: HwVer,value:V1.3
+[11/01 18:56:14.653687][info][53067][DeviceBase.cpp:651] key: IspFwVer,value:20260424
+[11/01 18:56:14.653708][info][53067][DeviceBase.cpp:651] key: IspNeedVer,value:20250920
+[11/01 18:56:14.653733][info][53067][DeviceBase.cpp:651] key: PresetVer,value:0.0.9
+[11/01 18:56:14.843029][info][53067][DeviceManager.cpp:194] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X FW: 1.0.70
+[11/01 18:56:14.843202][info][53067][Pipeline.cpp:42] [CV2A9610012X] Pipeline created with device: {name: Gemini 305, sn: CV2A9610012X}, @0x7538FC134D30
+[11/01 18:56:14.953738][info][53067][Pipeline.cpp:216] [CV2A9610012X] Check and set config done!
+[11/01 18:56:14.955154][info][53067][Pipeline.cpp:254] [CV2A9610012X] Try to start streams!
+[11/01 18:56:14.955190][info][53067][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:14.955225][info][53067][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Color
+[11/01 18:56:14.955246][info][53067][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:14.956891][info][53067][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Depth, format: Y16, width: 848, height: 530, fps: 30}
+[11/01 18:56:14.959561][info][53067][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Depth
+[11/01 18:56:14.959642][info][53067][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Depth, format: Z16, width: 848, height: 530, fps: 30}
+[11/01 18:56:14.960682][info][53067][Pipeline.cpp:270] [CV2A9610012X] Start streams done!
+[11/01 18:56:14.960722][info][53067][Pipeline.cpp:238] [CV2A9610012X] Pipeline start done!
+[11/01 18:56:15.461268][warning][53067][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500
+[11/01 18:56:18.961797][warning][53083][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**6 logs in 3500ms, last: 18:56:18.462154**]
+[11/01 18:56:24.962429][warning][53096][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**12 logs in 6000ms, last: 18:56:24.463527**]
+[11/01 18:56:36.963859][warning][53110][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**24 logs in 12001ms, last: 18:56:36.466276**]
+[11/01 18:56:44.555153][info][53222][LinuxUsbPal.cpp:335] Create PollingDeviceWatcher!
+[11/01 18:56:44.555280][info][53222][DeviceManager.cpp:25] Current found device(s): (1)
+[11/01 18:56:44.555300][info][53222][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:44.555320][info][53222][DeviceManager.cpp:339] Enable net device enumeration: true
+[11/01 18:56:46.559401][info][53222][DeviceManager.cpp:25] Current device(s) list: (1)
+[11/01 18:56:46.559550][info][53222][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X, Connection: USB3.2
+[11/01 18:56:46.565248][info][53222][DeviceBase.cpp:651] key: AppSlot,value:1
+[11/01 18:56:46.565317][info][53222][DeviceBase.cpp:651] key: HwType,value:S1
+[11/01 18:56:46.565338][info][53222][DeviceBase.cpp:651] key: HwVer,value:V1.3
+[11/01 18:56:46.565354][info][53222][DeviceBase.cpp:651] key: IspFwVer,value:20260424
+[11/01 18:56:46.565370][info][53222][DeviceBase.cpp:651] key: IspNeedVer,value:20250920
+[11/01 18:56:46.565388][info][53222][DeviceBase.cpp:651] key: PresetVer,value:0.0.9
+[11/01 18:56:46.754776][info][53222][DeviceManager.cpp:194] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV2A9610012X FW: 1.0.70
+[11/01 18:56:46.754903][info][53222][Pipeline.cpp:42] [CV2A9610012X] Pipeline created with device: {name: Gemini 305, sn: CV2A9610012X}, @0x7D0054134D00
+[11/01 18:56:46.864717][info][53222][Pipeline.cpp:216] [CV2A9610012X] Check and set config done!
+[11/01 18:56:46.866129][info][53222][Pipeline.cpp:254] [CV2A9610012X] Try to start streams!
+[11/01 18:56:46.866185][info][53222][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:46.866223][info][53222][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Color
+[11/01 18:56:46.866255][info][53222][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Color, format: YUYV, width: 848, height: 530, fps: 30}
+[11/01 18:56:46.867831][info][53222][VideoSensor.cpp:58] [CV2A9610012X] Try to start stream: {type: Depth, format: Y16, width: 848, height: 530, fps: 30}
+[11/01 18:56:46.870613][info][53222][SensorBase.cpp:213] [CV2A9610012X] Stream state changed to STARTING@Depth
+[11/01 18:56:46.870698][info][53222][VideoSensor.cpp:127] [CV2A9610012X] Start backend stream: {type: Depth, format: Z16, width: 848, height: 530, fps: 30}
+[11/01 18:56:46.871675][info][53222][Pipeline.cpp:270] [CV2A9610012X] Start streams done!
+[11/01 18:56:46.871700][info][53222][Pipeline.cpp:238] [CV2A9610012X] Pipeline start done!
+[11/01 18:56:47.372116][warning][53222][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500
+[11/01 18:56:50.872593][warning][53272][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**6 logs in 3500ms, last: 18:56:50.373021**]
+[11/01 18:56:56.873308][warning][53277][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**12 logs in 6000ms, last: 18:56:56.374353**]
+[11/01 18:57:08.874649][warning][53298][Pipeline.cpp:305] [CV2A9610012X] Wait for frame timeout, you can try to increase the wait time! current timeout=500 [**24 logs in 12001ms, last: 18:57:08.376754**]

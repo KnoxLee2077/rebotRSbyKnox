@@ -1,0 +1,29 @@
+{
+ "camera": "global",
+ "resolution": [
+  1920,
+  1080
+ ],
+ "version": 0,
+ "search": [
+  [
+   96,
+   270
+  ],
+  [
+   1822,
+   270
+  ],
+  [
+   1822,
+   1057
+  ],
+  [
+   96,
+   1057
+  ]
+ ],
+ "exclusions": [],
+ "clean": null,
+ "self_zones": []
+}

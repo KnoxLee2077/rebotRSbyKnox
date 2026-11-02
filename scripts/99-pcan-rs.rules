@@ -1,0 +1,10 @@
+# Auto-bring-up the PEAK PCAN-USB SocketCAN interface for the reBot Arm B601-RS.
+# Install once:
+#   sudo cp scripts/99-pcan-rs.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+# Then every USB re-plug or reboot leaves can0 up at 1 Mbit/s.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="can*", \
+    ATTRS{idVendor}=="0c72", ATTRS{idProduct}=="000c", \
+    RUN+="/usr/sbin/ip link set %k type can bitrate 1000000 restart-ms 100", \
+    RUN+="/usr/sbin/ip link set %k txqueuelen 1000", \
+    RUN+="/usr/sbin/ip link set %k up"

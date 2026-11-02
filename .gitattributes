@@ -1,0 +1,10 @@
+*.sh text eol=lf
+*.cpp text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+# Preserve the exact upstream bytes used by provenance/verify_sources.py.
+third_party/** -text
+reference/** -text
+archive/dm-20261014/reference/** -text
+tools/motorbridge-studio/** -text
+archive/motorbridge-e2607dc-20261019/** -text

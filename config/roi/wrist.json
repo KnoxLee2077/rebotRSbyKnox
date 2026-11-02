@@ -1,0 +1,29 @@
+{
+ "camera": "wrist",
+ "resolution": [
+  848,
+  530
+ ],
+ "version": 0,
+ "search": [
+  [
+   84,
+   159
+  ],
+  [
+   803,
+   159
+  ],
+  [
+   803,
+   518
+  ],
+  [
+   84,
+   518
+  ]
+ ],
+ "exclusions": [],
+ "clean": null,
+ "self_zones": []
+}

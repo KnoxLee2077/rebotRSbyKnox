@@ -1,0 +1,4 @@
+# Linux x86_64 / Python 3.12, display-enabled alternative; do not install with the headless variant.
+numpy==2.5.3
+PyYAML==6.0.3
+opencv-python==5.0.0.93

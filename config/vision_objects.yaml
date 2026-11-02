@@ -1,0 +1,140 @@
+# reBot RS 物体分割视图参数。深度/高度单位为 mm，坐标为腕部 RGB 对齐后的像素坐标。
+# 这些是可调起点，不是设备精度承诺：薄于高度阈值的物体会漏检，需在真机上实测调整。
+
+camera:
+  near_mm: 100            # 深度着色近端（Gemini 305 腕部近距相机）
+  far_mm: 500             # 深度着色远端 / 平面拟合最远点
+  display_filters: true   # 仅显示分支使用 SDK 滤波；测量分支始终是原始对齐深度
+
+inference:
+  scale: 1.0              # 分割处理分辨率比例；掩膜用最近邻恢复到原始尺寸
+  every_n_frames: 1       # 每 N 帧处理一次（按帧序号）
+  stale_ms: 2000          # 推理大约 3 Hz 时，500ms 会让刚算出的框马上过期、一闪一闪
+  stream_stale_ms: 1000   # 采集时间戳超过此值视为断流（与 rs_prepare 的 1s 心跳一致）
+
+table:
+  # 腕部画面内桌面 ROI（小数比例 x0,y0,x1,y1）。拖鼠标可重设。
+  # 平面只在该区域内拟合：不许默认最大平面是桌面（墙面/物体表面也可能是最大平面）。
+  roi_default: [0.10, 0.30, 0.95, 0.98]
+  clean_roi_default: []   # 可选“干净桌面”拟合区（Ctrl+拖设置）；为空则用 ROI 减去物体迭代拟合
+  max_depth_mm: 700       # 平面拟合允许的最远深度
+  ransac_trials: 140
+  ransac_samples: 4000    # 参与拟合的最大随机点数
+  inlier_tol_mm: 4.0      # RANSAC 内点阈值
+  min_points: 800         # 最少采样点数，否则“桌面未确定”
+  min_inlier_ratio: 0.30  # 内点占比低于此值判为不可信
+  max_sigma_mm: 6.0       # 内点残差稳健 sigma 上限
+  refit_exclude_objects: true   # 第二轮拟合剔除已检出的物体像素
+  motion_normal_deg: 8.0        # 相邻两帧法向差超过此值：旧平面作废并采用新拟合
+  motion_offset_mm: 30.0        # 平面偏移（mm）超过此值同样作废旧平面
+
+# 腕部 RGB 补检通道：深度几何容易漏的薄物体/远处小物体/深度连体，
+# 用桌面色差在 ROI 内补候选。无深度时只给二维框，不产出三维定位。
+rgb_scan:
+  enable: true
+  color_diff_min: 22.0
+  open_px: 3
+  min_area_px: 220
+  max_area_frac: 0.6
+  max_count: 8
+  merge_iou: 0.5
+  edge_band_px: 8             # ROI 边缘带：窗帘/画框边
+  edge_touch_frac: 0.35       # 色差块落在边缘带的比例超过此值则丢掉（除非真高出桌面）
+
+candidates:
+  height_min_mm: 8.0      # 高度阈值下限；实际阈值 = max(height_min_mm, resid_mult*sigma)
+  resid_mult: 3.0
+  max_height_mm: 800      # 只去掉贴到很远背景的点。近处和夹爪里的物体不能靠这个丢掉
+  open_px: 3              # 开运算核，去细小噪点
+  close_px: 5             # 闭运算核，连小缝
+  min_area_px: 250        # 连通域最小像素数（原始分辨率下）
+  erode_px: 2             # 测量内缩半径（腐蚀核半宽）
+  erode_iter: 1
+  split_min_peak_dist_px: 25  # 疑似多物体：高度峰之间最小间距
+  split_min_peak_h_mm: 15.0   # 峰高最低值
+  watershed_enable: true      # 尝试分水岭分离；分不开则标记“疑似多个物体”
+  manual_min_height_mm: 3.0     # 点击补选时，低于正式阈值但高于此值的薄表面仍可标为不确定
+  manual_box_px: 24             # 点击处没有可用高度时的不确定框半径（不拿周围桌面深度充数）
+  far_depth_mm: 420.0           # 中值深度超过此值的物体允许更小面积
+  far_area_factor: 0.35         # 远处 min_area_px 放松系数
+  thin_area_px: 60              # 开运算擦除后可打捞的细小组分面积下限
+  thin_max_add: 8               # 每帧最多打捞的细薄候选数
+  speckle_margin_mm: 3.0        # 打捞的细块 P90 必须比高度阈值再高出这么多，否则当深度噪点
+  # 夹爪本体只来自两处：K 录的静态自身掩膜 + 手画 self_zones；不再按深度或图像底边判自身
+  self_max_z_mm: 180            # 仅 K 标定时使用：z<此值且连通到画面下沿的像素才记入夹爪轮廓（不用于候选）
+  self_dilate_px: 5             # 标定掩膜膨胀，盖掉手指边缘余量（保持 5px，别把两指间空隙填死）
+  min_object_z_mm: 150          # 仅作"近距物体豁免最小物理面积"的深度分界，不再从搜索区挖像素
+  held_z_frac: 0.75             # 中位深度 < 该处桌面深度×此系数 → 视为夹持/悬空，跳过桌面支撑规则
+  held_min_h_mm: 15.0           # 且中位高度高于此值才算悬空（防止桌面上的平薄件被豁免）
+  self_flood: false             # 颜色漫水自抠——高光下会碎，降为可选补充，默认关
+  # 另：按 K 录制静态自身掩膜（30帧，夹爪开+合各一次）→ config/roi/wrist_self.npz
+  # 按 g 仍可手画多边形自身区作补充；漫水超画面 30% 判为背景色跳过。
+
+reference:                    # P2 空桌参考帧（按 B 录制 20 帧）
+  record_frames: 20
+  diff_min_mm: 8.0            # 候选要求：高出参考 > max(8mm, 3σ)
+  diff_sigma_mult: 3.0
+  plane_normal_deg: 2.0       # 平面法向变化超过此值 → 参考失效
+  plane_d_mm: 5.0             # 平面距离变化超过此值 → 参考失效
+  ref_max_frac: 0.6           # 参考中"变化"像素占比上限（超出说明不是小变化）
+
+obj_filter:                   # P3 物理尺寸过滤（按毫米，不按像素）
+  cable_min_w_mm: 8.0         # 短边 <8mm 且长宽比>6 → 'cable' 隐藏
+  cable_aspect: 6.0
+  max_edge_mm: 300.0          # 最长边 >300mm → 'too_large' 隐藏
+  max_object_height_mm: 200.0 # 仅桌上候选：P90 高度 >200mm → 'too_large' 隐藏；夹持/悬空物体不适用
+  shadow_dab: 8.0             # P4 阴影门限：|Δab|<8 且 |ΔL| 显著 → 判阴影丢弃
+  # 隐藏的候选按 t 键显示；RGB-only 候选恒为灰色虚线 'nd?' 幽灵，不参与编号
+
+measure:
+  min_valid_ratio: 0.6    # 内缩掩膜内有效深度占比下限，否则 z_mm 显示 N/A
+  min_valid_px: 50        # 内缩掩膜内有效像素数下限
+  outlier_mad_mult: 3.0   # 深度离群剔除：|z-med| > max(mult*MAD_sigma, min_width) 剔除
+  outlier_min_width_mm: 10.0
+  height_percentile: 90   # height_mm 的统计口径：有效点高度的 P90（稳健上沿，不是最高像素）
+  min_interior_px: 8      # 内缩后像素低于此值 -> 测量不足（不许退回整框取桌面深度）
+
+tracking:
+  iou_thr: 0.25           # 帧间掩膜 IoU 匹配阈值
+  max_centroid_frac: 0.12 # 质心距离门限（相对图像对角线）
+  max_missed_frames: 8    # 消失多少帧后回收编号
+
+sam:
+  enabled: false          # 第二阶段；--sam 或改 true 启用
+  mode: subprocess        # subprocess=独立环境进程（默认）| inproc=当前进程 import
+  python: /home/knox/miniforge3/envs/rebot-sam/bin/python
+  checkpoint: /home/knox/models/sam2/sam2.1_hiera_tiny.pt
+  model_cfg: configs/sam2.1/sam2.1_hiera_t.yaml
+  device: cuda
+  box_expand: 0.15        # 提示框外扩比例
+  pos_points: 3           # 正点：取自候选掩膜内高处的可靠内点，不取矩形中心
+  neg_points: 2           # 负点：候选外围、桌面高度处的点
+  min_iou_vs_depth: 0.35  # SAM 掩膜与深度候选的最小重叠，否则保留几何掩膜
+  max_table_coverage: 0.6 # 掩膜覆盖桌面像素比例上限（防止把整张桌面圈进去）
+  max_area_growth: 6.0    # SAM 掩膜面积/候选面积上限
+  max_neighbor_overlap: 0.30  # 新掩膜覆盖另一候选的比例上限，超过则判为吞入邻近物体
+  manual_min_iou: 0.02        # 点击补选的种子框很小，与 SAM 掩膜的 IoU 下限放宽
+  manual_max_area_growth: 25.0
+
+global_cam:
+  # Insta360 全局画面：独立 2D 结果，无真实深度，不与腕部编号互相认领。
+  roi_default: [0.05, 0.25, 0.95, 0.98]
+  rescan_every_s: 1.0     # 低频自动掩膜扫描间隔
+  color_diff_min: 18.0    # Lab 色差阈值：偏离桌面主色
+  min_area_frac: 0.002    # 连通域最小面积（占 ROI 比例）
+  open_px: 5
+  iou_thr: 0.25
+  max_missed_frames: 10
+  border_band_px: 12      # ROI 边缘带宽度。色差块大部分落在这条带上就当窗帘/边噪，不报物体
+  edge_touch_frac: 0.45
+
+# 用户选中目标的锁定状态机阈值（不是检测参数）
+selection:
+  stable_frames: 3        # 连续匹配多少帧才标“身份稳定”
+  lost_frames: 4          # 连续丢失多少帧判“丢失”（丢失后必须重新确认，不自动认领）
+  ambig_iou: 0.35         # 与其他实例掩膜重叠超过此比例→身份歧义
+  size_jump: 2.5          # 单帧面积突变倍数超过此值→疑似遮挡/分裂
+
+# ROI 持久化文件由 rs_object_view 读写（config/roi/*.json）：
+# 每台相机 search 多边形 + exclusions 排除区 + clean 干净桌面（腕部）。
+# ROI 编辑后 version 自增，旧选择/关联全部作废。

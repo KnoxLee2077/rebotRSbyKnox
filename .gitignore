@@ -1,0 +1,59 @@
+/build/
+/install/
+**/target/
+__pycache__/
+*.py[cod]
+.venv/
+.idea/
+.vscode/
+/tools/motorbridge-studio/node_modules/
+/tools/motorbridge-studio/dist/
+
+# --- added during 2026-11-01 project organisation (one rule per line) ---
+# runtime data and logs (default not tracked)
+/Log/
+/data/
+/logs/
+/outputs/
+*.bag
+*.db3
+*.mp4
+*.mkv
+*.avi
+*.depth.npy
+
+# secrets — never commit
+.env
+.env.*
+*.key
+*.pem
+secrets/
+credentials.json
+*.token
+*.local.yaml
+local_*.yaml
+
+# calibration npz: real files untracked; declared fixtures/examples stay in
+*.npz
+!/calibration/examples/*.npz
+!/tests/fixtures/*.npz
+
+# large model weights live outside git (hash documented in environments/)
+*.pt
+*.onnx
+*.pth
+*.engine
+!tests/fixtures/*.onnx
+
+# editor / os noise, incl. NTFS artifacts on the shared volume
+*.swp
+.*.swp
+Thumbs.db
+.DS_Store
+/System Volume Information/
+$RECYCLE.BIN/
+/FOUND.000/
+
+# upstream LFS test artifacts — bytes stay on disk, hashes pinned in
+# provenance/upstream-lock.json; git-lfs is not installed on this machine
+/reference/lerobot-seeed/tests/artifacts/
