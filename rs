@@ -82,6 +82,10 @@ case "$cmd" in
   check)
     exec "$PY_ROS" "$PROJECT/tools/check_env.py" "$@" ;;
 
+  ros2-link)
+    need_project
+    exec bash "$PROJECT/tools/link_ros2_ws.sh" "$@" ;;
+
   cam)
     # project script preferred; fall back to the camera_tools backup
     if [ -f "$PROJECT/scripts/rs_three_view.py" ]; then
@@ -127,7 +131,7 @@ case "$cmd" in
   hold|creep|stand|teach)
     hardware_banner "$cmd"
     cd "$PROJECT"
-    exec python3 scripts/rs_bringup.py "$cmd" "$@" ;;
+    exec "$PY_REBOT" scripts/rs_bringup.py "$cmd" "$@" ;;
 
   # ---- LEGACY auto-return flow — explicit name required, not the default ----
   lift)
@@ -143,7 +147,7 @@ EOF
   lift-auto)
     hardware_banner lift
     cd "$PROJECT"
-    exec python3 scripts/rs_bringup.py lift "$@" ;;
+    exec "$PY_REBOT" scripts/rs_bringup.py lift "$@" ;;
 
   prepare)
     hardware_banner prepare
@@ -153,18 +157,19 @@ EOF
   read|scan)
     need_project
     cd "$PROJECT"
-    exec python3 scripts/rs_bringup.py "$cmd" "$@" ;;
+    exec "$PY_REBOT" scripts/rs_bringup.py "$cmd" "$@" ;;
 
   zero)
     hardware_banner zero
     cd "$PROJECT"
-    exec python3 scripts/rs_bringup.py zero "$@" ;;
+    exec "$PY_REBOT" scripts/rs_bringup.py zero "$@" ;;
 
   help|-h|--help|*)
     cat <<'EOF'
 reBot RS unified entry — read-only/offline unless marked.
 
   check        environment: mount, links, envs, cameras, CAN, git   [offline]
+  ros2-link    regenerate ~/rebot_ros2_ws links into this checkout  [offline]
   cam          wrist RGB + depth + Insta360 preview                  [camera]
   cam3v        gstreamer 3-view (global|RGB|IR), no python env       [camera]
   view         object/depth scene preview                            [camera]

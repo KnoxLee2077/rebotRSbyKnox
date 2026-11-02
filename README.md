@@ -67,7 +67,19 @@ FK 逐位一致；同一目标 IK 均收敛、解差 ≤0.25°、TCP 差 ≤0.4m
 工程文档：[文件位置总表](docs/LOCATIONS.md) ·
 [目标结构与迁移](docs/STRUCTURE.md) · [ROS2 工作区](docs/ROS2.md) ·
 [卷解锁恢复](docs/MOUNT_RECOVERY.md) · [Git 管理方案](docs/GIT_PLAN.md) ·
-[坐标系与角度](docs/COORDINATES.md)
+[坐标系与角度](docs/COORDINATES.md) ·
+[最小依赖与权重](environments/dependencies.md)
+
+## 版本与回滚（2026-11-02）
+
+- Git 基线：`7ab4271`（分支 `codex/rebot-dm`）——"当前代码基线"，
+  **不是**实机安全版本；其前无历史。
+- 独立备份：`~/backups/rebotRS-baseline-20261102/`（全量+sha256）、
+  `~/backups/rebotRS-calib-20261102/`（配置/标定+元数据）。
+- 挂载点名可变（`新加卷`/`新加卷1`）：工具按 `__file__` 自定位；
+  ROS2 软链用 `./rs ros2-link` 重生成；`./rs check` 验真挂载。
+- 硬件入口统一走 `rebot` conda env（`motorbridge` 绑定只装在那里，
+  系统 python3 无此包）。
 
 ## 从哪里看 RS 底层代码
 

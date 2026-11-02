@@ -36,8 +36,9 @@ class ModelTests(unittest.TestCase):
 
     def test_wrong_model_rejected(self):
         with self.assertRaises(ValueError):
-            RobotModel('/home/knox/rebot_ros2_ws/install/rebotarm_bringup/share/'
-                       'rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf')
+            RobotModel(str(_ROOT
+                           / 'reference/reBotArm_control_py/urdf/DM/urdf'
+                           / 'ReBot_Arm_DM.urdf'))
 
     def test_joint_order_and_limits(self):
         info = self.robot.info

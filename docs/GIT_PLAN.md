@@ -1,10 +1,16 @@
 # Git 管理方案
 
-## 现状（实测）
+## 现状（2026-11-02 已落地）
 
-- 本机所有目录都不是 git 仓库；`rebotRS` 卷上可能有历史/大量未跟踪文件
-  （卷恢复后用 `git -C rebotRS status` + `git log` 确认）。
+- **基线提交 `7ab4271` 已建**（分支 `codex/rebot-dm`，2549 文件，
+  "Baseline: current project state"）——表示"当前代码基线"，不表示实机
+  安全版本。其之前无历史，回滚靠 `~/backups/rebotRS-baseline-20261102/`。
+- 本机其他目录仍非仓库；staging/camera_tools/ros2_ws 不入此仓。
 - 不 reset、不清未提交修改、不 force push、不替用户建远端仓库。
+- `.gitignore` 已建：见仓库根。`reference/lerobot-seeed/tests/artifacts/`
+  因无 git-lfs 被排除（50 个 LFS 对象未下载）；`outputs/`、`Log/`、
+  `__pycache__` 常规排除。真实标定 npz 当前不存在；今后出现按
+  `*.npz` 默认不入库 + 备份目录规则处理。
 
 ## .gitignore 草案（放项目根）
 

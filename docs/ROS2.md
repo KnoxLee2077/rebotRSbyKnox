@@ -1,31 +1,53 @@
 # ROS2 工作区关系
 
-**2026-11-01 状态：卷已恢复挂载，src/ 三个软链接已复活可用。**
-下面记录的是布局与关系；卷再断时软链会再次断开（`rs check` 会标明）。
+**2026-11-02 状态：软链已按新挂载点重建并验证；上游源码经 `verify_sources.py`
+证实与锁定 commit 逐字节一致（12/12 快照），reference/ 保持只读上游镜像。**
 
-## 现状
+## 唯一源码位置（已决策）
+
+`~/rebot_ros2_ws/src/` 的三个包**唯一源码**是
+
+```
+<项目>/reference/reBotArmController_ROS2/src/{rebotarm_bringup,rebotarmcontroller,rebotarm_msgs}
+```
+
+——它们是**上游镜像**（`provenance/upstream-lock.json` 逐字节锁定），不是
+本地维护源码。若哪天需要本地改动 ROS2 包，先复制到自管目录再改，
+**不得**在 reference/ 里就地改并仍声称是上游快照。
+
+`third_party/reBotArm_control_py -> <项目>/reference/reBotArm_control_py`
+同理：上游镜像。`hardware_manager.py` 运行时读它，**卷断时 ROS 节点本来
+就起不来**，不是新问题。
+
+## 软链接入（可重生成）
+
+```bash
+./rs ros2-link        # = bash tools/link_ros2_ws.sh
+```
+
+脚本做的事：
+
+1. 哨兵检查——项目文件缺一个就拒绝（卷没挂载/路径错时明确失败，
+   绝不在空目录重建项目）；
+2. 只替换**软链接**，指向真实目录/文件会拒绝（不会覆盖本地修改）；
+3. 生成后逐个 `[ -e ]` 验证。
+
+工作区路径可用 `REBOT_ROS2_WS` 覆盖（默认 `~/rebot_ros2_ws`）。
+
+## 现状（2026-11-02 实测）
 
 - 工作区：`/home/knox/rebot_ros2_ws`（build/install/log/src/third_party）
 - ROS 版本：**Jazzy**，conda `rebot-ros` 环境（robostack），`ROS_DISTRO=jazzy`
-- `src/` 下只有 **3 个软链接**，指向卷上源码（卷断时会变断链，不是"空目录"）：
-
-```
-rebotarm_bringup     -> /media/knox/新加卷/rebotRS/reference/reBotArmController_ROS2/src/rebotarm_bringup
-rebotarmcontroller   -> /media/knox/新加卷/rebotRS/reference/reBotArmController_ROS2/src/rebotarmcontroller
-rebotarm_msgs        -> /media/knox/新加卷/rebotRS/reference/reBotArmController_ROS2/src/rebotarm_msgs
-```
-
-- **不是"src 是空的"**——是链接目标不可达。CMakeCache 证实
-  `rebotarm_msgs` 从 `ws/src/rebotarm_msgs`（当时还是活的软链）ament_cmake 构建。
-- `install/` 产物大多自包含可读：URDF/STL（symlink_install 的分享文件是
-  真拷贝或指向 build 产物）、msgs idl（指向 build）、Python 包 .py 是真文件。
-- `hardware_manager.py` 运行时依赖 `third_party/reBotArm_control_py`（卷上）
-  ——**卷断时 ROS 节点本来就起不来**，不是新问题。
+- `src/` 三个软链接 → 卷上 `reference/reBotArmController_ROS2/src/*`（当前经
+  `新加卷1` 挂载点；卷名会变，链接按生成时的解析路径）
+- `install/` 产物自包含可读；`rebotarm_msgs` 是 ament_cmake 包，其余 Python 包
+  走 ament_python，symlink-install 构建
 
 ## 服务/消息（install 实测）
 
 - `rebotarm_msgs/srv/MoveToPoseIK.srv`：`Pose → {success, message, q_solution[]}`
-- srv: SetZero / SetGripper / GripperCommand；action: MoveToPose；msg: JointPosVelCmd/JointMitCmd/ArmStatus/JointMotorState
+- srv: SetZero / SetGripper / GripperCommand；action: MoveToPose；
+  msg: JointPosVelCmd/JointMitCmd/ArmStatus/JointMotorState
 - `rebotarmcontroller` 节点：reBotArmController、MoveToPose、MoveTo、
   GravityCompensation、GripperControl、**FakeRsDriver**（离线可用的假驱动）
 - `move_to_pose_ik()` → `_endpos_ctrl.move_to_ik()`：实例化会初始化 RebotArm
@@ -34,41 +56,27 @@ rebotarm_msgs        -> /media/knox/新加卷/rebotRS/reference/reBotArmControll
 ## 环境加载与离线检查（不允许动机械臂）
 
 ```bash
-# 环境
-source /home/knox/miniforge3/etc/profile.d/conda.sh
+source ~/miniforge3/etc/profile.d/conda.sh
 conda activate rebot-ros          # 自带 ROS2 Jazzy
-source /home/knox/rebot_ros2_ws/install/local_setup.bash
+source ~/rebot_ros2_ws/install/local_setup.bash
 
-# 离线检查（不起任何硬件节点）
 ros2 interface show rebotarm_msgs/srv/MoveToPoseIK
 ros2 pkg list | grep rebotarm
 ros2 pkg prefix rebotarm_bringup
 ros2 pkg executables rebotarmcontroller    # 只列入口，不启动
-
-# FakeRsDriver 是设计好的离线假驱动——跑前确认其不打开 can0
-ros2 run rebotarmcontroller FakeRsDriver   # 需确认其不打开 can0 后再跑
 ```
 
 ## 重建（install/build 是可重建产物）
 
 ```bash
-cd /home/knox/rebot_ros2_ws
+cd ~/rebot_ros2_ws          # 或任何 REBOT_ROS2_WS 指向的工作区
 conda activate rebot-ros
-colcon build --symlink-install        # 或 ament_cmake 流程（msgs 是 cmake 包）
-# 不要删 install/ 再构建；构建失败时旧产物仍能读
+colcon build                # 普通拷贝安装
 ```
 
-注意：`rebotarm_msgs` 是 **ament_cmake** 包，其余 Python 包走
-ament_python——混构建时按包分别确认；当前 install 是 symlink_install，
-源码在卷上，**卷断时不要重新 build**（会把 install 变成断链）。
-
-## 决策建议
-
-## 决策建议（卷恢复后执行）
-
-1. 包源码继续留在 `reference/reBotArmController_ROS2/src/`（上游目录），
-   还是迁到 `rebotRS/ros2/`（自管目录）？——看这些包是否已被本地魔改：
-   对比上游 git 历史/版本号后定。**迁移前不删 reference 里的源**。
-2. `~/rebot_ros2_ws/src/` 保持软链即可（无论源码在哪，工作区只链接）。
-3. URDF/网格真源迁 `rebotRS/models/` 后，bringup 的 `urdf_path` 从
-   `package://` 改为统一引用，或在模型目录和包之间放一层拷贝脚本。
+**`--symlink-install` 当前不可用**：setuptools ≥80 移除了
+`setup.py develop --editable`（rebot-ros 装的是 84.2.1）。2026-11-02 在
+独立工作区 `~/rebot_ros2_ws_verify` 实测：普通 `colcon build` 3/3 包过，
+pkg/executables/srv/导入全部验证。**卷断时不要 build**——软链目标
+不可达；`./rs check` 的 `src/*` 行会显示 broken。
+构建顺序：`rebotarm_msgs`（ament_cmake）→ 两个 ament_python 包。

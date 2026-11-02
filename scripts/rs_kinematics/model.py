@@ -22,23 +22,25 @@ import numpy as np
 #   4. ROS2 install product         build artefact — readable fallback only
 #
 # Numerical check 2026-11-01: copies (3) and (4) produce bit-identical FK.
-# Project root is found relative to THIS file first (scripts/rs_kinematics/
-# under the project), then the dev-machine absolute path — keeps the package
-# portable to a fresh machine where the volume mounts elsewhere.
+# Project root is found relative to THIS file (scripts/rs_kinematics/
+# inside the project) — no absolute mount path, so the package travels
+# with the checkout wherever the volume mounts.
 _HERE = Path(__file__).resolve()
 _REL_ROOT = _HERE.parents[2] if len(_HERE.parents) > 2 else _HERE.parent
-_CAND_ROOTS = [_REL_ROOT, Path('/media/knox/新加卷/rebotRS')]
 
 
 def _upstream_urdf():
-    for root in _CAND_ROOTS:
-        p = root / 'reference/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_RS.urdf'
-        if p.exists():
-            return p
-    return _CAND_ROOTS[0] / 'reference/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_RS.urdf'
+    return (_REL_ROOT
+            / 'reference/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_RS.urdf')
 
 
-ROS2_SHARE = Path('/home/knox/rebot_ros2_ws/install/rebotarm_bringup/share')
+# ROS2 install product — a machine-local build artefact, only ever a
+# readable fallback. Point REBOT_ROS2_WS at a different colcon workspace
+# to relocate it.
+import os as _os
+ROS2_WS = Path(_os.environ.get('REBOT_ROS2_WS',
+                               str(Path.home() / 'rebot_ros2_ws')))
+ROS2_SHARE = ROS2_WS / 'install/rebotarm_bringup/share'
 ROS2_URDF = (ROS2_SHARE /
              'rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf')
 

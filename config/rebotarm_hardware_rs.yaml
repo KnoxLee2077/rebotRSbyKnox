@@ -6,9 +6,9 @@
 # for ~286 deg — past the ~270 deg mechanical end, where the fingers reach the
 # printed part next to the gripper and keep pushing.
 #
-# Use it with:
+# Use it with (path is relative to wherever this project is mounted):
 #   ros2 launch rebotarm_bringup driver.launch.py \
-#     hardware_config:=/media/knox/新加卷/rebotRS/config/rebotarm_hardware_rs.yaml
+#     hardware_config:=$REBOTRS/config/rebotarm_hardware_rs.yaml
 
 default_model: rs
 

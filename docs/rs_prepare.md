@@ -21,12 +21,12 @@
 python3 scripts/rs_prepare.py
 
 # B. 只看三路相机（不接电机流程；rebot conda 环境）
-/home/knox/miniforge3/envs/rebot/bin/python scripts/rs_three_view.py
+./rs cam                       # 等价于 rebot env python 跑 rs_three_view.py
 
 # C. 受控实机流程（需要交互终端 + 明确确认支撑已就位）
-cd "/media/knox/新加卷/rebotRS"
+cd "$(findmnt -rn -o TARGET /dev/mapper/bitlocker-data)/rebotRS"   # 卷名会变
 bash scripts/can_up_linux.sh
-python3 scripts/rs_prepare.py --allow-motion --supported
+./rs prepare --allow-motion --supported
 #   终端提示后输入 START 才会使能
 
 # D. 到抓取位 + 直接用对象分割界面做预览（2026-11-01 新增）

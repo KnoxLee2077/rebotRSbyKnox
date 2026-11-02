@@ -13,16 +13,25 @@ from pathlib import Path
 GREEN, YELLOW, RED, DIM = '\033[32m', '\033[33m', '\033[31m', '\033[2m'
 RST = '\033[0m' if sys.stdout.isatty() else ''
 
-VOLUME = Path('/media/knox/新加卷')
-# When run inside the project (tools/), the project root is our grandparent;
-# otherwise fall back to the fixed volume path.
+# Project root derives from THIS file (tools/ inside the project) — the
+# volume's mount NAME (/media/.../新加卷 vs 新加卷1) is deliberately never
+# hardcoded; it changes between unlocks. `volume_mounted()` still checks a
+# real mount covers the project dir, wherever it landed.
 _SELF = Path(__file__).resolve()
-PROJECT = _SELF.parents[1] if _SELF.parent.name == 'tools' else VOLUME / 'rebotRS'
-STAGING = Path('/home/knox/rebot_kinematics_staging')
-ROS2_WS = Path('/home/knox/rebot_ros2_ws')
-CAMERA_TOOLS = Path('/home/knox/camera_tools')
-CAM3VIEW = Path('/home/knox/cam3view.sh')
-ENVS = Path('/home/knox/miniforge3/envs')
+PROJECT = Path(os.environ.get('REBOTRS_ROOT', _SELF.parents[1]
+                              if _SELF.parent.name == 'tools'
+                              else _SELF.parent))
+# Machine-local layout — these live OUTSIDE the project and are allowed to
+# be absolute home paths; env vars relocate them on a different machine.
+STAGING = Path(os.environ.get('REBOT_STAGING',
+                              Path.home() / 'rebot_kinematics_staging'))
+ROS2_WS = Path(os.environ.get('REBOT_ROS2_WS',
+                              Path.home() / 'rebot_ros2_ws'))
+CAMERA_TOOLS = Path(os.environ.get('REBOT_CAMERA_TOOLS',
+                                   Path.home() / 'camera_tools'))
+CAM3VIEW = Path(os.environ.get('REBOT_CAM3VIEW', Path.home() / 'cam3view.sh'))
+ENVS = Path(os.environ.get('REBOT_CONDA_ENVS',
+                           Path.home() / 'miniforge3/envs'))
 RS_URDF = (ROS2_WS / 'install/rebotarm_bringup/share/rebotarm_bringup'
            '/description/RS/urdf/ReBot_Arm_RS.urdf')
 
@@ -68,7 +77,7 @@ def main():
     mounted = volume_mounted()
     row('mount', 'project volume', 'ok' if mounted else 'missing',
         str(PROJECT) if mounted else
-        'no real mount covers /media/knox/新加卷 or project files are '
+        f'no real mount covers {PROJECT} or project files are '
         'missing — unlock in Files (Nautilus), NEVER put the BitLocker '
         'password on a command line. NOTHING here recreates the volume.')
     row('mount', 'staging dir', 'ok' if STAGING.is_dir() else 'missing', str(STAGING))
