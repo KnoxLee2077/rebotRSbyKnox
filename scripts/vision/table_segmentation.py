@@ -239,7 +239,8 @@ def extract_candidates(mm, valid, k, plane: PlaneState, roi_mask,
       'lost_by_open'        components erased by the opening kernel (thin!)
       'below_min_area'      components surviving morphology but too small
       'below_min_area_far'  small components too far for the area rule
-      'below_thin_area'     erased components under the thin-salvage floor
+      'below_thin_area'     erased components under their applicable
+                            (far-relaxed) thin-salvage floor
       'thin_recovered'      thin/far components salvaged as uncertain
     """
     if not plane.ok or k is None:
@@ -330,22 +331,23 @@ def extract_candidates(mm, valid, k, plane: PlaneState, roi_mask,
         kept = 0
         for i in range(1, n2):
             area = st2[i, cv2.CC_STAT_AREA]
-            if area < thin_min:
-                # under the salvage floor — before this counter these
-                # vanished silently, leaving nothing to tune thin_area_px by
+            comp = lab2 == i
+            # far relax also applies to erased pieces — a far object the
+            # open kernel deleted is the very thing this channel is for.
+            # Judge it against its APPLICABLE floor: relaxed by far_f past
+            # far_depth_mm, the same rule the main-area path uses —
+            # checking thin_min first made the relax dead code
+            med_z = float(np.median(mm[comp][valid[comp]])) \
+                if (valid[comp]).any() else 0.0
+            eff_min = thin_min * (far_f if med_z > far_d else 1.0)
+            if area < eff_min:
+                # under its own floor — before this counter these vanished
+                # silently, leaving nothing to tune thin_area_px by
                 if rejects is not None:
                     rejects['below_thin_area'] += 1
                 continue
             if rejects is not None:
                 rejects['lost_by_open'] += 1
-            comp = lab2 == i
-            # far relax also applies to erased pieces — a far object the
-            # open kernel deleted is the very thing this channel is for
-            med_z = float(np.median(mm[comp][valid[comp]])) \
-                if (valid[comp]).any() else 0.0
-            eff_min = thin_min * (far_f if med_z > far_d else 1.0)
-            if area < eff_min:
-                continue
             vals = height[comp]
             if not np.isfinite(vals).any() or \
                     float(np.nanpercentile(vals, 90)) < thr:

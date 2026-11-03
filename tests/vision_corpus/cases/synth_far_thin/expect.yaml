@@ -1,13 +1,15 @@
 # 2x25px (50px) erased component at z~473mm (past far_depth_mm=420).
-# thin_area_px=60 drops it BEFORE the far-relax floor (60*0.35=21) can apply:
-# the eff_min ordering in the thin-salvage loop is dead code today
-# (documented in the Phase-B assessment — deferred, not silently fixed).
-# This case pins BOTH the current drop AND the below_thin_area counter that
-# makes such drops observable. When the ordering is fixed this case flips
-# to a 'depth-thin' instance — update expects then (that is the intent).
+# Before S1 the area<thin_min drop ran BEFORE the far-relaxed eff_min
+# (60*0.35=21), making the relax dead code. Fixed ordering judges the
+# comp against its applicable floor: 50 >= 21 -> thin_recovered=1 and
+# below_thin_area stays 0 (that counter now means "under its own floor").
+# The salvaged candidate is then honestly dropped by the physical-area
+# gate (~67mm2 < min_area_mm2=200) -> too_small_mm, no instance. Whether
+# real far-thin objects should survive that gate is a track-I tuning
+# question needing field captures — this case pins the S1 wiring only.
 case_id: synth_far_thin
 tags: [thin, far]
-notes: "TRIPWIRE: far erased comp under thin floor — dropped and counted today; expect flips when the far-relax ordering bug is fixed."
+notes: "Was TRIPWIRE for the far-relax ordering bug; post-S1 flips to recovered-then-too_small_mm (physical-area gate unchanged)."
 strict: true
 plane:
   ok: true
@@ -15,7 +17,8 @@ instances:
   min_count: 0
   max_count: 0
 rejects:
-  below_thin_area: {min: 1, hard: true}
-  thin_recovered: {max: 0, hard: true}
+  thin_recovered: {min: 1, hard: true}
+  below_thin_area: {max: 0, hard: true}
+  too_small_mm: {min: 1, hard: true}
 sam:
   mode: 'off'
