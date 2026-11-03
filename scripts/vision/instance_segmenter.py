@@ -34,7 +34,13 @@ class GeometryRefiner:
     def refine(self, rgb, candidates: list[Candidate], ctx: dict) -> list[Candidate]:
         for c in candidates:
             c.contour = _contour(c.mask)
-            c.source = "depth"
+            # Keep upstream provenance — 'depth-thin' (open-kernel salvage)
+            # and 'manual' (operator pick) both flow through this stage and
+            # are still honoured downstream ('~' label, hidden-filter
+            # bypass, tracker pre-confirm). Only a stale 'sam' claim is
+            # reset: the geometry pass never pretends to have refined.
+            if c.source == "sam":
+                c.source = "depth"
         return candidates
 
     def close(self):
