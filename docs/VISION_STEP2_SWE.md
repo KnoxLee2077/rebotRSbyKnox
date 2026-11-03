@@ -388,3 +388,65 @@ docs/VISION_STEP2_SWE.md           # 本任务书（可微调）
 
 **没有回归集，不许改门控；没有协议测试，不许宣称 SAM 可用；所有声称必须用 `./rs test` + corpus 报告证明。**
 
+
+---
+
+## 12. Phase B 评估记录（2026-11-03，`codex/rebot-dm`）
+
+**方法**：21 例 corpus（12 合成 + 9 实机）全 PASS 基线上，按 §B2 顺序逐组扫参（复用 corpus harness 同构路径），只认 FAIL↔PASS 翻转与"当前默认值产生错误输出"的证据。
+**报告**：`/tmp/vision_corpus_report.json`（21/21 PASS）。
+
+### 12.0 本 slice 实际改动
+
+| 项 | 性质 | 证据 |
+|---|---|---|
+| `speckle_margin_mm` 死旋钮接线（字段 FilterCfg→CandidateCfg） | **bugfix**（门控逻辑，非 yaml 数值） | `synth_thin_speckle` 修复前幻影实例→修复后丢弃 |
+| `rejects['below_thin_area']` 新增 | 可观测性（**纯加性**，无行为变化） | `synth_far_thin`/`synth_small_lost` 报告计数 |
+| `_ProcSam` init 失败回收子进程 + `close()` wait/kill 兜底 | bugfix（C1 测试暴露的进程泄漏） | `TestSamProtocolMock` |
+| `sam.mode='mock'` corpus seam + `synth_sam_mock` case | harness（仅测试代码） | 3×'sam' 实例、`sam_accepted=3` |
+| **yaml 数值** | **零改动** | 下文逐旋钮论证 |
+
+### 12.1 逐旋钮结论（§B2 顺序）
+
+**1. 可观测性 — CHANGE（加性一处）。** §3.1 键表与代码实际键全部对上（`below_min_area_far` 是独立键、`rgb_added` 计 ghost、无 `ref_accepted`——README 已注）。唯一盲区：**open 擦除后 < `thin_area_px` 的组分**在 `below_min_area`/`lost_by_open`/`thin_recovered` 三个计数器里均不可见——而这正是调 `thin_area_px` 需要的量。补 `below_thin_area`：synth_small_lost 报 4、synth_far_thin 报 1、synth_sam_mock 报 12（此前全部静默）。未修项：`extent_fail` 已由 warning 覆盖；rgb 通道内部 edge_band 丢弃无计数（spec 未列，记缺口清单）；SAM 跳过 suspected_multi 无计数（Phase C 后评估）。
+
+**2. thin 组 — 修死旋钮 + 其余 KEEP。**
+- `speckle_margin_mm`：**三层死链**，baseline 起从未生效——(a) yaml 写在 `candidates:` 节而字段声明在 `FilterCfg`；(b) `_fill` 对非字段静默丢弃，yaml 值从未进对象；(c) `extract_candidates` 在 CandidateCfg 工作副本上 `getattr(...,0.0)` 恒得 0 → `margin>0` 永假。证据：`synth_thin_speckle`（2×140px lift 10mm，P90=10.2mm ∈ [thr=8, thr+3=11) 的 speckle 带）修复前产出**幻影 `depth-thin` 实例**（cable-hidden, degraded, h=10.2mm）；修复后 `lost_by_open=1`、`thin_recovered=0`、0 实例。`synth_thin_bar` 余量 P90−thr=4.16mm > 3.0，不受影响。
+- `thin_area_px=60` — KEEP。synth_thin_bar 擦除块 260px：60→260 全等效、261 才丢；60 未捞噪（synth 噪点由 speckle margin 管）。
+- `thin_max_add=8` — KEEP。corpus 每帧最多捞 1，无反证。
+- `open_px=3` — KEEP（§B2 标"慎"）。3/5/7 对 thin_bar 结果一致；无证据。
+- **far-relax 排序死分支 — defer-needs-field-capture**。`area<thin_min` 先于 `eff_min=thin_min×far_f` 判定 → far 擦除块的放宽是死代码（代码注释与实现矛盾）。synth_far_thin（50px @ z≈473）今被丢；已用 `below_thin_area` 使其可见并以 `strict:true`+注释钉住当前行为（修复排序后该 case 应翻转为 `depth-thin` 实例，expect 写明届时更新）。真实 far-thin 采到前**不放宽**（§B2-5 精神）。
+
+**3. `min_interior_px` / degraded — KEEP。** `synth_small_degraded`：interior 0<8 → mask 596 回落 `degraded`（z=375.6），禁态 `empty_interior` 未触发；旋钮 597 才翻转成 empty_interior → 默认 8 在正确区。`synth_thin_bar` 同样 degraded。无 case 显示 degraded 过多/过少；`erode_*` 未碰（spec 优先不改）。
+
+**4. `min_area_mm2` / far 组 — KEEP（余量留档）。** `far_depth_mm`：synth_far_small z=468.6 存活到 468、469 丢 → 默认合理。`far_area_factor=0.35`：翻转点 0.78→0.79（有效 orig_area≈197 vs floor 87.5）≈2.2× 余量。`min_area_mm2=200`：最紧的是 thin_bar ≈221mm²（~10% 余量）；far_small≈258、small_degraded≈510、multi≥800——无误杀证据。`min_area_px=250`：synth_small_lost 放到 100 也救不回（extent/fly 修剪后 <100）→ 诚实 miss 被 `below_min_area` 计数，默认正确。
+
+**5. support/fly/sparse — KEEP/DEFER。** 扫参 `sparse_ratio` 0.1–0.9、`support_min` 0/0.9、`off_table_frac` 0.05/0.9、`held_z_frac` 0.5/0.95 在 synth 上零差别——**corpus 没有触及这些门的证据**。`flying_px` 门在实机上大量工作（60k–449k px/bundle）但不触阈值。真实 held/edge/off_table 场景 MISSING → 不松不紧。
+
+**6. `mask_acceptable` 四门 — DEFER（spec：SAM 未开不调）。** C1 mock 已逐门钉住逻辑断言；真值调参等 C2。
+
+### 12.2 MISSING 真实证据（请人类实采清单）
+
+| 场景 | 会触及的旋钮 |
+|---|---|
+| 真细长件（线/直尺/笔） | `thin_area_px` `thin_max_add` `speckle_margin_mm` `open_px` |
+| 真远处小件 z≈420–500mm | `far_depth_mm` `far_area_factor` `min_area_mm2` |
+| 真夹持/手持物体 | `held_z_frac` `held_min_h_mm` `support_min` `off_table_frac` `sparse_ratio` `min_object_z_mm` |
+| 真实 `K` 标定 wrist_self bundle（非 PNG fixture） | `self_dilate_px`、self 通道 |
+| 噪声重的真实深度（边缘 fly/speckle 富集） | `fly_abs_mm` `fly_rel`、`speckle_margin_mm` 真值验证 |
+| 真实 SAM 推理（`sam_smoke` real） | `min_iou_vs_depth` `max_table_coverage` `max_area_growth` `max_neighbor_overlap` `manual_min_iou` `manual_max_area_growth` |
+| RGB 通道边缘带色差块 | `rgb_scan.edge_band_px` `edge_touch_frac`（内部分支无 rejects 计数） |
+
+### 12.3 spec↔code 不符清单
+
+1. **`speckle_margin_mm` 死旋钮**（三层断链，见 12.1-2）→ 已修。
+2. **thin-salvage far-relax 排序死分支** → defer + `below_thin_area` 观测 + tripwire case。
+3. **`_fill` 静默丢弃未知 yaml key**——死旋钮的元因；forward-compat 设计有意宽松，未改。已全量扫描：当前 yaml 唯一孤儿 key 就是 `speckle_margin_mm`。
+4. **`_ProcSam._rpc` 无超时**——挂死的 worker 会永久阻塞 infer；crash/EOF 已有正确兜底（测试已钉）。spec 所谓 "timeout" 项：代码**没有**超时机制 → 记录在案，不在本任务改。
+5. **`_ProcSam` init 失败泄漏子进程**（worker 应答 not-ok 后继续循环，父方异常路径无人回收）→ 已修。
+6. spec §3.1 键表 vs 实际键：全部对上（除 `below_thin_area` 为本 slice 新增，README 已登记）。
+
+### 12.4 Phase C1 摘要（mock worker 协议测试）
+
+- 真 `_ProcSam`/`Sam2Refiner` + mock worker（同协议、ellipse mask）：accept→`sam_accepted`+`source='sam'`；`min_iou_vs_depth`/`max_table_coverage`/`max_area_growth`/`max_neighbor_overlap` 各自 `sam_fallback`+reason+几何掩膜保留；`suspected_multi` 不发 prompt；worker init 失败/应答失败/中途崩溃→`sam_failed`+warning，无 crash；`RefinerHandle` off/loading/ready/failed 与 close 回收；manual 拾取走 `manual_min_iou`/`manual_max_area_growth` 放宽；pipeline 端到端 `sam_accepted` 入 `res.rejects`。共 14 测试（`tests/test_vision_offline.py::TestSamProtocolMock`）+ `synth_sam_mock` corpus case。
+- **C2 BLOCKED**：`rebot-sam` env 为空、本任务环境无装包路径 → 以 C1 mock 绿为底线；真 `--sam` 行为仍是 Step-1 的诚实 `SAM 不可用` 警告（已有真 worker 失败路径测试钉住）。
