@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import warnings
 
 import yaml
 
@@ -181,6 +182,7 @@ class SamCfg:
     max_neighbor_overlap: float = 0.30
     manual_min_iou: float = 0.02
     manual_max_area_growth: float = 25.0
+    rpc_timeout_s: float = 60.0      # kill a worker that stops answering
 
 
 @dataclass
@@ -221,13 +223,19 @@ class VisionConfig:
     path: str = ""
 
 
-def _fill(dc, data: dict):
+def _fill(section: str, dc, data: dict):
     if not isinstance(data, dict):
         return dc
     keys = dc.__dataclass_fields__
     for key, val in data.items():
         if key in keys:
             setattr(dc, key, val)
+        else:
+            # silent drops are how speckle_margin_mm died — warn, never
+            # hard-fail, so forward-compat yaml still loads
+            warnings.warn(
+                f"vision yaml: unknown key '{section}.{key}' ignored",
+                stacklevel=3)
     return dc
 
 
@@ -238,16 +246,12 @@ def load_config(path: str | Path | None = None) -> VisionConfig:
     if not p.exists():
         return cfg
     data = yaml.safe_load(p.read_text()) or {}
-    _fill(cfg.camera, data.get("camera"))
-    _fill(cfg.inference, data.get("inference"))
-    _fill(cfg.table, data.get("table"))
-    _fill(cfg.candidates, data.get("candidates"))
-    _fill(cfg.measure, data.get("measure"))
-    _fill(cfg.tracking, data.get("tracking"))
-    _fill(cfg.sam, data.get("sam"))
-    _fill(cfg.global_cam, data.get("global_cam"))
-    _fill(cfg.selection, data.get("selection"))
-    _fill(cfg.rgb_scan, data.get("rgb_scan"))
-    _fill(cfg.reference, data.get("reference"))
-    _fill(cfg.obj_filter, data.get("obj_filter"))
+    for section, dc in (
+            ("camera", cfg.camera), ("inference", cfg.inference),
+            ("table", cfg.table), ("candidates", cfg.candidates),
+            ("measure", cfg.measure), ("tracking", cfg.tracking),
+            ("sam", cfg.sam), ("global_cam", cfg.global_cam),
+            ("selection", cfg.selection), ("rgb_scan", cfg.rgb_scan),
+            ("reference", cfg.reference), ("obj_filter", cfg.obj_filter)):
+        _fill(section, dc, data.get(section))
     return cfg

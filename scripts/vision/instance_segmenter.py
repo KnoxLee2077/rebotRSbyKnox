@@ -15,6 +15,7 @@ environment (`subprocess`, default) so the camera environment stays untouched.
 from __future__ import annotations
 
 import pickle
+import select
 import subprocess
 import sys
 import threading
@@ -161,9 +162,11 @@ class _ProcSam:
             raise RuntimeError(f"SAM python not found: {py}")
         worker = Path(__file__).resolve().with_name("sam_worker.py")
         # stderr is inherited so a long load is visible, and does not share
-        # the length-prefixed stdout protocol.
+        # the length-prefixed stdout protocol. bufsize=0 keeps stdout a raw
+        # FileIO so select() never races bytes already pulled into a buffer.
+        self._timeout = float(getattr(cfg, "rpc_timeout_s", 60.0))
         self.proc = subprocess.Popen(
-            [py, "-u", str(worker)],
+            [py, "-u", str(worker)], bufsize=0,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         if on_proc is not None:
             on_proc(self.proc)
@@ -180,14 +183,33 @@ class _ProcSam:
         device = resp.get("device") or cfg.device
         print(f"[vision] SAM worker device: {device}", flush=True)
 
+    def _read_exact(self, n):
+        # select-bounded read: a hung worker used to block infer forever —
+        # now the clock runs out, the process is reaped by the caller
+        r = self.proc.stdout
+        buf = bytearray()
+        while len(buf) < n:
+            if not select.select([r], [], [], self._timeout)[0]:
+                raise TimeoutError(
+                    f"sam worker no response within {self._timeout:g}s")
+            chunk = r.read(n - len(buf))
+            if not chunk:
+                raise EOFError("sam worker closed stdout")
+            buf += chunk
+        return bytes(buf)
+
     def _rpc(self, msg):
         w = self.proc.stdin
         data = pickle.dumps(msg)
         w.write(len(data).to_bytes(4, "big") + data)
         w.flush()
-        r = self.proc.stdout
-        n = int.from_bytes(r.read(4), "big")
-        resp = pickle.loads(r.read(n))
+        try:
+            n = int.from_bytes(self._read_exact(4), "big")
+            resp = pickle.loads(self._read_exact(n))
+        except Exception:
+            # dead or wedged worker — reap it so callers see a clean failure
+            self.close()
+            raise
         if not resp.get("ok"):
             raise RuntimeError(resp.get("error", "sam worker error"))
         return resp
