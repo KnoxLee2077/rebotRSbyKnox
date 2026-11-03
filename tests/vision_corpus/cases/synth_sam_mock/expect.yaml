@@ -1,0 +1,30 @@
+# multi_object payload under sam.mode='mock': the corpus mock transport
+# (an ellipse inscribed in each prompt box, same shape the C1 protocol mock
+# emits) goes through the REAL Sam2Refiner — prompt building,
+# mask_acceptable gates, sam_accepted/sam_fallback accounting. All three
+# depth candidates are adopted with source 'sam'.
+case_id: synth_sam_mock
+tags: [sam_smoke, multi_object]
+notes: "C1 smoke: every candidate passes the real SAM gates against mock ellipse masks -> 3 'sam' instances, sam_accepted=3."
+strict: true
+plane:
+  ok: true
+warnings:
+  must_include: ['自身掩膜未标定']
+instances:
+  min_count: 3
+  max_count: 3
+  require:
+    - match: {source: sam}
+      min: 3
+      hard: true
+metrics:
+  forbid_status: [insufficient, empty_interior]
+rejects:
+  sam_accepted: {min: 3, hard: true}
+  sam_fallback: {max: 0}
+self:
+  static_self: none
+  expect_warning: true
+sam:
+  mode: mock

@@ -1,0 +1,21 @@
+# 2x25px (50px) erased component at z~473mm (past far_depth_mm=420).
+# thin_area_px=60 drops it BEFORE the far-relax floor (60*0.35=21) can apply:
+# the eff_min ordering in the thin-salvage loop is dead code today
+# (documented in the Phase-B assessment — deferred, not silently fixed).
+# This case pins BOTH the current drop AND the below_thin_area counter that
+# makes such drops observable. When the ordering is fixed this case flips
+# to a 'depth-thin' instance — update expects then (that is the intent).
+case_id: synth_far_thin
+tags: [thin, far]
+notes: "TRIPWIRE: far erased comp under thin floor — dropped and counted today; expect flips when the far-relax ordering bug is fixed."
+strict: true
+plane:
+  ok: true
+instances:
+  min_count: 0
+  max_count: 0
+rejects:
+  below_thin_area: {min: 1, hard: true}
+  thin_recovered: {max: 0, hard: true}
+sam:
+  mode: 'off'

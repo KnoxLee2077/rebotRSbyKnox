@@ -5,6 +5,7 @@ calls out — mask rescaling, empty depth, bad units/scale, cross-frame
 mismatch guards, table bleed-through into masks, touching-object handling.
 """
 import json
+import os
 import sys
 import tempfile
 import time
@@ -1062,6 +1063,412 @@ class TestSamRejectAccounting(unittest.TestCase):
         self.assertNotIn('sam_fallback', ctx['rejects'])
         self.assertFalse(cand.sam_failed)
         self.assertEqual(cand.source, 'sam')
+
+
+# ---------------------------------------------------------------------------
+# Phase C1 — SAM subprocess protocol through the REAL _ProcSam / Sam2Refiner.
+# The mock worker below speaks the same length-prefixed pickle protocol as
+# scripts/vision/sam_worker.py. cfg.python is the documented injection seam:
+# a tiny wrapper script execs THIS interpreter on the mock worker, so the
+# parent side runs every real code path — Popen, the _rpc wire format, the
+# packbits decode in _ProcSam.infer, the mask_acceptable gates, the
+# sam_accepted/sam_fallback counters and the RefinerHandle state machine.
+# No production seam was added for the tests.
+# ---------------------------------------------------------------------------
+
+_MOCK_SAM_WORKER = '''\
+import os, pickle, sys
+def _read():
+    n = int.from_bytes(sys.stdin.buffer.read(4), "big")
+    return pickle.loads(sys.stdin.buffer.read(n))
+def _write(o):
+    d = pickle.dumps(o)
+    sys.stdout.buffer.write(len(d).to_bytes(4, "big") + d)
+    sys.stdout.buffer.flush()
+BEH = os.environ.get("MOCK_SAM_BEHAVIOR", "ok")
+while True:
+    try:
+        msg = _read()
+    except (EOFError, ValueError, AttributeError):
+        sys.exit(0)
+    if msg.get("op") == "init":
+        if BEH == "init_crash":
+            os._exit(4)
+        if BEH == "init_fail":
+            _write({"ok": False, "error": "mock init boom"})
+            continue
+        _write({"ok": True, "device": "mock-cpu"})
+    elif msg.get("op") == "infer":
+        if BEH == "crash_on_infer":
+            os._exit(5)
+        if BEH == "infer_fail":
+            _write({"ok": False, "error": "mock infer boom"})
+            continue
+        import cv2
+        import numpy as np
+        shape = tuple(msg["shape"][:2])
+        masks = []
+        for p in msg["prompts"]:
+            x0, y0, x1, y1 = [int(round(v)) for v in p["box"]]
+            m = np.zeros(shape, np.uint8)
+            cv2.ellipse(m, ((x0 + x1) // 2, (y0 + y1) // 2),
+                        (max(1, (x1 - x0) // 2), max(1, (y1 - y0) // 2)),
+                        0, 0, 360, 1, -1)
+            masks.append((np.packbits(m.astype(bool)).tobytes(), m.shape))
+        _write({"ok": True, "masks": masks})
+    else:
+        _write({"ok": False, "error": "unknown op"})
+'''
+
+
+class TestSamProtocolMock(unittest.TestCase):
+    """Phase C1: real _ProcSam subprocess + Sam2Refiner, mock worker side.
+
+    Every test goes through the real transport; only the model is faked
+    (an ellipse inscribed in the prompt box — close enough to a sane SAM
+    mask to exercise the accept gates).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.worker = tmp / "mock_sam_worker.py"
+        cls.worker.write_text(_MOCK_SAM_WORKER)
+        cls.fake_py = tmp / "fake_python"
+        cls.fake_py.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"os.execv({sys.executable!r}, "
+            f"[{sys.executable!r}, '-u', {str(cls.worker)!r}])\n")
+        os.chmod(cls.fake_py, 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    # ---- helpers ---------------------------------------------------------
+    def _sam_cfg(self, **kw):
+        from vision.config import SamCfg
+        d = dict(enabled=True, mode='subprocess',
+                 python=str(self.fake_py),
+                 checkpoint='mock.pt', model_cfg='mock.yaml', device='cpu',
+                 pos_points=1, neg_points=0, box_expand=0.15,
+                 min_iou_vs_depth=0.35, max_table_coverage=0.6,
+                 max_area_growth=6.0, max_neighbor_overlap=0.30,
+                 manual_min_iou=0.02, manual_max_area_growth=25.0)
+        d.update(kw)
+        return SamCfg(**d)
+
+    def _refiner(self, behavior='ok', **cfgkw):
+        from vision.instance_segmenter import Sam2Refiner
+        os.environ['MOCK_SAM_BEHAVIOR'] = behavior
+        self.addCleanup(
+            lambda: os.environ.pop('MOCK_SAM_BEHAVIOR', None))
+        r = Sam2Refiner(self._sam_cfg(**cfgkw))
+        self.addCleanup(r.close)
+        return r
+
+    @staticmethod
+    def _cand(mask, bbox=None, source='depth', suspected_multi=False):
+        from vision.scene import Candidate
+        from vision.table_segmentation import _contour
+        m = np.asarray(mask, bool)
+        if bbox is None:
+            x, y, w, h = cv2.boundingRect(m.astype(np.uint8))
+            bbox = (x, y, w, h)
+        return Candidate(mask=m, contour=_contour(m), bbox=bbox,
+                         interior=m.copy(), source=source,
+                         suspected_multi=suspected_multi)
+
+    @staticmethod
+    def _ctx(**kw):
+        ctx = {'height': None, 'seq': 7, 'warnings': [], 'rejects': {},
+               'table_mask': None}
+        ctx.update(kw)
+        return ctx
+
+    @staticmethod
+    def _rgb():
+        return np.zeros((H, W, 3), np.uint8)
+
+    def _run_frames(self, mm, refiner):
+        """Same construction as TestViewPipeline._run — real
+        InferWorker.process over confirm_n+1 distinct seqs."""
+        import rs_object_view as view
+        cfg = load_config()
+        cfg.table.min_points = 80
+        cfg.table.ransac_samples = 600
+        cfg.table.ransac_trials = 40
+        cfg.candidates.min_area_px = 40
+        cfg.measure.min_valid_px = 15
+        cfg.measure.min_interior_px = 4
+        cfg.measure.min_valid_ratio = 0.4
+        h, w = mm.shape
+        rgb = np.zeros((h, w, 3), np.uint8)
+        rgb[:] = (40, 40, 40)
+        k = {"fx": 200.0, "fy": 200.0, "cx": w / 2, "cy": h / 2,
+             "width": w, "height": h}
+        state = view.UiState(cfg, mm.shape)
+        state.table_roi = (0, 0, w, h)
+        worker = view.InferWorker(cfg, state, refiner)
+        res = None
+        for i in range(cfg.tracking.confirm_n + 1):
+            pkt = FramePacket(i + 1, time.monotonic(), None, rgb, mm,
+                              valid_mask(mm), mm.copy(), k)
+            res = worker.process(pkt)
+        return res
+
+    # ---- wire protocol + lifecycle ---------------------------------------
+    def test_sam_protocol_mock_init_and_accept(self):
+        """init handshake over real _rpc; an ellipse mask overlapping the
+        depth candidate is adopted: source 'sam', sam_accepted counted."""
+        r = self._refiner()
+        self.assertEqual(r.runner.name, 'sam2.1-tiny(proc)')
+        self.assertIsNone(r.runner.proc.poll())      # real live subprocess
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        cand = self._cand(m)
+        ctx = self._ctx()
+        r.refine(self._rgb(), [cand], ctx)
+        self.assertEqual(ctx['rejects'].get('sam_accepted'), 1)
+        self.assertNotIn('sam_fallback', ctx['rejects'])
+        self.assertEqual(cand.source, 'sam')
+        self.assertFalse(cand.sam_failed)
+        self.assertFalse(cand.skip_measure)
+        # the adopted mask is SAM's ellipse, centred on the depth candidate
+        self.assertTrue(np.logical_and(cand.mask, m).sum()
+                        > 0.5 * cand.mask.sum())
+        self.assertEqual(ctx['warnings'], [])
+
+    def test_sam_protocol_mock_fallback_each_gate(self):
+        """Every mask_acceptable gate -> sam_fallback + reason kept in
+        warnings + geometry mask untouched."""
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        small = np.zeros((H, W), bool)
+        small[10:14, 10:14] = True        # 16px: any prompt ellipse explodes
+        corner = np.zeros((H, W), bool)
+        corner[10:20, 10:20] = True       # 100px corner: survives the growth
+                                        # check (ellipse ~5.7x) but barely
+                                        # overlaps the inscribed ellipse
+        for name, cand, ctxkw, needle in (
+                ('table', self._cand(m.copy()),
+                 {'table_mask': np.ones((H, W), bool)}, '吞入桌面'),
+                ('growth', self._cand(small.copy(), bbox=(10, 10, 25, 25)),
+                 {}, '面积膨胀'),
+                ('iou', self._cand(corner.copy(), bbox=(10, 10, 20, 20)),
+                 {}, '重叠过低')):
+            with self.subTest(gate=name):
+                r = self._refiner()
+                ctx = self._ctx(**ctxkw)
+                before = cand.mask.copy()
+                r.refine(self._rgb(), [cand], ctx)
+                self.assertEqual(ctx['rejects'].get('sam_fallback'), 1)
+                self.assertNotIn('sam_accepted', ctx['rejects'])
+                self.assertTrue(cand.sam_failed)
+                self.assertIn(needle, cand.sam_reject_reason)
+                self.assertTrue((cand.mask == before).all())
+                self.assertNotEqual(cand.source, 'sam')
+                self.assertTrue(any('保留几何' in w
+                                    for w in ctx['warnings']))
+
+    def test_sam_protocol_mock_fallback_neighbor(self):
+        """A mask swallowing another candidate's pixels is rejected on the
+        neighbour gate; the untouched second candidate is still adopted."""
+        r = self._refiner()
+        ma = np.zeros((H, W), bool)
+        ma[10:30, 10:30] = True           # 20x20 box -> expanded box covers mb
+        mb = np.zeros((H, W), bool)
+        mb[18:24, 18:24] = True           # 6x6 fully inside A's prompt ellipse
+        a = self._cand(ma)
+        b = self._cand(mb)
+        ctx = self._ctx()
+        r.refine(self._rgb(), [a, b], ctx)
+        self.assertTrue(a.sam_failed)
+        self.assertIn('吞入邻近', a.sam_reject_reason)
+        self.assertFalse(b.sam_failed)
+        self.assertEqual(b.source, 'sam')
+        self.assertEqual(ctx['rejects'].get('sam_fallback'), 1)
+        self.assertEqual(ctx['rejects'].get('sam_accepted'), 1)
+
+    def test_sam_protocol_mock_suspected_multi_skipped(self):
+        """An ambiguous blob is never prompted — geometry only, no counter."""
+        r = self._refiner()
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        cand = self._cand(m, suspected_multi=True)
+        ctx = self._ctx()
+        out = r.refine(self._rgb(), [cand], ctx)
+        self.assertIs(out[0], cand)
+        self.assertFalse(cand.sam_failed)
+        self.assertNotEqual(cand.source, 'sam')
+        self.assertEqual(ctx['rejects'], {})
+        self.assertEqual(ctx['warnings'], [])
+
+    def test_sam_protocol_mock_manual_relaxed_gates(self):
+        """source 'manual' is judged by manual_min_iou/manual_max_area_growth:
+        a mask that dwarfs the seed fails the auto growth gate (面积膨胀) yet
+        is adopted for the operator pick."""
+        def strip(source):
+            m = np.zeros((H, W), bool)
+            m[30:34, 28:38] = True        # 40px seed inside a 25x25 prompt box
+            return self._cand(m, bbox=(20, 20, 25, 25), source=source)
+        depth_cand = strip('depth')
+        r = self._refiner()
+        ctx = self._ctx()
+        r.refine(self._rgb(), [depth_cand], ctx)
+        self.assertTrue(depth_cand.sam_failed)
+        self.assertIn('面积膨胀', depth_cand.sam_reject_reason)
+        self.assertNotEqual(depth_cand.source, 'sam')
+        manual_cand = strip('manual')
+        r2 = self._refiner()
+        ctx2 = self._ctx()
+        r2.refine(self._rgb(), [manual_cand], ctx2)
+        self.assertEqual(ctx2['rejects'].get('sam_accepted'), 1)
+        self.assertEqual(manual_cand.source, 'sam')
+        self.assertFalse(manual_cand.sam_failed)
+
+    # ---- failure modes ----------------------------------------------------
+    def test_sam_protocol_mock_init_fail_raises(self):
+        from vision.instance_segmenter import Sam2Refiner
+        os.environ['MOCK_SAM_BEHAVIOR'] = 'init_fail'
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                Sam2Refiner(self._sam_cfg())
+            self.assertIn('mock init boom', str(cm.exception))
+        finally:
+            os.environ.pop('MOCK_SAM_BEHAVIOR', None)
+
+    def test_sam_protocol_mock_init_crash_raises(self):
+        """Worker dies before answering init — the pipe closes and the
+        constructor surfaces an exception, never a hang."""
+        from vision.instance_segmenter import Sam2Refiner
+        os.environ['MOCK_SAM_BEHAVIOR'] = 'init_crash'
+        try:
+            with self.assertRaises(Exception):
+                Sam2Refiner(self._sam_cfg())
+        finally:
+            os.environ.pop('MOCK_SAM_BEHAVIOR', None)
+
+    def test_sam_protocol_mock_infer_error_fallback(self):
+        """Worker replies {ok:false} mid-infer -> geometry fallback, warning,
+        no crash — and no per-mask counter (nothing was evaluated)."""
+        r = self._refiner('infer_fail')
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        cand = self._cand(m)
+        ctx = self._ctx()
+        out = r.refine(self._rgb(), [cand], ctx)
+        self.assertIs(out[0], cand)
+        self.assertTrue(cand.sam_failed)
+        self.assertNotEqual(cand.source, 'sam')
+        self.assertTrue(any('SAM 推理失败' in w for w in ctx['warnings']),
+                        ctx['warnings'])
+        self.assertNotIn('sam_accepted', ctx['rejects'])
+        self.assertNotIn('sam_fallback', ctx['rejects'])
+
+    def test_sam_protocol_mock_worker_crash_fallback(self):
+        """Worker exits mid-infer: EOF on the wire -> same honest fallback;
+        close() on a dead proc must not raise."""
+        r = self._refiner('crash_on_infer')
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        cand = self._cand(m)
+        ctx = self._ctx()
+        r.refine(self._rgb(), [cand], ctx)
+        self.assertTrue(cand.sam_failed)
+        self.assertTrue(any('SAM 推理失败' in w for w in ctx['warnings']),
+                        ctx['warnings'])
+        self.assertNotEqual(cand.source, 'sam')
+        r.close()                                     # dead proc: no hang
+
+    # ---- RefinerHandle state contract --------------------------------------
+    def test_sam_protocol_mock_refiner_handle_states(self):
+        """off -> geometry; enabled+mock -> loading -> ready; close kills the
+        child and joins the loader thread."""
+        from vision.instance_segmenter import (GeometryRefiner, RefinerHandle,
+                                               Sam2Refiner)
+        h = RefinerHandle(self._sam_cfg(enabled=False))
+        self.assertEqual(h.state, 'off')
+        self.assertIsInstance(h.current(), GeometryRefiner)
+        h.close()
+
+        h = RefinerHandle(self._sam_cfg())
+        self.assertIn(h.state, ('loading', 'ready'))
+        t0 = time.monotonic()
+        while h.state == 'loading' and time.monotonic() - t0 < 20:
+            time.sleep(0.05)
+        self.assertEqual(h.state, 'ready')
+        self.assertEqual(h.error, '')
+        self.assertIsInstance(h.current(), Sam2Refiner)
+        self.assertIsNotNone(h._proc)
+        self.assertIsNone(h._proc.poll())
+        h.close()
+        h._proc.wait(timeout=10)
+        self.assertIsNotNone(h._proc.poll())           # child terminated
+
+    def test_sam_protocol_mock_handle_failed_real_worker(self):
+        """The REAL sam_worker.py under this interpreter (no sam2/torch):
+        init fails over the true protocol -> handle lands 'failed' and
+        InferWorker.process keeps emitting the honest 'SAM 不可用' warning."""
+        from vision.instance_segmenter import RefinerHandle
+        h = RefinerHandle(self._sam_cfg(python=sys.executable))
+        t0 = time.monotonic()
+        while h.state == 'loading' and time.monotonic() - t0 < 20:
+            time.sleep(0.05)
+        self.assertEqual(h.state, 'failed')
+        self.assertTrue(h.error)
+        res = self._run_frames(_lift(_flat(100, 140), 40, 30, 36, 30, 50), h)
+        self.assertTrue(any('SAM 不可用' in w for w in res.warnings),
+                        res.warnings)
+        h.close()
+
+    def test_sam_protocol_mock_close_while_loading(self):
+        """close() during 'loading' terminates the child and never hangs —
+        the live window relies on this for a snappy quit."""
+        from vision.instance_segmenter import RefinerHandle
+        h = RefinerHandle(self._sam_cfg())
+        t0 = time.monotonic()
+        h.close()                                        # race with _load
+        self.assertLess(time.monotonic() - t0, 15.0)
+        if h._proc is not None:
+            h._proc.wait(timeout=10)
+            self.assertIsNotNone(h._proc.poll())
+
+    # ---- end-to-end through InferWorker.process -----------------------------
+    def test_sam_protocol_mock_pipeline_accept(self):
+        """Full loop: InferWorker.process -> Sam2Refiner -> _ProcSam -> mock
+        worker -> ellipse mask adopted -> 'sam' instance + counters in the
+        SceneResult rejects table."""
+        refiner = self._refiner()
+        mm = _lift(_flat(100, 140), 40, 30, 36, 30, 50)
+        res = self._run_frames(mm, refiner)
+        self.assertTrue(res.plane.ok, res.plane.reason)
+        self.assertEqual(res.rejects.get('sam_accepted'), 1, res.rejects)
+        self.assertNotIn('sam_fallback', res.rejects)
+        self.assertTrue(res.instances)
+        sam_inst = [i for i in res.instances if i.cand.source == 'sam']
+        self.assertTrue(sam_inst,
+                        f'no sam instance; sources='
+                        f'{[i.cand.source for i in res.instances]}')
+        self.assertEqual(res.model_versions.get('refiner_name'), 'sam2')
+
+    def test_sam_protocol_mock_pipeline_handle(self):
+        """RefinerHandle behind InferWorker: geometry until ready, then the
+        real Sam2Refiner path — same SceneResult contract."""
+        from vision.instance_segmenter import RefinerHandle
+        h = RefinerHandle(self._sam_cfg())
+        t0 = time.monotonic()
+        while h.state == 'loading' and time.monotonic() - t0 < 20:
+            time.sleep(0.05)
+        self.assertEqual(h.state, 'ready')
+        mm = _lift(_flat(100, 140), 40, 30, 36, 30, 50)
+        res = self._run_frames(mm, h)
+        self.assertTrue(res.plane.ok, res.plane.reason)
+        self.assertEqual(res.rejects.get('sam_accepted'), 1, res.rejects)
+        self.assertTrue(any(i.cand.source == 'sam' for i in res.instances))
+        h.close()
 
 
 class TestSelfMaskFlood(unittest.TestCase):

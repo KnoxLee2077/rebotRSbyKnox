@@ -189,6 +189,39 @@ def case_self_mask():
     return rgb, mm, meta, {"self_mask.png": sm}
 
 
+def case_thin_speckle():
+    """2x140px fragment lifted only 10mm: its P90 height (~10.2mm) clears the
+    8mm threshold but sits inside the 3mm speckle margin — the margin gate
+    must drop it as depth noise, not salvage it as a phantom thin object."""
+    rgb = _base_rgb()
+    mm = _table_mid()
+    mm = _lift(mm, 350, 300, 140, 2, 10)
+    rgb = _paint(rgb, 350, 300, 140, 2)
+    return rgb, mm, _meta("2x140px bar lift 10mm — inside the speckle band"), {}
+
+
+def case_far_thin():
+    """2x25px (50px) bar on the far table (z~473mm, past far_depth_mm=420):
+    erased by the open kernel and below thin_area_px=60 — the far-relax
+    floor (60*0.35=21) never applies because the thin_min check runs first
+    (deferred ordering issue, see Phase-B assessment). Pins the drop and
+    the below_thin_area counter that makes it observable."""
+    rgb = _base_rgb()
+    mm = _table_far()
+    mm = _lift(mm, 400, 200, 25, 2, 15)
+    rgb = _paint(rgb, 400, 200, 25, 2)
+    return rgb, mm, _meta("2x25px far bar z~473 — under the thin floor"), {}
+
+
+def case_sam_mock():
+    """multi_object payload replayed under sam.mode='mock': the corpus mock
+    transport returns an ellipse inscribed in each prompt box, so every
+    depth candidate is adopted with source 'sam'."""
+    rgb, mm, meta, extra = case_multi_object()
+    meta = _meta("three raised boxes — sam.mode=mock smoke case")
+    return rgb, mm, meta, extra
+
+
 CASES = {
     "synth_empty_desk": case_empty_desk,
     "synth_multi_object": case_multi_object,
@@ -199,6 +232,9 @@ CASES = {
     "synth_small_lost": case_small_lost,
     "synth_near_held": case_near_held,
     "synth_self_mask": case_self_mask,
+    "synth_thin_speckle": case_thin_speckle,
+    "synth_far_thin": case_far_thin,
+    "synth_sam_mock": case_sam_mock,
 }
 
 

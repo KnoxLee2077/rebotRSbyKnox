@@ -42,6 +42,15 @@ cases:
   - case_id: synth_self_mask
     source: synthetic
     tags: [k_self_mask, near]
+  - case_id: synth_thin_speckle
+    source: synthetic
+    tags: [thin]
+  - case_id: synth_far_thin
+    source: synthetic
+    tags: [thin, far]
+  - case_id: synth_sam_mock
+    source: synthetic
+    tags: [sam_smoke, multi_object]
 
   - case_id: objs-20261031-152154
     source: ~/Pictures/rebot-cameras/objs-20261031-152154

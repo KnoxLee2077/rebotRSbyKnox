@@ -106,8 +106,10 @@ self:
   expect_warning: true              # pins the Step-1 uncalibrated warning
 
 sam:
-  mode: 'off'                       # off | mock | real — only 'off' runs
-                                    # in Phase A; anything else = SKIP
+  mode: 'off'                       # off | mock | real — 'mock' runs the
+                                    # real Sam2Refiner with a fake transport
+                                    # (ellipse in prompt box); 'real' = SKIP
+                                    # until sam2 is installed (Phase C2)
   expect_refiner_state: 'off'       # reserved for Phase C
 ```
 
@@ -148,6 +150,7 @@ unless noted):
 | `lost_by_open` | components erased by the open kernel (that were not salvaged) |
 | `below_min_area` | surviving component under `min_area_px` (near) |
 | `below_min_area_far` | same, but beyond `far_depth_mm` |
+| `below_thin_area` | open-erased component under `thin_area_px` (never reached salvage evaluation — see Phase-B note) |
 | `thin_recovered` | erased pieces salvaged as `depth-thin` candidates |
 | `ref_unchanged` | px matching the empty-table ref (only when a ref is loaded) |
 
@@ -176,13 +179,13 @@ spec's `below_min_area` splits into the two). There is no `ref_accepted`;
 | `k_self_mask` | SYNTH | `synth_self_mask` (PNG fixture mask) |
 | `no_self_mask` | SYNTH | `synth_empty_desk`, `synth_multi_object`, most synth cases (warning pinned) |
 | `multi_object` | SYNTH | `synth_multi_object` |
-| `thin` | SYNTH | `synth_thin_bar` (open-erased → `depth-thin`, `cable`-hidden) |
+| `thin` | SYNTH | `synth_thin_bar` (open-erased → `depth-thin`, `cable`-hidden), `synth_thin_speckle` (speckle-margin reject), `synth_far_thin` (below thin floor, far-relax ordering tripwire) |
 | `small` | SYNTH | `synth_small_degraded` (degraded measure), `synth_small_lost` (below floor, counted) |
 | `near` | SYNTH | `synth_near_held`, `synth_self_mask` |
 | `far` | SYNTH | `synth_far_small` (far-area relax, uncertain) |
 | `plane_fail` | HAVE + SYNTH | real `objs-20261101-*`, `synth_plane_fail` |
 | `held_or_edge` | SYNTH | `synth_near_held` (held/floating exemption path) |
-| `sam_smoke` | MISSING | Phase C — `sam.mode: 'off'` only today |
+| `sam_smoke` | SYNTH (mock transport) | `synth_sam_mock` (`sam.mode: mock` → real `Sam2Refiner` + fake runner) |
 
 Legend: **HAVE** = real captured bundle in manifest, **SYNTH** = generated
 case, **MISSING** = needs human capture or a later phase.

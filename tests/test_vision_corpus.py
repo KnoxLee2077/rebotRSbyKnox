@@ -32,7 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vision.config import load_config                       # noqa: E402
 from vision.depth_metrics import valid_mask                 # noqa: E402
 from vision.scene import FramePacket                        # noqa: E402
-from vision.instance_segmenter import GeometryRefiner       # noqa: E402
+from vision.instance_segmenter import (GeometryRefiner,     # noqa: E402
+                                       Sam2Refiner)
 
 CORPUS = Path(__file__).resolve().parent / "vision_corpus"
 REPORT_PATH = Path(os.environ.get("REBOT_CORPUS_REPORT",
@@ -302,6 +303,39 @@ def load_frames(src_dir: Path, case_dir: Path):
     return rgb, mm, valid, meta
 
 
+class _MockSamRunner:
+    """Transport fake for sam.mode='mock' — one ellipse inscribed in each
+    prompt box (the same mask shape the Phase-C1 protocol mock emits over
+    the subprocess wire). Everything around it is REAL: prompts are built
+    by Sam2Refiner.refine and judged by the production mask_acceptable
+    gates, so sam_accepted/sam_fallback accounting is exercised for true."""
+    name = "sam-mock(corpus)"
+
+    def infer(self, seq, rgb_bgr, prompts):
+        out = []
+        h, w = rgb_bgr.shape[:2]
+        for p in prompts:
+            x0, y0, x1, y1 = p["box"]
+            m = np.zeros((h, w), np.uint8)
+            cv2.ellipse(m, (int(round((x0 + x1) / 2)),
+                            int(round((y0 + y1) / 2))),
+                        (max(1, int(round((x1 - x0) / 2))),
+                         max(1, int(round((y1 - y0) / 2)))),
+                        0, 0, 360, 1, -1)
+            out.append(m.astype(bool))
+        return out
+
+
+def _mock_sam_refiner(cfg):
+    """Real Sam2Refiner with the transport swapped for the corpus mock —
+    the same runner-injection seam the offline unit tests use; no new
+    production seam."""
+    r = Sam2Refiner.__new__(Sam2Refiner)
+    r.cfg = cfg.sam
+    r.runner = _MockSamRunner()
+    return r
+
+
 def _self_mask(expect, case_dir, shape):
     spec = (expect.get('self') or {})
     mode = spec.get('static_self', 'none')
@@ -327,8 +361,13 @@ def run_case(entry, expect, case_dir):
     rgb, mm, valid, meta = load_frames(src_dir, case_dir)
     cfg = load_config()
     sam_mode = (expect.get('sam') or {}).get('mode', 'off')
-    if sam_mode != 'off':
-        raise SkipCase(f'sam.mode {sam_mode!r}: not implemented (Phase C)')
+    if sam_mode == 'mock':
+        refiner = _mock_sam_refiner(cfg)
+    elif sam_mode == 'off':
+        refiner = GeometryRefiner()
+    else:
+        raise SkipCase(f'sam.mode {sam_mode!r}: real SAM not installed '
+                       f'(Phase C2)')
     self_spec = expect.get('self') or {}
     if self_spec.get('static_self') == 'flood':
         cfg.candidates.self_flood = True          # runtime mode, not a yaml edit
@@ -344,7 +383,7 @@ def run_case(entry, expect, case_dir):
     sm = _self_mask(expect, case_dir, mm.shape)
     if sm is not None:
         state.static_self = sm
-    worker = view.InferWorker(cfg, state, GeometryRefiner())
+    worker = view.InferWorker(cfg, state, refiner)
     k = meta.get('intrinsics')
     # Same replay convention as _run: feed confirm_n+1 distinct seqs so
     # tracks confirm and earn labels exactly like a live session.
