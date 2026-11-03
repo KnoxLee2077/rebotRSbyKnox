@@ -1,0 +1,14 @@
+case_id: synth_plane_fail
+tags: [plane_fail]
+notes: "Uniform 200-700mm noise depth — no planar consensus; honest failure, no candidates."
+strict: true
+plane:
+  ok: false
+  reason_contains: 内点占比
+warnings:
+  must_include: ['桌面未确定']
+instances:
+  min_count: 0
+  max_count: 0
+sam:
+  mode: 'off'

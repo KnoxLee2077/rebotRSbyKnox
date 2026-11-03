@@ -125,7 +125,8 @@ case "$cmd" in
     "$PY_ROS" -m unittest tests.test_rs_kinematics || exit $?
     echo "== project suite (rebot env) ==" >&2
     exec "$PY_REBOT" -m unittest tests.test_bringup_motion_lock \
-        tests.test_rs_prepare tests.test_vision_offline "$@" ;;
+        tests.test_rs_prepare tests.test_vision_offline \
+        tests.test_vision_corpus "$@" ;;
 
   # ---- LATCH-type motion: Enter stops trajectory & holds (fake-motor tested) ----
   hold|creep|stand|teach)

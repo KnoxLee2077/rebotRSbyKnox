@@ -1,0 +1,18 @@
+case_id: synth_far_small
+tags: [far, small]
+notes: "~18mm box at z~468mm: below min_area_px but inside the far-depth relax window — survives as uncertain depth candidate."
+strict: true
+plane:
+  ok: true
+instances:
+  min_count: 1
+  max_count: 1
+  require:
+    - match: {source: depth, uncertain: true}
+      min: 1
+    - match: {z_above_mm: 420}
+      min: 1
+metrics:
+  forbid_status: [insufficient, empty_interior]
+sam:
+  mode: 'off'

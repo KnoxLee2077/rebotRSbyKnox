@@ -57,3 +57,14 @@ $RECYCLE.BIN/
 # upstream LFS test artifacts — bytes stay on disk, hashes pinned in
 # provenance/upstream-lock.json; git-lfs is not installed on this machine
 /reference/lerobot-seeed/tests/artifacts/
+
+# vision corpus: generated synthetic payloads (regenerate with
+# tests/vision_corpus/make_synthetic.py) and local reports — expect.yaml,
+# meta.json templates and manifest.yaml stay versioned
+/tests/vision_corpus/cases/*/rgb.png
+/tests/vision_corpus/cases/*/depth_mm.npy
+/tests/vision_corpus/cases/*/valid.png
+/tests/vision_corpus/cases/*/self_mask.png
+/tests/vision_corpus/cases/*/meta.json
+/tests/vision_corpus/report*.json
+/tests/vision_corpus/last_report.json

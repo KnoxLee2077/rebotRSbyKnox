@@ -1,0 +1,16 @@
+case_id: objs-20261101-193011
+tags: [real, plane_fail]
+notes: "CHARACTERIZATION: recorded 'plane.ok=false' live; replay also fails the inlier-ratio gate (real curtain/background scene). Payload identical across the objs-20261101-184156 group (184156/185537/192723/193011/193018)."
+strict: false
+plane:
+  ok: false
+  reason_contains: 内点占比
+warnings:
+  must_include: ['桌面未确定']
+instances:
+  min_count: 0
+  max_count: 0
+rejects:
+  flying_px: {min: 1}
+sam:
+  mode: 'off'

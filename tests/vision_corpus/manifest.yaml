@@ -1,0 +1,117 @@
+# Vision corpus manifest — one entry per case.
+#
+# Fields:
+#   case_id   unique id; cases/<case_id>/expect.yaml is always the
+#             machine-readable expectation (validated, unknown keys fail)
+#   source    'synthetic' -> payload generated into cases/<case_id>/ by
+#             make_synthetic.py (git-ignored, deterministic);
+#             any other value -> filesystem path to a saved bundle
+#             (~/ is expanded), payload stays outside git
+#   tags      free-form; the coverage enum for the README table is
+#             {empty_desk, k_self_mask, no_self_mask, multi_object, thin,
+#             small, near, far, plane_fail, held_or_edge, sam_smoke}
+#   sha256    per-file digests verified before an external case runs;
+#             a missing dir or ANY digest mismatch = SKIP (warning),
+#             never a silent pass. REBOT_CORPUS_REAL=1 turns both into FAIL.
+version: 1
+cases:
+  - case_id: synth_empty_desk
+    source: synthetic
+    tags: [empty_desk, no_self_mask]
+  - case_id: synth_multi_object
+    source: synthetic
+    tags: [multi_object, no_self_mask]
+  - case_id: synth_far_small
+    source: synthetic
+    tags: [far, small]
+  - case_id: synth_plane_fail
+    source: synthetic
+    tags: [plane_fail]
+  - case_id: synth_thin_bar
+    source: synthetic
+    tags: [thin]
+  - case_id: synth_small_degraded
+    source: synthetic
+    tags: [small]
+  - case_id: synth_small_lost
+    source: synthetic
+    tags: [small]
+  - case_id: synth_near_held
+    source: synthetic
+    tags: [near, held_or_edge]
+  - case_id: synth_self_mask
+    source: synthetic
+    tags: [k_self_mask, near]
+
+  - case_id: objs-20261031-152154
+    source: ~/Pictures/rebot-cameras/objs-20261031-152154
+    tags: [real, curtain_noise]
+    sha256:
+      rgb.png: 62ec9327def1fd39bfb82f9f695a91feb6e7dbe915f122254c9a094ea8ad508d
+      depth_mm.npy: 84d3658fc75c4e3f0b7383534b38cc1680f7b22c5bf946a97d3e2b4cc5f7e5ea
+      valid.png: 1b014767be3a0827e3b538e6285c65ca3ed8695450850c827258406a9fb2e97d
+      result.json: 0122d230916193b69476c04b7916bee3783b6c782afc3679ace8998b2d817c49
+  - case_id: objs-20261101-183659
+    source: ~/Pictures/rebot-cameras/objs-20261101-183659
+    tags: [real, curtain_noise]
+    sha256:
+      rgb.png: 62ec9327def1fd39bfb82f9f695a91feb6e7dbe915f122254c9a094ea8ad508d
+      depth_mm.npy: 84d3658fc75c4e3f0b7383534b38cc1680f7b22c5bf946a97d3e2b4cc5f7e5ea
+      valid.png: 1b014767be3a0827e3b538e6285c65ca3ed8695450850c827258406a9fb2e97d
+      result.json: b7c1aa3f583b4b2ef5a22a9c208e30b14f04c757b4f037e39bfa0421f2217b8e
+  - case_id: objs-20261101-184156
+    source: ~/Pictures/rebot-cameras/objs-20261101-184156
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 111283cc2ffa2dea5d1e01736c1e727db8fc4a8ae2056a784da3f286c40e8509
+      depth_mm.npy: fe00a448b3225a81e8458c842ae4b87fa97fcd01fe5084a1a43b0a780738dd88
+      valid.png: 33c35e56a1771db1c93de8369eb4c1c8e56903489ac57ada45ada7a85ca6b48f
+      result.json: 7520e109f0806c4f718ffa2d5ed4c9890d7a11691f6b30d659b4275bfadb2c88
+  - case_id: objs-20261101-184326
+    source: ~/Pictures/rebot-cameras/objs-20261101-184326
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 4c81b8597a5ec6e3a1b934af6bcde01f8b2d9e31ea326f4d32c9ee57d9da7acb
+      depth_mm.npy: e755388348443b480ebb7aed43c6a305ac0e16191b2d30a1be9f57ee353e37f1
+      valid.png: 89a923ad6be949c7b6b1bbf3298af49c7723be1acd630750d6010c7d8ec7d335
+      result.json: b38b9fa9346d4c3ac6ed0985ce373ee8abee3021e755a35693174356df3ccc31
+  - case_id: objs-20261101-185537
+    source: ~/Pictures/rebot-cameras/objs-20261101-185537
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 111283cc2ffa2dea5d1e01736c1e727db8fc4a8ae2056a784da3f286c40e8509
+      depth_mm.npy: fe00a448b3225a81e8458c842ae4b87fa97fcd01fe5084a1a43b0a780738dd88
+      valid.png: 33c35e56a1771db1c93de8369eb4c1c8e56903489ac57ada45ada7a85ca6b48f
+      result.json: 70a4483995c7b15fda10e3d7a24b611bf848e9ff33dda87e52091e86f8113be3
+  - case_id: objs-20261101-192723
+    source: ~/Pictures/rebot-cameras/objs-20261101-192723
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 111283cc2ffa2dea5d1e01736c1e727db8fc4a8ae2056a784da3f286c40e8509
+      depth_mm.npy: fe00a448b3225a81e8458c842ae4b87fa97fcd01fe5084a1a43b0a780738dd88
+      valid.png: 33c35e56a1771db1c93de8369eb4c1c8e56903489ac57ada45ada7a85ca6b48f
+      result.json: b036b5a71f7ec4b1cc1157bf96dd66739ea4911f28a922dec03a2c6e4a13479d
+  - case_id: objs-20261101-193011
+    source: ~/Pictures/rebot-cameras/objs-20261101-193011
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 111283cc2ffa2dea5d1e01736c1e727db8fc4a8ae2056a784da3f286c40e8509
+      depth_mm.npy: fe00a448b3225a81e8458c842ae4b87fa97fcd01fe5084a1a43b0a780738dd88
+      valid.png: 33c35e56a1771db1c93de8369eb4c1c8e56903489ac57ada45ada7a85ca6b48f
+      result.json: 5aca942b6a0f755b638583571997924cbf9d62b337616c46d881d19608e19c80
+  - case_id: objs-20261101-193018
+    source: ~/Pictures/rebot-cameras/objs-20261101-193018
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: 111283cc2ffa2dea5d1e01736c1e727db8fc4a8ae2056a784da3f286c40e8509
+      depth_mm.npy: fe00a448b3225a81e8458c842ae4b87fa97fcd01fe5084a1a43b0a780738dd88
+      valid.png: 33c35e56a1771db1c93de8369eb4c1c8e56903489ac57ada45ada7a85ca6b48f
+      result.json: e760a4d4b1a907f9caa3b795fb039f40544f3c307d69be92af210d5c52e06a4f
+  - case_id: objs-20261101-201154
+    source: ~/Pictures/rebot-cameras/objs-20261101-201154
+    tags: [real, plane_fail]
+    sha256:
+      rgb.png: c85862a8d63e78060c1fe23de339e25852e11a4fd44632032a4a3dd0b9812deb
+      depth_mm.npy: 229a9dbd105aec4a88a6b73efe78b6417097c0d210f3fe69bc9b2f56b95a5e81
+      valid.png: be12478ecb0029f29397d8534bce68a45be10308ce32f17b962002cfd64ed1e2
+      result.json: c85f2def621a63cb5850b0c1ed644b7ff4e8fd82e6965c467931b8f27e9f88de

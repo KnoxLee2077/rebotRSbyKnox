@@ -1,0 +1,13 @@
+case_id: synth_small_lost
+tags: [small]
+notes: "~14mm box at ~380mm — under the pixel-area floor with no far relax; the honest miss must be COUNTED (below_min_area), not a silent zero."
+strict: true
+plane:
+  ok: true
+instances:
+  min_count: 0
+  max_count: 0
+rejects:
+  below_min_area: {min: 1, hard: true}
+sam:
+  mode: 'off'

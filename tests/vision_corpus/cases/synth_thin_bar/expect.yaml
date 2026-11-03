@@ -1,0 +1,19 @@
+case_id: synth_thin_bar
+tags: [thin]
+notes: "2x130px bar lift 12mm — the 3px open kernel erases it; thin-salvage must return it as ONE uncertain candidate (source 'depth-thin'). ~2mm wide -> honestly flagged 'cable'."
+strict: true
+plane:
+  ok: true
+instances:
+  min_count: 1
+  max_count: 1
+  require:
+    - match: {source: depth-thin, uncertain: true, hidden: cable}
+      min: 1
+metrics:
+  allow_degraded: true
+rejects:
+  thin_recovered: {min: 1, hard: true}
+  cable: {min: 1}
+sam:
+  mode: 'off'

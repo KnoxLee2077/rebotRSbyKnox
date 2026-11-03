@@ -1,0 +1,16 @@
+case_id: objs-20261031-152154
+tags: [real, curtain_noise]
+notes: "CHARACTERIZATION (record-as-is), not a gate: live save recorded 7 instances — from session state; pure offline replay fits the plane but finds 0 candidates above the area floor. Payload identical to objs-20261101-183659."
+strict: false
+plane:
+  ok: true
+warnings:
+  must_include: ['自身掩膜未标定']
+instances:
+  min_count: 0
+  max_count: 0
+rejects:
+  flying_px: {min: 1}
+  below_min_area: {min: 1}
+sam:
+  mode: 'off'
