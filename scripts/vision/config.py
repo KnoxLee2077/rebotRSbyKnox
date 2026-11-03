@@ -62,6 +62,7 @@ class CandidateCfg:
     far_area_factor: float = 0.35   # min_area_px * factor at far depths
     thin_area_px: int = 60          # min salvageable erased-component area
     thin_max_add: int = 8           # cap salvaged thin candidates per frame
+    speckle_margin_mm: float = 3.0  # thin-salvage must clear the threshold by this
     # P1 static self-mask (calibrated 'K' once per mount; the z gate applies
     # to CALIBRATION ONLY — only z < self_max_z_mm pixels CONNECTED to the
     # bottom frame edge can be part of the robot itself)
@@ -120,7 +121,6 @@ class FilterCfg:
     max_edge_mm: float = 300.0
     max_object_height_mm: float = 200.0
     shadow_dab: float = 8.0         # P4: |dL| big & |dab| small = shadow
-    speckle_margin_mm: float = 3.0  # thin-salvage must clear the threshold by this
     # max_object_height_mm applies to ON-TABLE candidates only; a held or
     # floating surface is judged by the depth-side rules, not by its height
     # over the table.

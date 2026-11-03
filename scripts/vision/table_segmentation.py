@@ -239,13 +239,14 @@ def extract_candidates(mm, valid, k, plane: PlaneState, roi_mask,
       'lost_by_open'        components erased by the opening kernel (thin!)
       'below_min_area'      components surviving morphology but too small
       'below_min_area_far'  small components too far for the area rule
+      'below_thin_area'     erased components under the thin-salvage floor
       'thin_recovered'      thin/far components salvaged as uncertain
     """
     if not plane.ok or k is None:
         return [], None, np.zeros(mm.shape, bool), float("nan")
     if rejects is not None:
         for key in ('above_height_mask', 'lost_by_open', 'below_min_area',
-                    'below_min_area_far', 'thin_recovered'):
+                    'below_min_area_far', 'below_thin_area', 'thin_recovered'):
             rejects.setdefault(key, 0)
     height = signed_height_mm(mm, k, plane)
     thr = max(cfg.height_min_mm, cfg.resid_mult * plane.resid_sigma_mm)
@@ -330,6 +331,10 @@ def extract_candidates(mm, valid, k, plane: PlaneState, roi_mask,
         for i in range(1, n2):
             area = st2[i, cv2.CC_STAT_AREA]
             if area < thin_min:
+                # under the salvage floor — before this counter these
+                # vanished silently, leaving nothing to tune thin_area_px by
+                if rejects is not None:
+                    rejects['below_thin_area'] += 1
                 continue
             if rejects is not None:
                 rejects['lost_by_open'] += 1
