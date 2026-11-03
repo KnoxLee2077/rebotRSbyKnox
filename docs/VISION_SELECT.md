@@ -96,6 +96,12 @@ state+reason / data_age_ms / **identity_valid** / **localization_valid** /
 - SAM2：权重在 `~/models/sam2/`，但 sam2 包任何 env 均未安装 →
   `--sam` 会走 GeometryRefiner（状态栏如实显示后端）。
 - 回放链路：47 项离线测试全过（含 ROI/锁定/关联新用例）。
+- 回归语料 `tests/vision_corpus/`（Phase A，2026-11-03）：
+  `cases/<id>/expect.yaml` 机器可读期望 + `manifest.yaml` 索引，
+  9 合成例 + 9 实机 bundle（外置路径+sha256），`./rs test` 内置执行；
+  如何加样本/期望字段/rejects 键表见 `tests/vision_corpus/README.md`。
+  注意：现有实机 bundle 纯回放均 0 实例（保存时的 `instances` 来自
+  直播会话态）——corpus 以离线回放输出为准。
 
 ## 现场验收清单（用户操作，agent 旁观）
 

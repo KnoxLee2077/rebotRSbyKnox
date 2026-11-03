@@ -11,7 +11,7 @@
 | 受控门禁准备 | `scripts/rs_prepare.py` | `rs prepare` | 离线+门禁拒绝路径 | 离线测试过；实机只跑到门禁拒绝 | `--allow-any-start` 实机未试 |
 | 三视图（腕RGB+对齐深度+全局） | `scripts/rs_three_view.py` | `rs cam` | 实机（历史） | **实机验证**（曾三路出图） | 快速连跑时 Gemini 句柄释放延迟→已加重试；无硬件同步 |
 | 腕部深度视图 | `scripts/rs_cam_view.py` | `rs view` | 实机（历史） | 用过 | — |
-| 物体分割/深度测量/目标锁定 | `scripts/rs_object_view.py`+`vision/` | `rs view` | 离线+部分实机 | 离线用例全过（2026-11-02, 199 项目套件）；实机 bundle 重放一致 | **SAM 分支不可用**（无 sam2 包）；跨相机关联仅用户确认级；Insta360 当前未插 |
+| 物体分割/深度测量/目标锁定 | `scripts/rs_object_view.py`+`vision/` | `rs view` | 离线+部分实机 | 离线用例全过（2026-11-03, 238 项目套件）；`tests/vision_corpus` 回归语料上线（9 合成+9 实机，Phase A）；实机 bundle 重放一致 | **SAM 分支不可用**（无 sam2 包）；跨相机关联仅用户确认级；9 个实机 bundle 纯回放 0 实例（语料缺口，见 vision_corpus README）；Insta360 当前未插 |
 | FK/IK/碰撞/路径 | `scripts/rs_kinematics/` | `rs fk/ik/path/check-pose` | 离线测试+上游数值对照 | **离线验证**（90 测试 2026-11-02；FK 与上游逐位一致、IK Δq≤0.25°） | 映射=恒等假设未实测；TCP 未尺量；碰撞上限 partial |
 | 离线抓取候选评估 | `rs_kinematics/grasp.py` | `rs grasp` | 离线 | **离线验证**（2026-11-02）：预抓×观察组合、统一 deadline、任务秩检查 | `executable` 恒 False（缺腕部相机/支架几何）；visibility 恒 unknown；不接自动抓取 |
 | 手眼标定 | `rs_kinematics/handeye.py`+官方 collect | — | 文件验证 | **未做**：标定没跑过；npz 不存在 | 相机支架刚性、--manual 流程、rebotarm 环境待建 |
