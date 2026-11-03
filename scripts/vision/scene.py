@@ -4,6 +4,7 @@ These types say nothing about grasps — every object is only a *candidate*."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
@@ -157,6 +158,52 @@ def allow_mask_on_frame(result: SceneResult | None, frame_seq: int,
             and result.roi_version != current_roi_version:
         return False
     return bool(presentation(result, now, stale_ms)["draw_masks"])
+
+
+class Validity(NamedTuple):
+    ok: bool
+    reason: str          # '' when ok
+
+
+def view_moved(result) -> bool:
+    """Plane-change warnings on a result mean the wrist view — hence every
+    measurement derived from that frame — moved; the result's geometry is
+    void even while it is still fresh."""
+    return result is not None and any(
+        '作废' in w or '视角变化' in w or 'moved' in w
+        for w in result.warnings)
+
+
+def result_validity(result, now, *, stale_ms, stream_stale_ms,
+                    last_capture_t, capture_error=None,
+                    current_roi_version=None, moving=False,
+                    stable_since=0.0) -> Validity:
+    """THE one target-validity check shared by display, clicks, lock
+    updates, coordinate output and saved bundles.
+
+    `now` and `last_capture_t` are monotonic CAPTURE-clock times — a UI
+    refresh never extends validity; the moment the data behind a target
+    can no longer be trusted the target is not valid, even if no newer
+    frame exists to replace it. Checks run in order, first failure wins.
+    """
+    if capture_error:
+        return Validity(False, 'capture_error')
+    if (now - last_capture_t) * 1000.0 > float(stream_stale_ms):
+        return Validity(False, 'stream_stale')
+    if result is None:
+        return Validity(False, 'no_result')
+    if result.age_ms(now) > float(stale_ms):
+        return Validity(False, 'result_stale')
+    if current_roi_version is not None \
+            and result.roi_version != current_roi_version:
+        return Validity(False, 'roi_version')
+    if moving:
+        return Validity(False, 'camera_moving')
+    if stable_since != 0 and result.t_capture < stable_since:
+        return Validity(False, 'pre_motion')
+    if view_moved(result):
+        return Validity(False, 'view_moved')
+    return Validity(True, '')
 
 
 @dataclass

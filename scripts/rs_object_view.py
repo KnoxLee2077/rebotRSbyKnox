@@ -37,7 +37,7 @@ from rs_three_view import GlobalCamera, tile, find_insta  # reuse, no copy
 
 from vision.config import load_config
 from vision.scene import (FramePacket, Instance, InstanceMetrics, SceneResult,
-                          allow_mask_on_frame, presentation)
+                          result_validity, view_moved)
 from vision.table_segmentation import (extract_candidates, fit_table,
                                        plane_change_notes, rect_mask,
                                        self_mask_flood, _contour)
@@ -90,11 +90,13 @@ class UiState:
                 'clean', rect_to_polygon(self.clean_roi), 'clean') \
                 if self.clean_roi else None
             sc = self.cfg.selection
+            stale = self.cfg.inference.stale_ms
             self.lock_w = TargetLock(sc.stable_frames, sc.lost_frames,
-                                     sc.ambig_iou, sc.size_jump)
+                                     sc.ambig_iou, sc.size_jump,
+                                     max_age_ms=stale)
             self.lock_g = TargetLock(sc.stable_frames, sc.lost_frames,
                                      sc.ambig_iou, sc.size_jump,
-                                     depth_capable=False)
+                                     depth_capable=False, max_age_ms=stale)
             self.assoc = AssocStore()      # cross-camera link, provenance kept
             self.g_rois = None             # created at first global frame
             # P1/P2 runtime state — filled from disk at startup or by
@@ -185,16 +187,17 @@ class GlobalScanWorker(threading.Thread):
         self.latest_seq = 0
         self.latest_roi_version = -1
         self.latest_t = 0.0                    # scan finish time (monotonic)
+        self.latest_t_capture = 0.0            # capture time of the scanned frame
         self.hz = 0.0
         self.last_ms = 0.0
         self.scan_seq = 0
         self.scanner = None                    # created inside run(): owned
         self._cfg = cfg.global_cam
 
-    def submit(self, frame, roi_mask=None, roi_version=0):
+    def submit(self, frame, roi_mask=None, roi_version=0, t_capture=None):
         """Non-blocking: newest frame+ROI snapshot wins; old work dropped."""
         with self._mail_lock:
-            self._mail = (frame, roi_mask, roi_version)
+            self._mail = (frame, roi_mask, roi_version, t_capture)
         self._wake.set()
 
     def op(self, fn):
@@ -207,6 +210,12 @@ class GlobalScanWorker(threading.Thread):
     def result(self):
         with self._result_lock:
             return list(self.latest), self.scan_seq, self.latest_roi_version
+
+    def result_capture_t(self):
+        """Capture time of the frame the published result was computed on
+        — the clock the lock's freshness must be judged by."""
+        with self._result_lock:
+            return self.latest_t_capture
 
     def run(self):
         scanner = GlobalScanner(self._cfg)
@@ -227,7 +236,7 @@ class GlobalScanWorker(threading.Thread):
                     print(f'[vision] global op failed: {exc}', flush=True)
             if mail is None:
                 continue
-            frame, roi_mask, roi_ver = mail
+            frame, roi_mask, roi_ver, t_cap = mail
             if now - scanner.last_scan < self._cfg.rescan_every_s:
                 continue                     # low-frequency by design
             scanner.roi_poly_mask = roi_mask
@@ -239,6 +248,7 @@ class GlobalScanWorker(threading.Thread):
                 self.latest_seq = self.scan_seq = self.scan_seq + 1
                 self.latest_roi_version = roi_ver
                 self.latest_t = time.monotonic()
+                self.latest_t_capture = t_cap or 0.0
             count += 1
             if now - tick >= 1.0:
                 self.hz = count / (now - tick)
@@ -255,6 +265,7 @@ class _NullGlobal:
     def submit(self, *a, **k): pass
     def op(self, fn): pass
     def result(self): return [], 0, -1
+    def result_capture_t(self): return 0.0
     def stop(self): pass
 
 
@@ -897,7 +908,7 @@ def _rgb_candidate(mask):
 def _info_panel(state, res, sel_label, width, min_h=220):
     """Right-sidebar info block: selected target details + reject summary +
     reject-pipeline diagnosis — details live HERE, not on the object."""
-    h = max(min_h, 60 + 7 * 20)
+    h = max(min_h, 60 + 8 * 20)
     panel = np.full((h, width, 3), 24, np.uint8)
     y = 0
 
@@ -934,7 +945,9 @@ def _info_panel(state, res, sel_label, width, min_h=220):
         line('none — click an object', (120, 120, 120))
     lw = state.lock_w
     if lw.record is not None:
-        out = lw.output(inst)
+        out = lw.output(inst, now=time.monotonic())
+        if lw.state == 'expired':
+            line('EXPIRED 已过期 — 重新点击确认', (40, 60, 230))
         line(f'lock S{lw.record.selection_id} {lw.state} — {lw.reason[:38]}',
              (140, 220, 140))
         line(f'id={out["identity_valid"]} loc={out["localization_valid"]} '
@@ -1135,7 +1148,7 @@ def draw_global(frame, objects, selected, roi, rois=None):
 
 
 def save_bundle(root: Path, result: SceneResult, global_frame, g_objects,
-                cfg, selected, previews=None):
+                cfg, selected, previews=None, validity=None):
     d = root / time.strftime("objs-%Y%m%d-%H%M%S")
     d.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(d / "rgb.png"), result.rgb)
@@ -1186,6 +1199,7 @@ def save_bundle(root: Path, result: SceneResult, global_frame, g_objects,
         "instances": insts,
         "model_versions": result.model_versions,
         "config_path": cfg.path,
+        "validity_at_save": validity,
         "warnings": result.warnings}
     (d / "result.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False))
     return d
@@ -1391,6 +1405,7 @@ def main():
     g_objects, g_selected = [], None
     g_manual = []                 # clicked additions kept between rescans
     g_scan_seq, g_res_roi_ver = 0, -1
+    g_valid_until = 0.0           # monotonic deadline for trusting g stream
     last_g_frame = None
     mode, edges, blend = 'depth', True, False
     objects_only = False
@@ -1661,6 +1676,12 @@ def main():
 
     def select_wrist(uv):
         u, v = uv
+        # same validity window the loop uses, re-evaluated at CLICK time —
+        # stale data must not probe, cancel, or select
+        if time.monotonic() > shown.get('valid_until', 0):
+            print('[vision] 结果已过期/不可用，未选择 — 等待新的分析结果',
+                  flush=True)
+            return
         res = shown['res']
         bound = shown['bound']
         inside = []
@@ -1696,7 +1717,8 @@ def main():
                     nxt = inside[(ids.index(cur) + 1) % len(inside)]
                 rec = state.lock_w.select(
                     'wrist', nxt, res.frame_seq,
-                    res.roi_version, res.frame_seq, u, v)
+                    res.roi_version, res.frame_seq, u, v,
+                    t_capture=res.t_capture)
                 state.selected = nxt.label
                 chosen = nxt.label
                 overlap_note = (f' — {len(inside)} overlapping candidates, '
@@ -1725,6 +1747,13 @@ def main():
     def pick_global(uv, gframe):
         nonlocal g_selected
         u, v = uv
+        # same rule as the wrist: an untrusted global stream must not
+        # select or clear a selection — the click window is the stream's
+        # own capture age, re-evaluated now
+        if time.monotonic() > g_valid_until:
+            print('[vision] 结果已过期/不可用，未选择 — 等待新的分析结果',
+                  flush=True)
+            return
         inside = [o for o in g_objects + g_manual
                   if o.mask is not None and o.mask[v, u]]
         if not inside:
@@ -1750,7 +1779,8 @@ def main():
                        else g_res_roi_ver)
             rec = state.lock_g.select(
                 'global', nxt, getattr(gframe, 'seq', 0),
-                roi_ver, g_scan_seq, u, v)
+                roi_ver, g_scan_seq, u, v,
+                t_capture=gwork.result_capture_t())
             g_selected = nxt.label
             # cross-camera link: only while a wrist selection exists —
             # always 'user_confirmed', never presented as geometric proof
@@ -1918,44 +1948,58 @@ def main():
                 # immutable ROI snapshot + version, newest frame only —
                 # the worker never touches UI state and never blocks it
                 gwork.submit(frame, gr.search_mask(frame.shape[:2]),
-                             gr.version)
+                             gr.version, t_capture=gts)
             g_objects, g_scan_seq, g_res_roi_ver = gwork.result()
             # a scan computed under an older ROI version is not usable this
             # iteration — no draw, pick or lock update from stale geometry
             if state.g_rois is not None \
                     and g_res_roi_ver != state.g_rois.version:
                 g_objects = []
+            # the same validity rule for the global side, judged on the
+            # Insta360 capture clock (gts is time.monotonic at grab)
+            g_reason = ('capture_error'
+                        if camera is None or gerr is not None
+                        else 'stream_stale'
+                        if not gts or (now - gts) * 1000.0
+                        > cfg.inference.stream_stale_ms
+                        else 'roi_version'
+                        if (state.g_rois is not None
+                            and g_res_roi_ver != state.g_rois.version)
+                        else '')
+            g_ok = not g_reason
+            g_valid_until = (gts + cfg.inference.stream_stale_ms / 1000.0
+                             if g_ok else 0.0)
 
             res = worker.result()
-            view_state = presentation(res, now, cfg.inference.stale_ms)
             stream_dead = ((now - pkt.t_capture) * 1000.0
                            > cfg.inference.stream_stale_ms) or bool(wrist.error)
             fm = view_mode['forced']
-            # after motion, only results computed on post-stable captures are
-            # valid — a pre-move result is never repainted as current
-            post_stable = (res is None
-                           or res.t_capture >= motion['stable_since']
-                           or motion['stable_since'] == 0)
-            bound = (view_state['source'] == 'result'
-                     and allow_mask_on_frame(
-                         res, res.frame_seq, now, cfg.inference.stale_ms,
-                         current_roi_version=state.wrist_rois.version)
-                     and post_stable
-                     and fm != 'live'
-                     and (fm == 'analysis' or not moving))
+            # THE one validity rule: display, clicks, lock updates,
+            # coordinate output and saved bundles share it. Everything
+            # keys off capture time — a UI refresh never extends it.
+            wv = result_validity(
+                res, now, stale_ms=cfg.inference.stale_ms,
+                stream_stale_ms=cfg.inference.stream_stale_ms,
+                last_capture_t=pkt.t_capture, capture_error=wrist.error,
+                current_roi_version=state.wrist_rois.version,
+                moving=moving, stable_since=motion['stable_since'])
+            bound = wv.ok and fm != 'live'
             with state.lock:
-                sel = state.selected if view_state['targets_valid'] else None
-            if wrist.error:
+                sel = state.selected if wv.ok else None
+            if wv.reason == 'capture_error':
                 banner = "WRIST CAPTURE ERROR"
-            elif stream_dead:
+            elif wv.reason == 'stream_stale':
                 banner = "WRIST STREAM STALE"
-            elif view_state['stale']:
+            elif wv.reason == 'result_stale':
                 banner = "RESULT STALE - not a valid target"
-            elif moving:
+            elif wv.reason == 'camera_moving':
                 banner = (f"MOVING (diff {motion['diff']:.1f}) - preview "
                           "only, analysis resumes ~0.3s after stable")
             elif fm == 'live':
                 banner = "LIVE preview - 'v' for analysis view"
+            elif not wv.ok and wv.reason != 'no_result':
+                banner = (f"RESULT UNUSABLE ({wv.reason}) - not a valid "
+                          "target")
             else:
                 banner = ""
             if bound:
@@ -1966,7 +2010,13 @@ def main():
                 show_dep = draw_depth(res, args_like, mode, objects_only,
                                       edges, res.rgb if blend else None,
                                       sel, False, banner)
-                shown.update(bound=True, mm=res.mm, k=res.k, res=res)
+                shown.update(bound=True, mm=res.mm, k=res.k, res=res,
+                             valid_until=min(
+                                 res.t_capture
+                                 + cfg.inference.stale_ms / 1000.0,
+                                 pkt.t_capture
+                                 + cfg.inference.stream_stale_ms / 1000.0),
+                             roi_version=res.roi_version)
             else:
                 live = SceneResult(pkt.seq, pkt.t_capture, pkt.t_capture,
                                    pkt.rgb, pkt.mm, pkt.mm_view, pkt.valid,
@@ -1987,16 +2037,18 @@ def main():
                                       disp_w=args.panel_width * 2)
                 show_dep = draw_depth(live, args_like, mode, False,
                                       edges, None, None, False, banner)
-                shown.update(bound=False, mm=pkt.mm, k=pkt.k, res=None)
+                shown.update(bound=False, mm=pkt.mm, k=pkt.k, res=None,
+                             valid_until=0.0, roi_version=0)
 
             # ---------- target lock + association housekeeping ----------
             with state.lock:
                 rec_w = state.lock_w.record
                 if rec_w is not None:
-                    # only a bound result is an observation: an unbound /
+                    # only a VALID result is an observation: an unbound /
                     # hidden / moving / stale / old-ROI frame must not
-                    # count as either a hit or a miss
-                    if bound:
+                    # count as either a hit or a miss (fm='live' still
+                    # counts — the data itself is trusted)
+                    if wv.ok:
                         matched = next(
                             (i for i in res.instances
                              if i.track_id == rec_w.track_id), None)
@@ -2017,13 +2069,12 @@ def main():
                                    and matched.metrics.status == 'ok')
                         state.lock_w.update(matched, mok, ambiguous,
                                             frame_seq=res.frame_seq,
+                                            t_capture=res.t_capture,
                                             now=now)
                     # wrist view moved? plane-change warnings invalidate the
                     # selection, the cross-camera link AND the global
                     # self-zone (a fixed-pose mask is void once the arm moves)
-                    if res is not None and any(
-                            '作废' in w or '视角变化' in w or
-                            'moved' in w for w in res.warnings):
+                    if view_moved(res):
                         state.lock_w.invalidate('wrist view moved')
                         state.assoc.clear('wrist view moved')
                         if state.g_rois is not None and \
@@ -2033,22 +2084,27 @@ def main():
                             print('[vision] arm moved — global self-zone '
                                   'invalidated; redraw after posing '
                                   "(shift+drag or 'g' + drag)", flush=True)
+                # expiry runs EVERY loop — a target goes 'expired' the
+                # moment its data can't be trusted, no new frame needed
+                state.lock_w.tick(now, wv.ok, wv.reason)
                 rec_g = state.lock_g.record
                 # same rule as the wrist: only a scan result produced under
                 # the current ROI version is an observation
-                if rec_g is not None and state.g_rois is not None \
-                        and g_res_roi_ver == state.g_rois.version:
+                if rec_g is not None and g_ok:
                     g_now = next((o for o in g_objects + g_manual
                                   if o.track_id == rec_g.track_id), None)
                     state.lock_g.update(g_now, False,
                                         any(o.uncertain for o in
                                             g_objects + g_manual
                                             if o.track_id == rec_g.track_id),
-                                        frame_seq=g_scan_seq, now=now)
+                                        frame_seq=g_scan_seq,
+                                        t_capture=gwork.result_capture_t(),
+                                        now=now)
+                state.lock_g.tick(now, g_ok, g_reason)
                 a = state.assoc.update(
                     state.lock_w.state,
                     state.lock_g.record is not None and
-                    state.lock_g.state != 'lost',
+                    state.lock_g.state not in ('lost', 'expired'),
                     now)
 
             if key == ord('o'):
@@ -2066,7 +2122,8 @@ def main():
                     gwork.submit(last_g_frame,
                                  gr.search_mask(last_g_frame.shape[:2])
                                  if gr else None,
-                                 gr.version if gr else 0)
+                                 gr.version if gr else 0,
+                                 t_capture=gts)
             elif key == ord('v'):
                 order = [None, 'live', 'analysis']
                 i = (order.index(view_mode['forced']) + 1) % len(order)
@@ -2211,9 +2268,13 @@ def main():
                         print(f"[vision] {g_selected} 已排除", flush=True)
             elif key == ord('s'):
                 if bound and res is not None:
+                    val = {"ok": bool(wv.ok),
+                           "result_age_ms": res.age_ms(now),
+                           "stream_age_ms": (now - pkt.t_capture) * 1000.0}
                     out = save_bundle(Path(args.snapshot_dir), res,
                                       last_g_frame, g_objects + g_manual,
-                                      cfg, sel, (show_rgb, show_dep))
+                                      cfg, sel, (show_rgb, show_dep),
+                                      validity=val)
                     print(f"[vision] saved {out}", flush=True)
                 else:
                     print('[vision] 没有未过期的结果，未保存', flush=True)
@@ -2232,7 +2293,7 @@ def main():
                       f'{res.infer_ms():.0f}ms' if res else 'Wrist RGB',
                       f'Wrist depth {"objects" if objects_only else mode}'
                       f' | age {age:.0f}ms (capture-based)'
-                      + ('' if view_state['targets_valid']
+                      + ('' if wv.ok
                          else ' | targets INVALID')
                       + (' | LIVE' if fm == 'live' else '')
                       + (' | MOVING' if moving else '')]
@@ -2288,7 +2349,7 @@ def main():
                     status = (f"plane {'ok' if p.ok else 'N/A'} "
                               f"σ={p.resid_sigma_mm:.1f}mm inl={p.inlier_ratio:.2f} "
                               f"| instances {len(res.instances)} "
-                              f"| {'targets OK' if view_state['targets_valid'] else 'targets INVALID'}")
+                              f"| {'targets OK' if wv.ok else 'targets INVALID'}")
                     if res.warnings:
                         status += ' | ' + '; '.join(res.warnings[:2])[:80]
             # combined dual-camera + lock + association line — the spec's
@@ -2303,15 +2364,16 @@ def main():
                 if lw.record is not None:
                     parts.append(
                         f"sel S{lw.record.selection_id}:{lw.record.label} "
-                        f"{lw.state}"
-                        + (f" age{lw.output().get('data_age_ms', 0):.0f}ms"
+                        f"{'EXPIRED' if lw.state == 'expired' else lw.state}"
+                        + (f" age{lw.output(now=now).get('data_age_ms', 0):.0f}ms"
                            if lw.state not in ('none',) else ''))
                     if lw.state == 'lost' and state.lock_g.record is not None:
                         parts.append('global-selected, wrist blind')
                 if state.lock_g.record is not None:
-                    parts.append(f"g-sel S{state.lock_g.record.selection_id}:"
-                                 f"{state.lock_g.record.label} "
-                                 f"{state.lock_g.state}")
+                    lg = state.lock_g
+                    parts.append(f"g-sel S{lg.record.selection_id}:"
+                                 f"{lg.record.label} "
+                                 f"{'EXPIRED' if lg.state == 'expired' else lg.state}")
                 a = state.assoc.current
                 if a is not None:
                     parts.append(f"assoc {a.status}({a.source})")

@@ -1120,6 +1120,25 @@ class TestNonBlockingUi(unittest.TestCase):
         self.assertEqual(roi_ver, 9)
         self.assertGreaterEqual(seq, 1)
 
+    def test_result_capture_t_published(self):
+        # the scanned frame's capture time is what lock freshness keys off
+        import rs_object_view as view
+        cfg = load_config()
+        cfg.global_cam.rescan_every_s = 0.0
+        w = view.GlobalScanWorker(cfg)
+        w.start()
+        self.addCleanup(w.stop_event.set)
+        deadline = time.monotonic() + 3
+        while w.scanner is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(w.result_capture_t(), 0.0)
+        frame = np.zeros((60, 80, 3), np.uint8)
+        w.submit(frame, np.ones((60, 80), bool), 9, t_capture=42.5)
+        deadline = time.monotonic() + 3
+        while w.scan_seq == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(w.result_capture_t(), 42.5)
+
 
 class TestAssociation(unittest.TestCase):
     def test_user_confirmed_link_and_degrade(self):
@@ -1135,6 +1154,14 @@ class TestAssociation(unittest.TestCase):
         store.update('lost', False)
         self.assertEqual(store.current.status, 'broken')
         self.assertGreaterEqual(len(a.history), 2)
+
+    def test_expired_breaks_like_lost(self):
+        from vision.association import AssocStore
+        store = AssocStore()
+        store.link_user(1, 5)
+        store.update('expired', True)
+        self.assertEqual(store.current.status, 'broken')
+        self.assertIn('expired', store.current.note)
 
     def test_clear(self):
         from vision.association import AssocStore
@@ -1218,6 +1245,175 @@ class TestTableColourEstimate(unittest.TestCase):
         self.assertEqual(len(a), len(b))
         for ma, mb in zip(a, b):
             self.assertTrue(np.array_equal(ma, mb))
+
+
+class TestResultValidity(unittest.TestCase):
+    """The ONE validity check shared by display/clicks/locks/output: a
+    target stops being valid the moment its data can't be trusted."""
+
+    def _res(self, t_capture, seq=41, roi_version=1, warnings=None):
+        r = _result_stub(seq=seq)
+        r.t_capture = t_capture
+        r.t_done = t_capture
+        r.roi_version = roi_version
+        r.warnings = warnings or []
+        return r
+
+    def _check(self, res, now, **kw):
+        from vision.scene import result_validity
+        args = dict(stale_ms=2000, stream_stale_ms=1000,
+                    last_capture_t=now - 0.05)
+        args.update(kw)
+        return result_validity(res, now, **args)
+
+    def test_baseline_ok(self):
+        now = time.monotonic()
+        res = self._res(now - 0.1)
+        v = self._check(res, now, current_roi_version=1)
+        self.assertTrue(v.ok)
+        self.assertEqual(v.reason, '')
+
+    def test_stream_gap_invalidates_fresh_result(self):
+        # the reported gap: the result itself is <2s old but the capture
+        # stream died 1.5s ago — nothing fresh is coming
+        now = time.monotonic()
+        res = self._res(now - 1.5)
+        v = self._check(res, now, last_capture_t=now - 1.5)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.reason, 'stream_stale')
+
+    def test_capture_error_wins_first(self):
+        now = time.monotonic()
+        res = self._res(now - 0.05)
+        v = self._check(res, now, capture_error='usb timeout')
+        self.assertEqual(v.reason, 'capture_error')
+
+    def test_inference_stopped_result_stale(self):
+        now = time.monotonic()
+        res = self._res(now - 2.5)
+        v = self._check(res, now, last_capture_t=now - 0.05)
+        self.assertEqual(v.reason, 'result_stale')
+
+    def test_old_roi_version(self):
+        now = time.monotonic()
+        res = self._res(now - 0.05, roi_version=1)
+        v = self._check(res, now, current_roi_version=2)
+        self.assertEqual(v.reason, 'roi_version')
+
+    def test_moving_and_pre_motion_and_view_moved(self):
+        now = time.monotonic()
+        res = self._res(now - 0.3)
+        v = self._check(res, now, moving=True)
+        self.assertEqual(v.reason, 'camera_moving')
+        res2 = self._res(now - 1.0)
+        v = self._check(res2, now, stable_since=now - 0.5)
+        self.assertEqual(v.reason, 'pre_motion')
+        res3 = self._res(now - 0.05, warnings=['wrist view moved'])
+        v = self._check(res3, now)
+        self.assertEqual(v.reason, 'view_moved')
+
+    def test_repeated_old_frame_ages_on_its_own(self):
+        # same result + same last capture — validity decays with time,
+        # no new frame needed
+        t0 = time.monotonic()
+        res = self._res(t0)
+        v = self._check(res, t0 + 0.5, last_capture_t=t0)
+        self.assertTrue(v.ok)
+        v = self._check(res, t0 + 1.5, last_capture_t=t0)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.reason, 'stream_stale')
+
+
+class TestLockExpiry(unittest.TestCase):
+    """TargetLock expiry: terminal like 'lost', aged on the capture clock,
+    self-protecting output even when tick() is not called."""
+
+    def _inst(self, status='ok', track_id=7):
+        from vision.scene import Candidate, Instance, InstanceMetrics
+        m = np.zeros((60, 80), bool)
+        m[10:20, 10:20] = True
+        cand = Candidate(m, np.zeros((4, 1, 2), np.int32), (10, 10, 10, 10),
+                         m.copy())
+        ok = status == 'ok'
+        return Instance('W01', track_id, cand,
+                        InstanceMetrics(status,
+                                        z_mm=300.0 if ok else None,
+                                        valid_depth_ratio=0.9 if ok else 0.0,
+                                        surface_point_camera_m=(0.1, 0.0, 0.3)
+                                        if ok else None))
+
+    def _stable_lock(self, t_capture=100.0):
+        from vision.selection import TargetLock
+        lock = TargetLock(max_age_ms=2000)
+        inst = self._inst()
+        lock.select('wrist', inst, 1, 1, 1, 0, 0, t_capture=t_capture)
+        for s in (1, 2, 3):
+            lock.update(inst, True, False, frame_seq=s, t_capture=t_capture)
+        self.assertEqual(lock.state, 'stable_ok')
+        return lock, inst
+
+    def test_output_gates_on_fresh_matching_inst(self):
+        # real-clock lock: _last_obs_t falls back to time.monotonic() when
+        # t_capture is not given, so output(now=None) is fresh
+        from vision.selection import TargetLock
+        lock = TargetLock(max_age_ms=2000)
+        inst = self._inst()
+        lock.select('wrist', inst, 1, 1, 1, 0, 0)
+        for _ in range(3):
+            lock.update(inst, True, False)
+        self.assertEqual(lock.state, 'stable_ok')
+        out = lock.output()                        # no live observation
+        self.assertFalse(out['localization_valid'])
+        self.assertIsNone(out['surface_point_camera_m'])
+        self.assertTrue(out['identity_valid'])     # identity still trusted
+        out = lock.output(self._inst(status='n/a'))
+        self.assertFalse(out['localization_valid'])
+        out = lock.output(self._inst(track_id=9))  # different track
+        self.assertFalse(out['localization_valid'])
+
+    def test_output_ages_without_tick(self):
+        lock, inst = self._stable_lock()
+        out = lock.output(inst, now=102.5)
+        self.assertFalse(out['identity_valid'])
+        self.assertFalse(out['localization_valid'])
+        self.assertIsNone(out['surface_point_camera_m'])
+        self.assertAlmostEqual(out['data_age_ms'], 2500.0, delta=1.0)
+
+    def test_unusable_stream_expires_terminally(self):
+        lock, inst = self._stable_lock()
+        lock.tick(100.5, usable=False, reason='stream_stale')
+        self.assertEqual(lock.state, 'expired')
+        self.assertIsNotNone(lock.last_good)       # reference kept
+        out = lock.output(inst, now=100.6)
+        self.assertFalse(out['identity_valid'])
+        self.assertFalse(out['localization_valid'])
+        self.assertIsNone(out['surface_point_camera_m'])
+        self.assertTrue(out['expired'])
+        # a fresh hit does NOT recover it — only a new select() does
+        lock.update(inst, True, False, frame_seq=4, t_capture=101.0)
+        self.assertEqual(lock.state, 'expired')
+        lock.tick(101.1, usable=True)
+        self.assertEqual(lock.state, 'expired')
+        lock.select('wrist', inst, 2, 2, 2, 0, 0, t_capture=101.5)
+        self.assertEqual(lock.state, 'pending')
+
+    def test_miss_only_stream_expires(self):
+        lock, inst = self._stable_lock()
+        # usable stream but only misses — _last_obs_t stays at the last hit
+        for s in (4, 5, 6):
+            lock.update(None, True, False, frame_seq=s, t_capture=101.0)
+        lock.tick(102.5, usable=True)
+        self.assertEqual(lock.state, 'expired')
+        self.assertIn('no fresh observation', lock.reason)
+
+    def test_expiry_uses_capture_time_not_ui_time(self):
+        # the UI may refresh at any rate — ageing keys off the frame's
+        # capture time only
+        lock, inst = self._stable_lock()
+        lock.update(inst, True, False, frame_seq=4, t_capture=100.0,
+                    now=101.9)
+        lock.tick(102.1, usable=True)
+        self.assertEqual(lock.state, 'expired')
 
 
 def _flat(h, w, z=400.0):

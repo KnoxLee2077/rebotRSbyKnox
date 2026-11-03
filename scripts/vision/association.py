@@ -76,9 +76,10 @@ class AssocStore:
         a = self.current
         if a is None:
             return None
-        if not global_present or wrist_state == 'lost':
+        if not global_present or wrist_state in ('lost', 'expired'):
             a.degrade('broken',
-                      'wrist lost' if wrist_state == 'lost'
+                      f'wrist {wrist_state}'
+                      if wrist_state in ('lost', 'expired')
                       else 'global side not reporting the object')
         elif wrist_state == 'uncertain':
             a.degrade('uncertain', 'wrist identity ambiguous')

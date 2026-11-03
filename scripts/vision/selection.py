@@ -22,6 +22,10 @@ States:
                   TIME-STAMPED REFERENCE only — never reported as current,
                   and NEVER auto-recovered by a lookalike (v1 rule: user
                   must re-select)
+    expired     - the data behind the target stopped being trustworthy
+                  (stream stale, no fresh observation in max_age_ms);
+                  identity kept for display only, terminal like 'lost' —
+                  only a new select() makes the lock usable again
 
 Other rules this implements:
   - stability counts distinct NEW observation frames — re-feeding the same
@@ -37,7 +41,8 @@ from typing import ClassVar
 
 import numpy as np
 
-STATES = ('none', 'pending', 'stable_ok', 'stable_nod', 'uncertain', 'lost')
+STATES = ('none', 'pending', 'stable_ok', 'stable_nod', 'uncertain',
+          'lost', 'expired')
 
 STABLE_FRAMES = 3          # consecutive matched NEW frames before 'stable'
 LOST_FRAMES = 4            # consecutive misses before 'lost'
@@ -82,6 +87,7 @@ class TargetLock:
     ambig_iou: float = AMBIG_IOU
     size_jump: float = SIZE_JUMP
     depth_capable: bool = True   # False for the 2-D-only global camera
+    max_age_ms: float = 2000.0   # observation expiry (capture-time based)
     _next_id: ClassVar[int] = 0
 
     def __post_init__(self):
@@ -92,18 +98,20 @@ class TargetLock:
         self._missed = 0
         self._area_ref = 0.0
         self._seen_seq: set = set()      # distinct frames counted for stability
+        self._last_obs_t = None          # capture t of the last real observation
         self.reason = ''
         self.mask_version = 0
 
     # ------------------------------------------------ select / deselect
     def select(self, camera, inst, frame_seq, roi_version, result_seq, u, v,
-               now=None):
+               now=None, t_capture=None):
         mask, track_id, label = _obs(inst)
         TargetLock._next_id += 1
+        now = time.monotonic() if now is None else now
         self.record = SelectionRecord(TargetLock._next_id, camera, frame_seq,
                                       roi_version, result_seq, track_id,
-                                      label, u, v,
-                                      now if now is not None else time.monotonic())
+                                      label, u, v, now)
+        self._last_obs_t = t_capture if t_capture is not None else now
         self.state = 'pending'
         self._streak = 0
         self._missed = 0
@@ -118,6 +126,7 @@ class TargetLock:
         self.record = None
         self.last_good = None
         self._seen_seq = set()
+        self._last_obs_t = None
         self.reason = 'cancelled by user'
 
     def invalidate(self, reason):
@@ -129,9 +138,32 @@ class TargetLock:
             self.reason = (f'invalidated: {reason}; re-selection requires '
                            'user confirmation')
 
+    # ------------------------------------------------ per-loop expiry
+    def tick(self, now, usable=True, reason=''):
+        """Expiry check the caller runs every UI loop: the target stops
+        being usable the moment its data can't be trusted — even when no
+        new frame arrives. `usable` is the shared result/stream validity;
+        freshness ages from the last real observation's CAPTURE time
+        (misses never refresh it). 'expired' is terminal like 'lost'."""
+        if self.record is None or self.state in ('none', 'lost', 'expired'):
+            return
+        if not usable:
+            self._expire(reason or 'data not usable')
+            return
+        if self._last_obs_t is not None \
+                and (now - self._last_obs_t) * 1000.0 > self.max_age_ms:
+            self._expire(
+                f'no fresh observation for '
+                f'{(now - self._last_obs_t) * 1000.0:.0f} ms')
+
+    def _expire(self, reason):
+        self.state = 'expired'
+        self.reason = (f'expired: {reason} — '
+                       '已过期，重新点击确认后才能使用')
+
     # ------------------------------------------------ per-frame update
     def update(self, inst, metrics_ok: bool, ambiguous: bool,
-               frame_seq: int | None = None, now=None):
+               frame_seq: int | None = None, now=None, t_capture=None):
         """Called every fresh inference frame while a selection exists.
 
         inst      : wrist Instance or GlobalObject (matched), or None
@@ -139,13 +171,15 @@ class TargetLock:
                     the depth-less global camera)
         frame_seq : inference result seq — the same seq twice is ONE
                     observation, it must not add stability again
+        t_capture : capture time of the frame inst was observed in —
+                    only a hit refreshes the expiry clock
         """
         if self.state == 'none' or self.record is None:
             return
         now = time.monotonic() if now is None else now
-        # Once lost the lock never self-recovers — a lookalike reappearing
-        # is not the user's object until they re-select it.
-        if self.state == 'lost':
+        # Once lost or expired the lock never self-recovers — a lookalike
+        # reappearing is not the user's object until they re-select it.
+        if self.state in ('lost', 'expired'):
             return
         # distinct-frame gating for BOTH branches: the same result seq
         # re-sent is ONE observation — no extra stability, no extra miss.
@@ -172,6 +206,7 @@ class TargetLock:
             return
         mask, _, _ = _obs(inst)
         self._missed = 0
+        self._last_obs_t = t_capture if t_capture is not None else now
         area = float(mask.sum())
         if self._area_ref > 0:
             jump = max(area, self._area_ref) / max(1.0, min(area, self._area_ref))
@@ -205,13 +240,27 @@ class TargetLock:
                           f'{self.stable_frames})'
 
     # ------------------------------------------------ output record
-    def output(self, inst=None, assoc=None, age_ms=0.0):
-        """Structured target record. localization_valid means measured 3-D
-        was valid THIS update; it is never derived from the last_good mask
-        and never true for a camera without depth."""
+    def output(self, inst=None, assoc=None, now=None):
+        """Structured target record. Self-protecting even when tick() was
+        not called: freshness is recomputed here from the last real
+        observation's capture time. localization_valid means a measured
+        3-D point on THIS track is fresh AND usable right now — never
+        derived from last_good, never true on a camera without depth."""
         if self.record is None:
             return None
-        has_depth = self.state == 'stable_ok' and self.depth_capable
+        now = time.monotonic() if now is None else now
+        age_ms = (now - self._last_obs_t) * 1000.0 \
+            if self._last_obs_t is not None else 0.0
+        fresh = self._last_obs_t is not None and age_ms <= self.max_age_ms
+        inst_ok = (inst is not None
+                   and _obs(inst)[1] == self.record.track_id
+                   and getattr(inst, 'metrics', None)
+                   and inst.metrics.status == 'ok'
+                   and inst.metrics.surface_point_camera_m is not None)
+        identity_valid = (self.state in ('pending', 'stable_ok', 'stable_nod')
+                          and fresh)
+        has_depth = (self.state == 'stable_ok' and self.depth_capable
+                     and fresh and inst_ok)
         return {
             'selection_id': self.record.selection_id,
             'camera': self.record.camera,
@@ -223,16 +272,14 @@ class TargetLock:
             'state': self.state,
             'reason': self.reason,
             'data_age_ms': age_ms,
-            'identity_valid': self.state in
-            ('pending', 'stable_ok', 'stable_nod'),
+            'expired': self.state == 'expired',
+            'identity_valid': identity_valid,
             'localization_valid': has_depth,
             'association_valid': bool(
                 assoc is not None and assoc.get('status') == 'linked'
-                and self.state in ('stable_ok', 'stable_nod')),
+                and self.state in ('stable_ok', 'stable_nod') and fresh),
             'association': assoc,
             'surface_point_camera_m': (
-                inst.metrics.surface_point_camera_m
-                if inst is not None and hasattr(inst, 'metrics')
-                and inst.metrics else None),
+                inst.metrics.surface_point_camera_m if has_depth else None),
             'execution_permitted': False,   # always — vision is not a command
         }
