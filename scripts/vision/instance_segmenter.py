@@ -170,7 +170,13 @@ class _ProcSam:
         self._lock = threading.Lock()
         hello = {"op": "init", "checkpoint": cfg.checkpoint,
                  "model_cfg": cfg.model_cfg, "device": cfg.device}
-        resp = self._rpc(hello)
+        try:
+            resp = self._rpc(hello)
+        except Exception:
+            # a failed handshake must not leak the worker — it answers
+            # not-ok and keeps looping on stdin otherwise
+            self.close()
+            raise
         device = resp.get("device") or cfg.device
         print(f"[vision] SAM worker device: {device}", flush=True)
 
@@ -199,6 +205,10 @@ class _ProcSam:
     def close(self):
         if self.proc.poll() is None:
             self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()            # SIGTERM ignored -> reap it
 
 
 class Sam2Refiner:
