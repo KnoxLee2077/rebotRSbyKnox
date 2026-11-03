@@ -1097,8 +1097,16 @@ while True:
         if BEH == "init_fail":
             _write({"ok": False, "error": "mock init boom"})
             continue
+        if BEH == "hang_on_init":
+            import time
+            while True:
+                time.sleep(60)
         _write({"ok": True, "device": "mock-cpu"})
     elif msg.get("op") == "infer":
+        if BEH == "hang_on_infer":
+            import time
+            while True:
+                time.sleep(60)   # never answer; parent must reap on timeout
         if BEH == "crash_on_infer":
             os._exit(5)
         if BEH == "infer_fail":
@@ -1469,6 +1477,57 @@ class TestSamProtocolMock(unittest.TestCase):
         self.assertEqual(res.rejects.get('sam_accepted'), 1, res.rejects)
         self.assertTrue(any(i.cand.source == 'sam' for i in res.instances))
         h.close()
+
+    # ---- rpc timeout (S2) --------------------------------------------------
+    def test_sam_rpc_timeout_reaps_worker(self):
+        """Worker that never answers infer must not block forever: _rpc
+        hits rpc_timeout_s, kills/reaps the process, and refine falls
+        back to geometry with sam_failed + a warning."""
+        r = self._refiner(behavior='hang_on_infer', rpc_timeout_s=0.5)
+        m = np.zeros((H, W), bool)
+        m[10:30, 10:30] = True
+        cand = self._cand(m)
+        ctx = self._ctx()
+        t0 = time.monotonic()
+        r.refine(self._rgb(), [cand], ctx)
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 15.0, f'infer blocked {dt:.1f}s')
+        self.assertTrue(cand.sam_failed)
+        self.assertTrue(any('SAM 推理失败' in w for w in ctx['warnings']),
+                        ctx['warnings'])
+        self.assertIsNotNone(r.runner.proc.poll())   # reaped, not zombie
+
+    def test_sam_rpc_timeout_on_init(self):
+        """A worker that never answers init is killed by the handshake
+        timeout instead of hanging Sam2Refiner.__init__ forever."""
+        t0 = time.monotonic()
+        with self.assertRaises(Exception):
+            self._refiner(behavior='hang_on_init', rpc_timeout_s=0.5)
+        self.assertLess(time.monotonic() - t0, 15.0)
+
+    def test_fill_unknown_yaml_key_warns(self):
+        """S3: an unrecognized key inside a known section warns — silent
+        drops are how speckle_margin_mm died as a knob."""
+        import warnings
+        import yaml as _yaml
+        p = Path(self._tmp.name) / 'fake_cfg.yaml'
+        p.write_text(_yaml.safe_dump(
+            {'candidates': {'min_area_px': 250, 'no_such_knob': 9}}))
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter('always')
+            load_config(p)
+        self.assertTrue(any('candidates.no_such_knob' in str(w.message)
+                            for w in got), [str(w.message) for w in got])
+
+    def test_fill_current_yaml_no_warnings(self):
+        """The shipped production yaml must load clean — no unknown keys."""
+        import warnings
+        with warnings.catch_warnings(record=True) as got:
+            warnings.simplefilter('always')
+            load_config()
+        self.assertFalse([w for w in got
+                          if 'unknown key' in str(w.message)],
+                         [str(w.message) for w in got])
 
 
 class TestSelfMaskFlood(unittest.TestCase):
