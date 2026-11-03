@@ -1116,9 +1116,9 @@ class TestNonBlockingUi(unittest.TestCase):
         deadline = time.monotonic() + 3
         while w.scan_seq == 0 and time.monotonic() < deadline:
             time.sleep(0.05)
-        _, seq, roi_ver = w.result()
-        self.assertEqual(roi_ver, 9)
-        self.assertGreaterEqual(seq, 1)
+        snap = w.result()
+        self.assertEqual(snap.roi_version, 9)
+        self.assertGreaterEqual(snap.scan_seq, 1)
 
     def test_result_capture_t_published(self):
         # the scanned frame's capture time is what lock freshness keys off
@@ -1131,13 +1131,78 @@ class TestNonBlockingUi(unittest.TestCase):
         deadline = time.monotonic() + 3
         while w.scanner is None and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertEqual(w.result_capture_t(), 0.0)
+        self.assertEqual(w.result().t_capture, 0.0)
         frame = np.zeros((60, 80, 3), np.uint8)
         w.submit(frame, np.ones((60, 80), bool), 9, t_capture=42.5)
         deadline = time.monotonic() + 3
         while w.scan_seq == 0 and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertEqual(w.result_capture_t(), 42.5)
+        self.assertEqual(w.result().t_capture, 42.5)
+
+    def test_result_snapshot_never_mixes_fields(self):
+        """Two publications back to back: a reader holding ONE snapshot can
+        never see publication A's objects paired with publication B's
+        capture time — the old result()/result_capture_t() split allowed
+        exactly that race."""
+        import rs_object_view as view
+        cfg = load_config()
+        cfg.global_cam.rescan_every_s = 0.0
+        w = view.GlobalScanWorker(cfg)
+        w.start()
+        self.addCleanup(w.stop_event.set)
+        deadline = time.monotonic() + 3
+        while w.scanner is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        frame = np.zeros((60, 80, 3), np.uint8)
+        w.submit(frame, np.ones((60, 80), bool), 3, t_capture=100.0)
+        deadline = time.monotonic() + 3
+        while w.scan_seq < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        w.submit(frame, np.ones((60, 80), bool), 7, t_capture=200.0)
+        deadline = time.monotonic() + 3
+        while w.scan_seq < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        snap = w.result()
+        # every field of ONE read must belong to ONE publication: seq 2's
+        # scan ran under ROI v7 at t=200 — a snapshot may show the older
+        # publication (allowed lag), never a mix of the two
+        if snap.scan_seq == 1:
+            self.assertEqual((snap.roi_version, snap.t_capture), (3, 100.0))
+        else:
+            self.assertEqual(snap.scan_seq, 2)
+            self.assertEqual((snap.roi_version, snap.t_capture), (7, 200.0))
+
+    def test_live_stream_dead_detector_expires_boxes(self):
+        """The counterexample from review: capture keeps producing frames
+        (gts fresh) but the detector stopped publishing — the snapshot's
+        own t_capture is what judges it, so display/click/lock all die on
+        the RESULT deadline, not the stream deadline."""
+        import rs_object_view as view
+        now = 1000.0
+        snap = view.GlobalSnap(objects=[object()], scan_seq=5,
+                               roi_version=2, t_capture=998.0)
+        ok, reason, until = view.global_validity(
+            now, gts=999.9, gerr=None, camera_on=True, snap=snap,
+            current_roi_version=2, detect_on=True,
+            stale_ms=2000.0, stream_stale_ms=1000.0)
+        self.assertTrue(ok)
+        # click deadline = earlier of stream deadline and result deadline
+        self.assertAlmostEqual(until, 998.0 + 2.0)
+        # detector goes quiet: same fresh stream, result now 2.5s old
+        ok, reason, until = view.global_validity(
+            now + 2.5, gts=999.9 + 2.5, gerr=None, camera_on=True,
+            snap=snap, current_roi_version=2, detect_on=True,
+            stale_ms=2000.0, stream_stale_ms=1000.0)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'result_stale')
+        self.assertEqual(until, 0.0)
+        # and the stream dying still wins when it happens first
+        ok, reason, _ = view.global_validity(
+            now, gts=now - 2.0, gerr=None, camera_on=True, snap=snap,
+            current_roi_version=2, detect_on=True,
+            stale_ms=2000.0, stream_stale_ms=1000.0)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'stream_stale')
 
 
 class TestAssociation(unittest.TestCase):

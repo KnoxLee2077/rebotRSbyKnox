@@ -23,6 +23,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from typing import NamedTuple
 from types import SimpleNamespace
 
 os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '0'
@@ -183,11 +184,11 @@ class GlobalScanWorker(threading.Thread):
         self._ops = []                         # deferred callables(scanner)
         self._wake = threading.Event()
         self._result_lock = threading.Lock()
-        self.latest = []
-        self.latest_seq = 0
-        self.latest_roi_version = -1
+        # ONE published snapshot: objects, seq, ROI version and the scanned
+        # frame's capture time are written and read under the same lock —
+        # a UI read can never pair old objects with a newer timestamp.
+        self.latest = GlobalSnap([], 0, -1, 0.0)
         self.latest_t = 0.0                    # scan finish time (monotonic)
-        self.latest_t_capture = 0.0            # capture time of the scanned frame
         self.hz = 0.0
         self.last_ms = 0.0
         self.scan_seq = 0
@@ -207,15 +208,12 @@ class GlobalScanWorker(threading.Thread):
             self._ops.append(fn)
         self._wake.set()
 
-    def result(self):
+    def result(self) -> 'GlobalSnap':
+        """The latest published scan as one consistent snapshot — objects,
+        seq, ROI version and capture time always come from the SAME
+        publication, never mixed across two lock windows."""
         with self._result_lock:
-            return list(self.latest), self.scan_seq, self.latest_roi_version
-
-    def result_capture_t(self):
-        """Capture time of the frame the published result was computed on
-        — the clock the lock's freshness must be judged by."""
-        with self._result_lock:
-            return self.latest_t_capture
+            return self.latest
 
     def run(self):
         scanner = GlobalScanner(self._cfg)
@@ -244,15 +242,60 @@ class GlobalScanWorker(threading.Thread):
             objs = scanner.scan(frame, now)
             self.last_ms = (time.monotonic() - t0) * 1000
             with self._result_lock:
-                self.latest = objs
-                self.latest_seq = self.scan_seq = self.scan_seq + 1
-                self.latest_roi_version = roi_ver
+                self.scan_seq += 1
+                self.latest = GlobalSnap(list(objs), self.scan_seq,
+                                         roi_ver, t_cap or 0.0)
                 self.latest_t = time.monotonic()
-                self.latest_t_capture = t_cap or 0.0
             count += 1
             if now - tick >= 1.0:
                 self.hz = count / (now - tick)
                 count, tick = 0, now
+
+
+class GlobalSnap(NamedTuple):
+    """One published global scan — the UI may only ever consume these
+    fields TOGETHER. Splitting them across reads was the stale-frame bug:
+    old boxes paired with a newer timestamp looked fresh."""
+    objects: list            # GlobalObject list from ONE publication
+    scan_seq: int            # published result seq (0 = never scanned)
+    roi_version: int         # ROI set version the scan ran under (-1 none)
+    t_capture: float         # capture time of the scanned frame (monotonic)
+
+
+def global_validity(now, gts, gerr, camera_on, snap: GlobalSnap,
+                    current_roi_version, detect_on, *,
+                    stale_ms, stream_stale_ms) -> tuple[bool, str, float]:
+    """The ONE global-side validity rule shared by display, clicks, lock
+    updates and saved bundles — mirrors result_validity() on the wrist.
+
+    A stream that keeps flowing while the scanner stops publishing does
+    NOT keep old boxes alive: the check looks at the result's own
+    capture time, not just the newest frame's. The click deadline is the
+    EARLIER of the stream-stale deadline and the result-stale deadline.
+    """
+    stream_deadline = (gts + stream_stale_ms / 1000.0
+                       if gts else 0.0)
+    result_deadline = (snap.t_capture + stale_ms / 1000.0
+                       if snap.scan_seq > 0 else 0.0)
+    reason = ('capture_error' if camera_on and gerr is not None
+              else 'no_capture' if not camera_on
+              else 'stream_stale'
+              if not gts
+              or (now - gts) * 1000.0 > stream_stale_ms
+              else 'no_result'
+              if detect_on and snap.scan_seq == 0
+              else 'result_stale'
+              if snap.scan_seq > 0
+              and (now - snap.t_capture) * 1000.0 > stale_ms
+              else 'roi_version'
+              if (current_roi_version is not None
+                  and snap.roi_version != current_roi_version)
+              else '')
+    if reason:
+        return False, reason, 0.0
+    until = (min(stream_deadline, result_deadline)
+             if snap.scan_seq > 0 else stream_deadline)
+    return True, '', until
 
 
 class _NullGlobal:
@@ -260,12 +303,10 @@ class _NullGlobal:
     untouched, but no colour scan, tracker or association ever runs."""
     hz = last_ms = 0.0
     scan_seq = 0
-    latest_roi_version = -1
     scanner = None
     def submit(self, *a, **k): pass
     def op(self, fn): pass
-    def result(self): return [], 0, -1
-    def result_capture_t(self): return 0.0
+    def result(self) -> 'GlobalSnap': return GlobalSnap([], 0, -1, 0.0)
     def stop(self): pass
 
 
@@ -1405,6 +1446,7 @@ def main():
     g_objects, g_selected = [], None
     g_manual = []                 # clicked additions kept between rescans
     g_scan_seq, g_res_roi_ver = 0, -1
+    g_snap_t = 0.0                # capture time of the read snapshot
     g_valid_until = 0.0           # monotonic deadline for trusting g stream
     last_g_frame = None
     mode, edges, blend = 'depth', True, False
@@ -1780,7 +1822,7 @@ def main():
             rec = state.lock_g.select(
                 'global', nxt, getattr(gframe, 'seq', 0),
                 roi_ver, g_scan_seq, u, v,
-                t_capture=gwork.result_capture_t())
+                t_capture=g_snap_t)
             g_selected = nxt.label
             # cross-camera link: only while a wrist selection exists —
             # always 'user_confirmed', never presented as geometric proof
@@ -1949,26 +1991,25 @@ def main():
                 # the worker never touches UI state and never blocks it
                 gwork.submit(frame, gr.search_mask(frame.shape[:2]),
                              gr.version, t_capture=gts)
-            g_objects, g_scan_seq, g_res_roi_ver = gwork.result()
+            gsnap = gwork.result()
+            g_objects = gsnap.objects
+            g_scan_seq, g_res_roi_ver = gsnap.scan_seq, gsnap.roi_version
+            g_snap_t = gsnap.t_capture
             # a scan computed under an older ROI version is not usable this
             # iteration — no draw, pick or lock update from stale geometry
             if state.g_rois is not None \
                     and g_res_roi_ver != state.g_rois.version:
                 g_objects = []
-            # the same validity rule for the global side, judged on the
-            # Insta360 capture clock (gts is time.monotonic at grab)
-            g_reason = ('capture_error'
-                        if camera is None or gerr is not None
-                        else 'stream_stale'
-                        if not gts or (now - gts) * 1000.0
-                        > cfg.inference.stream_stale_ms
-                        else 'roi_version'
-                        if (state.g_rois is not None
-                            and g_res_roi_ver != state.g_rois.version)
-                        else '')
-            g_ok = not g_reason
-            g_valid_until = (gts + cfg.inference.stream_stale_ms / 1000.0
-                             if g_ok else 0.0)
+            # THE global validity rule — display, clicks, lock updates and
+            # saved bundles share it. A live stream with a dead detector
+            # does NOT keep old boxes fresh; the click deadline is the
+            # earlier of the stream deadline and the result deadline.
+            g_ok, g_reason, g_valid_until = global_validity(
+                now, gts, gerr, camera is not None, gsnap,
+                state.g_rois.version if state.g_rois is not None else None,
+                args.global_detect,
+                stale_ms=cfg.inference.stale_ms,
+                stream_stale_ms=cfg.inference.stream_stale_ms)
 
             res = worker.result()
             stream_dead = ((now - pkt.t_capture) * 1000.0
@@ -2098,7 +2139,7 @@ def main():
                                             g_objects + g_manual
                                             if o.track_id == rec_g.track_id),
                                         frame_seq=g_scan_seq,
-                                        t_capture=gwork.result_capture_t(),
+                                        t_capture=g_snap_t,
                                         now=now)
                 state.lock_g.tick(now, g_ok, g_reason)
                 a = state.assoc.update(
@@ -2272,7 +2313,8 @@ def main():
                            "result_age_ms": res.age_ms(now),
                            "stream_age_ms": (now - pkt.t_capture) * 1000.0}
                     out = save_bundle(Path(args.snapshot_dir), res,
-                                      last_g_frame, g_objects + g_manual,
+                                      last_g_frame,
+                                      g_objects + g_manual if g_ok else [],
                                       cfg, sel, (show_rgb, show_dep),
                                       validity=val)
                     print(f"[vision] saved {out}", flush=True)
@@ -2305,8 +2347,10 @@ def main():
                                     round(main_w * h / w))
             panel_rects['wrist'] = [rrect]
 
-            gshow = (draw_global(last_g_frame, g_objects + g_manual,
-                                 g_selected, None, state.g_rois)
+            gshow = (draw_global(last_g_frame,
+                                 g_objects + g_manual if g_ok else [],
+                                 g_selected if g_ok else None,
+                                 None, state.g_rois)
                      if last_g_frame is not None
                      else np.zeros((round(main_w * 0.75), main_w, 3), np.uint8))
             gtitle = (f'Global video | cam {gfps:.1f}fps '
