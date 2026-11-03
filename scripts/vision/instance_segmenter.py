@@ -233,6 +233,14 @@ class Sam2Refiner:
         for cand, mask in zip(metas, masks):
             others = [c.mask for c in candidates if c is not cand]
             self._accept_or_reject(cand, mask, table_mask, others)
+            # observability: every evaluated proposal is counted once —
+            # accepted as 'sam_accepted', geometry fallback as 'sam_fallback'
+            # (with the rejection reason in warnings). The sidebar/bundle
+            # reject table shows whether SAM is really doing work.
+            rj = ctx.get("rejects")
+            if rj is not None:
+                key = 'sam_fallback' if cand.sam_failed else 'sam_accepted'
+                rj[key] = rj.get(key, 0) + 1
             if cand.sam_failed and cand.sam_reject_reason:
                 ctx.setdefault("warnings", []).append(
                     f"SAM 保留几何掩膜: {cand.sam_reject_reason}")

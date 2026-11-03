@@ -119,12 +119,17 @@ def trim_outliers(z: np.ndarray, mult: float, min_width: float) -> tuple[np.ndar
 
 def measure_instance(mm: np.ndarray, valid: np.ndarray, interior: np.ndarray,
                      k: dict | None, plane: PlaneState | None,
-                     cfg: MeasureCfg) -> InstanceMetrics:
+                     cfg: MeasureCfg, degraded: bool = False) -> InstanceMetrics:
     """Measure one candidate. Returns status:
       ok              — all fields filled;
+      degraded        — measured on the UNERODED mask because the eroded
+                        interior was too small; values filled but not 'ok'
+                        quality (lock updates must not treat it as good);
       insufficient    — not enough usable depth; z/height are None (UI: N/A);
       empty_interior  — eroded mask empty (small object); must not be measured
                         from the bounding box because that would be table depth.
+    `degraded` marks the caller's fallback decision — it never makes bad
+    data look good.
     """
     total = int(interior.sum())
     if total < cfg.min_interior_px:
@@ -154,6 +159,8 @@ def measure_instance(mm: np.ndarray, valid: np.ndarray, interior: np.ndarray,
         rep = np.median(pts_mm, axis=0)
         pt_cam_m = tuple(float(v) * 1e-3 for v in rep)  # metres, camera frame
     return InstanceMetrics(
-        "ok", "", z_mm=z_mm, height_mm=height_mm,
+        "degraded" if degraded else "ok",
+        "interior 过小，已用未腐蚀掩膜测量" if degraded else "",
+        z_mm=z_mm, height_mm=height_mm,
         valid_depth_ratio=ratio, interior_px=total,
         surface_point_camera_m=pt_cam_m)

@@ -443,7 +443,7 @@ class TestViewPipeline(unittest.TestCase):
         self.cfg.measure.min_valid_ratio = 0.4
 
     def _run(self, mm, scale=1.0, click=None, prev=None, mm_view=None,
-             static_self=None, frames=None):
+             static_self=None, frames=None, refiner=None):
         from rs_object_view import InferWorker
         h, w = mm.shape
         self.cfg.inference.scale = scale
@@ -455,7 +455,7 @@ class TestViewPipeline(unittest.TestCase):
         state = self.UiState(self.cfg, mm.shape)
         state.table_roi = (0, 0, w, h)
         state.static_self = static_self
-        worker = InferWorker(self.cfg, state, self.refiner)
+        worker = InferWorker(self.cfg, state, refiner or self.refiner)
         if prev is not None:
             worker.prev_plane = prev
         # the confirmation tracker needs N distinct frame seqs before it
@@ -520,6 +520,70 @@ class TestViewPipeline(unittest.TestCase):
         self.assertTrue(all(i.graspability == "unverified" for i in res.instances))
         labels = [i.label for i in res.instances]
         self.assertEqual(len(set(labels)), 3)
+
+    def test_missing_self_mask_warns_every_frame(self):
+        # no static_self, no self_zones: the gripper is inside the ROI and
+        # the only defence is the operator knowing it — the warning is
+        # persistent, not a one-shot startup print
+        mm = _lift(_flat(120, 160, z=400.0), 50, 60, 20, 18, 50)
+        res = self._run(mm)
+        self.assertTrue(res.plane.ok, res.plane.reason)
+        self.assertTrue(any('自身掩膜未标定' in w for w in res.warnings),
+                        res.warnings)
+
+    def test_static_self_or_zones_silence_warning(self):
+        mm = _lift(_flat(120, 160, z=400.0), 50, 60, 20, 18, 50)
+        selfm = np.zeros(mm.shape, bool)
+        selfm[0:30, 0:30] = True
+        res = self._run(mm, static_self=selfm)
+        self.assertFalse(any('自身掩膜未标定' in w for w in res.warnings),
+                         res.warnings)
+
+    def test_small_object_measures_degraded_not_empty(self):
+        # A mask big enough to be a candidate but thin enough that the
+        # eroded interior falls below min_interior_px: it must still report
+        # depth — status 'degraded', NOT a silent empty_interior zombie.
+        # lift 14mm clears the 8mm height gate without tripping the 15mm
+        # flying-pixel span check on a 4px-wide bar. too_small_mm is gated
+        # OFF for this test — it is a filter gate, not the fallback target.
+        self.cfg.candidates.min_area_mm2 = 0.0
+        mm = _lift(_flat(120, 200, z=400.0), 60, 60, 4, 40, 14)
+        res = self._run(mm)
+        got = [i for i in res.instances if i.metrics is not None]
+        self.assertTrue(got, res.rejects)
+        m = got[0].metrics
+        self.assertEqual(m.status, 'degraded',
+                         f'{m.status}/{m.reason}; interior_px={m.interior_px}')
+        self.assertIsNotNone(m.z_mm)
+        self.assertIn('未腐蚀', m.reason)
+
+    def test_skip_measure_never_falls_back(self):
+        # a clicked black hole: no object evidence -> stay empty, never
+        # inherit the surrounding table depth through the fallback
+        mm = _lift(_flat(80, 100), 30, 25, 24, 20, 40)
+        mm[25:45, 30:54] = 0
+        res = self._run(mm, click=(40, 35))
+        inst = res.instances[0]
+        self.assertTrue(inst.cand.skip_measure)
+        self.assertIsNone(inst.metrics.z_mm)
+        self.assertIn(inst.metrics.status, ('empty_interior', 'insufficient'))
+
+    def test_failed_refiner_state_warns_persistent(self):
+        # --sam asked but the process never came up: every result must say
+        # so, not just the one-shot startup print
+        class _FailedRef:
+            name = 'geometry'
+            version = 'depth-cc-1.0'
+            state = 'failed'
+            error = 'ModuleNotFoundError: sam2'
+
+            def refine(self, rgb, cands, ctx):
+                return cands
+
+        mm = _lift(_flat(120, 160, z=400.0), 50, 60, 20, 18, 50)
+        res = self._run(mm, refiner=_FailedRef())
+        self.assertTrue(any('SAM 不可用' in w for w in res.warnings),
+                        res.warnings)
 
     def test_display_depth_is_not_measured(self):
         mm = _flat(80, 100)
@@ -929,6 +993,75 @@ class TestFarAndThinCandidates(unittest.TestCase):
         got = thin or [c for c in cands
                        if c.mask[40:43, 40:70].sum() > 10]
         self.assertTrue(got, f'thin bar completely missed; rejects={rejects}')
+
+    def test_thin_channel_marks_source_uncertain_and_counts(self):
+        # channelization contract: an open-kernel casualty returns through
+        # ONE named channel — source='depth-thin', uncertain, and the
+        # rejects table counts salvage + losses separately
+        cands, rejects = self._scene()
+        thin = [c for c in cands if c.source == 'depth-thin']
+        if thin:
+            self.assertTrue(all(c.uncertain for c in thin))
+            self.assertGreaterEqual(rejects.get('thin_recovered', 0), 1)
+        self.assertIn('lost_by_open', rejects)
+        self.assertIn('thin_recovered', rejects)
+
+
+class TestSamRejectAccounting(unittest.TestCase):
+    """mask_acceptable outcomes are OBSERVABLE: every evaluated proposal is
+    counted (accepted vs geometry fallback), the reason is kept."""
+
+    class _FakeRunner:
+        def __init__(self, masks):
+            self._masks = list(masks)
+
+        def infer(self, seq, rgb, prompts):
+            return list(self._masks)
+
+    def _refiner(self):
+        from vision.instance_segmenter import Sam2Refiner
+        from vision.config import SamCfg
+        r = Sam2Refiner.__new__(Sam2Refiner)
+        r.cfg = SamCfg(pos_points=1, neg_points=0, box_expand=0.1,
+                       min_iou_vs_depth=0.35, max_area_growth=6.0,
+                       max_table_coverage=0.6, max_neighbor_overlap=0.30,
+                       manual_min_iou=0.02, manual_max_area_growth=25.0)
+        return r
+
+    def _cand(self):
+        from vision.scene import Candidate
+        m = np.zeros((60, 80), bool)
+        m[10:20, 10:20] = True
+        return Candidate(mask=m, contour=np.zeros((0, 1, 2), np.int32),
+                         bbox=(10, 10, 10, 10), interior=m.copy())
+
+    def test_rejected_mask_counts_fallback_and_keeps_reason(self):
+        r = self._refiner()
+        cand = self._cand()
+        bad = np.zeros((60, 80), bool)
+        bad[40:55, 40:70] = True            # disjoint -> low IoU -> reject
+        r.runner = self._FakeRunner([bad])
+        ctx = {'height': None, 'seq': 1, 'warnings': [], 'rejects': {},
+               'table_mask': None}
+        r.refine(np.zeros((60, 80, 3), np.uint8), [cand], ctx)
+        self.assertEqual(ctx['rejects'].get('sam_fallback'), 1)
+        self.assertNotIn('sam_accepted', ctx['rejects'])
+        self.assertTrue(cand.sam_failed and cand.sam_reject_reason)
+        self.assertTrue(any('保留几何' in w for w in ctx['warnings']))
+        # fallback keeps the geometry mask — it does not pretend refine ran
+        self.assertNotEqual(cand.source, 'sam')
+
+    def test_accepted_mask_counts_once(self):
+        r = self._refiner()
+        cand = self._cand()
+        r.runner = self._FakeRunner([cand.mask.copy()])
+        ctx = {'height': None, 'seq': 1, 'warnings': [], 'rejects': {},
+               'table_mask': None}
+        r.refine(np.zeros((60, 80, 3), np.uint8), [cand], ctx)
+        self.assertEqual(ctx['rejects'].get('sam_accepted'), 1)
+        self.assertNotIn('sam_fallback', ctx['rejects'])
+        self.assertFalse(cand.sam_failed)
+        self.assertEqual(cand.source, 'sam')
 
 
 class TestSelfMaskFlood(unittest.TestCase):

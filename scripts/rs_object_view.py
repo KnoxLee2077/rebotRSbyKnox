@@ -446,6 +446,22 @@ class InferWorker(threading.Thread):
         # the previous plane; the note only explains that the old one is void.
         warnings = plane_change_notes(self.prev_plane, plane, self.cfg.table)
         self.prev_plane = plane
+        # P1: nothing excludes the gripper from the ROI — no calibrated
+        # static mask AND no hand-drawn self_zones. Metal IS allowed as a
+        # candidate today (held objects must not die by distance), so the
+        # only defence is the operator knowing the mask is missing. Say it
+        # every frame — a silent gripper candidate looks like a real object.
+        if st.static_self is None and not st.rois.self_zones:
+            warnings.append('自身掩膜未标定 — 夹爪/腕托可能进候选；'
+                            '按 K 标定或画 self_zones')
+        # '--sam' asked for instance refinement but the package/process
+        # never came up — geometry only. Persistent per-frame warning, not
+        # a one-shot startup print, so a saved bundle or a late joiner
+        # still sees that refinement never ran.
+        ref_state = getattr(self.refiner, 'state', None)
+        if ref_state == 'failed':
+            warnings.append(
+                f"SAM 不可用 ({self.refiner.error}) — 只用几何通道")
         if not plane.ok:
             warnings.append(f"桌面未确定: {plane.reason}")
         # P2: reference frame validity is bound to the plane it was
@@ -645,6 +661,7 @@ class InferWorker(threading.Thread):
             elif not _is_suppressed(cand, sup_w):
                 cands.append(cand)
         ctx = {"height": height, "seq": pkt.seq, "warnings": warnings,
+               "rejects": rejects,
                "table_mask": (valid_w & roi_w & np.isfinite(height)
                               & (np.abs(height) < self.cfg.table.inlier_tol_mm))
                if height is not None else None}
@@ -716,9 +733,23 @@ class InferWorker(threading.Thread):
         instances = []
         for ci, label, tid in rows:
             cand = cands[ci]
-            metrics = measure_instance(mm, valid, cand.interior, k,
+            # Eroded interior too small to measure honestly (small object —
+            # the whole point of the fallback): use the uneroded mask ONCE,
+            # status 'degraded', so a small part reports its own depth
+            # instead of silently showing N/A. skip_measure stays sacred —
+            # a click with no object evidence must not inherit table depth.
+            use_int = cand.interior
+            degraded = False
+            if (not cand.skip_measure
+                    and int(cand.interior.sum())
+                    < self.cfg.measure.min_interior_px
+                    and int(cand.mask.sum())
+                    >= self.cfg.measure.min_interior_px):
+                use_int = cand.mask
+                degraded = True
+            metrics = measure_instance(mm, valid, use_int, k,
                                        plane if plane.ok else None,
-                                       self.cfg.measure)
+                                       self.cfg.measure, degraded=degraded)
             instances.append(Instance(label=label, track_id=tid, cand=cand,
                                       metrics=metrics))
         return SceneResult(
@@ -1103,6 +1134,11 @@ def draw_wrist(rgb, result: SceneResult, selected, stale, banner="",
             label += '?'
         if inst.cand.suspected_multi:
             label += '*'
+        if inst.cand.source == 'depth-thin':
+            # '~' = thin-salvage channel: the opening kernel erased it and
+            # it came back as uncertain — visually distinct from a normal
+            # connected-component candidate
+            label += '~'
         _put(img, label, (x, max(14, y - 5)), 0.5,
              (255, 160, 0) if weak else c, max(1, th // 2))
     note = banner or ("STALE RESULT - not a valid target" if stale else "")
