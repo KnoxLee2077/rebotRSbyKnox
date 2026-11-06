@@ -395,11 +395,6 @@ def _arm_session(
         )
         hold_trip_since = [None] * len(motors)
         hold_pos_hist: deque[tuple[float, list[float]]] = deque()
-        # The return's verified join: poses the hand actually carried the arm
-        # through, recorded while it deviates from the taught top. None means
-        # the record was voided by a non-traversal jump — never re-armed.
-        hand_path = []
-        hold_prev = None
         gripper_closed = None
         gripper_opened = False
         gripper_peak = 0.0
@@ -511,7 +506,6 @@ def _arm_session(
                     # while the error is inside LIFT_LEAD_RAD.
                     start = list(measured) if (
                         frozen is not None or phase == "hold") else list(cmd)
-                    refused = None
                     if phase == "return":
                         # Frozen mid-return: continue the route already
                         # qualified — never plan a new one.
@@ -521,14 +515,13 @@ def _arm_session(
                             # Undo any hand adjustment, then the points back down.
                             path = api.G["_dedupe_poses"]([start] + list(reversed(path)))
                         else:
-                            # The way down is the taught corridor reversed,
-                            # joined only at the pose the hold just kept. No
-                            # qualified join -> keep holding, do not move.
-                            route, refused = api.G["_return_route"](
-                                start, points, taught_rest, hand_path,
-                                measured)
-                            if route is not None:
-                                path = route
+                            # The way down is the same direct route stand uses:
+                            # tuck the wrist from wherever the hold left it,
+                            # then the body rides straight to rest. No corridor
+                            # replay and no hand-path playback — joint1 spends
+                            # the hold unpowered, so neither is verifiable.
+                            path = api.G["_dedupe_poses"](
+                                api.G["_travel_route"](start, taught_rest))
                     else:
                         # Aborting the outbound leg walks back through the
                         # points the ARM already travelled — anchored on
@@ -546,18 +539,6 @@ def _arm_session(
                             )
                             continue
                         path = route
-                    if refused is not None:
-                        i = api.G["ARM_JOINTS"].index(refused)
-                        print(
-                            f"[{tag}] return refused: {refused} leaves a "
-                            f"{math.degrees(abs(start[i] - points[-1][i])):.0f} deg gap "
-                            "from the taught pose no recorded hand path covers — "
-                            "only traversed segments may be replayed. Move it back "
-                            "toward home by hand and press Enter again, or support "
-                            "the arm and type release.",
-                            flush=True,
-                        )
-                        continue
                     cum = api.G["_path_lengths"](path)
                     seconds = api.G["_path_duration"](
                         cum[-1],
@@ -959,8 +940,6 @@ def _arm_session(
                             gripper_push.reset()
                         push_grace.clear()
                         hold_pos_hist.clear()
-                        hand_path = deque(maxlen=api.G["LIFT_RETURN_TRACK_MAX"])
-                        hold_prev = None
                         if gripper is not None:
                             try:
                                 gripper.enable()
@@ -998,23 +977,6 @@ def _arm_session(
                 warned.add(fault)
                 print(f"[{tag}] {fault}. Still holding.", flush=True)
             elif phase == "hold" and not teaching and fault is None:
-                # Record the hand's own trajectory for the return's verified
-                # join: only poses reached by CONTINUOUS measured motion
-                # count. A jump wider than a hand can move per tick is a
-                # teleport/sensor artifact — it voids the record for good.
-                # Over capacity the deque drops its HEAD: the record no
-                # longer starts on the corridor so _return_route refuses the
-                # leg outright — never silently re-shaped into chords nobody
-                # traversed.
-                if frozen is None and hand_path is not None:
-                    if (hold_prev is not None
-                            and api.G["_span"](measured, hold_prev) > api.G["LIFT_RETURN_GAP_RAD"]):
-                        hand_path = None
-                    elif not hand_path:
-                        hand_path.append(list(measured))
-                    elif api.G["_span"](measured, hand_path[-1]) > api.G["LIFT_RETURN_TRACK_RAD"]:
-                        hand_path.append(list(measured))
-                    hold_prev = list(measured)
                 if bias is None:
                     if now - hold_t0 >= api.G["LIFT_HOLD_SETTLE_S"]:
                         # The hold load at the taught pose, with nobody touching the arm.
@@ -1198,8 +1160,6 @@ def _arm_session(
                     gripper_push.reset()
                 push_grace.clear()
                 hold_pos_hist.clear()
-                hand_path = deque(maxlen=api.G["LIFT_RETURN_TRACK_MAX"])
-                hold_prev = None
                 if after_lock == "return":
                     interrupted["flag"] = True
                 else:
@@ -1262,8 +1222,6 @@ def _arm_session(
                     "depart_s": api.G["LIFT_DEPART_S"],
                     "depart_rate_deg_s": math.degrees(api.G["LIFT_DEPART_RATE_RAD_S"]),
                     "handoff_err_deg": math.degrees(api.G["LIFT_HANDOFF_ERR_RAD"]),
-                    "return_join_eps_deg": math.degrees(api.G["LIFT_JOIN_EPS_RAD"]),
-                    "return_gap_deg": math.degrees(api.G["LIFT_RETURN_GAP_RAD"]),
                     "travel_speed_deg_s": math.degrees(api.G["LIFT_TRAVEL_SPEED_RAD_S"]),
                     "note": "travel_speed is the SMOOTHSTEP PEAK path rate; "
                             "tq = kp*(q_des-q) commanded-spring estimate (Nm), not measured torque; "

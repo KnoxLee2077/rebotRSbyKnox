@@ -2345,9 +2345,11 @@ class MotionLockTests(unittest.TestCase):
         )
         self.assert_disabled_once_at_rest(events, motors)
 
-    def test_the_return_walks_the_taught_corridor_back(self):
-        """The way down replays the taught points in reverse — j4 must pass a
-        corridor waypoint before it may uncurl; no snap to wrist-neutral."""
+    def test_the_return_drops_straight_to_rest(self):
+        """The way down is the stand-style direct route: the wrist tucks to
+        ~0 first, then the body rides to rest — no corridor replay, so j4
+        never re-visits the taught curl and joints never detour through
+        corridor waypoints."""
         self.fast_lift()
         mid = list(REST)
         mid[2] -= math.radians(20.0)
@@ -2375,22 +2377,30 @@ class MotionLockTests(unittest.TestCase):
         result, output = self.run_lift(motors, path, at_hold)
         self.assertEqual(result, 0, output[-400:])
         self.assertTrue(state["fired"])
-        targets = [e[2] for e in self._mit(events[state["at"]:], "joint4")]
-        self.assertTrue(
-            any(abs(t - mid[3]) < math.radians(2.0) for t in targets),
-            "the corridor waypoint was skipped",
-        )
-        visited = next(
-            i for i, t in enumerate(targets) if abs(t - mid[3]) < math.radians(2.0))
+        j4_targets = [e[2] for e in self._mit(events[state["at"]:], "joint4")]
+        j2_targets = [e[2] for e in self._mit(events[state["at"]:], "joint2")]
+        j3_targets = [e[2] for e in self._mit(events[state["at"]:], "joint3")]
+        # Tuck first: j4 must reach wrist-neutral (~0) while the body is
+        # still at the hold pose — the wrist never curls DEEPER than the
+        # -52 deg it held (the corridor's -20 deg waypoint is not a stop).
+        tucked = next(
+            i for i, t in enumerate(j4_targets) if abs(t) < math.radians(2.0))
         self.assertFalse(
-            any(t > mid[3] + math.radians(2.0) for t in targets[:visited]),
-            "the wrist uncurled before rejoining the corridor",
+            any(t < top[3] - math.radians(2.0) for t in j4_targets[:tucked]),
+            "the wrist curled deeper — corridor replay would revisit the curl",
         )
+        self.assertAlmostEqual(j2_targets[tucked], top[1], delta=math.radians(2.0),
+                               msg="the body moved before the wrist tucked")
+        self.assertAlmostEqual(j3_targets[tucked], top[2], delta=math.radians(2.0),
+                               msg="the body moved before the wrist tucked")
+        # Then the body descends to rest.
+        self.assertAlmostEqual(j2_targets[-1], REST[1], delta=math.radians(1.0))
+        self.assertAlmostEqual(j3_targets[-1], REST[2], delta=math.radians(1.0))
         self.assert_disabled_once_at_rest(events, motors)
 
-    def test_the_return_is_refused_when_no_verified_join_exists(self):
-        """joint1 turned past its join allowance: Enter refuses to descend and
-        the arm keeps holding; brought back inside, it returns normally."""
+    def test_the_return_lowers_even_with_the_base_far_off_home(self):
+        """joint1 swung 80 deg off the taught home during the free-hold —
+        Enter still lowers directly; the old corridor join refusal is gone."""
         self.fast_lift()
         top = list(REST)
         top[2] -= math.radians(40.0)
@@ -2408,17 +2418,9 @@ class MotionLockTests(unittest.TestCase):
                 state["held"] += 1
                 if state["held"] > 150:
                     j1.pos += math.radians(80.0)  # the hand swings the free base
-                    state["stage"], state["n"] = "refuse", 0
-            elif st == "refuse":
+                    state["stage"], state["n"] = "swung", 0
+            elif st == "swung":
                 state["n"] += 1  # let `measured` pick the new yaw up
-                if state["n"] == 10:
-                    state["stage"] = "back"
-                    return "ctrl-c"
-            elif st == "back":
-                j1.pos = top[0]  # walked back inside the allowance
-                state["stage"], state["n"] = "wait", 0
-            elif st == "wait":
-                state["n"] += 1
                 if state["n"] == 10:
                     state["stage"] = "return"
                     return "ctrl-c"
@@ -2430,13 +2432,19 @@ class MotionLockTests(unittest.TestCase):
         )
         self.assertEqual(result, 0, output[-400:])
         self.assertEqual(state["stage"], "return")
-        self.assertIn("return refused: joint1", output)
+        self.assertNotIn("return refused", output)
         self.assertIn("lowering to rest", output)
+        # the base descends straight toward rest's yaw — it does not first
+        # swing back to the taught +home yaw to "rejoin" anything
+        j1_targets = [e[2] for e in self._mit(events, "joint1")
+                      if e[2] is not None]
+        self.assertAlmostEqual(j1_targets[-1], REST[0], delta=math.radians(1.0))
         self.assert_disabled_once_at_rest(events, motors)
 
-    def test_a_pushed_pose_beyond_the_join_allowance_is_refused(self):
-        """A joint outside its corridor-join distance refuses the return; it
-        must not fall back to any unverified route and must not disable."""
+    def test_a_pushed_pose_beyond_the_corridor_still_lowers(self):
+        """A joint pushed past anything a corridor could join used to be
+        refused outright. The direct route just takes the measured pose and
+        goes — a frozen wrist still comes home."""
         self.fast_lift()
         top = list(REST)
         top[2] -= math.radians(40.0)
@@ -2453,21 +2461,16 @@ class MotionLockTests(unittest.TestCase):
             if st == "lift" and abs(j4.pos - top[3]) < 1e-3:
                 state["held"] += 1
                 if state["held"] > 150:
-                    # Reported 65 deg below the taught pose: it trips the hold
-                    # wall into frozen, and even the freeze's carry margin
-                    # leaves it outside the join — the return is refused.
-                    j4.feedback_offset = -math.radians(65.0)
-                    state["stage"], state["n"] = "refuse", 0
-            elif st == "refuse":
+                    # Carried 65 deg below the taught pose by hand — a real
+                    # push displaces the joint; a reporting offset would just
+                    # stall against the lead watchdog forever.
+                    j4.pos = top[3] - math.radians(65.0)
+                    state["stage"], state["n"] = "frozen", 0
+            elif st == "frozen":
                 state["n"] += 1
-                if state["n"] == 10:
-                    state["stage"] = "release"
+                if state["n"] == 20:
+                    state["stage"] = "return"
                     return "ctrl-c"
-            elif st == "release":
-                state["n"] += 1
-                if state["n"] > 20:
-                    state["stage"] = "done"
-                    return "release"
             return None
 
         result, output = self.run_session(
@@ -2475,10 +2478,10 @@ class MotionLockTests(unittest.TestCase):
             lambda: self.module.lift_and_hold("offline-can", 0xFD, 300, path, adjust=False),
         )
         self.assertEqual(result, 0)
-        self.assertIn("return refused: joint4", output)
-        self.assertNotIn("lowering to rest", output)
+        self.assertNotIn("return refused", output)
+        self.assertIn("lowering to rest", output)
         disables = [e for e in events if e[0] == "disable"]
-        self.assertTrue(disables, "release must still switch the motors off")
+        self.assertTrue(disables, "the descent must still switch the motors off")
 
     def test_an_obstacle_freeze_keeps_the_carrying_error(self):
         """Blocked mid-descent, the frozen target keeps the hold-up part of
@@ -2688,113 +2691,94 @@ class MotionLockTests(unittest.TestCase):
         sagged = top[3] + math.radians(3.0)
         self.assertGreater(sagged - j4_cmds[-1], math.radians(2.0))
 
-    def test_return_route_replays_the_recorded_hand_path(self):
-        """The join leg is the hand's own trajectory in reverse — not a
-        straight interpolation the operator never demonstrated."""
-        rr = self.module._return_route
-        home = [0.0, 0.1, -0.5, -0.9, 0.05, 0.0]
-        rest = [0.0] * 6
-        points = [[0.0, 0.05, -0.2, -0.3, 0.02, 0.0], list(home)]
-        start = list(home)
-        start[2] += math.radians(30.0)
-        mid = list(home)
-        mid[2] += math.radians(15.0)
-        hand_path = [list(home), mid, list(start)]
-        route, refused = rr(start, points, rest, hand_path)
-        self.assertIsNone(refused)
-        self.assertIsNotNone(route)
-        # the join leg replays mid — the recorded pose, not a straight cut
-        self.assertIn(mid, route)
-        self.assertEqual(route[0], start)
-        self.assertEqual(route[-1], rest)
-        # a record that ends nowhere near start cannot verify the join
-        stale = [list(home), mid]
-        route, refused = rr(start, points, rest, stale)
-        self.assertIsNone(route)
-        self.assertEqual(refused, "joint3")
-        # no record + off the join envelope -> refused, nothing moves
-        route, refused = rr(start, points, rest, None)
-        self.assertIsNone(route)
-        self.assertEqual(refused, "joint3")
-        # no record and only inside the degenerate join epsilon -> the
-        # residual hop is the ONLY unverified leg ever allowed
-        near = list(home)
-        near[2] += math.radians(1.0)
-        route, refused = rr(near, points, rest, None)
-        self.assertIsNone(refused)
-        self.assertIsNotNone(route)
-        # ... but 5 deg out with no record is refused — the old sag band
-        # is an envelope of poses, not proof the leg was traversed
-        near[2] += math.radians(4.0)
-        route, refused = rr(near, points, rest, None)
-        self.assertIsNone(route)
-        self.assertEqual(refused, "joint3")
+    def test_hold_enter_j1_goes_straight_to_rest_not_through_home_yaw(self):
+        """Regression with the 2026-11-06 incident numbers: corridor whose
+        taught home yaw is +140.6 deg while corridor/rest sit near +86/+95.
+        The hand parks the free joint1 at +95 during hold — Enter must send
+        j1 straight toward rest's +95.6, never swinging through +140.6."""
+        self.fast_lift()
+        rest = [math.radians(v) for v in (95.6, 0.1, -0.4, -0.9, 1.2, -0.4)]
+        pre = [math.radians(v) for v in (90.0, 15.0, 26.0, -35.0, 1.3, -0.4)]
+        mid = [math.radians(v) for v in (86.0, 29.0, 52.0, -70.0, 1.3, -0.4)]
+        home = [math.radians(v) for v in (140.6, 23.8, 38.2, -51.8, 1.5, -0.5)]
+        path = self.write_path(rest, [pre, mid, home])
+        events = []
+        motors = self.arm(events, positions=rest)
+        j1, j4 = motors[0], motors[3]
+        state = {"held": 0, "fired": False, "at": 0}
 
-    def test_return_route_prefers_the_record_over_a_direct_join(self):
-        """A recorded detour must never be bypassed by a direct join —
-        the record is checked FIRST, before any 'still at home' shortcut."""
-        rr = self.module._return_route
-        home = [0.0, 0.1, -0.5, -0.9, 0.05, 0.0]
-        rest = [0.0] * 6
-        points = [[0.0, 0.05, -0.2, -0.3, 0.02, 0.0], list(home)]
-        # The hand carried joint3 through a 4 deg detour, ending 9 deg off
-        # home — inside the old sag band that used to allow a direct join.
-        detour = list(home)
-        detour[2] += math.radians(4.0)
-        start = list(home)
-        start[2] += math.radians(9.0)
-        hand_path = [list(home), list(detour), list(start)]
-        route, refused = rr(start, points, rest, hand_path)
-        self.assertIsNone(refused)
-        self.assertIsNotNone(route)
-        self.assertIn(detour, route,
-                      "the recorded detour is part of the return, not "
-                      "spliced out by a direct join")
-        self.assertEqual(route[0], start)
-        self.assertEqual(route[-1], rest)
-        # route[1] must be the detour — the NEXT leg start->home is the
-        # direct join the record forbids
-        self.assertEqual(route[1], detour)
-        # and a record whose head is beyond the carry-sag cap can never be
-        # the hold's entry pose — a truncated/excursion head that far off
-        # home means the home->head leg was never recorded: refused
-        far = list(home)
-        far[2] += math.radians(12.0)
-        truncated = [list(far), list(start)]
-        route, refused = rr(start, points, rest, truncated)
-        self.assertIsNone(route)
-        self.assertEqual(refused, "joint3")
+        def script():
+            if state["fired"]:
+                return False
+            if state["held"] < 60:
+                if (abs(j4.pos - home[3]) < 1e-3
+                        and abs(j1.pos - home[0]) < 1e-3):
+                    state["held"] += 1
+                    if state["held"] == 60:
+                        j1.pos = math.radians(95.0)  # hand parks the free base
+            else:
+                state["wait"] = state.get("wait", 0) + 1
+                if state["wait"] > 150:
+                    state.update(fired=True, at=len(events))
+                    return True
+            return False
 
-    def test_hand_path_overflow_refuses_the_replay(self):
-        """Recording is a bounded deque — over capacity it drops the head
-        (never thins into untraversed chords), so the record no longer
-        starts on the corridor and the join is refused."""
-        from collections import deque
-        m = self.module
-        rec = deque(maxlen=m.LIFT_RETURN_TRACK_MAX)
-        home = [0.0, 0.1, -0.5, -0.9, 0.05, 0.0]
-        rest = [0.0] * 6
-        points = [[0.0, 0.05, -0.2, -0.3, 0.02, 0.0], list(home)]
-        # alternate +/-3 deg detours on joint3 well past capacity — every
-        # point individually below the gap threshold, so the record is
-        # continuous, just truncated at the head
-        rec.append(list(home))
-        q = list(home)
-        for k in range(m.LIFT_RETURN_TRACK_MAX + 30):
-            q = list(home)
-            q[2] += math.radians(3.0 if k % 2 else -3.0)
-            rec.append(list(q))
-        # no thinning happened: alternating detour points all survived
-        self.assertEqual(len(rec), m.LIFT_RETURN_TRACK_MAX)
-        self.assertNotAlmostEqual(rec[0][2], rec[1][2], places=6)
-        self.assertNotAlmostEqual(rec[0][2], home[2], places=6,
-                                  msg="the head (home start) was dropped")
-        start = list(rec[-1])
-        route, refused = m._return_route(start, points, rest, list(rec))
-        self.assertIsNone(route, "a truncated record can never verify the "
-                                 "join — the replay is refused, not "
-                                 "silently re-shaped")
-        self.assertEqual(refused, "joint3")
+        result, output = self.run_lift(motors, path, script)
+        self.assertEqual(result, 0, output[-400:])
+        self.assertTrue(state["fired"])
+        self.assertNotIn("return refused", output)
+        j1_targets = [e[2] for e in self._mit(events[state["at"]:], "joint1")]
+        self.assertTrue(j1_targets)
+        # never anywhere near the old home yaw — the direct route has no
+        # +140 leg at all, regardless of where the free base was parked
+        self.assertLess(max(j1_targets), math.radians(120.0),
+                        "j1 target swung through the +140.6 home yaw")
+        # and it lands on rest's yaw, not the taught home's
+        self.assertAlmostEqual(j1_targets[-1], rest[0], delta=math.radians(1.0))
+        self.assert_disabled_once_at_rest(events, motors, rests=rest)
+
+    def test_a_doodled_hold_still_drops_directly(self):
+        """Even with joint1 wandering back and forth during the hold (the
+        old hand-path record would have replayed the doodle), Enter sends
+        every target straight toward rest — no replay, no refusal."""
+        self.fast_lift()
+        rest = [math.radians(v) for v in (95.6, 0.1, -0.4, -0.9, 1.2, -0.4)]
+        top = list(rest)
+        top[0] = math.radians(140.6)
+        top[2] -= math.radians(40.0)
+        top[1] -= math.radians(15.0)
+        top[3] = math.radians(-52.0)
+        path = self.write_path(rest, [top])
+        events = []
+        motors = self.arm(events, positions=rest)
+        j1, j4 = motors[0], motors[3]
+        state = {"held": 0, "fired": False, "at": 0}
+        # the free base doodles 140 -> 75 -> 87 -> 83 during hold, like the
+        # recorded session — the kind of trace the old replay would echo
+        doodle = iter([math.radians(v) for v in (75.0, 87.0, 83.0)])
+
+        def script():
+            if not state["fired"] and abs(j4.pos - top[3]) < 1e-3:
+                state["held"] += 1
+                if state["held"] > 150:
+                    try:
+                        j1.pos = next(doodle)
+                    except StopIteration:
+                        state.update(fired=True, at=len(events))
+                        return True
+                    state["held"] += 30  # give `measured` a beat per move
+            return False
+
+        result, output = self.run_lift(motors, path, script)
+        self.assertEqual(result, 0, output[-400:])
+        self.assertTrue(state["fired"])
+        self.assertNotIn("return refused", output)
+        j1_targets = [e[2] for e in self._mit(events[state["at"]:], "joint1")]
+        self.assertTrue(j1_targets)
+        self.assertLess(max(j1_targets), math.radians(120.0))
+        self.assertAlmostEqual(j1_targets[-1], rest[0], delta=math.radians(1.0))
+        self.assert_disabled_once_at_rest(events, motors, rests=rest)
+
 
     def offline_motors(self):
         motors = []

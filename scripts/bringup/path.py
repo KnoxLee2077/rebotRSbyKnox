@@ -37,7 +37,6 @@ __all__ = (
     "_dedupe_poses",
     "_way_back",
     "_travel_route",
-    "_return_route",
     "_freeze_target",
     "_load_lift_path",
     "_save_lift_path",
@@ -279,8 +278,8 @@ def _travel_route(start, goal) -> list[list[float]]:
     """The efficient joint-space leg between two poses. The wrist (joints
     4/5/6) tucks to neutral before the body swings and articulates only after
     the body is at the goal. The tuck is a shortcut, not a verified-clear
-    route — the way down joins the taught corridor instead (see
-    _return_route)."""
+    route — the hold's way down uses it too: the lift return is this same
+    travel route from the measured pose to rest (see _arm_session)."""
     tuck = [0.0, 0.0, 0.0]
     return api.G["_dedupe_poses"]([
         list(start),
@@ -288,73 +287,6 @@ def _travel_route(start, goal) -> list[list[float]]:
         list(goal[:3]) + tuck,
         list(goal),
     ])
-
-
-def _return_route(start, points, rest, hand_path=None, measured=None):
-    """The way down: rejoin the taught corridor at its last point (the pose
-    the hold just kept), then replay every taught point backwards to rest.
-
-    Returns (route, refused_joint).
-
-    A complete hand record is checked FIRST. `hand_path` is the measured
-    poses the hold loop recorded while the hand carried the arm — the same
-    class of evidence as the corridor. Reversed replay is valid only when
-    the record still spans the excursion: the arm's MEASURED pose sits on
-    the record — inside LIFT_JOIN_EPS_RAD of some recorded point, whose
-    prefix is replayed (tail points beyond it are dropped, they are not
-    where the arm is; `measured` defaults to `start` for callers without
-    a separate reading); first pose on the
-    corridor endpoint within LIFT_HANDOFF_ERR_RAD — the head of a
-    complete record is the hold's entry pose, and home->entry is the
-    carry-sag offset the same spring cap already bounds everywhere in
-    hold (the arm demonstrably occupies it whenever loaded; it is not an
-    arbitrary route segment). A full deque means the head was dropped —
-    the record is incomplete by construction and is refused, never
-    auto-replayed into chords nobody traversed. When `start` is a frozen
-    target it can sit up to the handoff cap off `measured`: the first leg
-    start->record[-1] is that same bounded spring pull-back, not a new
-    chord.
-
-    The ONLY unverified join is the degenerate one: the arm's measured
-    pose already sits on the corridor endpoint within LIFT_JOIN_EPS_RAD
-    — inside the hold's own tracking noise there is no leg left to
-    verify. Anything farther out with no valid record is refused: an
-    envelope of poses is not proof the leg between them was ever
-    traversed.
-
-    Every corridor point stays on the route: they encode coupled
-    articulation (the wrist curls deeper first to clear the folding body),
-    and skipping any of them would splice in a straight segment nobody
-    demonstrated — the same unverified shortcut as tuck-to-zero."""
-    home = list(points[-1])
-    anchor = list(measured) if measured is not None else list(start)
-    if hand_path and len(hand_path) < api.G["LIFT_RETURN_TRACK_MAX"]:
-        # The arm must sit ON the record: the latest point inside the join
-        # noise of the measured pose anchors the replay. Tail points past
-        # it were traversed beyond where the arm now is, so only the
-        # verified prefix is replayed; a pose off the record entirely is
-        # not a covered leg.
-        tail = None
-        for k in range(len(hand_path) - 1, -1, -1):
-            if api.G["_span"](hand_path[k], anchor) <= api.G["LIFT_JOIN_EPS_RAD"]:
-                tail = k
-                break
-        head_ok = all(abs(hand_path[0][i] - home[i]) <= api.G["LIFT_HANDOFF_ERR_RAD"]
-                      for i in range(len(api.G["ARM_JOINTS"])))
-        if tail is not None and head_ok:
-            return api.G["_dedupe_poses"](
-                [list(start)]
-                + [list(q) for q in reversed(list(hand_path)[: tail + 1])]
-                + list(reversed(points)) + [list(rest)]), None
-    refused, ratio = None, 0.0
-    for i, name in enumerate(api.G["ARM_JOINTS"]):
-        r = abs(anchor[i] - home[i]) / api.G["LIFT_JOIN_EPS_RAD"]
-        if r > ratio:
-            ratio, refused = r, name
-    if ratio <= 1.0:
-        return api.G["_dedupe_poses"]([list(start)] + list(reversed(points))
-                             + [list(rest)]), None
-    return None, refused
 
 
 def _freeze_target(target, measured):
