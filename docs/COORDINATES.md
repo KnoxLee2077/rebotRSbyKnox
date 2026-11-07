@@ -17,7 +17,8 @@ base_link ──joint1──> link1 ──joint2──> link2 ──joint3──
 - 模型向量 `q_model` 8 维：`[joint1..6, gripper_joint1, gripper_joint2]`；
   臂 API 只用前 6；夹爪 pad 值固定、在限位内校验过。
 
-## 角度关系（当前唯一转换点：`rs_kinematics/mapping.py`）
+## 角度关系（最后维护的转换点：`rs_kinematics/mapping.py`，已随应用层移除，
+见 `git show backup/pre-purge-20261107:scripts/rs_kinematics/mapping.py`）
 
 ```
 q_model[i] = SIGN[i] * q_motor[i] + OFFSET[i]     i=1..6

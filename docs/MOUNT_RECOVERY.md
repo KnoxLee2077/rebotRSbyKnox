@@ -77,10 +77,9 @@ git 历史，回滚靠 `~/backups/rebotRS-baseline-20261102/` 独立备份
 
 | 可用 | 不可用 |
 |---|---|
-| `rs cam3v`（gstreamer 三视图） | 一切实机命令（`rs lift/read/scan/teach/prepare/stand/hold`） |
-| `rs check`、ROS2 install 产物只读 | `colcon build`、ROS 节点启动 |
-| `~/camera_tools` 备份副本 | 项目 `scripts/`、`config/`、`tests/`、`reference/` |
-| `~/rebot_kinematics_staging` 旧开发副本（只读参考） | 项目 `rs_kinematics`（唯一维护源在卷上） |
+| `~/cam3view.sh`（gstreamer 三视图） | 一切实机命令与电机入口 |
+| `tools/check_env.py` 之外的项目文件全在卷上 | `colcon build`、ROS 节点启动 |
+| `~/camera_tools` 备份副本 | 项目 `scripts/`、`config/`、`reference/` |
 
 **卷断时不要 `colcon build`**：install 里的 symlink 会变成断链。
 
@@ -108,7 +107,7 @@ bash tools/install_rebot_automount.sh
 
 ```bash
 findmnt /mnt/rebot
-~/rebotRS/rs check
+python /mnt/rebot/rebotRS/tools/check_env.py
 systemctl status mnt-rebot.mount rebot-post-mount.service
 ```
 

@@ -74,9 +74,8 @@ grasp_pipeline:
     min_base_z_m: -0.01
     # If composed grasp z is well above the table, descend to this height.
     table_z_m: 0.00
-    # Final descent with gripper pointing straight down (both fingertips level).
-    vertical_descend: true
-    vertical_pitch_rad: 1.5707963268
+    # Half the open fingertip spacing; raises z when the gripper is rolled. 0 = off.
+    finger_half_span_m: 0.04
 
 graspnet:
   checkpoint: "checkpoint-rs.tar"

@@ -9,7 +9,6 @@ prefix。重建时按"用途"选环境装，不要全塞进一个。
 |---|---|---|---|
 | **rebot** (`~/miniforge3/envs/rebot`, py 3.12.15) | 相机/视觉/**电机入口** | `motorbridge` `pyorbbecsdk2` `opencv-python` `numpy` `PyYAML` `scipy`(vision 用) | motorbridge 0.5.6, pyorbbecsdk2 2.0.18, opencv-python 4.10.0.84, numpy 2.5.4, PyYAML 6.0.3, scipy 1.18.1 |
 | **rebot-ros** (`~/miniforge3/envs/rebot-ros`, py 3.12.15) | ROS2 Jazzy + 运动学 | robostack `ros-jazzy-*`（见 `ros-jazzy-observed.tsv`）+ `motorbridge` `numpy` `scipy` `matplotlib` `catkin_pkg` `empy` `lark-parser` | rclpy 7.1.12, motorbridge 0.5.6, numpy 2.5.4, scipy 1.18.1, matplotlib 3.11.2, catkin_pkg 1.1.1, empy 4.2.1, lark-parser 0.12.0 |
-| **rebot-sam** | 预留分割 | —（**当前空**，无 torch） | 不可用 |
 | 系统 python3 (3.12.3) | 无 | — | **无 motorbridge**：纯离线脚本够用，电机入口已改走 rebot env |
 
 ## 构建工具链（MotorBridge Rust/C++）

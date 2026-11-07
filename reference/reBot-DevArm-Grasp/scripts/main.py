@@ -77,12 +77,10 @@ def _execute_grasp(
     dry_run: bool,
     table_z_m: float = 0.04,
     pregrasp_offset_m: float = 0.08,
-    vertical_descend: bool = False,
-    vertical_pitch_rad: float = 1.5707963268,
+    finger_half_span_m: float = 0.0,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
-    rpy_orig = (rxg, ryg, rzg)
 
     print(f"[Grasp] pregrasp  xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
     print(f"[Grasp] grasp     xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
@@ -110,26 +108,17 @@ def _execute_grasp(
         print(f"[Grasp] corrected pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
         print(f"[Grasp] corrected grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
 
-    if vertical_descend:
-        # Tilted tool + roll makes one fingertip lower than the other.
-        # Point tool-x straight down; keep the original finger (tool-z) axis
-        # projected onto the table so both fingertips stay at the same height.
+    if finger_half_span_m > 0.0:
+        # Opening direction is tool-Y. When it is not horizontal (roll on a
+        # tilted tool), one fingertip sits lower by half_span * |Y_z|.
+        # Raise the target by that amount so the lower finger clears the table.
         from utils.transforms import pose6d_to_mat4
-        Rg = pose6d_to_mat4(0, 0, 0, *rpy_orig)[:3, :3]
-        fz = Rg[:, 2]
-        psi = math.atan2(fz[1], fz[0]) if math.hypot(fz[0], fz[1]) > 1e-3 else math.atan2(yg, xg)
-        az = math.atan2(yg, xg)
-        # Fingers are symmetric: pick psi or psi+pi closest to the radial direction.
-        d = (psi - az + math.pi) % (2 * math.pi) - math.pi
-        if abs(d) > math.pi / 2:
-            psi += math.pi if d < 0 else -math.pi
-        psi = (psi + math.pi) % (2 * math.pi) - math.pi
-        rxg, ryg, rzg = 0.0, float(vertical_pitch_rad), psi
-        rxp, ryp, rzp = rxg, ryg, rzg
-        xp, yp, zp = xg, yg, zg + float(pregrasp_offset_m)
-        print(f"[Grasp] vertical descend: finger yaw={math.degrees(psi):+.1f} deg, pitch={math.degrees(ryg):.1f} deg")
-        print(f"[Grasp] vertical pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
-        print(f"[Grasp] vertical grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
+        y_axis = pose6d_to_mat4(0, 0, 0, rxg, ryg, rzg)[:3, 1]
+        dz = float(finger_half_span_m) * abs(float(y_axis[2]))
+        if dz > 1e-4:
+            zg += dz
+            zp += dz
+            print(f"[Grasp] tilt compensation: finger axis z={y_axis[2]:+.2f}, raise {dz*100:.1f} cm -> grasp z={zg:+.3f}, pregrasp z={zp:+.3f}")
 
     if dry_run:
         print("[Grasp] dry run; skip motion")
@@ -381,8 +370,7 @@ def main() -> int:
                     ready_cfg,
                     dry_run=args.dry_run,
                     table_z_m=table_z_m,
-                    vertical_descend=bool(grasp_cfg.get("vertical_descend", False)),
-                    vertical_pitch_rad=float(grasp_cfg.get("vertical_pitch_rad", 1.5707963268)),
+                    finger_half_span_m=float(grasp_cfg.get("finger_half_span_m", 0.0)),
                     pregrasp_offset_m=pregrasp_offset_m,
                 )
 

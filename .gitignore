@@ -36,14 +36,12 @@ local_*.yaml
 # calibration npz: real files untracked; declared fixtures/examples stay in
 *.npz
 !/calibration/examples/*.npz
-!/tests/fixtures/*.npz
 
 # large model weights live outside git (hash documented in environments/)
 *.pt
 *.onnx
 *.pth
 *.engine
-!tests/fixtures/*.onnx
 
 # editor / os noise, incl. NTFS artifacts on the shared volume
 *.swp

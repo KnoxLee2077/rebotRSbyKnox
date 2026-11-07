@@ -109,7 +109,6 @@ def main():
     deps = {
         'rebot': ('pyorbbecsdk', 'motorbridge', 'cv2'),
         'rebot-ros': ('pinocchio', 'rclpy', 'matplotlib'),
-        'rebot-sam': ('torch',),
     }
     for env, mods in deps.items():
         py = ENVS / env / 'bin/python'

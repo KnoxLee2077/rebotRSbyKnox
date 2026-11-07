@@ -22,7 +22,7 @@
 ## 软链接入（可重生成）
 
 ```bash
-./rs ros2-link        # = bash tools/link_ros2_ws.sh
+bash tools/link_ros2_ws.sh
 ```
 
 脚本做的事：
@@ -78,5 +78,5 @@ colcon build                # 普通拷贝安装
 `setup.py develop --editable`（rebot-ros 装的是 84.2.1）。2026-11-02 在
 独立工作区 `~/rebot_ros2_ws_verify` 实测：普通 `colcon build` 3/3 包过，
 pkg/executables/srv/导入全部验证。**卷断时不要 build**——软链目标
-不可达；`./rs check` 的 `src/*` 行会显示 broken。
+不可达；`python tools/check_env.py` 的 `src/*` 行会显示 broken。
 构建顺序：`rebotarm_msgs`（ament_cmake）→ 两个 ament_python 包。
