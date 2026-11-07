@@ -12,6 +12,7 @@ Usage:
 """
 
 from __future__ import annotations
+import math
 
 import argparse
 import sys
@@ -76,9 +77,12 @@ def _execute_grasp(
     dry_run: bool,
     table_z_m: float = 0.04,
     pregrasp_offset_m: float = 0.08,
+    vertical_descend: bool = False,
+    vertical_pitch_rad: float = 1.5707963268,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
+    rpy_orig = (rxg, ryg, rzg)
 
     print(f"[Grasp] pregrasp  xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
     print(f"[Grasp] grasp     xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
@@ -105,6 +109,27 @@ def _execute_grasp(
         rxp, ryp, rzp = rx_ready, ry_ready, rz_ready
         print(f"[Grasp] corrected pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
         print(f"[Grasp] corrected grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
+
+    if vertical_descend:
+        # Tilted tool + roll makes one fingertip lower than the other.
+        # Point tool-x straight down; keep the original finger (tool-z) axis
+        # projected onto the table so both fingertips stay at the same height.
+        from utils.transforms import pose6d_to_mat4
+        Rg = pose6d_to_mat4(0, 0, 0, *rpy_orig)[:3, :3]
+        fz = Rg[:, 2]
+        psi = math.atan2(fz[1], fz[0]) if math.hypot(fz[0], fz[1]) > 1e-3 else math.atan2(yg, xg)
+        az = math.atan2(yg, xg)
+        # Fingers are symmetric: pick psi or psi+pi closest to the radial direction.
+        d = (psi - az + math.pi) % (2 * math.pi) - math.pi
+        if abs(d) > math.pi / 2:
+            psi += math.pi if d < 0 else -math.pi
+        psi = (psi + math.pi) % (2 * math.pi) - math.pi
+        rxg, ryg, rzg = 0.0, float(vertical_pitch_rad), psi
+        rxp, ryp, rzp = rxg, ryg, rzg
+        xp, yp, zp = xg, yg, zg + float(pregrasp_offset_m)
+        print(f"[Grasp] vertical descend: finger yaw={math.degrees(psi):+.1f} deg, pitch={math.degrees(ryg):.1f} deg")
+        print(f"[Grasp] vertical pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
+        print(f"[Grasp] vertical grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
 
     if dry_run:
         print("[Grasp] dry run; skip motion")
@@ -356,6 +381,8 @@ def main() -> int:
                     ready_cfg,
                     dry_run=args.dry_run,
                     table_z_m=table_z_m,
+                    vertical_descend=bool(grasp_cfg.get("vertical_descend", False)),
+                    vertical_pitch_rad=float(grasp_cfg.get("vertical_pitch_rad", 1.5707963268)),
                     pregrasp_offset_m=pregrasp_offset_m,
                 )
 
