@@ -97,7 +97,10 @@ class OrbbecGemini2(CameraDriver):
                 dp = dplist.get_default_video_stream_profile()
             cfg.enable_stream(dp)
 
-            cfg.set_align_mode(OBAlignMode.HW_MODE)
+            # Gemini 305 (wrist) does not support hardware D2C at 1280x720;
+            # HW_MODE raises: Current stream profile is not support hardware d2c process.
+            # Use software alignment, same approach as scripts/rs_cam_view.py.
+            cfg.set_align_mode(OBAlignMode.SW_MODE)
             self._pipeline.start(cfg)
             self._reset_frame_failures()
 

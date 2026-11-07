@@ -21,7 +21,7 @@ detection:
   iou_threshold: 0.45
 
 robot:
-  repo_root: null
+  repo_root: ../reBotArm_control_py
   gripper:
     dm:
       angle_open: 5.0
@@ -36,11 +36,13 @@ robot:
       close_torque: 1.5
       default_force: 0.30
   ready_pose:
-    x: 0.3
-    y: 0.0
+    # Original was x=0.3 y=0 yaw=0. Rotated -90 deg about base (J1).
+    x: 0.000000
+    y: -0.300000
     z: 0.3
     roll: 0.0
     pitch: 0.7
+    yaw: -1.5707963268
     duration: 3.0
 
 yolo:
@@ -55,14 +57,23 @@ yolo:
     - "green object"
     - "tool"
     - "box"
+    - "red cube"
+    - "red block"
+    - "red square"
+    - "red brick"
+    - "orange rectangular block"
+    - "red rectangular block"
+    - "small red block"
 
 grasp_pipeline:
   infer_every_live: 3
   grasp:
     depth_quantile: 0.5
     pregrasp_offset_m: 0.080
-    insertion_depth_m: 0.015
+    insertion_depth_m: 0.026
     min_base_z_m: -0.01
+    # If composed grasp z is well above the table, descend to this height.
+    table_z_m: 0.00
 
 graspnet:
   checkpoint: "checkpoint-rs.tar"

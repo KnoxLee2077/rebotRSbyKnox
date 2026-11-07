@@ -26,7 +26,11 @@ import cv2
 import numpy as np
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+_GRASP_ROOT = Path(__file__).resolve().parent.parent
+_SIBLING_SDK = _GRASP_ROOT.parent / "reBotArm_control_py"
+sys.path.insert(0, str(_GRASP_ROOT))
+if _SIBLING_SDK.is_dir():
+    sys.path.insert(0, str(_SIBLING_SDK))
 
 os.environ.setdefault("QT_QPA_FONTDIR", "/usr/share/fonts/truetype")
 

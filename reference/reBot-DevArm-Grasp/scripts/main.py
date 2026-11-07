@@ -74,12 +74,37 @@ def _execute_grasp(
     pre6d: tuple[float, ...],
     ready_cfg: dict[str, Any],
     dry_run: bool,
+    table_z_m: float = 0.04,
+    pregrasp_offset_m: float = 0.08,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
 
     print(f"[Grasp] pregrasp  xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
     print(f"[Grasp] grasp     xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
+
+    # Hand-eye + tool-x approach can map a table object above the hover pose
+    # (last run: grasp z=+0.564 while ready z=0.3). For tabletop pick, drop
+    # straight down onto table_z and reuse the ready orientation.
+    table_ceiling = float(table_z_m) + 0.10
+    if zg > table_ceiling or zg > zp + 1e-6:
+        rx_ready = float(ready_cfg.get("roll", 0.0))
+        ry_ready = float(ready_cfg.get("pitch", 0.7))
+        rz_ready = float(ready_cfg.get("yaw", 0.0))
+        zg_new = float(table_z_m)
+        zp_new = zg_new + float(pregrasp_offset_m)
+        print(
+            "[Grasp] Tabletop correction: target is above the table "
+            f"(grasp z={zg:+.3f} m). Keeping xy=({xg:+.3f},{yg:+.3f}), "
+            f"set grasp z={zg_new:+.3f}, pregrasp z={zp_new:+.3f}, "
+            "and use ready rpy so the arm descends instead of reaching up."
+        )
+        zg, zp = zg_new, zp_new
+        xp, yp = xg, yg
+        rxg, ryg, rzg = rx_ready, ry_ready, rz_ready
+        rxp, ryp, rzp = rx_ready, ry_ready, rz_ready
+        print(f"[Grasp] corrected pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
+        print(f"[Grasp] corrected grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
 
     if dry_run:
         print("[Grasp] dry run; skip motion")
@@ -179,7 +204,9 @@ def main() -> int:
     fps_value = 0.0
 
     window_name = "Main - Ordinary Grasp"
-    cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+    # Preview only: keep full-res for detection, show a smaller window.
+    display_scale = 0.5
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
     print("\n[Keys]  G=grasp  R=resume  Q/ESC=quit\n")
 
     controller: Optional[RebotArmEndPose] = None
@@ -206,6 +233,7 @@ def main() -> int:
 
         model_name = yolo_cfg.get("model_name", "yoloe-26s-seg.pt")
         pregrasp_offset_m = float(grasp_cfg.get("pregrasp_offset_m", 0.08))
+        insertion_depth_m = float(grasp_cfg.get("insertion_depth_m", 0.015))
         depth_quantile = float(grasp_cfg.get("depth_quantile", 0.75))
         infer_every = max(1, int(gp_cfg.get("infer_every_live", 2)))
 
@@ -260,6 +288,14 @@ def main() -> int:
             else:
                 display = _render_display(color_bgr, last_grasps, best_live, status)
 
+            if display_scale != 1.0:
+                display = cv2.resize(
+                    display,
+                    None,
+                    fx=display_scale,
+                    fy=display_scale,
+                    interpolation=cv2.INTER_AREA,
+                )
             cv2.imshow(window_name, display)
             key = cv2.waitKey(1) & 0xFF
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
@@ -309,8 +345,19 @@ def main() -> int:
                     best.tcp_rotation,
                     T_cam2base,
                     pregrasp_offset_m,
+                    insertion_depth_m=insertion_depth_m,
                 )
-                _execute_grasp(controller, grasp_driver, grasp6d, pre6d, ready_cfg, dry_run=args.dry_run)
+                table_z_m = float(grasp_cfg.get("table_z_m", 0.04))
+                _execute_grasp(
+                    controller,
+                    grasp_driver,
+                    grasp6d,
+                    pre6d,
+                    ready_cfg,
+                    dry_run=args.dry_run,
+                    table_z_m=table_z_m,
+                    pregrasp_offset_m=pregrasp_offset_m,
+                )
 
     finally:
         print("\n[Exit] Release gripper and home")
