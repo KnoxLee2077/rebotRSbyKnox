@@ -67,7 +67,7 @@ def volume_mounted():
     rc, out = sh(['findmnt', '-T', str(PROJECT), '-no', 'SOURCE,TARGET'])
     covering_mount = rc == 0 and bool(out.strip())
     sentinels = all((PROJECT / p).exists() for p in (
-        'src/rebot_rs/__init__.py', 'config/rs_lift_path.json',
+        'scripts/verify_sources.py', 'config/rs_lift_path.json',
         'reference/reBotArm_control_py'))
     return covering_mount and sentinels
 

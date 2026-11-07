@@ -4,7 +4,7 @@
 #   start  : launch driver in background. NOTE: the driver auto-enables and
 #            holds the CURRENT pose on connect -- start it only when the arm
 #            is at the supported folded rest. Requires --allow-motion, same
-#            idea as rebot_rs: launching this driver arms the motors.
+#            idea as before: launching this driver arms the motors.
 #   stop   : call /<ns>/disable FIRST, then SIGKILL. Never Ctrl+C/SIGTERM the
 #            launch: HardwareManager.shutdown() runs safe_home() which ramps
 #            all joints to ZERO -- our folded rest is joint1 ~= +127 deg, so a
