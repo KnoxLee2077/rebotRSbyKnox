@@ -6,7 +6,7 @@ motors MUST see it stay fresh — a dead preview process or a frozen stream
 means the operator cannot see what the arm is doing.  This module is the
 consumer side, shared by anything that gates motion on a live view.
 
-Extracted from rs_prepare (motor layer) so vision checks never import the
+Extracted from the retired motor layer so vision checks never import the
 motor package — the dependency direction stays vision -> nothing.
 """
 

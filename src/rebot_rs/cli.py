@@ -1,7 +1,7 @@
 """rebot_rs.cli — scan / read / zero / float / stand / home.
 
-The motor commands that used to live inside rs_bringup / rs_prepare /
-scan_rs_motors, re-based on rebot_rs primitives. Everything motor-side
+The motor commands that used to live in the retired bringup layer,
+re-based on rebot_rs primitives. Everything motor-side
 is opt-in; every motion command still refuses unless the workspace is
 verified by the caller (`./rs` mounts the right env).
 """
@@ -66,7 +66,7 @@ def _gravity_comp(args):
     from .gravity_comp import SafeGravityCompensation
     rest = None
     if LIFT_PATH.exists():
-        rest, _, _ = load_lift_path(LIFT_PATH)
+        rest = load_lift_path(LIFT_PATH)[0]
     robot = RebotArm(hw_yaml=args.hw_yaml)
     comp = SafeGravityCompensation(
         robot, mode=args.mode,
@@ -131,7 +131,8 @@ def cmd_stand(args):
     ctrl = None
     motors = []
     try:
-        rest, home, points = load_lift_path(LIFT_PATH)
+        rest, points = load_lift_path(LIFT_PATH)
+        home = points[-1]
         target = points[args.point] if args.point is not None else home
         ctrl, motors = bus.open_arm(args.channel, args.feedback_id)
         measured = bus.read_arm_positions(motors)
@@ -142,7 +143,7 @@ def cmd_stand(args):
                              else [rest] + points)
         prep = RouteController(route + [target], math.radians(args.speed_deg),
                                now=time.monotonic())
-        gains = lift_gains(motors)
+        gains = [lift_gains(n) for n, _ in motors]
         n = len(motors)
         seen = [-1] * n
         received = [time.monotonic()] * n
@@ -186,7 +187,8 @@ def cmd_home(args):
     ctrl = None
     motors = []
     try:
-        rest, home, points = load_lift_path(LIFT_PATH)
+        rest, points = load_lift_path(LIFT_PATH)
+        home = points[-1]
         ctrl, motors = bus.open_arm(args.channel, args.feedback_id)
         measured = bus.read_arm_positions(motors)
         fresh = precheck_feedback(motors, measured)
@@ -195,7 +197,7 @@ def cmd_home(args):
         route = dedupe_poses(list(reversed(points)) + [rest])
         prep = RouteController(route, math.radians(args.speed_deg),
                                now=time.monotonic())
-        gains = lift_gains(motors)
+        gains = [lift_gains(n) for n, _ in motors]
         n = len(motors)
         seen = [-1] * n
         received = [time.monotonic()] * n

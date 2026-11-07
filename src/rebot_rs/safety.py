@@ -1,6 +1,6 @@
 """rebot_rs.safety — shared safety primitives for the RS arm.
 
-Pure checks distilled from the retired rs_prepare / bringup layer:
+Pure checks distilled from the retired preparation layer:
 pose validation, feedback freshness, the pre-enable MIT handshake, and
 the stiffness fade.  Nothing in here opens CAN or owns a motor — every
 function takes the objects it inspects, so the same code is testable on

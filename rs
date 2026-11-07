@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # reBot RS — unified entry. Routes to the right env + path per command.
 # Read-only / offline by default. Hardware commands are LOUDLY marked,
-# refuse to run while the project volume is unmounted, and the old
-# auto-return lift flow is kept behind an explicit name — it is NOT the
-# recommended daily entry.
+# refuse to run while the project volume is unmounted, and every motion
+# path runs through src/rebot_rs (official g(q) law + guardrails).
 #
 #   rs check         env + mount + devices + git status (read-only)
 #   rs cam           wrist RGB + aligned depth + Insta360 preview (no arm)
@@ -14,12 +13,11 @@
 #   rs test          offline unit tests
 #   rs reach ...     offline visual reach preview (synthetic/manual target)
 #
-# LATCH-type real-arm entries (Enter stops & holds; no auto-return on stop):
-#   rs hold|creep|stand|teach
-# LEGACY real-arm entries (auto-return flow — explicit opt-in only):
-#   rs lift-auto     full lift + auto lower-back on Enter/Ctrl+C
-#   rs prepare       gated bring-up
-#   rs read|scan     joint read / CAN scan (no enable)
+# REAL ARM — rebot_rs (g(q) feed-forward + feedback guardrails):
+#   rs float         compliant gravity-comp drag (--mode lock|float)
+#   rs stand|home    folded rest <-> taught hold pose (rigid gains)
+#   rs grasp-live    click object -> 'c' rides to grasp-view hold
+#   rs read|scan|zero joint read / CAN scan / encoder zero
 set -u
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,7 +47,7 @@ mounted_volume() {
     [ "$src" = "$probe" ] && return 0    # actual mountpoint at project dir
   fi
   # fallback: sentinel files that only exist inside the real project
-  [ -f "$PROJECT/scripts/rs_bringup.py" ] && \
+  [ -f "$PROJECT/src/rebot_rs/__init__.py" ] && \
   [ -f "$PROJECT/config/rs_lift_path.json" ] && \
   [ -d "$PROJECT/reference/reBotArm_control_py" ] && return 0
   return 1
@@ -124,51 +122,27 @@ case "$cmd" in
     echo "== rs_kinematics (rebot-ros env) ==" >&2
     "$PY_ROS" -m unittest tests.test_rs_kinematics || exit $?
     echo "== project suite (rebot env) ==" >&2
-    exec "$PY_REBOT" -m unittest tests.test_bringup_motion_lock \
-        tests.test_rs_prepare tests.test_rs_grasp tests.test_vision_offline \
+    exec "$PY_REBOT" -m unittest tests.test_rebot_rs_gravity \
+        tests.test_rs_grasp tests.test_vision_offline \
         tests.test_vision_corpus "$@" ;;
 
-  # ---- LATCH-type motion: Enter stops trajectory & holds (fake-motor tested) ----
-  hold|creep|stand|teach)
+  # ---- rebot_rs motion: official g(q) law + guardrails ----
+  float|stand|home|zero)
     hardware_banner "$cmd"
     cd "$PROJECT"
-    exec "$PY_REBOT" scripts/rs_bringup.py "$cmd" "$@" ;;
-
-  # ---- LEGACY auto-return flow — explicit name required, not the default ----
-  lift)
-    cat >&2 <<'EOF'
-rs: 'lift' is the LEGACY auto-return flow (Enter/Ctrl+C plays the return
-    route home before disabling). It is intentionally not the daily entry:
-    a stop request should not silently start new motion.
-    If you really want it:  rs lift-auto
-    Latch-type alternatives:  rs hold | rs creep | rs stand | rs teach
-EOF
-    exit 2 ;;
+    PYTHONPATH="$PROJECT/src:$PROJECT/scripts:$PROJECT/reference/reBotArm_control_py" \
+    exec "$PY_REBOT" -m rebot_rs.cli "$cmd" "$@" ;;
 
   grasp-live)
     hardware_banner grasp-live
     cd "$PROJECT"
     exec "$PY_REBOT" scripts/rs_grasp.py "$@" ;;
 
-  lift-auto)
-    hardware_banner lift
-    cd "$PROJECT"
-    exec "$PY_REBOT" scripts/rs_bringup.py lift "$@" ;;
-
-  prepare)
-    hardware_banner prepare
-    cd "$PROJECT"
-    exec "$PY_REBOT" scripts/rs_prepare.py "$@" ;;
-
   read|scan)
     need_project
     cd "$PROJECT"
-    exec "$PY_REBOT" scripts/rs_bringup.py "$cmd" "$@" ;;
-
-  zero)
-    hardware_banner zero
-    cd "$PROJECT"
-    exec "$PY_REBOT" scripts/rs_bringup.py zero "$@" ;;
+    PYTHONPATH="$PROJECT/src:$PROJECT/scripts:$PROJECT/reference/reBotArm_control_py" \
+    exec "$PY_REBOT" -m rebot_rs.cli "$cmd" "$@" ;;
 
   help|-h|--help|*)
     cat <<'EOF'
@@ -190,20 +164,18 @@ reBot RS unified entry — read-only/offline unless marked.
   bench        IK benchmark (fixed seed, reproducible)               [offline]
   test         offline unit tests                                    [offline]
 
-REAL ARM — latch type (Enter stops & holds; tested on fake motors):
-  hold         gravity-assist hold, follows pushes, stays where let go
-  creep        single-joint micro-move then freeze (--joint required)
-  stand        rigid hold at a pose
-  teach        damped teach -> saves lift path (locks on Enter)
+REAL ARM — rebot_rs (official g(q) feed-forward + feedback guardrails):
+  float        compliant gravity-comp drag; lock mode freezes at rest,
+               float mode is pure free-float teaching (--record PATH
+               stamps waypoints into a lift-path file)
+  stand        folded rest -> taught hold pose, rigid gains
+  home         taught path back to folded rest -> fade -> disable
+  zero         write motor zeros (double confirmation; dangerous)
   grasp-live   click object in wrist cam -> 'c' rides to grasp-view hold
 
-REAL ARM — legacy auto-return (stop starts the return route; explicit):
-  lift-auto    old lift flow: raise, hold, Enter/Ctrl+C lowers to rest
-  prepare      gated bring-up (START to enable)
-  read|scan    joint read / CAN scan (no enable)
-  zero         write motor zeros (double confirmation; dangerous)
-
-NOTE: 'rs lift' alone is refused on purpose — use rs lift-auto explicitly.
+REAL ARM — read-only:
+  read         joint telemetry (no enable)
+  scan         passive CAN scan (no enable, no motion)
 EOF
     ;;
 esac

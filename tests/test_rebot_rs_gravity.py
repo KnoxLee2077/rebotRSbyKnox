@@ -26,7 +26,8 @@ from rebot_rs.gravity_comp import (HOLD_KP, SafeGravityCompensation)  # noqa: E4
 from rebot_rs.route_latch import (RouteController, dedupe_poses,  # noqa: E402
                                   load_lift_path, rest_is_folded,
                                   travel_route)
-from rebot_rs.safety import smooth, valid_pose  # noqa: E402
+from rebot_rs.safety import (BASE_LIMIT_RAD, smooth,  # noqa: E402
+                             valid_pose)
 from reBotArm_control_py.dynamics import compute_generalized_gravity  # noqa: E402
 from reBotArm_control_py.kinematics import pad_q_for_model  # noqa: E402
 
@@ -424,67 +425,72 @@ class TestRouteLatch(unittest.TestCase):
              [0., 0.2, 0.3, 0., 0., 0.],
              [0., 0.6, 0.8, -0.86, 0., 0.]]
 
-    def test_ramp_travel_settle_hold(self):
-        rc = RouteController(self.ROUTE, math.radians(45), now=0.)
+    def _walk(self, rc, follow=True, ticks=2000):
+        """Feed cmd.target back as measured pose -> a healthy arm."""
+        pos, phases = list(rc.route[0]), []
         t = 0.
-        pos = list(self.ROUTE[0])
-        phases = []
-        while t < 30.:
-            t += 0.05
-            cmd = rc.command(t, pos)
+        for _ in range(ticks):
+            t += 0.02
+            cmd = rc.step(t, pos)
             phases.append(cmd.phase)
-            pos = list(cmd.target)
-            if cmd.phase == 'hold':
+            if follow:
+                pos = list(cmd.target)
+            if cmd.phase in ('hold', 'paused'):
                 break
+        return phases, pos
+
+    def test_ramp_travel_settle_hold(self):
+        rc = RouteController(self.ROUTE, math.radians(3), BASE_LIMIT_RAD, 0.)
+        phases, pos = self._walk(rc)
         self.assertEqual(phases[0], 'ramp')
         self.assertIn('travel', phases)
         self.assertIn('settle', phases)
         self.assertEqual(phases[-1], 'hold')
         np.testing.assert_allclose(pos, self.ROUTE[-1], atol=1e-9)
 
-    def test_tracking_trip_latches(self):
-        rc = RouteController(self.ROUTE, math.radians(45), now=0.)
-        cmd = rc.command(0.1, [0.] * 6)
-        # arm far away from commanded target while ramping -> trip
-        cmd = rc.command(1.0, [0., 0.9, 0., 0., 0., 0.])
-        self.assertEqual(cmd.phase, 'trip')
-        self.assertIn('跟踪误差', cmd.reason)
-        # latched commands keep coming, never release the arm
-        cmd = rc.command(2.0, [0., 0.9, 0., 0., 0., 0.])
-        self.assertEqual(cmd.phase, 'trip')
-        self.assertIsNotNone(cmd.target)
+    def test_fault_latches_paused_at_measured_pose(self):
+        """A fault must freeze at the MEASURED pose — never drag the arm
+        back toward a stale commanded target."""
+        rc = RouteController(self.ROUTE, math.radians(3), BASE_LIMIT_RAD, 0.)
+        drifted = [0., 0.15, 0.25, 0., 0., 0.]
+        cmd = rc.step(3.0, drifted, fault='反馈超时')
+        self.assertEqual(cmd.phase, 'paused')
+        self.assertIn('反馈超时', cmd.reason)
+        np.testing.assert_allclose(cmd.target, drifted, atol=1e-9)
+        # stays latched; scale relocks toward 1
+        cmd2 = rc.step(3.5, drifted)
+        self.assertEqual(cmd2.phase, 'paused')
+        self.assertGreaterEqual(cmd2.scale, cmd.scale - 1e-9)
 
-    def test_pause_resume_holds_position(self):
-        rc = RouteController(self.ROUTE, math.radians(45), now=0.)
-        pos = list(self.ROUTE[0])
-        t = 0.
-        for _ in range(80):                    # into travel
-            t += 0.05
-            cmd = rc.command(t, pos)
-            pos = list(cmd.target)
-        rc.pause(t)
-        held = rc.command_paused()
-        self.assertEqual(held.phase, 'paused')
-        np.testing.assert_allclose(held.target, pos, atol=1e-9)
-        rc.resume(t + 1.)
-        self.assertIn(rc.phase, ('ramp', 'travel'))
+    def test_stop_and_bad_camera_latch(self):
+        rc = RouteController(self.ROUTE, math.radians(3), BASE_LIMIT_RAD, 0.)
+        cmd = rc.step(0.5, list(self.ROUTE[0]), stop=True)
+        self.assertEqual(cmd.phase, 'paused')
+        self.assertIn('操作者停止', cmd.reason)
+
+    def test_invalid_feedback_latches(self):
+        rc = RouteController(self.ROUTE, math.radians(3), BASE_LIMIT_RAD, 0.)
+        cmd = rc.step(0.5, [float('nan')] * 6)
+        self.assertEqual(cmd.phase, 'paused')
+        self.assertIn('无效', cmd.reason)
 
     def test_lift_path_validation(self):
         p = ROOT / 'config' / 'rs_lift_path.json'
-        rest, home, points = load_lift_path(p)
+        rest, points = load_lift_path(p)
         self.assertTrue(rest_is_folded(rest))
-        self.assertTrue(valid_pose(home))
+        self.assertTrue(valid_pose(points[-1]))
         self.assertEqual(points, dedupe_poses(points))
 
-    def test_travel_route_bounded_legs(self):
-        legs, durs = travel_route([0.] * 6, [0., 0.6, 0.8, -0.86, 0., 0.],
-                                  math.radians(45))
-        prev = [0.] * 6
-        for leg in legs:
-            self.assertLessEqual(max(abs(a - b) for a, b in zip(prev, leg)),
-                                 math.radians(20) + 1e-9)
-            prev = leg
-        self.assertTrue(all(d > 0 for d in durs))
+    def test_travel_route_wrist_tuck(self):
+        legs = travel_route([0., 0.6, 0.8, -0.86, 0.5, 0.3],
+                            [0., 0.2, 0.4, 0., 0., 0.])
+        # wrist tucks to neutral BEFORE the body moves; body arrives on
+        # the tucked middle leg, then the wrist extends to goal
+        np.testing.assert_allclose(legs[1][3:], [0., 0., 0.], atol=1e-9)
+        np.testing.assert_allclose(legs[2][:3], [0., 0.2, 0.4], atol=1e-9)
+        np.testing.assert_allclose(legs[2][3:], [0., 0., 0.], atol=1e-9)
+        np.testing.assert_allclose(legs[-1], [0., 0.2, 0.4, 0., 0., 0.],
+                                   atol=1e-9)
 
 
 if __name__ == '__main__':

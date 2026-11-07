@@ -18,7 +18,7 @@ fail() { echo "link_ros2_ws: $*" >&2; exit 1; }
 
 # --- mount/sentinel gate: dead mounts leave empty dirs behind -----------
 for need in \
-  "$PROJECT/scripts/rs_bringup.py" \
+  "$PROJECT/src/rebot_rs/__init__.py" \
   "$PROJECT/config/rs_lift_path.json" \
   "$PROJECT/reference/reBotArmController_ROS2/src/rebotarm_bringup" \
   "$PROJECT/reference/reBotArmController_ROS2/src/rebotarmcontroller" \

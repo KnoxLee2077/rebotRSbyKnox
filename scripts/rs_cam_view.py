@@ -18,7 +18,7 @@ Keys: m depth/height mode, t lock the table plane at the clicked spot
     python3 scripts/rs_cam_view.py --once out # save out_rgb.png, out_depth.png,
                                               # out_depth_mm.npy (aligned), out_intrinsics.json
 
-Run it next to `rs_bringup.py stand --cam --allow-motion`; the arm process
+Run it next to `rs float` / `rs stand`; the arm process
 launches this for you.
 """
 import argparse

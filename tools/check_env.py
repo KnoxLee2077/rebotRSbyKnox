@@ -67,9 +67,14 @@ def volume_mounted():
     rc, out = sh(['findmnt', '-T', str(PROJECT), '-no', 'SOURCE,TARGET'])
     covering_mount = rc == 0 and bool(out.strip())
     sentinels = all((PROJECT / p).exists() for p in (
-        'scripts/rs_bringup.py', 'config/rs_lift_path.json',
+        'src/rebot_rs/__init__.py', 'config/rs_lift_path.json',
         'reference/reBotArm_control_py'))
     return covering_mount and sentinels
+
+
+def _git_bin():
+    import shutil
+    return shutil.which('git') or '/home/knox/miniforge3/bin/git'
 
 
 def main():
@@ -149,10 +154,10 @@ def main():
             continue
         # -c safe.directory avoids global-config writes on NTFS mounts while
         # still letting us distinguish "no repo" from "ownership-blocked".
-        rc, out = sh(['git', '-c', f'safe.directory={d}',
+        rc, out = sh([_git_bin(), '-c', f'safe.directory={d}',
                       '-C', str(d), 'rev-parse', '--is-inside-work-tree'])
         if rc == 0:
-            rc2, st = sh(['git', '-c', f'safe.directory={d}', '-C', str(d),
+            rc2, st = sh([_git_bin(), '-c', f'safe.directory={d}', '-C', str(d),
                           'status', '--porcelain=v2', '--branch'], timeout=8)
             head = next((l for l in st.splitlines()
                          if l.startswith('# branch.oid')), '')

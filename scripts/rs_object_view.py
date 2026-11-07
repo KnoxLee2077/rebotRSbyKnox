@@ -1288,7 +1288,7 @@ STOP_KEYS = {13: 'enter', 10: 'enter', 32: 'space', 3: 'ctrl-c'}
 
 
 def camera_health(now, wrist_t, global_t, pairs, global_error, stop_key, stop_at):
-    """Heartbeat rs_prepare.camera_status already reads.
+    """Heartbeat vision.health.camera_status reads.
 
     wrist_t and global_t are capture timestamps. The poll time is only `updated`.
     """
@@ -1929,7 +1929,7 @@ def main():
             if quitting['sig']:
                 print('[vision] terminated — cleaning up', flush=True)
                 break
-            # orphaned: the parent (rs_prepare) is gone, and with it the
+            # orphaned: the parent arm process is gone, and with it the
             # health-file dir — holding the cameras orphaned would block
             # every later launch, so exit through the normal cleanup path
             if args.health_file and \

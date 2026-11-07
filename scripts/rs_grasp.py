@@ -21,7 +21,7 @@ resumes the pending route, Enter lowers to rest. RELEASE_SUPPORTED fades
 stiffness and disables where it is — support must already carry the arm.
 
 Gates: --allow-motion --supported --yes, and an interactive terminal —
-same contract as rs_prepare.
+same contract as the retired prepare layer.
 """
 from __future__ import annotations
 
@@ -36,9 +36,14 @@ import numpy as np
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 import rs_cam_view as camv          # camera helpers (pipeline, bgr, depth, K)
-import rs_prepare as prep           # Preparation, feedback readers, _console_line
-import rs_bringup as legacy         # api.G access (open_arm, routes, gains, shutdown)
+from rebot_rs.safety import (BASE_LIMIT_RAD, SPEED_LIMIT_RAD_S, TICK_S,  # noqa: E402
+                             console_line, fade, precheck_feedback,
+                             read_feedback, sequence, span, valid_pose)
+from rebot_rs.route_latch import (POSE_GAINS, RouteController, dedupe_poses,  # noqa: E402
+                                  lift_gains, load_lift_path, travel_route)
+from rebot_rs import bus            # CAN open/close + honest position reads
 from rs_kinematics.model import RobotModel, FLANGE_FRAME, TCP_FRAME
 from rs_kinematics.handeye import HandEye, t_base_camera
 from rs_kinematics.grasp import (APPROACH_PRESETS, ApproachSpec, GraspPolicy,
@@ -213,10 +218,10 @@ def main() -> int:
         raise SystemExit('运动需要 --allow-motion --supported；未使能')
     if not sys.stdin.isatty():
         raise SystemExit('需要交互终端，Enter/Ctrl+C 才能接管停止')
-    if not 0 < args.speed <= math.degrees(prep.SPEED_LIMIT_RAD_S):
-        raise SystemExit(f'--speed 须在 (0, {math.degrees(prep.SPEED_LIMIT_RAD_S)}] deg/s')
+    if not 0 < args.speed <= math.degrees(SPEED_LIMIT_RAD_S):
+        raise SystemExit(f'--speed 须在 (0, {math.degrees(SPEED_LIMIT_RAD_S)}] deg/s')
 
-    rest, points = legacy._load_lift_path(args.path)
+    rest, points = load_lift_path(args.path)
     observe = list(points[-1])
     robot = RobotModel()
     he = _load_npz_transform(args.npz, robot, observe)
@@ -225,11 +230,10 @@ def main() -> int:
     specs = [ApproachSpec(args.approach, base_spec.direction,
                           args.pregrasp, args.view, rolls, base_spec.tool_axis)]
 
-    controller, motors = legacy._open_arm(
-        args.channel, args.feedback_id, [legacy._lookup(n) for n in JOINTS])
+    controller, motors = bus.open_arm(args.channel, args.feedback_id, JOINTS)
     try:
         from motorbridge import Mode
-        current = legacy._read_raw_positions(motors, args.feedback_id, args.timeout_ms)
+        current = bus.read_raw_positions(motors, args.feedback_id, args.timeout_ms)
         print('[grasp] rest    ' + _deg_line(rest), flush=True)
         print('[grasp] observe ' + _deg_line(observe), flush=True)
         print(f'[grasp] hand-eye {args.npz} ({he.status})', flush=True)
@@ -264,10 +268,10 @@ def main() -> int:
             m.enable()
         # Travel needs the lift gains (kp 400 on joints 2/3 — the fold's
         # full gravity load); the hold uses the gentler pose gains, like
-        # lift's hold and prepare do. Preparation's kps arg is the hold set.
-        gains_travel = [legacy._lift_gains(n) for n in JOINTS]
-        gains_hold = [legacy.POSE_GAINS[n][1:] for n in JOINTS]
-        positions = prep.precheck_feedback(motors, list(current))
+        # lift's hold did. RouteController's kps arg is the hold set.
+        gains_travel = [lift_gains(n) for n in JOINTS]
+        gains_hold = [POSE_GAINS[n][1:] for n in JOINTS]
+        positions = precheck_feedback(motors, list(current))
 
         import signal
         # Escalating Ctrl+C: first press asks the loop to stop orderly (latch
@@ -292,11 +296,10 @@ def main() -> int:
         # Route to the observe pose uses the same direct travel route the
         # lift return and stand use (wrist tucks first, then the body).
         now = time.monotonic()
-        route0 = legacy._dedupe_poses(
-            legacy._travel_route(list(positions), observe))
-        control = prep.Preparation(route0, math.radians(args.speed),
-                                   prep.BASE_LIMIT_RAD, now,
-                                   kps=[kp for kp, _ in gains_hold], adjust=())
+        route0 = travel_route(list(positions), observe)
+        control = RouteController(route0, math.radians(args.speed),
+                                   BASE_LIMIT_RAD, now,
+                                   kps=[kp for kp, _ in gains_hold])
         state = 'observe'          # observe | approach | check | paused | return
         paused_from = 'observe'    # state to restore on 'r' after a latch
         goal = observe             # pending route's terminal pose (resume)
@@ -305,7 +308,7 @@ def main() -> int:
         plan = None
         released = False
         done = False
-        seen = [prep._sequence(m) for _, m in motors]
+        seen = [sequence(m) for _, m in motors]
         received = [now] * 6
         prev_phase = ''
         click_uv = [None]          # single pending mouse click (x, y)
@@ -321,7 +324,7 @@ def main() -> int:
         def console_event():
             """Only a bare newline counts as Enter; typed keys act like the
             window's keys; anything else is ignored with a hint."""
-            line = prep._console_line()
+            line = console_line()
             if line is None:
                 return None
             text = line.strip()
@@ -336,18 +339,17 @@ def main() -> int:
             return None
 
         def build_route(goal_pose, label):
-            route = legacy._dedupe_poses(
-                legacy._travel_route(list(positions), list(goal_pose)))
+            route = travel_route(list(positions), list(goal_pose))
             print(f'[grasp] {label} route {len(route)} pts at {args.speed} deg/s', flush=True)
-            return prep.Preparation(route, math.radians(args.speed),
-                                    prep.BASE_LIMIT_RAD, time.monotonic(),
-                                    kps=[kp for kp, _ in gains_hold], adjust=())
+            return RouteController(route, math.radians(args.speed),
+                                    BASE_LIMIT_RAD, time.monotonic(),
+                                    kps=[kp for kp, _ in gains_hold])
 
         tick = 0
         while not done and not released:
             now = time.monotonic()
             tick += 1
-            fault = prep.read_feedback(motors, seen, received, positions, now)
+            fault = read_feedback(motors, seen, received, positions, now)
             # Frames arrive at ~30 fps; polling every 3rd tick keeps the MIT
             # cadence near 100 Hz while the camera still gates pauses.
             # The camera thread owns the stream; the arm never gates on it.
@@ -431,10 +433,10 @@ def main() -> int:
                             way.append(list(c.pre_q))
                         way.append(list(c.q_view))
                         goal = list(c.q_view)
-                        control = prep.Preparation(
-                            legacy._dedupe_poses(way), math.radians(args.speed),
-                            prep.BASE_LIMIT_RAD, time.monotonic(),
-                            kps=[kp for kp, _ in gains_hold], adjust=())
+                        control = RouteController(
+                            dedupe_poses(way), math.radians(args.speed),
+                            BASE_LIMIT_RAD, time.monotonic(),
+                            kps=[kp for kp, _ in gains_hold])
                         state = 'approach'
                         print('[grasp] 行进到 grasp-view 位（不闭爪）；'
                               'Enter/Ctrl+C 锁存冻结', flush=True)
@@ -516,10 +518,11 @@ def main() -> int:
                             (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                             (255, 255, 255), 1)
                 cv2.imshow(win, view)
-            time.sleep(max(0.0, prep.TICK_S - (time.monotonic() - now)))
+            time.sleep(max(0.0, TICK_S - (time.monotonic() - now)))
 
         print('[grasp] 渐松刚度…', flush=True)
-        prep.fade(control, motors, gnow)
+        fade(list(control.target), motors, gnow, scale=control.scale,
+              gtarget=control.gtarget)
         print('[grasp] 支撑接管负载；失能', flush=True)
     finally:
         # Normal exit (returned to rest, or RELEASE_SUPPORTED) disables.
@@ -528,17 +531,17 @@ def main() -> int:
         # last MIT target stays and the warning says support must carry.
         near_rest = False
         try:
-            near_rest = bool(positions) and prep.valid_pose(positions) and \
-                legacy._span(list(positions), list(rest)) < math.radians(5)
+            near_rest = bool(positions) and valid_pose(positions) and \
+                span(list(positions), list(rest)) < math.radians(5)
         except Exception:
             near_rest = False
         if released or done or near_rest:
-            legacy._shutdown_many(controller, motors, tag='grasp')
+            bus.shutdown_many(controller, motors, 'grasp')
         else:
             print('[grasp] 强制退出：臂悬在空中，电机保持最后冻结指令仍有电流'
                   '——独立支撑必须承重；电机侧看门狗可能会切扭矩。'
                   '要断电：先支撑承重，再重跑并在保持位 Enter 正常回落。', flush=True)
-            legacy._close_many(controller, motors)
+            bus.shutdown_many(controller, motors, 'grasp')
         try:
             cam.close()
         except Exception:

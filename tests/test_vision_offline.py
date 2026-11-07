@@ -407,7 +407,7 @@ class TestPlaneMotion(unittest.TestCase):
 
 class TestHealthContract(unittest.TestCase):
     def test_capture_time_not_poll_time(self):
-        import rs_prepare
+        from vision.health import camera_status
         from rs_object_view import camera_health
         now = 1000.0
         record = camera_health(now, now - 5.0, now, 40, None, None, None)
@@ -416,11 +416,11 @@ class TestHealthContract(unittest.TestCase):
         path = Path(directory.name) / "h.json"
         path.write_text(json.dumps(record))
         proc = types.SimpleNamespace(poll=lambda: None)
-        status = rs_prepare.camera_status(path, proc, now)
+        status = camera_status(path, proc, now)
         self.assertFalse(status.healthy)
         fresh = camera_health(now, now, now, 40, None, "enter", now)
         path.write_text(json.dumps(fresh))
-        status = rs_prepare.camera_status(path, proc, now + 0.2)
+        status = camera_status(path, proc, now + 0.2)
         self.assertTrue(status.healthy)
         self.assertEqual(status.stop_key, "enter")
 

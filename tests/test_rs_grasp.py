@@ -8,9 +8,11 @@ import numpy as np
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / 'scripts'))
+sys.path.insert(0, str(_ROOT / 'src'))
 
 import rs_grasp as grasp
-import rs_prepare as prep
+from rebot_rs.safety import BASE_LIMIT_RAD, valid_pose
+from rebot_rs.route_latch import RouteController
 from rs_kinematics.model import RobotModel, FLANGE_FRAME, TCP_FRAME
 from rs_kinematics.handeye import t_base_camera
 from rs_kinematics.grasp import APPROACH_PRESETS, ApproachSpec, evaluate_grasp
@@ -99,7 +101,7 @@ class PlanSmokeTests(unittest.TestCase):
         c = conv[0]
         way = [list(OBSERVE)] + ([list(c.pre_q)] if c.pre_q is not None else []) + [list(c.q_view)]
         for q in way:
-            self.assertTrue(prep.valid_pose(q), q)
+            self.assertTrue(valid_pose(q), q)
 
     def test_preparation_accepts_the_route(self):
         specs = [ApproachSpec('top', APPROACH_PRESETS['top'].direction,
@@ -112,8 +114,8 @@ class PlanSmokeTests(unittest.TestCase):
         c = conv[0]
         route = [list(OBSERVE)] + ([list(c.pre_q)] if c.pre_q is not None else []) \
             + [list(c.q_view)]
-        ctl = prep.Preparation(route, math.radians(1.0), prep.BASE_LIMIT_RAD,
-                               1000.0, adjust=())
+        ctl = RouteController(route, math.radians(1.0), BASE_LIMIT_RAD,
+                              1000.0)
         cmd = ctl.step(1000.01, route[0])
         self.assertEqual(cmd.phase, 'ramp')
         self.assertEqual(len(cmd.target), 6)

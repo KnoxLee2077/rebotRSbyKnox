@@ -109,7 +109,7 @@ def main():
     mode, edges, blend = 'depth', True, False
     plane, locked = None, False
     # Enter / Space / Ctrl+C while THIS window has keyboard focus flag the same
-    # latched software stop the terminal uses; rs_prepare reads it via health.
+    # latched software stop the terminal uses; vision.health reads it.
     stop = {'key': None, 'at': 0.}
     stop_keys = {13: 'enter', 10: 'enter', 32: 'space', 3: 'ctrl-c'}
     rng = np.random.default_rng(0)
