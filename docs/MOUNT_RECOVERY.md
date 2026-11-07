@@ -13,7 +13,7 @@
 `findmnt` 验证真挂载，`tools/link_ros2_ws.sh` 按当前解析出的项目路径
 重建软链。
 
-**红线**：不在同名空目录重建项目；不改 fstab/自动解锁；不保存、不索要
+**红线**：不在同名空目录重建项目；不改 BitLocker 自动解锁（明文 NTFS 固定挂载见下文）；不保存、不索要
 恢复密钥；不绕过 BitLocker。
 
 ## 解锁挂载（用户操作）
@@ -83,3 +83,45 @@ git 历史，回滚靠 `~/backups/rebotRS-baseline-20261102/` 独立备份
 | `~/rebot_kinematics_staging` 旧开发副本（只读参考） | 项目 `rs_kinematics`（唯一维护源在卷上） |
 
 **卷断时不要 `colcon build`**：install 里的 symlink 会变成断链。
+
+## 固定挂载点开机自动挂载（双系统）
+
+原因：数据分区是与 Windows 共用的 **明文 NTFS**（约 400GB，`新加卷` / Windows `D:`）。
+Linux 重启后 udisks 不会记住上次挂载，路径还会在 `/media/knox/新加卷*` 之间漂移，
+ROS2 软链随之断开。这和 BitLocker 解锁是两回事——**不要**为此做自动解锁或把恢复密钥写进配置。
+
+一次安装（在 Linux 里、项目已能手动挂上时）：
+
+```bash
+# 若当前还在 /media/knox/新加卷*/rebotRS，先 cd 进去再跑：
+bash tools/install_rebot_automount.sh
+```
+
+效果：
+
+- 按 GPT PARTUUID 挂到固定路径 **`/mnt/rebot`**（不再依赖「新加卷」名字）
+- 开机由 systemd 自动挂载（`nofail`，挂不上不拖死启动）
+- 挂上后跑 `ros2-link`，并维护 `~/rebotRS` → `/mnt/rebot/rebotRS`
+- **不**保存、不索要 BitLocker 密钥；若分区显示为加密态，安装脚本会直接拒绝
+
+验证：
+
+```bash
+findmnt /mnt/rebot
+~/rebotRS/rs check
+systemctl status mnt-rebot.mount rebot-post-mount.service
+```
+
+卸载此方案：`sudo systemctl disable --now mnt-rebot.mount rebot-post-mount.service`
+
+## Linux：`volume is dirty and "force" flag is not set`
+
+Windows 快速启动/未正常卸载会留下 dirty 位，`ntfs3` 会拒绝挂载（dmesg 可见上述原文）。
+
+处理：
+
+1. **临时**：`pkexec mount -t ntfs3 -o rw,uid=1000,gid=1000,umask=022,iocharset=utf8,force /dev/disk/by-partuuid/904fb25b-cda2-4b1f-bd19-afd6ee247cfc /mnt/rebot`
+2. **持久**：`mnt-rebot.mount` 的 `Options=` 需含 `force`（与 `nofail` 一起），然后 `systemctl daemon-reload`。
+3. **治本（可选）**：在 Windows 里对 `D:` 做「安全弹出」/关闭快速启动，或管理员 `chkdsk D: /f` 后再挂；Linux 上亦可用 `pkexec ntfsfix -d /dev/nvme0n1p5`（需理解风险）。
+
+挂上后确认：`findmnt /mnt/rebot`，`~/rebotRS` → `/mnt/rebot/rebotRS`。不要在空的 `/media/knox/新加卷` 重建项目。

@@ -1,0 +1,14 @@
+# After /mnt/rebot is up, refresh ROS2 softlinks that break when the
+# mount point used to wander under /media/knox/新加卷*.
+[Unit]
+Description=Refresh rebotRS ROS2 links after data volume mounts
+After=mnt-rebot.mount
+Requires=mnt-rebot.mount
+
+[Service]
+Type=oneshot
+ExecStart=/mnt/rebot/rebotRS/tools/rebot-automount/post-mount.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

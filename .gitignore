@@ -68,3 +68,5 @@ $RECYCLE.BIN/
 /tests/vision_corpus/cases/*/meta.json
 /tests/vision_corpus/report*.json
 /tests/vision_corpus/last_report.json
+
+/config/logs/

@@ -1,0 +1,19 @@
+# Fixed mount for the shared NTFS data volume that holds rebotRS.
+# PARTUUID matches the GPT partition GUID of Windows D: ("新加卷").
+# Options tuned for kernel ntfs3 (not ntfs-3g).
+[Unit]
+Description=rebotRS shared NTFS data volume
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target
+After=blockdev@dev-disk-by\x2dpartuuid-904fb25b\x2dcda2\x2d4b1f\x2dbd19\x2dafd6ee247cfc.target
+
+[Mount]
+What=/dev/disk/by-partuuid/904fb25b-cda2-4b1f-bd19-afd6ee247cfc
+Where=/mnt/rebot
+Type=ntfs3
+Options=rw,uid=1000,gid=1000,umask=022,nofail,iocharset=utf8,force
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target

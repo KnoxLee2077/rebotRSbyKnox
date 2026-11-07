@@ -125,7 +125,7 @@ case "$cmd" in
     "$PY_ROS" -m unittest tests.test_rs_kinematics || exit $?
     echo "== project suite (rebot env) ==" >&2
     exec "$PY_REBOT" -m unittest tests.test_bringup_motion_lock \
-        tests.test_rs_prepare tests.test_vision_offline \
+        tests.test_rs_prepare tests.test_rs_grasp tests.test_vision_offline \
         tests.test_vision_corpus "$@" ;;
 
   # ---- LATCH-type motion: Enter stops trajectory & holds (fake-motor tested) ----
@@ -144,6 +144,11 @@ rs: 'lift' is the LEGACY auto-return flow (Enter/Ctrl+C plays the return
     Latch-type alternatives:  rs hold | rs creep | rs stand | rs teach
 EOF
     exit 2 ;;
+
+  grasp-live)
+    hardware_banner grasp-live
+    cd "$PROJECT"
+    exec "$PY_REBOT" scripts/rs_grasp.py "$@" ;;
 
   lift-auto)
     hardware_banner lift
@@ -190,6 +195,7 @@ REAL ARM — latch type (Enter stops & holds; tested on fake motors):
   creep        single-joint micro-move then freeze (--joint required)
   stand        rigid hold at a pose
   teach        damped teach -> saves lift path (locks on Enter)
+  grasp-live   click object in wrist cam -> 'c' rides to grasp-view hold
 
 REAL ARM — legacy auto-return (stop starts the return route; explicit):
   lift-auto    old lift flow: raise, hold, Enter/Ctrl+C lowers to rest
