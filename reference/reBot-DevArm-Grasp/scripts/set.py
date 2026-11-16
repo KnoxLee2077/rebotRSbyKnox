@@ -43,6 +43,7 @@ from utils.camera_utils import compose_cam_to_base_transform, load_config, load_
 from utils.ordinary_grasp import GraspPose, estimate_grasps
 from utils.transforms import transform_grasp_pose_to_base
 from utils.yolo_utils import load_yolo
+from utils.safe_exit import safe_exit
 
 
 def _wait_motion(controller: RebotArmEndPose, duration: float, extra: float = 0.6) -> None:
@@ -252,6 +253,7 @@ def main() -> int:
             controller,
             gripper_config=robot_cfg.get("gripper"),
             repo_root=robot_cfg.get("repo_root"),
+            deep_check_config=robot_cfg.get("deep_check"),
         )
         grasp_driver.start()
         robot_ready = True
@@ -404,9 +406,8 @@ def main() -> int:
             print(f"[Exit] {exc}")
         try:
             if controller is not None and getattr(controller, "_running", False):
-                controller.end()
-            elif rebotarm is not None:
-                rebotarm.disconnect()
+                kind = safe_exit(controller, grasp_driver, ready_cfg, None, cfg)
+                print(f"[Exit] {kind}")
         except Exception as exc:
             print(f"[Exit] {exc}")
         try:

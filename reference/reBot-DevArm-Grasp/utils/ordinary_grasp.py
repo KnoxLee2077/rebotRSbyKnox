@@ -32,6 +32,7 @@ class GraspPose:
     short_edge_points: np.ndarray
     valid_depth_pixels: int
     rejected_reason: Optional[str] = None
+    mask: Optional[np.ndarray] = None
 
     @property
     def is_valid(self) -> bool:
@@ -142,6 +143,7 @@ def estimate_grasp(
             rect_points=rect_points,
             short_edge_points=short_edge_points,
             valid_depth_pixels=int(len(depth_values)),
+            mask=mask,
             rejected_reason="no_valid_depth_or_rect",
         )
 
@@ -170,6 +172,7 @@ def estimate_grasp(
             rect_points=rect_points,
             short_edge_points=short_edge_points,
             valid_depth_pixels=int(len(depth_values)),
+            mask=mask,
             rejected_reason="open_axis_failed",
         )
 
@@ -192,6 +195,7 @@ def estimate_grasp(
             rect_points=rect_points,
             short_edge_points=short_edge_points,
             valid_depth_pixels=int(len(depth_values)),
+            mask=mask,
             rejected_reason="grasp_axis_failed",
         )
 
@@ -216,6 +220,7 @@ def estimate_grasp(
         rect_points=rect_points,
         short_edge_points=short_edge_points,
         valid_depth_pixels=int(len(depth_values)),
+        mask=mask,
     )
 
 

@@ -65,6 +65,7 @@ from utils.yolo_utils import (  # noqa: E402
     detect_objects,
     load_yolo as load_yolo_from_config,
 )
+from utils.safe_exit import safe_exit  # noqa: E402
 from graspnetAPI import Grasp, GraspGroup  # noqa: E402
 from reBotArm_control_py.kinematics import (  # noqa: E402
     get_end_effector_frame_id,
@@ -370,6 +371,7 @@ def main() -> int:
             controller,
             gripper_config=robot_cfg.get("gripper"),
             repo_root=robot_cfg.get("repo_root"),
+            deep_check_config=robot_cfg.get("deep_check"),
         )
         grasp_driver.start()
         robot_ready = True
@@ -544,9 +546,8 @@ def main() -> int:
             print(f"[Exit] {exc}")
         try:
             if controller is not None and getattr(controller, "_running", False):
-                controller.end()
-            elif rebotarm is not None:
-                rebotarm.disconnect()
+                kind = safe_exit(controller, grasp_driver, ready_cfg, None, cfg)
+                print(f"[Exit] {kind}")
         except Exception as exc:
             print(f"[Exit] {exc}")
         try:

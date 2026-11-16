@@ -35,6 +35,7 @@ local_*.yaml
 
 # calibration npz: real files untracked; declared fixtures/examples stay in
 *.npz
+*.npz.new-*
 !/calibration/examples/*.npz
 
 # large model weights live outside git (hash documented in environments/)

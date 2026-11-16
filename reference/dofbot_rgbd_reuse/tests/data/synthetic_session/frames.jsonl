@@ -1,5 +1,0 @@
-{"frame_number": 0, "color_file": "color/000000.png", "depth_file": "depth/000000.png", "color_timestamp_ms": 1000.0, "depth_timestamp_ms": 1000.0}
-{"frame_number": 1, "color_file": "color/000001.png", "depth_file": "depth/000001.png", "color_timestamp_ms": 1033.0, "depth_timestamp_ms": 1033.0}
-{"frame_number": 2, "color_file": "color/000002.png", "depth_file": "depth/000002.png", "color_timestamp_ms": 1066.0, "depth_timestamp_ms": 1266.0}
-{"frame_number": 3, "color_file": "color/000003.png", "depth_file": "depth/000003.png", "color_timestamp_ms": 1099.0, "depth_timestamp_ms": 1099.0}
-{"frame_number": 4, "color_file": "color/000004.png", "depth_file": "depth/000004.png", "color_timestamp_ms": 1132.0, "depth_timestamp_ms": 1132.0}

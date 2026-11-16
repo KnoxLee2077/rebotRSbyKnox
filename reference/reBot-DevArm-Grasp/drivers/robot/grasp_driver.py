@@ -118,6 +118,12 @@ class GraspDriver:
         controller: Any,
         gripper_config: Optional[dict] = None,
         repo_root: Optional[str] = None,
+        motion_config: Optional[dict] = None,
+        monitor_config: Optional[dict] = None,
+        gripper_wrap_fix: bool = True,
+        trace_config: Optional[dict] = None,
+        friction_ff: Optional[dict] = None,
+        deep_check_config: Optional[dict] = None,
     ) -> None:
         self._arm = arm
         self._controller = controller
@@ -132,6 +138,7 @@ class GraspDriver:
             raise ValueError("groups.gripper has no joints")
         self._gripper_name = gripper_jcfgs[0].name
         self._gripper_motor: Any = None
+        self._gripper_primed = False
 
         from reBotArm_control_py.kinematics import compute_fk, load_robot_model, pad_q_for_model
 
@@ -139,6 +146,8 @@ class GraspDriver:
         self._pad_q_for_model = pad_q_for_model
         self._model = load_robot_model()
         self._n = self._arm_group.num_joints
+        # Before any motor call: a half-filled friction config must not start.
+        self._parse_friction(friction_ff)
 
         selected = selected_arm_config(repo_root)
         defaults = {
@@ -163,6 +172,9 @@ class GraspDriver:
         self._kd_close = 0.5
         self._stall_vel = 0.05
         self._startup_dist = 0.30
+        # NOTE: angle_open must be the MEASURED jaw travel in a frame zeroed
+        # at the closed stop (see default.yaml rs comment). Behavior is
+        # otherwise the official state machine.
         self._state_lock = threading.Lock()
         self._state = self._STATE_IDLE
         self._target_pos = 0.0
@@ -172,6 +184,307 @@ class GraspDriver:
         self._position_reached = True
         self._grasp_result: Optional[bool] = None
         self._last_gripper_state: Optional[tuple[float, float, float]] = None
+        # Gripper frame safety (20261110): every command is an ABSOLUTE motor
+        # angle, so an encoder that powers up one turn off (-6.255 = -2pi +
+        # 0.028) turned "close to 0" into +6.26 rad of OPENING. Feedback and
+        # commands now go through a logical frame: logical = raw - offset,
+        # offset = k*2pi detected at start; anything else out of range locks
+        # the gripper (no motion) instead of moving blindly.
+        self._grip_wrap_fix = bool(gripper_wrap_fix)
+        self._grip_offset = 0.0
+        self._grip_locked: Optional[str] = None
+        self._grip_rate = abs(float(gcfg.get("max_rate_rad_s", 3.0)))   # position-target slew limit
+        self._grip_cmd_pos: Optional[float] = None
+        self._grip_win_lo = -0.15
+        self._grip_win_hi = abs(self._angle_open) + 0.25
+        self._teach_lock: Any = None
+        # TeachLock SDO deep check (robot.deep_check): BOTH timeout_ms and
+        # period_ticks must be measured+set (sdo_latency_probe.py) — the check
+        # runs inside the 500 Hz control tick. null pair = disabled.
+        self._deep_check_cfg = dict(deep_check_config or {})
+        # E-STOP (utils/estop.py): None = feature off, behaviour unchanged.
+        self._estop: Any = None
+        self._estop_after_teach = False
+        # Smooth streaming (utils/smooth_motion.py): the SDK sender thread is
+        # replaced per instance; the control thread interpolates (C1 Hermite)
+        # at its real tick time and sends MIT velocity feed-forward.
+        from utils.smooth_motion import DEFAULTS as _SM_DEFAULTS, SetpointStream
+        self._smooth_cfg = {**_SM_DEFAULTS, **(motion_config or {})}
+        self._smooth_stats: dict = {}
+        self._stream: Any = None
+        if bool(self._smooth_cfg.get("enabled", True)):
+            self._stream = SetpointStream(self._n)
+            controller._smooth_stream = self._stream
+            controller._send_loop = self._smooth_send_loop
+        # MotionTrace (utils/motion_trace.py): per-tick recorder for the 500 Hz
+        # loop. Disabled by default -> _trace is None and _loop_cb costs zero.
+        # attach() must run after the smooth block: it reads _smooth_stream.
+        tcfg = dict(trace_config or {})
+        self._trace: Any = None
+        if bool(tcfg.get("enabled", False)):
+            from utils.motion_trace import MotionTrace
+            self._trace = MotionTrace(capacity_s=float(tcfg.get("capacity_s", 600.0)),
+                                      rate_hz=float(tcfg.get("rate_hz", 500.0)), n=self._n)
+            self._trace.attach(controller, self._arm_group, self)
+        # Runtime safety monitor (execution-time checks -> automatic e-stop)
+        mon = {"enabled": True, "track_err_deg": 12.0, "track_hold_s": 0.25,
+               "limit_overshoot_deg": 4.0, "active_tail_s": 0.6}
+        mon.update(monitor_config or {})
+        self._mon_cfg = mon
+        self._mon_lo = np.asarray(self._model.lowerPositionLimit[: self._n], dtype=np.float64)
+        self._mon_hi = np.asarray(self._model.upperPositionLimit[: self._n], dtype=np.float64)
+        self._mon_bad_since: Optional[float] = None
+        self._mon_active_until = 0.0
+        self._mon_fired = False
+        self._mon_gen = -1
+        self._mon_done_gen: Optional[int] = None
+        self._mon_viol0 = np.zeros(self._n)
+        self.monitor_log: list = []
+
+    # -- smooth streaming -----------------------------------------------------
+    def _fk_T(self, q: np.ndarray) -> np.ndarray:
+        pos, rot, _ = self._compute_fk(self._model, self._pad_q_for_model(self._model, np.asarray(q), self._n))
+        T = np.eye(4)
+        T[:3, :3] = rot
+        T[:3, 3] = pos
+        return T
+
+    def _smooth_send_loop(self, duration: float) -> None:
+        from utils.smooth_motion import smooth_send_loop
+        tr = self._trace
+        if tr is not None and tr.enabled:
+            tr.mark("sdk_move", duration_s=duration)
+        try:
+            smooth_send_loop(self._controller, self._stream, duration, self._smooth_cfg,
+                             fk=self._fk_T, stats=self._smooth_stats)
+        finally:
+            if tr is not None and tr.enabled:
+                tr.mark("idle", **{k: self._smooth_stats.get(k) for k in
+                                   ("n", "dt", "smoothed", "smooth_dev_mm", "smooth_dev_deg")})
+
+    def _stream_drop(self) -> None:
+        st = self._stream
+        if st is not None and st.active:
+            st.clear()
+            self._controller._qd_target[:] = 0.0
+
+    def set_monitor_enabled(self, on: bool) -> None:
+        self._mon_cfg["enabled"] = bool(on)
+        self._mon_bad_since = None
+
+    def _monitor_tick(self, now: float) -> None:
+        """Execution-time safety -> automatic e-stop, deliberately tolerant:
+          * armed ONLY while a smooth-stream motion is executing (+ short
+            tail); never in idle, never in teach, never while latched;
+          * at most ONE trigger per motion (a new stream load re-arms it);
+          * joint limit: only if the MEASURED joint is beyond the URDF limit
+            by > limit_overshoot_deg, is >2 deg further out than where this
+            motion started AND than the command — i.e. the arm is actively
+            running away outward. A start / power-on pose slightly outside
+            the limit (J2 = -1 deg) never trips it;
+          * tracking: |cmd - meas| > track_err_deg sustained track_hold_s."""
+        es, cfg, st = self._estop, self._mon_cfg, self._stream
+        if es is None or st is None or not cfg.get("enabled", True) or es.latched:
+            self._mon_bad_since = None
+            return
+        if st.active:
+            self._mon_active_until = now + float(cfg["active_tail_s"])
+        elif now > self._mon_active_until:
+            self._mon_bad_since = None
+            return
+        try:
+            qm = np.asarray(self._arm_group.get_positions(request_feedback=False)[: self._n], dtype=np.float64)
+        except Exception:
+            return
+        if qm.shape[0] != self._n or not np.all(np.isfinite(qm)):
+            return
+        lo, hi = self._mon_lo, self._mon_hi
+        viol = np.maximum(np.maximum(lo - qm, qm - hi), 0.0)
+        if st.gen != self._mon_gen:
+            # new motion: re-arm, remember how far outside it started
+            self._mon_gen = st.gen
+            self._mon_viol0 = viol.copy()
+            self._mon_done_gen = None
+            self._mon_bad_since = None
+        if self._mon_done_gen == self._mon_gen or self._mon_fired:
+            return
+        qc = np.asarray(self._controller._q_target[: self._n], dtype=np.float64)
+        vc = np.maximum(np.maximum(lo - qc, qc - hi), 0.0)
+        err = np.abs(qc - qm)
+        two = np.radians(2.0)
+        run_away = ((viol > np.radians(float(cfg["limit_overshoot_deg"])))
+                    & (viol > self._mon_viol0 + two) & (viol > vc + two))
+        reason = None
+        if np.any(run_away):
+            j = int(np.argmax(np.where(run_away, viol, -1.0)))
+            reason = f"auto: J{j+1} measured {np.degrees(qm[j]):.1f}deg, {np.degrees(viol[j]):.1f}deg beyond hard limit and moving outward"
+        elif float(np.max(err)) > np.radians(float(cfg["track_err_deg"])):
+            if self._mon_bad_since is None:
+                self._mon_bad_since = now
+            elif now - self._mon_bad_since >= float(cfg["track_hold_s"]):
+                j = int(np.argmax(err))
+                reason = f"auto: J{j+1} tracking error {np.degrees(err[j]):.1f}deg > {cfg['track_err_deg']}deg"
+        else:
+            self._mon_bad_since = None
+        if reason is not None:
+            self._mon_fired = True
+            self._mon_done_gen = self._mon_gen   # one trigger per motion
+            self._mon_bad_since = None
+            self.monitor_log.append((time.time(), reason))
+
+            def _fire(msg: str = reason) -> None:
+                try:
+                    es.trigger(msg)
+                finally:
+                    self._mon_fired = False
+            threading.Thread(target=_fire, name="estop-monitor", daemon=True).start()
+
+    def attach_estop(self, estop: Any) -> None:
+        """Route the arm command through ``estop`` while it is latched
+        (freeze → slow retrace) and feed it the commanded path otherwise."""
+        self._estop = estop
+        if estop is not None:
+            estop.add_trigger_hook(self._estop_freeze_gripper)
+
+    def _estop_check(self) -> None:
+        es = self._estop
+        if es is not None and es.latched:
+            from utils.estop import EStopAbort
+            raise EStopAbort("gripper command refused: e-stop latched")
+
+    def _estop_freeze_gripper(self, _source: str = "") -> None:
+        """E-STOP never opens/closes the jaw: a position move in progress
+        stops where it is; a force close / hold keeps holding."""
+        st = self._read_gripper_state_cached()
+        with self._state_lock:
+            if self._state == self._STATE_POSITION and not self._position_reached and st is not None:
+                self._target_pos = float(st[0])
+                self._position_reached = True
+
+    @staticmethod
+    def _estop_hold_teach(tl: Any) -> None:
+        try:
+            if tl.state in ("SOFTEN", "ACTIVE"):
+                tl.request_abort("E-STOP")
+            with tl._pending_lock:
+                tl._pending["begin"] = False
+        except Exception:
+            pass
+
+    def _parse_friction(self, cfg: Optional[dict]) -> None:
+        """J1 Coulomb feedforward. Off unless friction_ff.enabled is true.
+        A null gain with the switch on is a startup error, not a silent 0."""
+        cfg = dict(cfg or {})
+        self._fric_on = bool(cfg.get("enabled", False))
+        self._tau_ff_extra = np.zeros(self._n, dtype=np.float64)
+        self._fric_fc_pos = 0.0
+        self._fric_fc_neg = 0.0
+        self._fric_fs = 0.0
+        self._fric_vs = 1.0
+        self._fric_scale = 1.0
+        if not self._fric_on:
+            return
+        j1 = dict(cfg.get("j1") or {})
+        need = ("fc_pos_nm", "fc_neg_nm", "fs_max_nm", "v_s_rad_s", "scale")
+        missing = [k for k in need if j1.get(k) is None]
+        if missing:
+            raise ValueError(
+                "friction_ff.enabled is true but these j1 values are null: "
+                + ", ".join(missing)
+                + ". Fill them from j1_friction.json; null is not treated as 0.")
+        self._fric_fc_pos = float(j1["fc_pos_nm"])
+        self._fric_fc_neg = float(j1["fc_neg_nm"])
+        self._fric_fs = float(j1["fs_max_nm"])
+        self._fric_vs = float(j1["v_s_rad_s"])
+        self._fric_scale = float(j1["scale"])
+        if not (self._fric_vs > 0.0):
+            raise ValueError("friction_ff.j1.v_s_rad_s must be > 0")
+        if self._fric_fs < 0.0:
+            raise ValueError("friction_ff.j1.fs_max_nm must be >= 0")
+
+    def _j1_friction_extra(self) -> None:
+        """Fill _tau_ff_extra. Only J1, only while the smooth stream is
+        moving that joint. Command speed 0, an idle stream, e-stop and
+        teach never call this. Magnitude is clipped to fs_max."""
+        self._tau_ff_extra[:] = 0.0
+        st = self._stream
+        if st is None or not st.active:
+            return
+        qd = float(self._controller._qd_target[0])
+        if qd == 0.0:
+            return
+        fc = self._fric_fc_pos if qd > 0.0 else self._fric_fc_neg
+        raw = self._fric_scale * fc * float(np.tanh(qd / self._fric_vs))
+        cap = self._fric_fs
+        if raw > cap:
+            raw = cap
+        elif raw < -cap:
+            raw = -cap
+        self._tau_ff_extra[0] = raw
+
+    def _send_arm_frame(self, q: np.ndarray, qd: Optional[np.ndarray] = None,
+                        tau_extra: Optional[np.ndarray] = None) -> None:
+        """One MIT / posvel frame, same fields as RebotArmEndPose._loop_cb.
+
+        tau_extra None leaves tau as gravity-only (the e-stop frame, and the
+        frame the SDK callback sends). The gripper is not in this frame:
+        gripper_tick sends it, and start() sets controller._has_gripper False
+        so _loop_cb does not send a second gripper command.
+        """
+        c = self._controller
+        if c._arm_control_mode == "mit":
+            tau_ff = np.zeros(c._n)
+            if c._use_gravity_ff:
+                from reBotArm_control_py.dynamics import compute_generalized_gravity
+                q_now = self._arm_group.get_positions(request_feedback=False)
+                q_now = self._pad_q_for_model(c._model, q_now, c._n)
+                tau_ff = compute_generalized_gravity(c._model, q_now, c._data)[: c._n]
+            if tau_extra is not None:
+                tau_ff = np.asarray(tau_ff, dtype=np.float64) + np.asarray(tau_extra, dtype=np.float64)
+            self._arm_group.send_mit(
+                q, vel=(np.zeros(c._n) if qd is None else np.asarray(qd, dtype=np.float64)),
+                kp=self._arm_group._mit_kp,
+                kd=self._arm_group._mit_kd, tau=tau_ff,
+            )
+        else:
+            vlim = c._vlim_override if c._vlim_override is not None else self._arm_group._pv_vlim
+            self._arm_group.send_pos_vel(q, vlim=vlim)
+
+    def _send_arm_estop(self, q: np.ndarray, qd: Optional[np.ndarray] = None) -> None:
+        """E-stop target, not controller._q_target (other threads may still
+        be writing that). No friction term."""
+        self._send_arm_frame(q, qd, None)
+
+    def attach_teach_lock(self, teach_lock: Any) -> None:
+        """Attach/detach a TeachLock session (utils.teach_lock).
+
+        While the session reports ``active``, ``_loop_cb`` sends the session's
+        MIT frame instead of the normal controller's; the gripper keeps running
+        through ``gripper_tick``. The session is pure math — this method also
+        wires the honest-feedback deep check (per-joint SDO 0x7019 cross-check)
+        when the motors support it.
+        """
+        self._teach_lock = teach_lock
+        if teach_lock is None:
+            return
+        motors = [self._arm_group._mm[jc.name] for jc in self._arm_group._jcfgs]
+        dc = self._deep_check_cfg
+        timeout_ms = dc.get("timeout_ms")
+        period = dc.get("period_ticks")
+        if (
+            timeout_ms is not None
+            and period is not None
+            and all(hasattr(m, "robstride_get_param_f32") for m in motors)
+        ):
+            timeout_ms = int(timeout_ms)
+            teach_lock.set_deep_check_fn(
+                lambda i: float(motors[i].robstride_get_param_f32(0x7019, timeout_ms))
+            )
+            set_period = getattr(teach_lock, "set_deep_check_period", None)
+            if callable(set_period):
+                set_period(int(period))
+        else:
+            teach_lock.set_deep_check_fn(None)
 
     def start(self) -> None:
         """Start the SDK arm controller and let this driver own the gripper."""
@@ -195,11 +508,98 @@ class GraspDriver:
         self._gripper_group.enable()
         self._prime_arm_target()
         self._prime_gripper_state()
+        if self._stream is not None:
+            from utils.smooth_motion import deadline_control_loop, tune_runtime
+            self._smooth_stats.update(tune_runtime(self._smooth_cfg))
+            if bool(self._smooth_cfg.get("deadline_loop", True)):
+                arm, rt, stats = self._arm, int(self._smooth_cfg.get("rt_priority", 0) or 0), self._smooth_stats
+                # instance attribute: start_control_loop() targets self._control_loop_impl
+                arm._control_loop_impl = lambda: deadline_control_loop(arm, rt, stats)
         self._arm.start_control_loop(self._loop_cb)
         self._controller._running = True
 
     def _loop_cb(self, r: Any, dt: float) -> None:
-        self._controller._loop_cb(r, dt)
+        tr = self._trace
+        t0 = time.perf_counter() if (tr is not None and tr.enabled) else 0.0
+        try:
+            self._loop_cb_impl(r, dt)
+        finally:
+            if tr is not None and tr.enabled:
+                tr.tick(time.perf_counter(), (time.perf_counter() - t0) * 1e3)
+
+    def _loop_cb_impl(self, r: Any, dt: float) -> None:
+        # Cleared every tick so a teach / e-stop sample does not keep the
+        # previous motion's feedforward in the trace. Objects built without
+        # __init__ (offline fakes) simply have no buffer.
+        extra = getattr(self, "_tau_ff_extra", None)
+        if extra is not None:
+            extra[:] = 0.0
+        tl = self._teach_lock
+        es = self._estop
+        if es is not None and tl is not None and es.latched:
+            # E-STOP in teach: the session's own STIFFEN blend is the freeze;
+            # no new teach may begin while latched.
+            self._estop_hold_teach(tl)
+        wants = getattr(tl, "wants_arm", tl.active if tl is not None else False)
+        if tl is not None and wants:
+            self._stream_drop()
+            # Teach session owns the arm MIT frame (task book §1). Feedback is
+            # pumped the same cheap way JointGroup.get_positions does it, then
+            # the session validates it — it never sees a synthesized 0.0 pose.
+            self._arm_group._poll_feedback()
+            snaps = [
+                self._arm_group._mm[jc.name].get_state()
+                for jc in self._arm_group._jcfgs
+            ]
+            cmd = tl.tick(snaps, time.perf_counter(), dt)
+            try:
+                if cmd["status"] != "OFF":
+                    # An OFF-status frame means the session had no valid
+                    # feedback to even begin — sending its (zero) target
+                    # mid-air is exactly what §2 forbids. The previous
+                    # controller command holds for this 2 ms cycle.
+                    self._arm_group.send_mit(
+                        pos=cmd["pos"], vel=cmd["vel"],
+                        kp=cmd["kp"], kd=cmd["kd"], tau=cmd["tau"],
+                    )
+            except Exception as e:
+                tl.request_abort(f"send_mit 异常: {e}")
+            q_hand = tl.take_handover()
+            if q_hand is not None:
+                # STIFFEN finished → hand the frozen pose back to the normal
+                # controller so it holds exactly where the teach left it.
+                self._controller._q_target[:] = q_hand[: self._n]
+                self._controller._qd_target[:] = 0.0
+            if es is not None:
+                if es.latched:
+                    self._estop_after_teach = True
+                elif all(st is not None for st in snaps):
+                    # hand-guided path = sampled MEASURED joints
+                    es.record(np.array([float(st.pos) for st in snaps]), time.perf_counter(), measured=True)
+        elif es is not None and es.owns_arm:
+            self._stream_drop()
+            if self._estop_after_teach:
+                # start the freeze from the teach handover pose, at rest
+                self._estop_after_teach = False
+                es.forget_velocity()
+            q_es = es.control_tick(self._controller._q_target, time.perf_counter())
+            self._send_arm_estop(q_es, getattr(es, "qd_out", None))
+        else:
+            now = time.perf_counter()
+            st = self._stream
+            if st is not None:
+                st.tick(self._controller, now, float(self._smooth_cfg["vel_ff_gain"]),
+                        float(self._smooth_cfg["vel_ff_max"]))
+            if getattr(self, "_fric_on", False):
+                self._j1_friction_extra()
+                c = self._controller
+                self._send_arm_frame(c._q_target, c._qd_target, self._tau_ff_extra)
+            else:
+                # Switch off: the SDK callback, unchanged.
+                self._controller._loop_cb(r, dt)
+            self._monitor_tick(now)
+            if es is not None:
+                es.record(self._controller._q_target, time.perf_counter())
         self.gripper_tick(dt)
 
     def _ensure_running(self) -> None:
@@ -214,7 +614,10 @@ class GraspDriver:
         kd: float = 0.0,
         tau: float = 0.0,
     ) -> None:
-        pos_cmd = float(np.clip(pos, self._open_lo, self._open_hi))
+        if self._grip_locked is not None:
+            # locked: passive (no stiffness, light damping, no torque)
+            pos, vel, kp, kd, tau = 0.0, 0.0, 0.0, min(kd, 0.3) if kd > 0 else 0.3, 0.0
+        pos_cmd = float(np.clip(pos, self._open_lo, self._open_hi)) + self._grip_offset
         tau_cmd = float(np.clip(tau, -self._tau_max, self._tau_max))
         self._gripper_group.send_mit(
             np.array([pos_cmd], dtype=np.float64),
@@ -226,6 +629,7 @@ class GraspDriver:
 
     def _prime_arm_target(self) -> None:
         q_now = self._arm.get_state()[0][: self._n]
+        self._stream_drop()
         self._controller._q_target[:] = q_now
         self._controller._qd_target[:] = 0.0
 
@@ -235,14 +639,40 @@ class GraspDriver:
             self._gripper_group._request_feedback()
             state = self._read_gripper_state_cached()
             if state is not None:
+                pos0 = self._classify_gripper_start(state[0])
                 with self._state_lock:
-                    self._target_pos = state[0]
-                    self._contact_pos = state[0]
+                    self._target_pos = pos0
+                    self._contact_pos = pos0
                     self._state = self._STATE_IDLE
                     self._position_reached = True
                     self._grasp_result = None
+                self._gripper_primed = True
                 return
             time.sleep(0.02)
+
+    def _classify_gripper_start(self, raw: float) -> float:
+        """Start-up frame check. Returns the logical position."""
+        win_lo, win_hi = self._grip_win_lo, self._grip_win_hi
+        sp = self._open_sign * raw
+        if win_lo <= sp <= win_hi:
+            return raw
+        if not self._grip_wrap_fix:
+            print(f"[Gripper] !! pos={raw:+.3f} rad outside [0, {self._open_hi:.2f}] (raw frame, no correction)")
+            return raw
+        two_pi = 2.0 * np.pi
+        k = round((raw - self._open_sign * 0.5 * (win_lo + win_hi)) / two_pi)
+        res = raw - k * two_pi
+        if k != 0 and win_lo <= self._open_sign * res <= win_hi:
+            self._grip_offset = k * two_pi
+            print(f"[Gripper] !! encoder reads {raw:+.3f} rad = {res:+.3f} rad + {k:+d}x2pi (one-turn wrap). "
+                  f"Using {res:+.3f} rad; every command is shifted by {self._grip_offset:+.3f} rad so it "
+                  "stays inside the calibrated range. Re-zero at the closed stop when convenient.")
+            with self._state_lock:
+                self._last_gripper_state = None
+            return res
+        self._lock_gripper(f"start position {raw:+.3f} rad is outside [0, {self._open_hi:.2f}] and is not a "
+                           f"2pi wrap of it (nearest {res:+.3f} rad) — encoder zero drifted")
+        return raw
 
     def _read_gripper_state_cached(self) -> Optional[tuple[float, float, float]]:
         if self._gripper_motor is None:
@@ -250,8 +680,31 @@ class GraspDriver:
         st = self._gripper_motor.get_state()
         if st is None:
             return self._last_gripper_state
-        self._last_gripper_state = (float(st.pos), float(st.vel), float(st.torq))
+        pos = float(st.pos) - self._grip_offset
+        if (self._grip_wrap_fix and self._grip_locked is None and self._gripper_primed
+                and not (self._grip_win_lo - 0.45 <= self._open_sign * pos <= self._grip_win_hi + 0.35)):
+            self._lock_gripper(f"gripper reading jumped to {float(st.pos):+.3f} rad raw "
+                               f"({pos:+.3f} logical), outside the calibrated range")
+        self._last_gripper_state = (pos, float(st.vel), float(st.torq))
         return self._last_gripper_state
+
+    def _lock_gripper(self, why: str) -> None:
+        if self._grip_locked is None:
+            self._grip_locked = why
+            print(f"[Gripper] !!! LOCKED — {why}. The gripper will NOT move (passive). "
+                  "Re-zero it at the closed stop with scripts/measure_gripper_limit.py (z), then restart.")
+        with self._state_lock:
+            self._state = self._STATE_IDLE
+            self._position_reached = True
+            self._grip_cmd_pos = None
+
+    def _gripper_ready_check(self) -> None:
+        if self._grip_locked is not None:
+            raise RuntimeError(f"gripper locked: {self._grip_locked}")
+
+    @property
+    def gripper_locked(self) -> Optional[str]:
+        return self._grip_locked
 
     def _wait_gripper_state(self, timeout: float = 1.0) -> tuple[float, float, float]:
         deadline = time.monotonic() + timeout
@@ -269,8 +722,11 @@ class GraspDriver:
         return state
 
     def _set_position_target(self, target: float) -> None:
+        self._gripper_ready_check()
         with self._state_lock:
-            self._target_pos = float(target)
+            if self._state != self._STATE_POSITION:
+                self._grip_cmd_pos = None   # slew starts at the measured pos
+            self._target_pos = float(np.clip(target, self._open_lo, self._open_hi))
             self._state = self._STATE_POSITION
             self._position_reached = False
             self._grasp_result = None
@@ -280,6 +736,8 @@ class GraspDriver:
         while time.monotonic() < deadline:
             if predicate():
                 return True
+            if self._estop is not None and self._estop.latched:
+                break
             time.sleep(0.01)
         return predicate()
 
@@ -292,7 +750,6 @@ class GraspDriver:
             return self._grasp_result is not None
 
     def gripper_tick(self, dt: float = 0.0) -> None:
-        del dt
         pos_vel_torq = self._read_gripper_state_cached()
         with self._state_lock:
             state = self._state
@@ -300,11 +757,19 @@ class GraspDriver:
             command: Optional[tuple[float, float, float, float, float]] = None
 
             if state == self._STATE_POSITION:
-                command = (target, 0.0, self._kp_move, self._kd_move, 0.0)
+                tgt = float(np.clip(target, self._open_lo, self._open_hi))
+                cp = self._grip_cmd_pos
+                if cp is None:
+                    cp = float(np.clip(pos_vel_torq[0], self._open_lo, self._open_hi)) if pos_vel_torq is not None else tgt
+                step = self._grip_rate * max(float(dt), 0.0)
+                cp = cp + float(np.clip(tgt - cp, -step, step)) if step > 0 else tgt
+                self._grip_cmd_pos = cp
+                command = (cp, 0.0, self._kp_move, self._kd_move, 0.0)
                 if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
                     self._position_reached = True
 
             elif state == self._STATE_CLOSING:
+                self._grip_cmd_pos = None
                 command = (0.0, 0.0, 0.0, self._kd_close, self._close_torque)
                 if pos_vel_torq is not None:
                     pos, vel, _ = pos_vel_torq
@@ -324,23 +789,39 @@ class GraspDriver:
                         command = (pos, 0.0, self._kp_move, self._kd_move, self._hold_torque)
 
             elif state == self._STATE_HOLDING:
+                self._grip_cmd_pos = None
                 command = (self._target_pos, 0.0, self._kp_move, self._kd_move, self._hold_torque)
+            if self._grip_locked is not None:
+                command = (0.0, 0.0, 0.0, 0.3, 0.0)   # passive
 
         if command is not None:
             pos, vel, kp, kd, tau = command
             self._send_gripper_mit(pos, vel=vel, kp=kp, kd=kd, tau=tau)
 
-    def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0) -> None:
-        self._ensure_running()
+    def opening_to_angle(self, distance_m: float) -> float:
+        """Map requested jaw opening ``distance_m`` linearly to motor target angle (rad)."""
         d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
         raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
-        target = float(np.clip(raw_target, self._open_lo, self._open_hi))
+        return float(np.clip(raw_target, self._open_lo, self._open_hi))
+
+    def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0) -> None:
+        self._ensure_running()
+        self._estop_check()
+        d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
+        target = self.opening_to_angle(d)
+        print(
+            f"[Gripper] open distance_m={d:.4f} commanded_angle={target:+.4f} rad "
+            "(linear approx against angle_open; uncalibrated)"
+        )
 
         self._set_position_target(target)
         self._wait_until(self._position_done, timeout)
+        self._estop_check()
 
     def grasp(self, force: Optional[float] = None, timeout: float = 5.0) -> bool:
         self._ensure_running()
+        self._estop_check()
+        self._gripper_ready_check()
         start_pos, _, _ = self._wait_gripper_state()
         hold_torque = self._close_sign * float(
             np.clip(abs(force if force is not None else self._default_force), 0.05, self._tau_max)
@@ -355,6 +836,8 @@ class GraspDriver:
             self._grasp_result = None
 
         if not self._wait_until(self._grasp_done, timeout):
+            # e-stop mid-close: keep the force close running (keeps holding)
+            self._estop_check()
             with self._state_lock:
                 if self._grasp_result is None:
                     self._target_pos = self._contact_pos
@@ -367,9 +850,21 @@ class GraspDriver:
 
     def release_gripper(self, timeout: float = 4.0) -> None:
         self._ensure_running()
+        self._estop_check()
         self.open_gripper(timeout=min(2.0, timeout))
+        self._estop_check()
         self._set_position_target(0.0)
         self._wait_until(self._position_done, timeout)
+        self._estop_check()
+
+    def rest_gripper(self, timeout: float = 3.0) -> None:
+        """Park the jaw closed — called after --stop returns ready so the
+        jaw does not hang open (official close-to-rest semantics)."""
+        self._ensure_running()
+        self._estop_check()
+        self._set_position_target(0.0)
+        self._wait_until(self._position_done, timeout)
+        self._estop_check()
 
     def get_tcp_pose(self) -> np.ndarray:
         q_arm = self._arm.get_state(request_feedback=False)[0][: self._n]

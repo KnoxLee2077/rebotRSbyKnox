@@ -1,13 +1,26 @@
 # AGENTS.md — rebotRS 协作规则
 
-## 0. 仓库状态（2026-11-07 清盘后）
+## 0. 仓库状态（2026-11-16）
 
-**本仓库当前只有官方代码 + 真机配置 + 基础设施。** 应用层自写代码
-（src/rebot_rs、scripts/vision、rs_kinematics、rs_grasp、rs_object_view、
-相机脚本、rs 入口、tests/）已于 `backup/pre-purge-20261107` 整体移除，
-一律 `git show <tag>:<path>` 可查、可整段找回。后续开发基于
-`reference/` 官方体系继续写，**不要凭记忆重建已删模块**——先查 tag
-里有没有可复用的实现。
+**主开发线在 `reference/reBot-DevArm-Grasp/` 官方抓取管线镜像内。**
+11-07 清盘移除的顶层自写应用层（src/rebot_rs、scripts/vision、
+rs_kinematics、rs_grasp、rs_object_view、相机脚本、rs 入口、tests/）
+一律 `git show backup/pre-purge-20261107:<path>` 可查、可整段找回，
+**不要凭记忆重建已删模块**——先查 tag 里有没有可复用的实现。
+
+11-07 以来的新代码长在 DevArm-Grasp 镜像里：自写模块在
+`reference/reBot-DevArm-Grasp/utils/`（safe_exit、estop、
+ik_candidates、ik_session、motion_trace、smooth_motion、teach_lock、
+visual_servo、grasp_retry、handeye_verify、base_frame_grasp、
+lift_path、touch_test、rs_kinematics/ 等），离线校验/标定/示教脚本
+在 `scripts/`（`*_offline_check.py` 系列），离线测试在根 `tests/`。
+对镜像内官方文件的本机改动全部登记在 `scripts/verify_sources.py`
+的 `ALLOWED_LOCAL_MODS`，新增改动必须同步登记。
+
+2026-11-16 清理：删除 `reference/reBot-DevArm-Grasp/Log/` 运行日志
+（1.1G，从未入库）、`reference/rebot_control`、`reference/RobstrideSDK`、
+`reference/dofbot_rgbd_reuse` 三个无引用参考仓库及各类缓存残留；
+`archive/` 保留 dm-20261014 与 motorbridge-e2607dc 快照。
 
 ## 1. 复用优先（硬性要求）
 
@@ -39,7 +52,7 @@
 
 ```bash
 python tools/check_env.py            # 环境/挂载/设备自检
-python scripts/verify_sources.py     # 12 个上游快照逐字节校验（退出码 0）
+python scripts/verify_sources.py     # 10 个上游快照逐字节校验（退出码 0）
 ```
 
 新写的功能必须带离线测试（假电机或合成数据），测试通过才交付。

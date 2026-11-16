@@ -16,7 +16,9 @@ Usage:
     python scripts/collect_handeye_eih.py --manual  # manual gravity mode
 """
 
+import math
 import os
+import shutil
 import sys
 import threading
 import argparse
@@ -39,6 +41,7 @@ from drivers.robot.grasp_driver import GraspDriver, selected_arm_config
 from reBotArm_control_py.actuator import RebotArm
 from reBotArm_control_py.controllers import RebotArmEndPose
 from calibration.hand_eye import CalibMode, HandEyeCalibrator
+from utils.base_frame_grasp import make_controller_ik_check
 from utils.camera_utils import load_config
 from utils.transforms import rotation_matrix_to_euler_zyx
 
@@ -78,6 +81,66 @@ CALIB_POSES_XYZ = [
     (0.32, 0.15, 0.26, 0.30, 0.70, 0.40),
     (0.32, -0.15, 0.26, -0.30, 0.70, -0.40),
     (0.24, 0.12, 0.35, 0.20, 0.55, 0.25),
+]
+
+# pos_rot_to_se3 builds R = pin.rpy.rpyToMatrix(roll, pitch, yaw)
+# = Rz(yaw) @ Ry(pitch) @ Rx(roll). Left-multiplying by Rz(az) is therefore
+# yaw += az, with roll and pitch unchanged, and (x, y) rotated about base z.
+# az == 0 returns the same values item for item. Default stays 0 so the
+# pose table and the auto traversal are unchanged unless asked.
+AZIMUTH_DEG_DEFAULT = 0.0
+
+
+def backup_existing_handeye(save_path: Path, stamp: str | None = None) -> Path | None:
+    """Back up an existing hand_eye.npz to hand_eye.npz.bak-<timestamp> before overwriting."""
+    save_path = Path(save_path)
+    if not save_path.exists():
+        return None
+    ts = stamp or time.strftime("%Y%m%d-%H%M%S")
+    bak_path = save_path.with_name(f"{save_path.name}.bak-{ts}")
+    shutil.copy2(save_path, bak_path)
+    return bak_path
+
+
+# Wider pose set for hand-eye RE-calibration (phase-2 H1): the narrow legacy
+# span (pitch 0.5-0.9, roll +/-0.4, yaw +/-0.6) left the rotation solution
+# under-constrained -- measured table planes come out 2.4-3.2 deg tilted.
+# This set widens pitch (0.30-1.10, incl. near-vertical), roll (+/-0.55) and
+# yaw (+/-0.75). Use with --poses wide; keep --poses legacy for comparison.
+CALIB_POSES_WIDE_XYZ = [
+    (0.28, 0.00, 0.30, 0.00, 0.30, 0.00),
+    (0.28, 0.00, 0.30, 0.00, 0.45, 0.00),
+    (0.28, 0.00, 0.30, 0.00, 0.60, 0.00),
+    (0.28, 0.00, 0.30, 0.00, 0.90, 0.00),
+    (0.28, 0.00, 0.30, 0.00, 1.10, 0.00),
+    (0.28, -0.18, 0.30, 0.00, 0.45, 0.00),
+    (0.28, 0.18, 0.30, 0.00, 0.45, 0.00),
+    (0.24, -0.20, 0.34, 0.00, 0.55, 0.00),
+    (0.24, 0.20, 0.34, 0.00, 0.55, 0.00),
+    (0.34, -0.12, 0.26, 0.00, 0.50, 0.00),
+    (0.34, 0.12, 0.26, 0.00, 0.50, 0.00),
+    (0.28, 0.00, 0.30, -0.55, 0.55, 0.00),
+    (0.28, 0.00, 0.30, 0.55, 0.55, 0.00),
+    (0.28, 0.00, 0.30, 0.00, 0.55, -0.75),
+    (0.28, 0.00, 0.30, 0.00, 0.55, 0.75),
+    (0.28, -0.10, 0.30, -0.40, 0.50, -0.40),
+    (0.28, 0.10, 0.30, 0.40, 0.50, 0.40),
+    (0.30, -0.14, 0.28, -0.30, 0.65, -0.30),
+    (0.30, 0.14, 0.28, 0.30, 0.65, 0.30),
+    (0.26, -0.06, 0.36, -0.20, 0.40, -0.20),
+    (0.26, 0.06, 0.36, 0.20, 0.40, 0.20),
+    (0.32, -0.16, 0.30, -0.35, 0.75, -0.45),
+    (0.32, 0.16, 0.30, 0.35, 0.75, 0.45),
+    (0.22, -0.12, 0.32, -0.25, 0.60, -0.25),
+    (0.22, 0.12, 0.32, 0.25, 0.60, 0.25),
+    (0.30, 0.00, 0.24, 0.00, 0.85, -0.55),
+    (0.30, 0.00, 0.24, 0.00, 0.85, 0.55),
+    (0.36, -0.10, 0.30, 0.00, 0.45, -0.35),
+    (0.36, 0.10, 0.30, 0.00, 0.45, 0.35),
+    (0.24, -0.16, 0.30, -0.45, 0.55, -0.35),
+    (0.24, 0.16, 0.30, 0.45, 0.55, 0.35),
+    (0.30, -0.08, 0.34, -0.15, 0.95, -0.50),
+    (0.30, 0.08, 0.34, 0.15, 0.95, 0.50),
 ]
 
 AUTO_MOVE_DURATION_S = 3.0
@@ -263,11 +326,29 @@ class GravityCompController:
 # ==========================================
 # Main flow.
 # ==========================================
-def main():
+def main() -> int:
+    from scripts.verify_handeye import (
+        _measured_q,
+        _print_estop_udp,
+        _shutdown,
+        explain_unreachable,
+        rotate_poses_about_base,
+        select_moves,
+    )
+    from utils.estop import EStopAbort, check_active as _estop_check, install as _estop_install
+
     parser = argparse.ArgumentParser(description="Eye-in-hand calibration data collection")
     parser.add_argument("--manual", action="store_true",
                         help="manual mode: gravity compensation; move the arm by hand and press Enter to capture")
+    parser.add_argument("--poses", choices=("legacy", "wide"), default="legacy",
+                        help="auto-mode pose set: 'wide' spans pitch 0.30-1.10 / roll +-0.55 / yaw +-0.75 "
+                             "for rotation-sensitive hand-eye re-calibration (H1)")
+    parser.add_argument("--azimuth-deg", type=float, default=AZIMUTH_DEG_DEFAULT,
+                        help="rotate the preset poses about base z (degrees). "
+                             "Default 0 keeps every pose value unchanged.")
     args = parser.parse_args()
+    calib_poses = CALIB_POSES_XYZ if args.poses == "legacy" else CALIB_POSES_WIDE_XYZ
+    calib_poses = rotate_poses_about_base(calib_poses, math.radians(args.azimuth_deg))
 
     root = Path(__file__).resolve().parent.parent
     cfg  = load_config(root / "config" / "default.yaml")
@@ -290,13 +371,11 @@ def main():
     calibrator = HandEyeCalibrator(CalibMode.EYE_IN_HAND, method=he_method)
 
     # Robot.
-    mode_str = "manual (gravity compensation)" if args.manual else f"auto ({len(CALIB_POSES_XYZ)} preset poses)"
+    mode_str = "manual (gravity compensation)" if args.manual else f"auto ({len(calib_poses)} {args.poses} preset poses)"
     gc_ctrl: GravityCompController | None = None
     rebotarm: RebotArm | None = None
     controller: RebotArmEndPose | None = None
     grasp_driver: GraspDriver | None = None
-    auto_controller_mode: str | None = None
-    auto_use_gravity_ff = False
     auto = {
         "enabled": not args.manual,
         "idx": 0,
@@ -330,6 +409,9 @@ def main():
         sys.exit(1)
 
     robot_cfg = cfg.get("robot", {})
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out_dir = root / "Log" / "handeye" / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
     try:
         rebotarm = RebotArm()
         if args.manual:
@@ -345,27 +427,50 @@ def main():
             print("[Robot] Manual mode ready. Move the arm by hand, then press Enter to capture.")
         else:
             selected = selected_arm_config(robot_cfg.get("repo_root"))
-            auto_controller_mode = selected.controller_mode
-            auto_use_gravity_ff = auto_controller_mode == "mit"
-            controller = RebotArmEndPose(rebotarm, arm_control_mode=auto_controller_mode)
+            controller = RebotArmEndPose(rebotarm, arm_control_mode=selected.controller_mode)
             grasp_driver = GraspDriver(
                 rebotarm,
                 controller,
                 gripper_config=robot_cfg.get("gripper"),
                 repo_root=robot_cfg.get("repo_root"),
+                motion_config=robot_cfg.get("motion_smoothing"),
+                monitor_config=(cfg.get("estop") or {}).get("monitor"),
+                trace_config=robot_cfg.get("motion_trace"),
+                friction_ff=robot_cfg.get("friction_ff"),
             )
             grasp_driver.start()
-            print(
-                f"[Robot] Auto mode ready, control mode: {selected.controller_mode}. "
-                f"{len(CALIB_POSES_XYZ)} preset poses will be traversed."
-            )
     except Exception as e:
         try:
             cam.close()
         except Exception:
             pass
         print(f"[Robot] Connection failed: {e}")
-        sys.exit(1)
+        return 1
+
+    if not args.manual:
+        _, hk = _estop_install(cfg.get("estop"), controller, grasp_driver, root)
+        _print_estop_udp(hk)
+        if hasattr(controller, "_model"):
+            kept = select_moves(
+                calib_poses,
+                make_controller_ik_check(controller),
+                _measured_q(controller),
+                lambda _i, p, q: explain_unreachable(controller, p, q),
+                tag="[Auto]",
+            )
+            if kept is None:
+                _shutdown(grasp_driver, controller, rebotarm, cfg, out_dir)
+                cam.close()
+                cv2.destroyAllWindows()
+                return 0
+            calib_poses = [pose for _, pose in kept]
+        az_note = ""
+        if float(args.azimuth_deg) != 0.0:
+            az_note = f" Rotated {float(args.azimuth_deg):+.1f} deg about base z."
+        print(
+            f"[Robot] Auto mode ready, control mode: {selected.controller_mode}. "
+            f"{len(calib_poses)} {args.poses} preset poses will be traversed.{az_note}"
+        )
 
     if args.manual:
         print("[Controls] Enter=capture  c/q=finish and solve  pos=print current TCP pose")
@@ -425,6 +530,9 @@ def main():
         print(f"[Result] Solving with {calibrator.n_samples} samples...")
         try:
             result = calibrator.calibrate(min_samples=MIN_CALIB_SAMPLES)
+            bak_path = backup_existing_handeye(save_path)
+            if bak_path is not None:
+                print(f"[Result] Backed up existing {save_path.name} -> {bak_path.name}")
             HandEyeCalibrator.save(result, save_path)
             t = result.T_result[:3, 3]
             R = result.T_result[:3, :3]
@@ -443,10 +551,10 @@ def main():
         if not auto["enabled"] or controller is None:
             return False
 
-        total = len(CALIB_POSES_XYZ)
+        total = len(calib_poses)
         while auto["idx"] < total:
             idx = auto["idx"]
-            x, y, z, roll, pitch, yaw = CALIB_POSES_XYZ[idx]
+            x, y, z, roll, pitch, yaw = calib_poses[idx]
             print(f"\n[Auto] Pose {idx+1}/{total}: "
                   f"pos=({x:.2f},{y:.2f},{z:.2f}) rpy=({roll:.2f},{pitch:.2f},{yaw:.2f})")
             ok = controller.move_to_traj(x, y, z, roll=roll, pitch=pitch, yaw=yaw, duration=AUTO_MOVE_DURATION_S)
@@ -477,7 +585,7 @@ def main():
             return start_next_auto_pose()
 
         pose_idx = auto["pose_idx"]
-        total = len(CALIB_POSES_XYZ)
+        total = len(calib_poses)
         now = time.monotonic()
 
         if auto["phase"] == "settling":
@@ -515,33 +623,6 @@ def main():
 
         return False
 
-    def safe_home_and_disconnect() -> None:
-        """Stop active control, return home with a fresh SDK controller, then disconnect."""
-        if rebotarm is None or auto_controller_mode is None:
-            return
-        try:
-            print("[Robot] Homing and disconnecting...")
-            rebotarm.stop_control_loop()
-            q_now = rebotarm.get_state()[0][: rebotarm.arm.num_joints]
-            g_now = rebotarm.gripper.get_positions() if rebotarm.has_gripper else np.array([])
-
-            ctrl = RebotArmEndPose(
-                rebotarm,
-                arm_control_mode=auto_controller_mode,
-                use_gravity_ff=auto_use_gravity_ff,
-            )
-            ctrl.set_gripper_target(float(g_now[0]) if g_now.size else 0.0)
-            ctrl._q_target[:] = q_now
-            ctrl.start()
-            ctrl.safe_home()
-            rebotarm.stop_control_loop()
-        except Exception as e:
-            print(f"[Robot] Homing failed: {e}")
-        try:
-            rebotarm.disconnect()
-        except Exception:
-            pass
-
     def handle_line(raw: str) -> bool:
         if raw is None:
             print("\n[Interrupt] Terminal input closed; stopping and trying to solve")
@@ -570,10 +651,13 @@ def main():
     # Main loop.
     WIN = "Eye-in-Hand Calibration  (operate in terminal)"
     finish_reason = "normal finish"
+    estop_aborted = False
     try:
         cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
 
         while True:
+            if not args.manual:
+                _estop_check()
             bgr, _ = cam.get_frame()
             if bgr is not None:
                 pose = cam.detect_aruco(bgr)
@@ -640,6 +724,10 @@ def main():
     except KeyboardInterrupt:
         finish_reason = "Ctrl+C interrupt"
         print("\n[Ctrl+C] Stopping and trying to solve")
+    except EStopAbort:
+        finish_reason = "e-stop"
+        estop_aborted = True
+        print("\n[Handeye] e-stop")
 
     finally:
         cv2.destroyAllWindows()
@@ -647,14 +735,18 @@ def main():
         if gc_ctrl is not None:
             gc_ctrl.safe_home()
         elif controller is not None:
-            safe_home_and_disconnect()
-        compute_and_save(finish_reason)
+            _shutdown(grasp_driver, controller, rebotarm, cfg, out_dir)
+        if not estop_aborted:
+            compute_and_save(finish_reason)
+
+    if estop_aborted:
+        return 2
 
     print(f"\nDone, total samples: {calibrator.n_samples}.")
     if calibrator.n_samples > 0 and not result_saved:
         print("Tip: hand_eye.npz was not generated; collect more samples and try again.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
-    os._exit(0)
+    raise SystemExit(main())

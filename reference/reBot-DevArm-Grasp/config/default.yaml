@@ -22,6 +22,45 @@ detection:
 
 robot:
   repo_root: ../reBotArm_control_py
+  motion_limits:
+    max_joint_vel_rad_s: null   # null = use ik_candidates.motion.exec_joint_vel (0.9 rad/s)
+  # Smooth streaming (utils/smooth_motion.py). Same paths and speeds as
+  # before; only HOW they reach the motors changes. enabled:false = old SDK path.
+  motion_smoothing:
+    enabled: true
+    vel_ff_gain: 1.0            # MIT vel feed-forward = planned joint velocity (kd stops braking)
+    vel_ff_max: 1.5             # rad/s clip
+    clik_smooth_sigma_s: 0.03   # filter CLIK solver noise (checked: <=0.8 mm / 0.5 deg off the plan)
+    clik_smooth_max_dev_mm: 0.8
+    clik_smooth_max_dev_deg: 0.5
+    start_blend_s: 0.3          # no command step at a move start
+    start_blend_max_deg: 1.5
+    stop_decel_s: 0.15          # preempted move decelerates instead of a hard hold
+    deadline_loop: true         # absolute-deadline 500 Hz control loop
+    switch_interval_s: 0.001    # GIL hand-over 1 ms (default 5 ms starves the control thread)
+    gc_freeze: true
+    rt_priority: 0              # e.g. 20 = SCHED_FIFO if the user has CAP_SYS_NICE / rtprio limits
+  # Per-tick recorder for the 500 Hz loop (utils/motion_trace.py, default off;
+  # IK -> Log/ik/*/motion_trace.npz, normal G -> Log/trace/*_normal.npz)
+  motion_trace:
+    enabled: true
+    capacity_s: 600           # ring depth at 500 Hz (10 min)
+    rate_hz: 500
+  # J1 Coulomb feedforward on the MIT torque. Off: every arm frame is still
+  # RebotArmEndPose._loop_cb (pos/vel/kp/kd/tau unchanged). Numbers come from
+  # scripts/j1_friction_identify.py; do not invent them. Write the source
+  # npz name into the comments below when filling j1.* from that run's
+  # j1_friction.json. enabled: true with any null refuses to start.
+  # 2026-11-16 打开：直接回位 J1 0.2 rad/s 实测 ~4 Hz 粘滑（Log/trace/20261116-110731_exit.npz，
+  # 误差积到 ~0.87°×kp50≈0.76 N·m 才滑出，与下面 Fs 一致）。按 docs/IK震颤定位-实机流程.md 先 0.5。
+  friction_ff:
+    enabled: true
+    j1:
+      fc_pos_nm: 0.354        # N·m, +qd_cmd sliding friction; source npz: Log/ik/20261112-123635_orange_rectangular_block/motion_trace.npz (j1_friction.json)
+      fc_neg_nm: 0.270        # N·m, -qd_cmd sliding friction; source npz: same
+      fs_max_nm: 0.750        # |tau_extra| clip, static friction; source npz: same
+      v_s_rad_s: 0.0287       # tanh width, rad/s; source npz: same (min of +/-)
+      scale: 0.5              # hardware knob: try 0.5, then 1.0
   gripper:
     dm:
       angle_open: 5.0
@@ -29,21 +68,76 @@ robot:
       tau_max: 1.5
       close_torque: 1.0
       default_force: 0.30
+      # NOTE: angle_open is UNMEASURED for dm — measure before full opens
+      # (see rs comment for why this matters)
     rs:
-      angle_open: 5.0
+      # Re-zeroed at the closed stop and jogged open with
+      # measure_gripper_limit.py: fingers travelled freely to +4.59 rad
+      # (no end-stop seen; tool hard cap 4.8). 4.6 -> full-open command
+      # 0.98*4.6 = 4.51 rad, inside the verified travel. Official default 5.0
+      # (cmd 4.9) is beyond what was verified. The old 2.255 was measured in a
+      # drifted encoder frame and opened only about half.
+      angle_open: 4.6
       counterclockwise: false
       tau_max: 1.5
       close_torque: 1.5
       default_force: 0.30
+  # 实测折叠归位路径（rebotrs-lift-path-1：rest/points/home，rad）——
+  # safe_exit 沿示教路径反走回折叠支撑位。路径相对本文件所在目录解析；
+  # null = 拒绝自动归位（只能人工确认断电）。
+  lift_path: ../../../config/rs_lift_path.json
+  rest_settle:
+    max_vel_rad_s: 0.2        # 回位段速度上限；备份 45°/s 是 kp=400 下测的，现在 hold kp=150 不能照搬
+    window_s: 0.5             # 到位验证窗口（秒）
+    still_deg: null           # 窗口内每关节位置波动上限 deg（6 值）；null = 未实测 → 一律判不通过，走人工确认
+    confirm_before_poweroff: true
+    # 回落回放模式（home→rest）：direct = 一段 S 曲线直接从当前构型回静止位
+    # （与启动 rest→ready 反向，同一段关节直线），过间隙+verify_traj；规划
+    # 校验不过自动退回 continuous 示教走廊；运动中失败保持。
+    # continuous = 沿示教走廊连续回放——路点做居中正均值平滑消掉示教抖动，
+    # 只在真拐角停，下发前过 step/vel/acc/限位校验，校验不过自动退回 legs
+    # 逐段回放。legs = 逐段回放。
+    mode: direct
+    fold_corner_deg: 20       # 真拐角判定阈值（度）；示教抖动 ±10~20° 不再停车
+    fold_acc_rad_s2: 1.0      # 连续回放加速度上限（与 estop max_joint_acc 一致）
+    # 平滑偏差上限（度）：null = 不做平滑（smooth_w 视为 0，完全贴实测示教
+    # 路径——示教路径未经实机偏差验证前保持原样）。实机确认平滑偏差可接受后
+    # 填数值（例如 5），超出上限自动退回逐段回放。fold_smooth_w 仅在此不为
+    # null 时生效。
+    fold_max_dev_deg: null
+    fold_smooth_w: 1          # 路点平滑半径（个）；0 = 不平滑，完全贴原示教点
+    # true = 折叠时 J1 保持当前角度（示教路径 17 个点的 J1 恒在 ~86°，折叠
+    # 本身由 J2–J6 决定，rest_is_folded 也不查 J1）。默认 false：机械支撑是否
+    # 只在 J1≈86° 成立需要操作员实机确认后才能打开。
+    keep_j1: false
+    # keep_j1 生效的 J1 角度范围 [lo,hi]（度）：null = 不允许（即使
+    # keep_j1=true 也照常转回示教角度）。必须实机测量多个 J1 角度下支撑
+    # 成立后才能填写。
+    keep_j1_range_deg: null
+    # 不在折叠支撑位时是否允许软件渐松断电：false（默认，AGENTS §4）=
+    # Enter 只给 r 重新归位 / h 继续保持，断电只能走硬件急停；true =
+    # 操作员确认托住后允许非折叠位渐松断电（托住不等于在支撑位上，慎用）。
+    allow_unfolded_poweroff: false
+  # TeachLock 深度校验（SDO 0x7019 与缓存反馈对拍）：两者都为非 null 才启用。
+  # 必须先用 scripts/sdo_latency_probe.py 实测再填 —— 检查在控制线程里执行，
+  # timeout_ms 太长会阻塞 500 Hz 循环。null = 关闭。
+  deep_check:
+    timeout_ms: null
+    period_ticks: null
   ready_pose:
-    # Original was x=0.3 y=0 yaw=0. Rotated -45 deg about base (J1).
-    x: 0.212132
-    y: -0.212132
+    # Original was x=0.3 y=0 yaw=0. Rotated -25 deg about base (-45 + 20 deg; J1=+25 deg).
+    x: 0.271892
+    y: -0.126785
     z: 0.3
     roll: 0.0
     pitch: 0.7
-    yaw: -0.7853981634
+    yaw: -0.4363323130
     duration: 3.0
+  workspace:
+    # 桌面左右边界在 J1 上的实测角度 [左_deg, 右_deg]（由 scripts/table_span_measure.py 测得）；null = 未测量，跳过范围检查
+    table_span_j1_deg: null
+    # 提示阈值（度），不是安全限位：启动时 ready_pose 方位角偏离 table_span_j1_deg 中心超过此值仅打印提示
+    ready_center_tol_deg: 30
 
 yolo:
   model_name: "yoloe-26l-seg.pt"
@@ -71,11 +165,235 @@ grasp_pipeline:
     depth_quantile: 0.5
     pregrasp_offset_m: 0.080
     insertion_depth_m: 0.026
-    min_base_z_m: -0.01
+    min_base_z_m: 0.015
     # If composed grasp z is well above the table, descend to this height.
     table_z_m: 0.00
     # Half the open fingertip spacing; raises z when the gripper is rolled. 0 = off.
     finger_half_span_m: 0.04
+    # --- far-range accuracy (GRASP_FAR_ACCURACY_SWE T1/T2), legacy defaults ---
+    # camera_ray | top_down | fixed_pitch | steepest: top_down descends
+    # vertically, fixed_pitch keeps ready_pose pitch (or fixed_pitch_rad)
+    # leaning outward, steepest searches the minimal tilt from vertical with
+    # a horizontal open axis that the execution IK chain can reach (G1).
+    approach_mode: "steepest"
+    fixed_pitch_rad: null
+    # center_pixel | top_surface: top_surface measures the object top face in
+    # the base frame from all mask pixels.
+    measure_mode: "top_surface"  
+    mask_erode_px: 3
+    top_band_m: 0.008
+    min_cloud_points: 30
+    fingertip_clearance_m: 0.005
+    # G1 steepest search params (approach_mode=steepest only)
+    steepest_max_tilt_deg: 40.0     # max tilt from vertical
+    steepest_step_deg: 5.0          # tilt sweep step
+    steepest_square_ratio: 1.3      # long/short axis ratio below = near-square
+    steepest_max_open_m: 0.075      # long axis may be the open axis only if the
+                                    # long edge fits jaw(9cm) - 1.5cm margin
+    steepest_fallback: "camera_ray" # camera_ray | reject: fallback when no horizontal attitude is IK-feasible
+    # Fingertip extension along +tool_x beyond the gripper_end TCP; raises the
+    # z floor so the LOWEST fingertip stays above the table while tilted.
+    # 这个值由操作员实测后填入，填入之前，规划和检查都假设指尖就在 TCP 上。
+    fingertip_beyond_tcp_m: 0.0
+    # H2 per-frame table-plane correction (default off): RANSAC the table in
+    # the depth frame, rotate T_cam2base about the camera optical centre so
+    # the plane normal becomes +Z, then shift z so the table sits at
+    # table_z_m. Skipped silently when the plane is too tilted or sparse.
+    plane_correction: false
+    plane_correction_max_tilt_deg: 5.0
+    plane_correction_min_inliers: 5000
+    # G4 candidate filter: reject detections whose base-frame xy reach exceeds
+    # this (0 = 不限); equal-confidence picks prefer the nearer one.
+    # 2026-11-14 离线扫描（scripts/reach_tilt_sweep.py 复现，执行链单种子 IK，
+    # 短轴切向躺放，倾角上限足够时所需倾角）：0.45→10°，0.50→15°，0.55→20°，
+    # 0.60→25~30°，0.62→30°，0.64→35°，0.65→35~40°、0.66→40°（压线上限、无
+    # 实际余量），0.70→约50°（实测所需倾角；倾角上限取 60° 是为留余量，不
+    # 是需求值）。ready/reobserve 两种种子扫出的表一致。
+    # 默认 0.60（留 ~10° 倾角余量）：检测点 best.position 与抓取用 top_surface
+    # 实测点可能差 1~2 cm，0.65/0.66 恰压 40° 上限没有余量；实机验证通过
+    # 后再放宽。0.70 需要把 steepest_max_tilt_deg 提到 60，并先完成任务书
+    # 第 4 节第 3 步的实机验证（实测 fingertip_beyond_tcp_m 填入后再放宽）。
+    # 这个值是操作员可以改的安全上限，不是测出来的物理极限。
+    max_reach_m: 0.60
+    # steepest 全失败时允许退回 camera_ray（两指不等高的横滚姿态）的距离上限；
+    # 目标超出即拒绝，不回退。0 = 不限。保持 0.45：回退姿态只在近处验证过，
+    # 远处本应走 steepest；放宽前先实机验证 camera_ray 回退路径。
+    fallback_max_reach_m: 0.45
+    # G2 two-stage observation (default off): move to a pose where the camera
+    # optical axis passes through the object at cam_dist_m, re-detect, and
+    # re-associate (same class, nearest predicted pixel, < max_reassoc_px).
+    reobserve:
+      enabled: true
+      cam_dist_m: 0.27
+      max_reassoc_px: 250.0
+    # G3 single visual micro-adjust at the pregrasp pose (default off):
+    # re-detect once on arrival and correct xy only, clipped to max_adjust_m.
+    pregrasp_adjust:
+      enabled: false
+      max_adjust_m: 0.015
+    # 近距视觉伺服（默认关）。启用时替代 pregrasp_adjust。
+    # offset_source: hand_eye = 基座系偏差（含手眼平移误差）；
+    #   pixel_ref = 对比示教像素 ref_px，绕开手眼平移误差，仅支持 xy。
+    # ref_px / finger_gap_px 为未实测占位（null）；null 时 pixel_ref 拒绝启动、wrap check 跳过。
+    visual_servo:
+      enabled: true
+      convergence_threshold_m: 0.003
+      max_iterations: 3
+      per_step_limit_m: 0.015
+      cumulative_limit_m: 0.025
+      adjust_axes: xy
+      settle_time_s: 0.3
+      max_frame_failures: 3
+      max_reassoc_px: 250.0
+      move_duration_s: 0.5
+      offset_source: hand_eye
+      ref_px: null            # [u, v]，取自一次 --stop 居中成功的最后一帧 servo/iter_N 物体中心
+      finger_gap_px: [[505, 525], [842, 532]]    # [[u1, v1], [u2, v2]]，夹爪全开时两指内侧尖端像素
+      wrap_margin_px: 4
+      tip_level_tol_m: null   # 两指尖高低差容差 (m)，null 时跳过该项检查（可先试 0.005）
+      min_overlap_m: null     # 指尖至少低于物体顶面多少 (m)，null 时跳过该项检查（可先试 0.010）
+      wrap_margin_m: 0.004    # 沿张开轴投影，物体两端到两指尖内侧的最小安全余量 (m)
+      # 闭爪前高度检查容差 (m)。实测 2026-11-14 经 scripts/z_track_stats.py 分析 20 组普通抓取日志，
+      # 最大执行下沉误差为 -4.742 mm，填入 0.005 (5 mm) 覆盖实测下沉。null 时退回无容差门槛。
+      z_track_tol_m: 0.005
+    retry:
+      enabled: false
+      max_retries: 1              # [0, 3]
+      jaw_margin_m: null          # 未实测（真机标定前保持 null → 全开 0.09 m）
+      min_open_m: null            # 未实测（与 jaw_margin_m 成对配置）
+      total_correction_cap_m: null  # null → visual_servo.cumulative_limit_m (0.025)
+    # --IK mode only (python scripts/main.py --IK); ignored otherwise.
+    # Three hand-taught grasp templates, stored RELATIVE to the block and
+    # re-instantiated per detection (utils/ik_candidates.py). Block frame:
+    # top-surface centre + top-face short/long axes, each signed to point
+    # away from the base. Offsets/heights derived from Log/stop/20261110-*
+    # by scripts/ik_offline_check.py --derive (they include the snapshot
+    # centre bias of that session). G = snapshot + demo of every feasible
+    # candidate at its raised pregrasp pose, then 1/2/3 = grasp with it.
+    ik_candidates:
+      demo_raise_m: 0.05          # demo pose = pregrasp raised this much (+Z)
+      demo_hold_s: 2.0
+      lift_m: 0.08                # straight-up lift after closing (largest feasible)
+      min_lift_m: 0.02
+      stop_time_s: 0.4            # Esc: speed ramps to zero over this time
+      max_finger_raise_m: 0.015   # reject template if the finger floor needs more
+      pregrasp_top_clearance_m: 0.008  # vertical pregrasp may shorten, tips stay this far above block top
+      finger_len_m: 0.042         # gripper_end -> finger base (URDF)
+      finger_half_thickness_m: 0.010  # UNMEASURED finger half-width along tool-z
+      collision:
+        # Mesh self + scene collision on every generated trajectory
+        # (utils/rs_kinematics, coal via pinocchio). Rules per segment:
+        # self+table always; block vs all links on demo/to_raised/descend,
+        # vs non-finger links on approach, not checked on lift/to_home
+        # (the block is held then and moves with the gripper).
+        enabled: false            # flip to true after the 14-log offline audit
+        sample_step_deg: 1.0      # check every config >= this joint step from the last
+        camera_bracket: null      # UNMEASURED: {size_m:[x,y,z], xyz_m:[..], rpy:[..]}
+                                # in the link6 frame; null keeps the
+                                # MISSING_GEOMETRY warning + UI notice.
+      demo_enabled: false       # code default is true. false: G skips the motion demo;
+                                # D still runs it. 1/2/3 grasp from the printed candidate.
+      demo_top_n: 3             # only the top-N ranked candidates are demonstrated
+      max_retries: 1            # empty-grasp retries: new snapshot + penalised
+                                # variant, human still confirms every attempt
+      scoring:
+        # Ranked flat candidate list (utils/ik_candidates.ScorePolicy).
+        # Weights copied verbatim from tag grasp.py GraspPolicy — do not
+        # retune without labelled data (AGENTS.md §1: reuse measured numbers).
+        enabled: false            # true => plan_all returns score-sorted records
+        top_k: 12                 # (variant,branch) pairs given full segment plans
+        failed_mode: penalize     # penalize | exclude (failed variants on retry)
+        failed_penalty: 5.0       # score bump on a previously failed variant_key
+        sv_ref: 0.15              # tag GraspPolicy.sv_ref
+        w_dmax: 1.0
+        w_dsum: 0.3
+        w_path: 0.5
+        w_margin: 0.5
+        w_singular: 1.0
+      motion:
+        demo_joint_vel: 0.9     # rad/s peak (min-jerk), demo joint moves
+        demo_joint_acc: 2.5       # rad/s^2 peak
+        # Split home<->pose joint moves so J1 swings alone while the arm stays
+        # folded (tremor suspect #2 experiment, 20261112): candidates 2/3 turn
+        # J1 36-45 deg AND J5/J6 70-85 deg together; plain main.py keeps both
+        # under 3 deg. none = single min-jerk (status quo);
+        # j1_first = outbound J1 first then J2..J6, inbound reversed. At-rest
+        # junction; same vel/acc limits per stage; whole path still verified.
+        joint_staging: "none"
+        # approach path. cartesian = CLIK straight line (default; same
+        # trajectories as before). joint_if_straight = joint min-jerk when
+        # the TCP stays within line_tol_m / line_tol_deg, else the same CLIK.
+        approach_method: "joint_if_straight"
+        # What the main thread does DURING a streamed motion (camera+GUI load
+        # vs the control thread — tremor suspect #1 experiment, 20261111):
+        #   live      = get_frame + imshow every poll (status quo)
+        #   throttled = live frame every motion_view_period_s, keys otherwise
+        #   static    = one overlay render per segment, keys only between
+        motion_view: "live"
+        motion_view_period_s: 0.1   # throttled mode frame period (~3x 30 fps)
+        exec_joint_vel: 0.9     # grasp joint moves
+        exec_joint_acc: 2.5
+        approach_lin_vel: 0.10   # m/s peak, raised->pregrasp->grasp
+        lift_lin_vel: 0.10        # m/s peak
+        ang_vel: 0.30             # rad/s peak, Cartesian segments
+        retreat_scale: 0.6        # abort retreat speed = scale * exec
+        max_joint_step_deg: 1.0   # HARD: refuse any 10 ms sample above this
+        max_joint_vel: 1.0        # HARD rad/s
+        max_joint_acc: 4.0        # HARD rad/s^2
+        end_margin_deg: 10.0      # IK endpoint joint-limit margin
+        path_margin_deg: 5.0      # margin along every trajectory sample
+        body_clearance_m: 0.02    # camera / wrist / housing above table
+        branch_tol_deg: 45.0      # max |q - q_taught| per joint at the grasp
+      templates:
+        - name: top_down          # 1) Log/stop/20261110-191943
+          label: "vertical, jaw on long faces"
+          approach_axis: vertical
+          tilt_below_horizontal_deg: 90.0
+          heading_offset_deg: 0.0
+          jaw_axis: short
+          tool_z_hint: outward
+          offset_short_m: -0.0176
+          offset_long_m: 0.0092
+          tcp_height_m: 0.0072
+          q_taught_deg: [40.9, 132.5, 109.5, -66.8, -2.4, -49.9]
+          # J4 hits its -90 deg limit ~6 cm above this folded vertical grasp:
+          # 4.5 cm pregrasp keeps 10 deg margin, fingertips still above the top.
+          pregrasp_offset_m: 0.045
+          # Parallel jaw is symmetric: try both jaw directions so a 180 deg
+          # flip of tool_z is not dropped before planning.
+          sweep: {jaw_sign: [-1, 1]}
+          source: Log/stop/20261110-191943_orange_rectangular_block
+        - name: side_long         # 2) Log/stop/20261110-191655
+          label: "side, push along long axis, jaw on long faces"
+          approach_axis: long
+          tilt_below_horizontal_deg: 19.9
+          heading_offset_deg: 0.0
+          jaw_axis: short
+          tool_z_hint: up
+          offset_short_m: -0.0111
+          offset_long_m: 0.0123
+          tcp_height_m: 0.0173
+          q_taught_deg: [17.7, 123.9, 58.1, 5.0, -67.0, -58.0]
+          pregrasp_offset_m: 0.045   # 沿用 top_down 模板的值；缩短侧向接近，减少 J1/J4/J6 反拧
+          # ±30 did not reach a block rotated ~47 deg (20261112-145218).
+          # ±60 step 15 makes side_long/side_short feasible there, and the
+          # unrotated logs still pick heading 0.
+          sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          source: Log/stop/20261110-191655_orange_rectangular_block
+        - name: side_short        # 3) Log/stop/20261110-191802
+          label: "side, push along short axis, jaw on end faces"
+          approach_axis: short
+          tilt_below_horizontal_deg: 18.8
+          heading_offset_deg: 0.0
+          jaw_axis: long
+          tool_z_hint: up
+          offset_short_m: -0.0017
+          offset_long_m: 0.0041
+          tcp_height_m: 0.0288
+          q_taught_deg: [66.2, 116.2, 38.2, 39.0, 59.2, 33.0]
+          pregrasp_offset_m: 0.045   # 沿用 top_down 模板的值；缩短侧向接近，减少 J1/J4/J6 反拧
+          sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          source: Log/stop/20261110-191802_orange_rectangular_block
 
 graspnet:
   checkpoint: "checkpoint-rs.tar"
@@ -87,3 +405,32 @@ graspnet:
   target_class: null
   target_margin_px: 12
   target_expand_ratio: 1.35
+
+# E-STOP (utils/estop.py) — every main.py mode. Ctrl+Space = freeze the arm,
+# then retrace the commanded path slowly back to robot.ready_pose (静止位).
+# Ctrl+Space again during the retrace = pause / resume. `--no-estop` disables.
+estop:
+  enabled: true
+  backends: [evdev, gnome, udp]   # evdev needs /dev/input access (input group)
+  gnome_shortcut: auto            # auto = temporary GNOME <Control>space shortcut only if evdev is unavailable
+  udp_port: 47811                 # scripts/estop_hotkey.py --send
+  window_key: e                   # in the OpenCV window (only while a loop polls it)
+  freeze_decel_rad_s2: 20.0       # stop ramp: ≤ 80 ms, below 0.02 rad/s a plain hold
+  freeze_max_ramp_s: 0.08
+  retrace_vel: 0.25               # rad/s per joint (planning target)
+  retrace_acc: 0.5                # rad/s^2
+  max_joint_vel: 0.30             # HARD verify limits for the retrace trajectory
+  max_joint_acc: 1.0
+  max_joint_step_deg: 0.5         # per 10 ms
+  pause_ramp_s: 0.15
+  resume_ramp_s: 0.5
+  rest_tol_deg: 1.5               # "at the ready pose" tolerance
+  # Execution-time safety (instead of refusing borderline plans up front):
+  # only while a streamed motion runs (never idle / start pose; once per motion), a sustained tracking error or a measured
+  # joint beyond its hard limit triggers this same e-stop automatically.
+  monitor:
+    enabled: true
+    track_err_deg: 12.0           # |command - measured| on any joint ...
+    track_hold_s: 0.25            # ... sustained this long
+    limit_overshoot_deg: 4.0      # trip only if measured beyond the URDF limit by more than this AND running further out
+    active_tail_s: 0.6            # stay armed this long after a motion ends
