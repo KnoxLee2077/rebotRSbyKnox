@@ -429,6 +429,10 @@ class TestDriverRouting(unittest.TestCase):
             _q_target=np.zeros(N), _qd_target=np.zeros(N),
             _loop_cb=lambda r, dt: None,
         )
+        d._trace = None
+        d._estop = None
+        d._stream = None
+        d._mon_cfg = {}
         d.gripper_tick = lambda dt=0.0: None
         return d
 
@@ -559,7 +563,8 @@ class TestMainHelpers(unittest.TestCase):
         end = src.index(end_marker)
         ns: dict = {}
         exec(
-            "import math\nimport numpy as np\nfrom typing import Any, Optional\n"
+            "import math\nimport numpy as np\nfrom typing import Any, Callable, Optional\n"
+            "from utils.teach_lock import TeachLock\n"
             + src[start:end], ns)
         return ns
 

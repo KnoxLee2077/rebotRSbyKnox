@@ -1,11 +1,13 @@
 """Gripper command tests — official state machine semantics.
 
-The driver was reverted to the official open/close logic; the only retained
-safety is angle_open = the MEASURED jaw travel (2.255 rad, not 5.0) so
-commands stay inside the physical end-stop. These tests cover what remains:
-position commands go straight to the target, the MIT egress clips pos to
-[_open_lo, _open_hi], and the CLOSING state transitions hold/empty as
-specified.
+The driver keeps the official open/close state machine; retained safety
+additions are angle_open = the MEASURED jaw travel so commands stay
+inside the physical end-stop, the 20261110 frame safety (_grip_locked /
+_grip_offset wrap fix, exercised via _send_gripper_mit here), and the
+position-target slew limit (_grip_rate rad/s). These tests cover:
+POSITION ramps the command toward the clipped target, the MIT egress
+clips pos to [_open_lo, _open_hi], and the CLOSING state transitions
+hold/empty as specified.
 """
 
 import sys
@@ -45,6 +47,10 @@ def _driver():
     d._open_sign = 1.0
     d._close_sign = -1.0
     d._last_gripper_state = None
+    d._grip_cmd_pos = None
+    d._grip_rate = 3.0
+    d._grip_locked = None
+    d._grip_offset = 0.0
     d.sent = []
     d._send_gripper_mit = lambda pos, vel=0.0, kp=0.0, kd=0.0, tau=0.0: d.sent.append(
         (pos, vel, kp, kd, tau))
@@ -54,12 +60,17 @@ def _driver():
 
 
 class TestGripperSafety(unittest.TestCase):
-    def test_position_command_is_direct_target(self):
-        """Official: POSITION sends the target itself (no ramp)."""
+    def test_position_command_slews_to_target(self):
+        """POSITION ramps at _grip_rate, then sits on the clipped target."""
         d = _driver()
         d._set_position_target(2.0)
         d.gripper_tick(0.002)
-        self.assertEqual(d.sent[-1][0], 2.0)
+        self.assertLess(d.sent[-1][0], 2.0)   # slew: first step is small
+        for _ in range(2000):
+            d.gripper_tick(0.002)
+            if d.sent[-1][0] == 2.0:
+                break
+        self.assertAlmostEqual(d.sent[-1][0], 2.0)
 
     def test_egress_clip(self):
         """The real _send_gripper_mit clips pos to [_open_lo, _open_hi]."""
