@@ -362,5 +362,202 @@ class AdaptivePregraspReplayTests(unittest.TestCase):
                 compute_adaptive_pregrasp_offset_m(**base), d, places=12)
 
 
+# -- Phase-3B T1: yaml gray value + top_rect_m dimension source -----------
+
+class ParamSweepYamlTests(unittest.TestCase):
+    """The shipped default.yaml must carry the Phase-3B gray rollout:
+    pregrasp_front_clear_m 0.010 with the 0.048 hard floor and the
+    0.052 high-block floor preserved."""
+
+    @classmethod
+    def setUpClass(cls):
+        from utils.camera_utils import load_config
+        cls.cfg = load_config(GRASP_ROOT / "config" / "default.yaml")
+
+    def test_param_sweep_gray_values(self):
+        ps = ((self.cfg.get("grasp_pipeline") or {}).get("grasp") or {}
+              ).get("attitude_select", {}).get("param_sweep") or {}
+        self.assertAlmostEqual(float(ps["pregrasp_front_clear_m"]), 0.010)
+        self.assertAlmostEqual(float(ps["pregrasp_offset_min_m"]), 0.048)
+        self.assertAlmostEqual(float(ps["pregrasp_high_block_min_m"]), 0.052)
+        self.assertAlmostEqual(float(ps["pregrasp_offset_m"]), 0.062)
+
+
+def _param_ctx(grasp, block_frame, max_open_m=0.090):
+    from utils.attitude_candidates import AttitudeContext
+    return AttitudeContext(
+        target=np.array([0.30, -0.10, 0.04]),
+        open_xy=np.array([0.0, 1.0, 0.0]),
+        j1_azimuth=math.atan2(-0.10, 0.30),
+        z_floor_m=0.006, min_base_z_m=-0.02,
+        fingertip_clearance_m=0.005,
+        pregrasp_offset_m=0.062, insertion_depth_m=0.02,
+        fingertip_beyond_tcp_m=0.005,
+        grasp=grasp, table_z_fn=lambda _x, _y: 0.0,
+        z_top=0.045, block_frame=block_frame,
+        ik_cfg={},
+        finger=FingerGeom(half_span_m=0.04, beyond_tcp_m=0.005,
+                          finger_len_m=0.042, half_thickness_m=0.008),
+        max_open_m=max_open_m,
+        steepest_max_tilt_deg=40.0, steepest_step_deg=5.0,
+        steepest_square_ratio=0.9, max_joint_vel=1.0)
+
+
+def _param_cfg():
+    from utils.attitude_candidates import AttitudeConfig
+    return AttitudeConfig(mode="scored", param_sweep={
+        "tilt_deg": [65.0],
+        "heading_offset_deg": [0.0],
+        "open_axes": ["short", "long"],
+        "try_inward": False,
+        "pregrasp_offset_m": 0.062,
+        "forward_push_m": FWD_PUSH,
+        "pregrasp_front_clear_m": 0.010,
+        "pregrasp_offset_min_m": 0.048,
+        "pregrasp_high_block_min_m": 0.052,
+    })
+
+
+def _expected_off(axis, jw, ol, block_h=0.045):
+    return compute_adaptive_pregrasp_offset_m(
+        default_offset_m=0.062, front_clear_m=0.010,
+        tilt_rad=math.radians(65.0), heading_offset_rad=0.0,
+        open_axis=axis, jaw_width_m=jw, object_length_m=ol,
+        block_height_m=block_h, forward_push_m=FWD_PUSH,
+        fingertip_beyond_tcp_m=BEYOND, finger_half_thickness_m=FHT,
+        offset_min_m=0.048, high_block_min_m=0.052)
+
+
+class ParamCandidateDimSourceTests(unittest.TestCase):
+    """iter_param_candidates must feed compute_adaptive_pregrasp_offset_m
+    the measured 3D top_rect_m dims when block_frame is present, the
+    detector jaw_width_m/object_length_m otherwise — while the long-axis
+    admission gate keeps reading the 2D detector object_length_m."""
+
+    def test_top_rect_m_preferred_over_detector(self):
+        from utils.attitude_candidates import iter_param_candidates
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=0.065)
+        frame = {"top_rect_m": (0.026, 0.070)}
+        ctx = _param_ctx(grasp, frame)
+        cands = {c.open_axis: c for c in
+                 iter_param_candidates(ctx, _param_cfg())}
+        self.assertEqual(set(cands), {"short", "long"})
+        for axis, cand in cands.items():
+            self.assertAlmostEqual(
+                cand.pregrasp_offset_m,
+                _expected_off(axis, 0.026, 0.070), places=12,
+                msg=f"{axis}: must use measured top_rect_m, not 2D dims")
+        # 'short' saturates at 0.062 under BOTH dim sets (by design the
+        # long-block short-axis group stays pinned); 'long' is where the
+        # dim source changes the number.
+        self.assertNotAlmostEqual(
+            cands["long"].pregrasp_offset_m,
+            _expected_off("long", 0.030, 0.065), places=12,
+            msg="long: detector dims must NOT be picked")
+
+    def test_block_frame_none_falls_back_to_detector(self):
+        from utils.attitude_candidates import iter_param_candidates
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=0.065)
+        ctx = _param_ctx(grasp, None)
+        cands = {c.open_axis: c for c in
+                 iter_param_candidates(ctx, _param_cfg())}
+        self.assertEqual(set(cands), {"short", "long"})
+        for axis, cand in cands.items():
+            self.assertAlmostEqual(
+                cand.pregrasp_offset_m,
+                _expected_off(axis, 0.030, 0.065), places=12)
+
+    def test_invalid_rect_falls_back_to_detector(self):
+        from utils.attitude_candidates import iter_param_candidates
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=0.065)
+        for bad in ({"top_rect_m": (0.0, 0.070)},
+                    {"top_rect_m": (float("nan"), 0.070)},
+                    {"top_rect_m": None}, {}):
+            ctx = _param_ctx(grasp, bad)
+            cand = next(iter_param_candidates(ctx, _param_cfg()))
+            self.assertAlmostEqual(
+                cand.pregrasp_offset_m,
+                _expected_off("short", 0.030, 0.065), places=12,
+                msg=f"bad rect {bad}: must fall back to detector dims")
+
+    def test_long_axis_gate_still_reads_detector(self):
+        from utils.attitude_candidates import iter_param_candidates
+        frame = {"top_rect_m": (0.026, 0.070)}
+        # Detector length missing -> 'long' dropped even with a valid rect.
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=None)
+        axes = {c.open_axis for c in
+                iter_param_candidates(_param_ctx(grasp, frame), _param_cfg())}
+        self.assertEqual(axes, {"short"})
+        # Detector length over max_open_m -> 'long' dropped.
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=0.095)
+        axes = {c.open_axis for c in
+                iter_param_candidates(_param_ctx(grasp, frame), _param_cfg())}
+        self.assertEqual(axes, {"short"})
+        # Detector length inside jaw reach -> 'long' admitted, measured dims
+        # (not detector dims) drive the offset.
+        grasp = types.SimpleNamespace(jaw_width_m=0.030, object_length_m=0.065)
+        cands = {c.open_axis: c for c in
+                 iter_param_candidates(_param_ctx(grasp, frame), _param_cfg())}
+        self.assertIn("long", cands)
+        self.assertAlmostEqual(
+            cands["long"].pregrasp_offset_m,
+            _expected_off("long", 0.026, 0.070), places=12)
+
+
+# -- Phase-3B T4: direct-gate verdict (synthetic sessions) ----------------
+
+_AUDIT_SPEC = None
+
+
+def _audit():
+    """Load phase4_direct_gate_audit.py as a module (same importlib
+    pattern test_grasp_main_stop uses for scripts/main.py)."""
+    global _AUDIT_SPEC
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "phase4_direct_gate_audit",
+        GRASP_ROOT / "scripts" / "phase4_direct_gate_audit.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DirectGateVerdictTests(unittest.TestCase):
+    """reobserve.mode:direct admission rule — PASS iff n>=10 and the
+    |dy_tool_y| P95 stays under the 10.0 mm gate."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.audit = _audit()
+
+    def test_p95_7_5mm_n10_passes(self):
+        v = self.audit.direct_gate_verdict([7.5] * 10)
+        self.assertTrue(v["pass"], v)
+        self.assertEqual(v["verdict"], "DIRECT_GATE: PASS")
+        self.assertAlmostEqual(v["p95_mm"], 7.5, places=6)
+
+    def test_p95_14_2mm_holds(self):
+        v = self.audit.direct_gate_verdict([14.2] * 10)
+        self.assertFalse(v["pass"], v)
+        self.assertIn("HOLD", v["verdict"])
+
+    def test_below_min_n_holds(self):
+        v = self.audit.direct_gate_verdict([1.0] * 9)
+        self.assertFalse(v["pass"], v)
+        self.assertIn("HOLD", v["verdict"])
+
+    def test_empty_holds(self):
+        v = self.audit.direct_gate_verdict([])
+        self.assertFalse(v["pass"], v)
+
+    def test_report_b_gate_line_uses_verdict(self):
+        # Sanity: report_b's verdict object is the same direct_gate_verdict
+        # rule (dy list empty on synthetic dirs -> HOLD).
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            rep = self.audit.report_b(Path(td), [])
+            self.assertIn("HOLD", rep["verdict"]["verdict"])
+
+
 if __name__ == "__main__":
     unittest.main()

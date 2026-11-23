@@ -746,6 +746,21 @@ def iter_param_candidates(
                 block_h = None
         except Exception:
             block_h = None
+    # 2026-11-23 Phase-3B T1: block dims for the adaptive back-off prefer the
+    # measured 3D top-face rect (same source closing_axis_extent_m uses) so
+    # oblique-view 2D foreshortening and upright tall blocks cannot leak the
+    # height into the horizontal axes. Detector dims remain the fallback.
+    jw_dim = getattr(ctx.grasp, "jaw_width_m", None)
+    ol_dim = getattr(ctx.grasp, "object_length_m", None)
+    frame = getattr(ctx, "block_frame", None)
+    if frame is not None:
+        rect = frame.get("top_rect_m") or (0.0, 0.0)
+        try:
+            r0, r1 = float(rect[0]), float(rect[1])
+        except (TypeError, IndexError, ValueError):
+            r0, r1 = 0.0, 0.0
+        if math.isfinite(r0) and math.isfinite(r1) and r0 > 0.0 and r1 > 0.0:
+            jw_dim, ol_dim = float(min(r0, r1)), float(max(r0, r1))
     order = int(start_order)
     for tilt_deg in tilts:
         tilt = math.radians(float(tilt_deg))
@@ -774,8 +789,8 @@ def iter_param_candidates(
                         tilt_rad=tilt,
                         heading_offset_rad=math.radians(float(head)),
                         open_axis=axis,
-                        jaw_width_m=getattr(ctx.grasp, "jaw_width_m", None),
-                        object_length_m=getattr(ctx.grasp, "object_length_m", None),
+                        jaw_width_m=jw_dim,
+                        object_length_m=ol_dim,
                         block_height_m=block_h,
                         forward_push_m=fwd_push,
                         fingertip_beyond_tcp_m=float(ctx.fingertip_beyond_tcp_m),

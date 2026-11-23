@@ -1202,6 +1202,9 @@ class ServoLogger:
         drained_frames: Optional[int] = None,
         settle_s: Optional[float] = None,
         settle_ptp_deg: Optional[float] = None,
+        xyz_base_m: Optional[Any] = None,
+        T_cam2base: Optional[Any] = None,
+        plane2d_diag: Optional[dict[str, Any]] = None,
     ) -> None:
         entry: dict[str, Any] = {
             "iter": int(it),
@@ -1233,6 +1236,21 @@ class ServoLogger:
             entry["settle_s"] = float(settle_s)
         if settle_ptp_deg is not None:
             entry["settle_ptp_deg"] = float(settle_ptp_deg)
+        # 2026-11-23 Phase-3B T2: per-frame raw 3-D measure + that frame's
+        # cam->base extrinsic so post-mortems can decouple point-cloud bias
+        # from observe/pregrasp FK/hand-eye statics; plane2d_diag carries
+        # the S6 2-D section diagnostics. All absent -> entry bit-identical.
+        if xyz_base_m is not None:
+            entry["xyz_base_m"] = [
+                float(v)
+                for v in np.asarray(xyz_base_m, dtype=np.float64).reshape(-1)
+            ]
+        if T_cam2base is not None:
+            entry["T_cam2base"] = np.asarray(
+                T_cam2base, dtype=np.float64
+            ).tolist()
+        if plane2d_diag is not None:
+            entry["plane2d_diag"] = dict(plane2d_diag)
         if note:
             entry["note"] = note
         self._iterations.append(entry)
@@ -1466,6 +1484,7 @@ def run_visual_servo(
         T_cb: np.ndarray,
         zg_cur: float,
         target_cur: np.ndarray,
+        diag_out: Optional[dict[str, Any]] = None,
     ) -> tuple[float, float, float, float, Optional[float]]:
         """S6 plane-2d residual at the CURRENT (possibly shifted) pose.
 
@@ -1525,6 +1544,9 @@ def run_visual_servo(
                 cpx = getattr(m.pick, "center_px", None)
                 if cpx is not None:
                     u_obj = float(cpx[0])
+            if diag_out is not None:
+                diag_out["u_obj_px"] = None if u_obj is None else float(u_obj)
+                diag_out["z_cam_m"] = float(z_cam)
             if z_cam > 0.0 and u_obj is not None and float(ctx.K[0, 0]) > 0.0:
                 u_mid = 0.5 * (
                     float(cfg.finger_gap_px[0][0])
@@ -1537,6 +1559,8 @@ def run_visual_servo(
                 u_ref = jaw_midline_px_at_depth(
                     u_mid, z_cam, ctx.K, ctx.T_hand_eye,
                     ctx.fingertip_beyond_tcp_m)
+                if diag_out is not None:
+                    diag_out["u_ref_px"] = float(u_ref)
                 d_cam = np.array(
                     [
                         (float(u_obj) - u_ref) * z_cam / float(ctx.K[0, 0]),
@@ -1567,6 +1591,15 @@ def run_visual_servo(
             if floor_z is not None
             else dz_reg
         )
+        if diag_out is not None:
+            # 2026-11-23 Phase-3B T2: 2-D section diagnostics for the
+            # offline gate audit — pixel anchors plus the raw residuals.
+            diag_out.setdefault("u_obj_px", None)
+            diag_out.setdefault("u_ref_px", None)
+            diag_out.setdefault("z_cam_m", None)
+            diag_out["dy_raw_m"] = float(dy_raw)
+            diag_out["dz_reg_m"] = float(dz_reg)
+            diag_out["dz_floor_m"] = float(dz_floor)
         return dy_raw, dz_reg, dz_eff, dz_floor, floor_z
 
     def _depth_fallback_measure(
@@ -1913,6 +1946,9 @@ def run_visual_servo(
             # the plane2d branch where the measure call assigns them.
             floor_z: Optional[float] = None
             dz_floor = 0.0
+            # 2026-11-23 Phase-3B T2: iter-0 2-D section diagnostics (None
+            # outside plane2d so the entries stay bit-identical).
+            p2d_diag0: Optional[dict[str, Any]] = None
 
             if not plane2d and raw_norm < cfg.convergence_threshold_m:
                 _rec(
@@ -1924,6 +1960,9 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
+                    plane2d_diag=p2d_diag0,
                 )
                 converged = True
                 reason = Termination.CONVERGED
@@ -1944,9 +1983,11 @@ def run_visual_servo(
                 # tracking statics can no longer cancel the error.
                 tool_x = R_g[:3, 0]
                 dx_t = float(raw3[0] * float(tool_x[0]) + raw3[1] * float(tool_x[1]))
+                p2d_diag0 = {}
                 dy_raw, dz_reg, dz_eff, dz_floor, floor_z = _measure_plane2d(
-                    m, depth, T_cam2base, zg, target
+                    m, depth, T_cam2base, zg, target, diag_out=p2d_diag0
                 )
+                p2d_diag0["dx_tool_x_m"] = float(dx_t)
                 z_top_live = float(m.xyz_base[2])
                 print(
                     f"[Servo] oneshot-2d: tool_x 锁定 {dx_t * 1000:+.1f}mm（不修） "
@@ -1996,6 +2037,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m.pick.center_px,
                             predicted_px=m.predicted_px,
+                            xyz_base_m=m.xyz_base,
+                            T_cam2base=m.T_cam2base,
+                            plane2d_diag=p2d_diag0,
                         )
                         converged = True
                         reason = Termination.CONVERGED
@@ -2068,6 +2112,9 @@ def run_visual_servo(
                                 status="ok",
                                 center_px=m.pick.center_px,
                                 predicted_px=m.predicted_px,
+                                xyz_base_m=m.xyz_base,
+                                T_cam2base=m.T_cam2base,
+                                plane2d_diag=p2d_diag0,
                             )
                             result_offset = (0.0, 0.0, float(dz_floor))
                             result_applied = False
@@ -2104,6 +2151,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m.pick.center_px,
                             predicted_px=m.predicted_px,
+                            xyz_base_m=m.xyz_base,
+                            T_cam2base=m.T_cam2base,
+                            plane2d_diag=p2d_diag0,
                         )
                         print(
                             "[Servo][WARN] oneshot-2d: pregrasp 对正移动被拒——"
@@ -2126,6 +2176,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m.pick.center_px,
                             predicted_px=m.predicted_px,
+                            xyz_base_m=m.xyz_base,
+                            T_cam2base=m.T_cam2base,
+                            plane2d_diag=p2d_diag0,
                         )
                         reason = Termination.FEEDBACK_LOST
                         return _make_result()
@@ -2139,6 +2192,9 @@ def run_visual_servo(
                         status="ok",
                         center_px=m.pick.center_px,
                         predicted_px=m.predicted_px,
+                        xyz_base_m=m.xyz_base,
+                        T_cam2base=m.T_cam2base,
+                        plane2d_diag=p2d_diag0,
                     )
                     print(
                         "[Servo] oneshot-2d: pregrasp 对正移动 "
@@ -2238,13 +2294,24 @@ def run_visual_servo(
                         finger_gap_px=cfg.finger_gap_px,
                     )
                     zg_cur = zg + float(cum[2])
+                    p2d_diag1: dict[str, Any] = {}
                     (
                         dy_rem,
                         dz_reg2,
                         dz_eff2,
                         dz_floor2,
                         floor_z2,
-                    ) = _measure_plane2d(m2, depth2, T_cb2, zg_cur, target_cur)
+                    ) = _measure_plane2d(m2, depth2, T_cb2, zg_cur, target_cur,
+                                         diag_out=p2d_diag1)
+                    # 2026-11-23 Phase-3B T2: the uncorrected tool-x residual
+                    # of the confirm frame — same projection as iter-0's
+                    # dx_t so the double-frame consistency gate can compare
+                    # two independent reads of the same static offset.
+                    raw3_c = filter_axes(
+                        m2.xyz_base - target_cur, cfg.adjust_axes)
+                    p2d_diag1["dx_tool_x_m"] = float(
+                        raw3_c[0] * float(tool_x[0])
+                        + raw3_c[1] * float(tool_x[1]))
                     res2 = float(math.hypot(dy_rem, dz_eff2))
                     resid_arr = np.array(
                         [0.0, dy_rem, dz_eff2], dtype=np.float64
@@ -2274,6 +2341,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m2.pick.center_px,
                             predicted_px=m2.predicted_px,
+                            xyz_base_m=m2.xyz_base,
+                            T_cam2base=m2.T_cam2base,
+                            plane2d_diag=p2d_diag1,
                         )
                         converged = True
                         reason = Termination.CONVERGED
@@ -2329,6 +2399,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m2.pick.center_px,
                             predicted_px=m2.predicted_px,
+                            xyz_base_m=m2.xyz_base,
+                            T_cam2base=m2.T_cam2base,
+                            plane2d_diag=p2d_diag1,
                         )
                         converged = True
                         reason = Termination.CONVERGED
@@ -2355,6 +2428,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m2.pick.center_px,
                             predicted_px=m2.predicted_px,
+                            xyz_base_m=m2.xyz_base,
+                            T_cam2base=m2.T_cam2base,
+                            plane2d_diag=p2d_diag1,
                         )
                         print(
                             "[Servo][WARN] oneshot-2d: 残余补齐 IK 不可达——"
@@ -2384,6 +2460,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m2.pick.center_px,
                             predicted_px=m2.predicted_px,
+                            xyz_base_m=m2.xyz_base,
+                            T_cam2base=m2.T_cam2base,
+                            plane2d_diag=p2d_diag1,
                         )
                         print(
                             "[Servo][WARN] oneshot-2d: 残余补齐移动被拒——"
@@ -2407,6 +2486,9 @@ def run_visual_servo(
                             status="ok",
                             center_px=m2.pick.center_px,
                             predicted_px=m2.predicted_px,
+                            xyz_base_m=m2.xyz_base,
+                            T_cam2base=m2.T_cam2base,
+                            plane2d_diag=p2d_diag1,
                         )
                         reason = Termination.FEEDBACK_LOST
                         return _make_result()
@@ -2420,6 +2502,9 @@ def run_visual_servo(
                         status="ok",
                         center_px=m2.pick.center_px,
                         predicted_px=m2.predicted_px,
+                        xyz_base_m=m2.xyz_base,
+                        T_cam2base=m2.T_cam2base,
+                        plane2d_diag=p2d_diag1,
                     )
                     print(
                         "[Servo] oneshot-2d: 残余补齐移动 "
@@ -2469,13 +2554,20 @@ def run_visual_servo(
                                 finger_gap_px=cfg.finger_gap_px,
                             )
                             _show_annotated(vis3, "SERVO: CENTERED")
+                            p2d_diag2: dict[str, Any] = {}
                             dy3, _dzr3, dz_e3, _dzf3, _fz3 = _measure_plane2d(
                                 m3,
                                 depth3,
                                 T_cb3,
                                 zg + float(cum[2]),
                                 target_cur2,
+                                diag_out=p2d_diag2,
                             )
+                            raw3_f = filter_axes(
+                                m3.xyz_base - target_cur2, cfg.adjust_axes)
+                            p2d_diag2["dx_tool_x_m"] = float(
+                                raw3_f[0] * float(tool_x[0])
+                                + raw3_f[1] * float(tool_x[1]))
                             res3 = float(math.hypot(dy3, dz_e3))
                             _rec(
                                 2,
@@ -2488,6 +2580,9 @@ def run_visual_servo(
                                 status="ok",
                                 center_px=m3.pick.center_px,
                                 predicted_px=m3.predicted_px,
+                                xyz_base_m=m3.xyz_base,
+                                T_cam2base=m3.T_cam2base,
+                                plane2d_diag=p2d_diag2,
                             )
                             print(
                                 "[Servo] oneshot-2d: 终帧残余 "
@@ -2540,6 +2635,9 @@ def run_visual_servo(
                         status="ok",
                         center_px=m.pick.center_px,
                         predicted_px=m.predicted_px,
+                        xyz_base_m=m.xyz_base,
+                        T_cam2base=m.T_cam2base,
+                        plane2d_diag=p2d_diag0,
                     )
                     converged = True
                     reason = Termination.CONVERGED
@@ -2560,6 +2658,9 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
+                    plane2d_diag=p2d_diag0,
                 )
                 print(
                     f"[Servo][dry-run] oneshot: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
@@ -2629,6 +2730,9 @@ def run_visual_servo(
                                 status="ok",
                                 center_px=m.pick.center_px,
                                 predicted_px=m.predicted_px,
+                                xyz_base_m=m.xyz_base,
+                                T_cam2base=m.T_cam2base,
+                                plane2d_diag=p2d_diag0,
                             )
                             result_offset = (0.0, 0.0, float(dz_floor))
                             result_applied = False
@@ -2664,6 +2768,9 @@ def run_visual_servo(
                                 status="ok",
                                 center_px=m.pick.center_px,
                                 predicted_px=m.predicted_px,
+                                xyz_base_m=m.xyz_base,
+                                T_cam2base=m.T_cam2base,
+                                plane2d_diag=p2d_diag0,
                             )
                             reason = Termination.IK_FAILED
                             return _make_result()
@@ -2682,6 +2789,9 @@ def run_visual_servo(
                 status="ok",
                 center_px=m.pick.center_px,
                 predicted_px=m.predicted_px,
+                xyz_base_m=m.xyz_base,
+                T_cam2base=m.T_cam2base,
+                plane2d_diag=p2d_diag0,
             )
             print(
                 f"[Servo] oneshot: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
@@ -2814,6 +2924,8 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
                 )
                 converged = True
                 reason = Termination.CONVERGED
@@ -2840,6 +2952,8 @@ def run_visual_servo(
                         status="ok",
                         center_px=m.pick.center_px,
                         predicted_px=m.predicted_px,
+                        xyz_base_m=m.xyz_base,
+                        T_cam2base=m.T_cam2base,
                     )
                     reason = Termination.CUMULATIVE_LIMIT
                     print(
@@ -2860,6 +2974,8 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
                 )
                 print(
                     f"[Servo][dry-run] iter {it}: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
@@ -2889,6 +3005,8 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
                 )
                 print(f"[Servo][WARN] iter {it}: 微调 IK 失败，终止伺服")
                 reason = Termination.IK_FAILED
@@ -2915,6 +3033,8 @@ def run_visual_servo(
                     status="ok",
                     center_px=m.pick.center_px,
                     predicted_px=m.predicted_px,
+                    xyz_base_m=m.xyz_base,
+                    T_cam2base=m.T_cam2base,
                 )
                 print("[Servo][ERROR] 运动后反馈丢失，保持最后有效构型，终止伺服")
                 reason = Termination.FEEDBACK_LOST
@@ -2929,6 +3049,8 @@ def run_visual_servo(
                 status="ok",
                 center_px=m.pick.center_px,
                 predicted_px=m.predicted_px,
+                xyz_base_m=m.xyz_base,
+                T_cam2base=m.T_cam2base,
             )
             print(
                 f"[Servo] iter {it}: step={np.round(step[:n_axes] * 1000, 1).tolist()}mm "

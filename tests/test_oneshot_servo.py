@@ -1230,6 +1230,117 @@ class Phase1DrainAndConfirmTests(unittest.TestCase):
                 np.asarray(res.offset), np.array([0.0, 0.016, 0.0]), atol=1e-9)
 
 
+class Phase3BServoLogDiagTests(unittest.TestCase):
+    """Phase-3B T2: every measured plane2d iteration in servo_log.json
+    carries the same-frame diagnostics the offline gate audit needs —
+    xyz_base_m (base-frame object point), T_cam2base (4x4 camera pose)
+    and plane2d_diag (pixel anchors + dy/dz/dx_tool_x residuals). Legacy
+    callers that omit the new kwargs keep the old entry shape."""
+
+    P2D_DIAG_KEYS = ("u_obj_px", "u_ref_px", "z_cam_m", "dy_raw_m",
+                     "dz_reg_m", "dz_floor_m", "dx_tool_x_m")
+
+    def test_plane2d_iters_carry_xyz_tcam_diag(self):
+        """24 mm lateral split -> iter_0 (half step) + iter_1 (confirm).
+        Both measured frames must log all three fields; the +4 mm pure
+        tool_x residual reads dx_tool_x_m == 4 mm on both frames."""
+        import json as _json
+
+        zg = SIDE_GRASP6D[2]
+        target0 = _side_target0()
+        z_meas = zg + 0.015
+        B0 = np.array([target0[0] + 0.004, target0[1] + 0.024, z_meas])
+        B1 = np.array([target0[0] + 0.004, target0[1] + 0.016, z_meas])
+        with tempfile.TemporaryDirectory() as td:
+            world = SceneWorld([B0, B1, B1], SIDE_PRE6D[:3])
+            fm = FakeMove(world)
+            res, logger = _run_side(
+                world, fm,
+                _side_cfg(oneshot_align_move=True, oneshot_drain_frames=0,
+                          cumulative_limit_m=0.030),
+                td=td, grasps_fn=lambda *_a, **_k: _scene_grasps(world),
+                return_logger=True)
+            self.assertEqual(res.reason, Termination.CONVERGED)
+            self.assertEqual(len(fm.calls), 2)
+            logger.set_config(_side_cfg())
+            logger.write_summary(res)
+            payload = _json.loads(
+                (Path(td) / "servo" / "servo_log.json").read_text(
+                    encoding="utf-8"))
+            iters = payload["iterations"]
+            self.assertGreaterEqual(len(iters), 2)
+            T_want = world.cam_to_base()
+            scenes = {0: B0, 1: B1, 2: B1}
+            # iter_0: full 24 mm lateral error; iter_1: the 4 mm residual
+            # left after the halved first step; iter_2: zero residual.
+            want_dy = {0: 0.024, 1: 0.004, 2: 0.0}
+            for it in iters:
+                k = int(it["iter"])
+                if it.get("source") is None:
+                    continue  # frame/target-lost rows keep the old shape
+                self.assertIn("xyz_base_m", it,
+                              f"iter {k}: missing xyz_base_m")
+                self.assertIn("T_cam2base", it,
+                              f"iter {k}: missing T_cam2base")
+                self.assertIn("plane2d_diag", it,
+                              f"iter {k}: missing plane2d_diag")
+                np.testing.assert_allclose(
+                    np.asarray(it["xyz_base_m"], dtype=np.float64),
+                    scenes[k], atol=1e-9,
+                    err_msg=f"iter {k}: xyz_base_m must be the same-frame "
+                            f"base-frame object point")
+                np.testing.assert_allclose(
+                    np.asarray(it["T_cam2base"], dtype=np.float64),
+                    T_want, atol=1e-9,
+                    err_msg=f"iter {k}: T_cam2base must be the same-frame "
+                            f"camera pose")
+                diag = it["plane2d_diag"]
+                for key in self.P2D_DIAG_KEYS:
+                    self.assertIn(key, diag,
+                                  f"iter {k}: plane2d_diag missing {key}")
+                # Same-frame independent tool-x read: +4 mm on all frames.
+                self.assertAlmostEqual(
+                    float(diag["dx_tool_x_m"]), 0.004, places=9,
+                    msg=f"iter {k}: dx_tool_x_m")
+                self.assertAlmostEqual(
+                    float(diag["dy_raw_m"]), want_dy[k], places=9,
+                    msg=f"iter {k}: dy_raw_m")
+
+    def test_record_iter_legacy_kwargs_omit_new_fields(self):
+        """record_iter without the T2 kwargs must NOT write the keys —
+        old call sites and non-plane paths stay bit-identical."""
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as td:
+            logger = ServoLogger(Path(td) / "servo")
+            logger.record_iter(
+                0, np.array([0.01]), np.array([0.01]), 0.05, "cam_position",
+                status="ok")
+            logger.record_iter(
+                1, np.array([0.01]), np.array([0.005]), 0.05, "cam_position",
+                status="ok",
+                xyz_base_m=np.array([0.3, -0.1, 0.045]),
+                T_cam2base=np.eye(4),
+                plane2d_diag={"dx_tool_x_m": 0.004})
+            fake_res = types.SimpleNamespace(
+                cum_norm_m=0.0, converged=True, iterations=2,
+                reason=Termination.CONVERGED,
+                final_grasp6d=SIDE_GRASP6D,
+                applied=True, pre_moved=True, live_table_z_m=None)
+            logger.write_summary(fake_res)
+            payload = _json.loads(
+                (Path(td) / "servo" / "servo_log.json").read_text(
+                    encoding="utf-8"))
+            iters = payload["iterations"]
+            for key in ("xyz_base_m", "T_cam2base", "plane2d_diag"):
+                self.assertNotIn(key, iters[0])
+            self.assertEqual(iters[1]["xyz_base_m"], [0.3, -0.1, 0.045])
+            self.assertEqual(iters[1]["T_cam2base"],
+                             np.eye(4).tolist())
+            self.assertEqual(iters[1]["plane2d_diag"]["dx_tool_x_m"],
+                             0.004)
+
+
 class ArmStillGateTests(unittest.TestCase):
     """T3: _wait_arm_still judges stillness by the sliding-window position
     peak-to-peak (max(q)-min(q) over 80 ms) — never |q_meas-q_cmd| or raw

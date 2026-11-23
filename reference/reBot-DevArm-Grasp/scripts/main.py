@@ -1603,6 +1603,8 @@ def main() -> int:
                         reobserve_record=reobserve_record, grasp_cfg=grasp_cfg,
                         K=K, T_hand_eye=T_hand_eye, T_cam2base=T_cam2base,
                         cfg=cfg))
+                    _attach_ready_observation(
+                        side_dir, stop_record, write_imgs=bool(args.log))
 
                 def _remount_free_j1() -> None:
                     """Re-mount the J1 TeachLock after a ready-position abort
@@ -1645,6 +1647,92 @@ def main() -> int:
                 ik_check = None
                 q_seed = None
 
+                # 2026-11-23 Phase-3B T3: pin the READY-frame observation
+                # before side_preplan's reobserve (or the legacy reobserve
+                # below) can overwrite snap_color/snap_depth/T_cam2base/best
+                # — the offline gate audit needs the single-frame ready data
+                # on disk. ready_q_deg is the measured joints at ready; any
+                # unavailability stays None instead of fabricating a pose.
+                ready_snap_color = snap_color
+                ready_snap_depth = snap_depth
+                ready_T_cam2base = (
+                    np.asarray(T_cam2base, dtype=np.float64).copy()
+                    if T_cam2base is not None else None)
+                ready_best = best
+                ready_top_xyz_m: Optional[list[float]] = None
+                ready_table_z_m: Optional[float] = None
+                ready_variant_key: Optional[str] = None
+                ready_overwritten = False
+                ready_q_deg: Optional[list[float]] = None
+                if (not args.dry_run and controller is not None
+                        and getattr(controller, "_running", False)):
+                    try:
+                        _q_ready = _read_arm_joint_positions(controller)
+                        if _q_ready is not None and len(_q_ready) > 0:
+                            ready_q_deg = [
+                                float(math.degrees(float(v)))
+                                for v in np.asarray(
+                                    _q_ready, dtype=np.float64).reshape(-1)
+                            ]
+                    except Exception:
+                        ready_q_deg = None
+
+                def _attach_ready_observation(
+                    out_dir: Path, record_dict: dict[str, Any], *,
+                    write_imgs: bool,
+                ) -> None:
+                    """Phase-3B T3: persist the PRE-reobserve ready-frame
+                    observation (images + plan metadata) so the offline audit
+                    can replay "ready single frame" against the post-reobserve
+                    baseline. No-op while the ready snapshot is still the one
+                    on disk (reobserve never overwrote it)."""
+                    if not ready_overwritten:
+                        return
+                    _rb = ready_best
+                    record_dict["ready_observation"] = {
+                        "T_cam2base": ready_T_cam2base,
+                        "q_deg": ready_q_deg,
+                        "class_name": getattr(_rb, "class_name", None),
+                        "conf": getattr(_rb, "conf", None),
+                        "center_px": getattr(_rb, "center_px", None),
+                        "angle_deg": getattr(_rb, "angle_deg", None),
+                        "jaw_width_m": getattr(_rb, "jaw_width_m", None),
+                        "object_length_m": getattr(_rb, "object_length_m", None),
+                        "position_cam_m": getattr(_rb, "position", None),
+                        "object_top_xyz_m": ready_top_xyz_m,
+                        "z_floor_table_m": ready_table_z_m,
+                        "preplan_variant_key": ready_variant_key,
+                    }
+                    if not write_imgs:
+                        return
+                    _written: list[str] = []
+
+                    def _put(_name: str, _img: Any) -> None:
+                        try:
+                            if (_img is not None
+                                    and cv2.imwrite(str(out_dir / _name), _img)):
+                                _written.append(_name)
+                        except Exception:
+                            pass
+
+                    _put("ready_color.png", ready_snap_color)
+                    _put("ready_depth_mm.png", ready_snap_depth)
+                    _rm = getattr(_rb, "mask", None)
+                    _put("ready_mask.png",
+                         None if _rm is None
+                         else (_rm > 0).astype(np.uint8) * 255)
+                    _sink = record_dict.setdefault(
+                        "artifacts", {}).setdefault("images", [])
+                    for _n in _written:
+                        if _n not in _sink:
+                            _sink.append(_n)
+                    # --side: artifacts.images materialises later from the
+                    # shared side_images list (_side_record_from_stop) —
+                    # mirror the names there so they survive the rebuild.
+                    for _n in _written:
+                        if _n not in side_images:
+                            side_images.append(_n)
+
                 if side_preplan:
                     # ===== --side ready 位预规划四步状态机 =====
                     # Step 1 — ready 位全池预规划（机械臂全程不动）。以纯径向
@@ -1684,6 +1772,19 @@ def main() -> int:
                     grasp6d, pre6d, bf_info = _run_attitude_select(
                         best, snap_depth, T_cam2base, table_plane,
                         ik_check, q_preplan_seed)
+                    # Phase-3B T3: the ready-frame plan metadata dies with the
+                    # _reobserve + post-observe refine below — capture it NOW.
+                    if bf_info:
+                        _rdy_top = bf_info.get("object_top_xyz_m")
+                        ready_top_xyz_m = (
+                            None if _rdy_top is None
+                            else [float(v) for v in _rdy_top])
+                        _rdy_tz = bf_info.get("z_floor_table_m")
+                        ready_table_z_m = (
+                            None if _rdy_tz is None else float(_rdy_tz))
+                        ready_variant_key = (
+                            bf_info.get("attitude_select") or {}
+                        ).get("variant_key")
                     if grasp6d is None:
                         # 近端无解——臂从未离开 ready，直接落盘拒绝记录并 continue
                         print(f"[G] {bf_info.get('rejected', 'no attitude candidate')}")
@@ -1782,6 +1883,7 @@ def main() -> int:
                         _estop_ctx("idle (live view)")
                         continue
                     if reobserve_record["used"]:
+                        ready_overwritten = True   # Phase-3B T3: ready 帧被覆盖
                         best = reobserve_record["best"]
                         snap_color = reobserve_record["color"]
                         snap_depth = reobserve_record["depth"]
@@ -1903,6 +2005,7 @@ def main() -> int:
                             _estop_ctx("idle (live view)")
                             continue
                         if reobserve_record["used"]:
+                            ready_overwritten = True   # Phase-3B T3
                             best = reobserve_record["best"]
                             snap_color = reobserve_record["color"]
                             snap_depth = reobserve_record["depth"]
@@ -2078,6 +2181,11 @@ def main() -> int:
                         reobserve_record=reobserve_record, grasp_cfg=grasp_cfg,
                         K=K, T_hand_eye=T_hand_eye, T_cam2base=T_cam2base,
                         cfg=cfg))
+                    # Phase-3B T3: reobserve overwrote the ready frame —
+                    # persist it (ready_*.png + ready_observation metadata)
+                    # so the direct-gate audit can replay it offline.
+                    _attach_ready_observation(
+                        stop_dir, stop_record, write_imgs=not args.dry_run)
 
                     def stop_hook(g6d, p6d, _dir=stop_dir, _rec=stop_record):
                         ctx = None

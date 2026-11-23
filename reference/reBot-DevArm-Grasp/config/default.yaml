@@ -354,7 +354,8 @@ grasp_pipeline:
         # 0.010 一键开启。c_front=10mm 锚定 + 硬夹 [offset_min, 0.062]，
         # 14 把真机日志回放：缩短组最小前脸净空 +10.0mm（>6mm 门禁），
         # short 长条组保持 0.062 不变（62mm 下净空仅 +1.8~+5.9mm）。
-        pregrasp_front_clear_m: null    # Step 3 灰度开关（null=关闭）
+        # 2026-11-23 Phase-3B T1：0.010 灰度开启；改回 null 一键回退固定 62mm。
+        pregrasp_front_clear_m: 0.010   # Step 3 灰度开关（null=关闭/固定62mm）
         pregrasp_offset_min_m: 0.048    # 自适应退刀硬下限 48mm（严禁低于 48mm）
         pregrasp_high_block_min_m: 0.052 # 高块（高度>0.050m）退刀下限 52mm
       weights:                      # scored 缺省 = 纯最小倾角（复现 legacy 选择）

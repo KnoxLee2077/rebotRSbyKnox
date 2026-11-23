@@ -277,11 +277,17 @@ class DescendProfileTraceTests(unittest.TestCase):
     Skips when no trace with descend marks is present (CI without Log/)."""
 
     def test_descend_retimed_alpha0_within_caps_less_stick(self):
-        traces = sorted((GRASP_ROOT / "Log" / "trace").glob("2026112*_normal.npz"))
+        # Phase-3B T4: scan every 2026-11-2x trace (not only _normal) and
+        # require >=3 complete descend->sdk_move legs, so a freshly recorded
+        # single-leg trace cannot randomly shift the gate baseline.
+        traces = sorted((GRASP_ROOT / "Log" / "trace").glob("2026112*.npz"))
         got = False
         for tp in reversed(traces):
-            tr, legs = _trace_descend_segments(tp)
-            if not legs:
+            try:
+                tr, legs = _trace_descend_segments(tp)
+            except Exception:
+                continue  # unreadable / non-trace npz is not a gate baseline
+            if len(legs) < 3:
                 continue
             got = True
             print(f"\n[trace] {tp.name}: {len(legs)} descend legs")
