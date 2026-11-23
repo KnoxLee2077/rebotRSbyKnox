@@ -52,14 +52,52 @@ from utils.smooth_motion import _mj
 # so main.py binds this hook to a lookup of that name (call-time).
 _wait_motion_impl: Optional[Callable[..., None]] = None
 
+# Optional UI keepalive (installed by scripts/main.py only while a G grasp
+# is executing — None elsewhere keeps every wait byte-identical). The pump
+# throttles its own OpenCV event pumping, so callers can invoke it at every
+# 20 ms poll; the stage hook receives _trace_mark segment names. Both stay
+# camera-free: nothing here may decode frames or steal the 500 Hz loop's
+# GIL mid-motion (cam_gil_probe.py evidence, AGENTS §2).
+_ui_pump_hook: Optional[Callable[[], None]] = None
+_ui_stage_hook: Optional[Callable[[str], None]] = None
+
+
+def _pump_ui() -> None:
+    if _ui_pump_hook is not None:
+        _ui_pump_hook()
+
 
 def _wait_motion(controller: Any, duration: float, extra: float = 0.6) -> None:
     thread = getattr(controller, "_send_thread", None)
+    if _ui_pump_hook is None:
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=duration + extra + 2.0)
+        else:
+            time.sleep(duration + extra)
+        _estop_check()  # e-stop during the wait → unwind (no-op otherwise)
+        return
+    # Hooked wait (G in progress): same deadlines, sliced into <=80 ms
+    # chunks so the window pump + E-key e-stop stay live — never touches
+    # the camera or re-renders.
+    _pump_ui()
     if thread is not None and thread.is_alive():
-        thread.join(timeout=duration + extra + 2.0)
+        deadline = time.monotonic() + duration + extra + 2.0
+        while thread.is_alive() and time.monotonic() < deadline:
+            thread.join(timeout=0.08)
+            _estop_check()
+            _pump_ui()
     else:
-        time.sleep(duration + extra)
-    _estop_check()  # e-stop during the wait → unwind (no-op otherwise)
+        rem = float(duration) + float(extra)
+        while rem > 0.0:
+            step = min(0.08, rem)
+            t0 = time.monotonic()
+            time.sleep(step)
+            # monotonic advance also covers a mocked-to-no-op time.sleep —
+            # rem always strictly decreases, the wait cannot spin forever.
+            rem -= max(step, time.monotonic() - t0)
+            _estop_check()
+            _pump_ui()
+    _estop_check()
 
 
 def _call_wait_motion(controller: Any, duration: float, extra: float = 0.6) -> None:
@@ -87,6 +125,7 @@ def _watched_wait_motion(
     wait_until = time.monotonic() + float(duration) + 0.6   # _wait_motion's sleep bound
     hard_deadline = wait_until + 2.0                        # same headroom as join(+2.0)
     while True:
+        _pump_ui()
         if thread is not None:
             if not thread.is_alive():
                 break
@@ -107,6 +146,7 @@ def _watched_wait_motion(
                 _cut_and_wait(stream, stop_s)
             return f"{label} {reason}"
         _estop_check()  # e-stop during the wait → unwind (no-op otherwise)
+        _pump_ui()
         time.sleep(0.02)
     _estop_check()
     return None if wd is None else wd()
@@ -501,18 +541,32 @@ def _exit_clearance_planner(controller: Any, cfg: dict[str, Any]) -> Optional[An
 
         root = Path(__file__).resolve().parents[1]
         gcfg = (((cfg or {}).get("grasp_pipeline") or {}).get("grasp") or {})
-        ikc = (((cfg or {}).get("grasp_pipeline") or {}).get("ik_candidates") or {})
+        # 2026-11-23 Phase-3 T3: ik_candidates lives UNDER grasp in
+        # default.yaml (grasp_pipeline.grasp.ik_candidates); reading the
+        # top level always gave {} so half_thickness fell back to 0.010 m
+        # instead of the configured 0.008 m (1.82 mm of phantom clearance).
+        ikc = dict(
+            gcfg.get("ik_candidates")
+            or ((cfg or {}).get("grasp_pipeline") or {}).get("ik_candidates")
+            or {}
+        )
         mcfg = dict(ikc.get("motion") or {})
         lim = MotionLimits()
         for k, v in mcfg.items():
             if hasattr(lim, k) and v is not None and k not in ("joint_staging", "approach_method"):
                 setattr(lim, k, float(v))
         lim.finger_clearance_m = float(gcfg.get("fingertip_clearance_m", lim.finger_clearance_m))
+        _fht = ikc.get("finger_half_thickness_m")
+        if _fht is None:
+            _fht = (gcfg.get("attitude_select") or {}).get(
+                "finger_half_thickness_m")
+        if _fht is None:
+            _fht = 0.008
         finger = FingerGeom(
             half_span_m=float(gcfg.get("finger_half_span_m", 0.04)),
             beyond_tcp_m=float(gcfg.get("fingertip_beyond_tcp_m", 0.0)),
             finger_len_m=float(ikc.get("finger_len_m", 0.042)),
-            half_thickness_m=float(ikc.get("finger_half_thickness_m", 0.010)),
+            half_thickness_m=float(_fht),
         )
         table_z = float(gcfg.get("table_z_m", 0.0))
         cam_type = str(((cfg or {}).get("camera") or {}).get("type", "")).lower()
@@ -653,6 +707,7 @@ def _stream_path(
     gen = stream.load(np.asarray(Q, dtype=np.float64), 0.01, t0=time.perf_counter() + 0.002)
     deadline = time.monotonic() + float(dur_s) + max(3.0, 0.5 * float(dur_s))
     while True:
+        _pump_ui()
         if stream.wait_gen_end(gen, 0.02):
             break
         if time.monotonic() > deadline:
@@ -666,6 +721,7 @@ def _stream_path(
         if reason is not None:
             _cut_and_wait(stream, stop_s)
             return f"{label} {reason}"
+        _pump_ui()
     if stream.done_gen != gen:
         reason = wd()       # same race: estop latch -> _stream_drop -> gen
         if reason is not None:              # ends before the next 20 ms poll

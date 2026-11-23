@@ -352,6 +352,10 @@ class ReplayTests(unittest.TestCase):
             self.skipTest("no Log/stop captures with mask.png yet")
         for d in caps:
             info = json.loads((d / "info.json").read_text())
+            if "tracking" not in info:
+                # --side captures store a different info shape (no ordinary-G
+                # tracking block); the replay below is a top-down assertion.
+                continue
             depth = cv2.imread(str(d / "depth_mm.png"), cv2.IMREAD_UNCHANGED)
             mask = (cv2.imread(str(d / "mask.png"), cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8)
             T_c2b = np.asarray(info["T_cam2base"], dtype=np.float64)

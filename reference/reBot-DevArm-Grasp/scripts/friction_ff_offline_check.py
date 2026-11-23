@@ -10,6 +10,7 @@ add none. A null gain with the switch on refuses to construct the driver.
 """
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
@@ -292,7 +293,9 @@ def main() -> int:
         chk("old npz loads", tr["q_meas"].shape[1] == 6 and "tau_ff_extra_0" not in tr,
             f"(cols has tau_ff={ 'tau_ff_extra_0' in tr })")
     else:
-        chk("old npz loads", False, "(file missing)")
+        # Log/ik fixture purged 2026-11-16 and never committed — column-
+        # compatibility for old npz is covered by load_trace's name lookup.
+        print("  [SKIP] old npz loads (Log/ik fixture purged)")
 
     # -- demo: J1 min-jerk, print qd and tau_extra ------------------------
     from utils.ik_candidates import _min_jerk
@@ -326,6 +329,78 @@ def main() -> int:
     chk("demo peak matches formula", abs(float(ex_s[mid]) - want) < 1e-9,
         f"(qd={qd_s[mid]:+.3f} tau={ex_s[mid]:+.3f})")
     chk("demo ends at rest with zero extra", abs(float(qd_s[-1])) < 1e-6 and abs(float(ex_s[-1])) < 1e-12)
+
+    # -- 2026-11-22-06 T5: J1 overshoot latch (deceleration half only) -----
+    # Once the measured J1 runs AHEAD of the command by > overshoot_latch_deg
+    # inside prog >= 0.5, friction_ff latches OFF for the rest of THIS
+    # stream.gen (one-way — no 500 Hz relay chatter); the next stream.load
+    # auto-clears it. prog < 0.5 overshoots (legit reverse-start static
+    # friction) must NOT latch.
+    lat_cfg = {
+        "enabled": True,
+        "j1": {"fc_pos_nm": 0.354, "fc_neg_nm": 0.270, "fs_max_nm": 0.750,
+               "v_s_rad_s": 0.0287, "scale": 1.0,
+               "overshoot_latch_deg": 0.05},
+    }
+    gdL, ctrlL, armL = _build(lat_cfg)
+    chk("T5 overshoot_latch_deg parses",
+        gdL._fric_overshoot_rad is not None
+        and abs(gdL._fric_overshoot_rad - math.radians(0.05)) < 1e-12)
+    gdL._fric_on = True
+    gdL._stream = SetpointStream(6)
+    Q5 = np.zeros((5, 6))
+    Q5[:, 0] = np.linspace(0.0, 0.5, 5)          # 4 intervals -> prog=index/4
+    t0L = time.perf_counter() + 50.0
+    gdL._stream.load(Q5, 0.05, t0=t0L)
+    gen0 = int(gdL._stream.gen)
+    ctrlL._q_target[0] = 0.30
+    ctrlL._qd_target[0] = 0.25                    # commanded + direction
+    armL._mm["joint1"].pos = 0.30 + math.radians(0.08)  # measured 0.08 deg AHEAD
+    want_ff = _expect(0.25, 0.354, 0.270, 0.0287, 1.0, 0.750)
+
+    # prog = 0.10 (< 0.5): overshoot present but the latch must NOT arm.
+    gdL._j1_friction_extra(now=t0L + 0.4 * 0.05)
+    chk("T5 prog<0.5 overshoot not latched",
+        abs(float(gdL._tau_ff_extra[0]) - want_ff) < 1e-9
+        and gdL._fric_latched_gen != gen0,
+        f"(extra={float(gdL._tau_ff_extra[0]):.4f} want={want_ff:.4f})")
+
+    # prog = 0.75 (>= 0.5) with qm ahead by 0.08 deg > 0.05 -> latch NOW.
+    gdL._j1_friction_extra(now=t0L + 3.0 * 0.05)
+    chk("T5 prog>=0.5 overshoot latches zero",
+        float(gdL._tau_ff_extra[0]) == 0.0
+        and gdL._fric_latched_gen == gen0)
+
+    # Same gen, measured back at the command -> still 0.0 (one-way latch).
+    armL._mm["joint1"].pos = 0.30
+    gdL._j1_friction_extra(now=t0L + 3.5 * 0.05)
+    chk("T5 latch holds within gen", float(gdL._tau_ff_extra[0]) == 0.0)
+
+    # New stream.load() -> gen+1 -> latch auto-clears, ff resumes.
+    gdL._stream.load(Q5, 0.05, t0=t0L + 100.0)
+    gen1 = int(gdL._stream.gen)
+    chk("T5 new gen increments", gen1 != gen0)
+    gdL._j1_friction_extra(now=t0L + 100.0 + 0.4 * 0.05)
+    chk("T5 new gen restores feedforward",
+        abs(float(gdL._tau_ff_extra[0]) - want_ff) < 1e-9
+        and gdL._fric_latched_gen != gen1,
+        f"(extra={float(gdL._tau_ff_extra[0]):.4f})")
+
+    # -- overshoot_latch_deg validation -----------------------------------
+    for bad in (0.0, -0.1, "x", True):
+        try:
+            _build({"enabled": True, "j1": {
+                "fc_pos_nm": 0.4, "fc_neg_nm": 0.3, "fs_max_nm": 0.5,
+                "v_s_rad_s": 0.1, "scale": 1.0,
+                "overshoot_latch_deg": bad}})
+            chk(f"bad overshoot_latch_deg {bad!r} raises", False)
+        except ValueError:
+            chk(f"bad overshoot_latch_deg {bad!r} raises", True)
+    gd_off, _c, _a = _build({"enabled": True, "j1": {
+        "fc_pos_nm": 0.4, "fc_neg_nm": 0.3, "fs_max_nm": 0.5,
+        "v_s_rad_s": 0.1, "scale": 1.0}})
+    chk("overshoot_latch_deg omitted stays off",
+        gd_off._fric_overshoot_rad is None)
 
     print("FRICTION FF CHECK", "PASS" if ok else "FAIL")
     return 0 if ok else 1

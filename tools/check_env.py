@@ -138,6 +138,25 @@ def main():
     can_up = 'state UP' in out
     row('hw', 'can0', 'ok' if can_up else ('warn' if rc == 0 and out else 'missing'),
         'UP 1Mbps' if can_up else (out.splitlines()[0] if out else 'no CAN iface'))
+    # ---------- estop evdev (2026-11-22 --side S6 task book T1) ----------
+    # Ctrl+Space reads /dev/input/event* via utils/estop.py's
+    # _keyboard_event_nodes — import it lazily so a missing mirror tree or
+    # import failure degrades to a warn row instead of breaking the check.
+    kbd_nodes: list = []
+    try:
+        if str(PROJECT / 'reference' / 'reBot-DevArm-Grasp') not in sys.path:
+            sys.path.insert(0, str(PROJECT / 'reference' / 'reBot-DevArm-Grasp'))
+        from utils.estop import _keyboard_event_nodes  # noqa: E402
+        kbd_nodes = _keyboard_event_nodes()
+    except Exception:
+        kbd_nodes = []
+    if kbd_nodes and all(os.access(p, os.R_OK) for p in kbd_nodes):
+        row('hw', 'estop evdev (Ctrl+Space)', 'ok',
+            f'{len(kbd_nodes)} kbd node(s) readable')
+    else:
+        row('hw', 'estop evdev (Ctrl+Space)', 'warn',
+            'no read access on /dev/input/event* — run: '
+            'sudo usermod -aG input $USER && re-login')
 
     # ---------- camera tools / launcher ----------
     row('aux', 'camera_tools/', 'ok' if CAMERA_TOOLS.is_dir() else 'missing',

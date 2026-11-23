@@ -12,6 +12,8 @@ Usage:
     python scripts/main.py --stop      # stop at the grasp pose with the gripper open
     python scripts/main.py --IK        # G = show the 3 taught IK candidates on the arm,
                                        # then 1/2/3 = grasp with that solution (utils/ik_session.py)
+    python scripts/main.py --side      # lateral-grasp preference: attitude_select scored
+                                       # + presets.prefer_side weights, in memory only
 
 E-STOP (every mode): Ctrl+Space anywhere = freeze the arm, then retrace the
 path slowly back to the ready pose and end the motion (utils/estop.py).
@@ -23,10 +25,12 @@ from __future__ import annotations
 import math
 
 import argparse
-from dataclasses import replace as _dc_replace
-import functools
+import dataclasses
+import inspect
 import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -55,6 +59,7 @@ from utils.base_frame_grasp import (
     j1_needed_rad,
     j1_reach_margin_rad,
     make_controller_ik_check,
+    measure_local_table_z,
     measure_top_surface_base,
     observe_pose_for,
     plane_height_at,
@@ -62,11 +67,12 @@ from utils.base_frame_grasp import (
     reassociate_grasp,
     resolve_reach_limits,
     select_grasp_within_reach,
+    side_observe_pose_for,
 )
-from utils.camera_utils import compose_cam_to_base_transform, load_config, load_hand_eye
+from utils.camera_utils import load_config, load_hand_eye
 from utils.smooth_motion import plan_safe_duration
 from utils.teach_lock import TeachKinematics, TeachLock
-from utils.ordinary_grasp import GraspPose, draw_grasp, estimate_grasps, select_best_grasp
+from utils.ordinary_grasp import GraspPose, estimate_grasps, select_best_grasp
 from utils.visual_servo import (
     ServoAbort,
     ServoConfig,
@@ -74,8 +80,6 @@ from utils.visual_servo import (
     ServoContext,
     ServoLogger,
     Termination,
-    measure_object_base,
-    object_ref_from_grasp6d,
     parse_servo_config,
     run_visual_servo,
     wrap_check,
@@ -115,23 +119,425 @@ import utils.safe_exit as _safe_exit_mod
 _safe_exit_mod._wait_motion_impl = lambda *a, **k: _wait_motion(*a, **k)
 
 
+from utils.grasp_flow import (  # re-export: tests/ scripts patch scripts.main.*
+    _cam_to_base, _ik_chain_for_plan, _retreat_to_ready, _attempt_close,
+    _wait_retry_confirm, _retry_grasp, _execute_grasp, _pregrasp_ptp, _reobserve,
+    _wait_arm_still,
+    _reobserve_public, _fit_plane_and_correct, _read_arm_joint_positions, _render_display,
+    get_max_joint_vel, get_max_joint_jerk,
+    _print_best_grasp, _tracking_report, _to_jsonable,
+    _move_ready_g, parse_j1lead_config, set_j1lead_config, _trace_mark,
+    parse_descend_lin_vel_m_s, parse_to_pregrasp_lin_vel_m_s,
+    parse_descend_min_duration_s, parse_descend_ease_out_alpha,
+    parse_settle_s, parse_side_descend)
+from utils.side_gates import build_side_env, side_confirm_prompt  # --side safety layer
+from utils.teach_flow import (
+    _parse_teach_joints, _create_free_j1_teach_lock, _mount_free_j1,
+    _stiffen_teach_lock, _stiffen_j1_and_update_ready, _decompose_teach_delta,
+    _teach_retreat6d, _write_stop_info, _compute_alt_modes, _pick_taught_object,
+    _teach_close_grasp, _teach_carry_to_ready, _teach_release, _stop_inspection)
+from utils.attitude_candidates import (  # attitude_select (scored mode)
+    apply_side_preset, kinematics_for, lift_after_grasp, parse_attitude_config,
+    select_attitude_grasp, servo_allowed)
+
+
+class _LiveInferWorker:
+    """Capacity-1 latest-frame slot for background YOLO inference (T3).
+
+    The UI thread hands the worker only the NEWEST frame: a submit while
+    one frame is still queued replaces it, so a ~11 ms FP16 pass can never
+    pile latency behind the 30 FPS capture loop — the green box updates at
+    camera rate while the worker runs at most one inference ahead.
+
+    quiesce() drains the in-flight pass then parks the thread at zero
+    CPU/GPU/GIL — the hard G-motion guard (no camera decode, no YOLO, no
+    GIL competition against the 500 Hz control loop). resume() re-arms it.
+    """
+
+    def __init__(self, runner: Callable[[np.ndarray, np.ndarray], tuple[list[Any], list[GraspPose]]]) -> None:
+        self._runner = runner
+        self._cv = threading.Condition()
+        self._run_lock = threading.Lock()
+        self._pending: Optional[tuple[np.ndarray, np.ndarray]] = None
+        self._latest: Optional[tuple[list[Any], list[GraspPose]]] = None
+        self._paused = False
+        self._closed = False
+        self._th = threading.Thread(target=self._run, name="live-infer", daemon=True)
+        self._th.start()
+
+    def submit(self, color_bgr: np.ndarray, depth_mm: np.ndarray) -> None:
+        with self._cv:
+            if self._paused or self._closed:
+                return
+            self._pending = (color_bgr, depth_mm)   # replace — never queue
+            self._cv.notify()
+
+    def poll(self) -> Optional[tuple[list[Any], list[GraspPose]]]:
+        with self._cv:
+            out = self._latest
+            self._latest = None
+            return out
+
+    def quiesce(self) -> None:
+        with self._cv:
+            self._paused = True
+            self._pending = None
+        with self._run_lock:   # wait out the in-flight pass (<=1 frame)
+            pass
+        with self._cv:
+            self._latest = None
+
+    def resume(self) -> None:
+        with self._cv:
+            self._paused = False
+
+    def close(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._pending = None
+            self._cv.notify_all()
+        th = self._th
+        if th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.0)
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while self._pending is None and not self._closed:
+                    self._cv.wait()
+                if self._closed:
+                    return
+                color_bgr, depth_mm = self._pending
+                self._pending = None
+            try:
+                with self._run_lock:
+                    result = self._runner(color_bgr, depth_mm)
+            except Exception as exc:
+                print(f"[LiveInfer] inference failed: {exc}")
+                result = None
+            with self._cv:
+                if result is not None and not self._paused:
+                    self._latest = result
+
+
+def _waitkey_pumps_real_events(wk: Any = None) -> bool:
+    """True only for the real cv2.waitKey builtin or the e-stop wrapper
+    around it — a scripted test double (plain function, lambda, Mock)
+    must never be called from the motion pump or it would eat the queued
+    keys (q_release_offline_check asserts remaining_keys)."""
+    if wk is None:
+        wk = cv2.waitKey
+    return inspect.isbuiltin(wk) or getattr(wk, "_estop_patched", None) is True
+
+
+class _MotionUIKeepalive:
+    """Static-frame UI keepalive while the arm executes a G (T4).
+
+    Same design as IKSession._poll_motion's 'static' motion_view: one
+    imshow per stage change (dirty flag), then only <=12.5 Hz waitKey(1)
+    event pumps — zero camera reads, zero re-renders, zero GIL load on
+    the 500 Hz loop, and the E-key e-stop stays armed."""
+    PUMP_PERIOD_S = 0.08
+
+    def __init__(self, window_name: str, display_scale: float,
+                 display_fn: Callable[[], Optional[np.ndarray]]) -> None:
+        self._window_name = window_name
+        self._display_scale = display_scale
+        self._display_fn = display_fn
+        self.stage: Optional[str] = None
+        self.dirty = False
+        self._last_pump = 0.0
+
+    def show_scaled(self, img: Optional[np.ndarray], overlay_text: Optional[str] = None) -> None:
+        if img is None:
+            return
+        disp = img
+        if overlay_text is not None:
+            disp = img.copy()
+            cv2.putText(disp, overlay_text, (10, 90), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (0, 215, 255), 2)
+        if self._display_scale != 1.0:
+            disp = cv2.resize(disp, None, fx=self._display_scale, fy=self._display_scale,
+                              interpolation=cv2.INTER_AREA)
+        cv2.imshow(self._window_name, disp)
+
+    def stage_hook(self, seg: str) -> None:
+        self.stage = seg
+        self.dirty = True
+
+    def pump_hook(self) -> None:
+        if self.dirty:
+            img = self._display_fn()
+            if img is not None:
+                self.dirty = False
+                try:
+                    self.show_scaled(img, f"[G: {self.stage}]")
+                except Exception:
+                    pass
+        now = time.monotonic()
+        if now - self._last_pump < self.PUMP_PERIOD_S:
+            return
+        self._last_pump = now
+        wk = cv2.waitKey
+        if not _waitkey_pumps_real_events(wk):
+            return
+        try:
+            wk(1)
+        except Exception:
+            pass
+
+    def reset(self) -> None:
+        self.stage = None
+        self.dirty = False
+        self._last_pump = 0.0
+
+
 def _estop_ctx(text: str) -> None:
     es = _estop_get()
     if es is not None and not es.latched:
         es.context = text
 
 
-def _trace_dump_normal(grasp_driver: Any) -> None:
+def _side_stdin_poll() -> Optional[str]:
+    """Non-blocking stdin line for side_confirm_prompt: one line when the
+    operator typed one, None otherwise, "" on EOF/error (treated as dead)."""
+    import select
+    import sys
+    try:
+        r, _w, _x = select.select([sys.stdin], [], [], 0)
+        if not r:
+            return None
+        line = sys.stdin.readline()
+        return line if line else ""
+    except Exception:
+        return ""
+
+
+def _side_confirm_lines(asel: dict[str, Any], side_info: dict[str, Any],
+                        grasp6d: tuple[float, ...]) -> list[str]:
+    """§6 terminal summary for a winning non-top candidate: family/tilt/
+    source/score, target joints, per-leg min table clearance, collision
+    status — everything the operator needs to decide."""
+    lines = [
+        "[Side] ===== 横向抓取候选确认 =====",
+        f"[Side] family={asel.get('family')} source={asel.get('source')} "
+        f"tilt={asel.get('tilt_deg')} score={asel.get('score')}",
+        f"[Side] variant={asel.get('variant_key')} "
+        f"pregrasp_offset={asel.get('pregrasp_offset_used_m')}",
+        f"[Side] q_grasp_deg={asel.get('q_grasp_deg')}",
+    ]
+    gates = side_info.get("winner_gates") or {}
+    for leg, g in (gates.get("legs") or {}).items():
+        def _mm(v):
+            return "n/a" if v is None else f"{float(v) * 1000:.1f}mm"
+        lines.append(
+            f"[Side]   {leg}: 指尖≥{_mm(g.get('min_finger_m'))} "
+            f"机身≥{_mm(g.get('min_body_m'))} 相机≥{_mm(g.get('min_camera_m'))}"
+            f" (n={g.get('n_samples')})")
+    if gates.get("lift_dz_m") is not None:
+        lines.append(f"[Side] 抓后直上抬升 dz={float(gates['lift_dz_m']) * 1000:.1f}mm (已预验证)")
+    lines.append(f"[Side] 碰撞状态: {side_info.get('collision_status')}")
+    if side_info.get("collision_unchecked"):
+        lines.append("[Side] COLLISION UNCHECKED: 相机支架未建模，仅做桌面间隙检查")
+    lines.append(f"[Side] 目标 TCP: x={grasp6d[0]:.3f} y={grasp6d[1]:.3f} z={grasp6d[2]:.3f}")
+    return lines
+
+
+def _planning_fields(*, stamp: str, best: Any, bf_info: Optional[dict[str, Any]],
+                     grasp6d: Any, pre6d: Any, approach_mode: str,
+                     measure_mode: str, best_reach_m: Any, plane_fit: Any,
+                     plane_corr: Any, reobserve_record: Optional[dict[str, Any]],
+                     grasp_cfg: dict[str, Any], K: Any, T_hand_eye: Any,
+                     T_cam2base: Any, cfg: dict[str, Any],
+                     extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Shared Log/stop record fields for the planning frame — the same
+    schema --stop writes, reused by --side and rejected-candidate records
+    so every info.json carries the same keys."""
+    rec = {
+        "time": stamp,
+        "class_name": best.class_name,
+        "conf": best.conf,
+        "center_px": best.center_px,
+        "angle_deg": best.angle_deg,
+        "jaw_width_m": best.jaw_width_m,
+        "valid_depth_pixels": best.valid_depth_pixels,
+        "position_cam_m": best.position,
+        "rotation_cam": best.rotation,
+        "tcp_rotation_cam": best.tcp_rotation,
+        "approach_mode": approach_mode,
+        "measure_mode": measure_mode,
+        "reach_m": best_reach_m,
+        "plane_fit": plane_fit,
+        "plane_correction": plane_corr,
+        "reobserve": _reobserve_public(reobserve_record),
+        "base_frame_grasp": bf_info,
+        "K": K,
+        "T_hand_eye": T_hand_eye,
+        "T_cam2base": T_cam2base,
+        "raw_grasp6d": grasp6d,
+        "raw_pregrasp6d": pre6d,
+        "grasp_cfg": grasp_cfg,
+        "hand_eye_compensation_m": cfg.get("calibration", {}).get("hand_eye_compensation_m"),
+    }
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+def _side_write_images(out_dir: Path, *, snap_color: Any, snap_depth: Any,
+                       snap_display: Any, best: Any) -> list[str]:
+    """--side --log planning-frame images — same filenames/logic as --stop.
+    Returns the filenames actually written."""
+    written: list[str] = []
+
+    def _put(name: str, img: Any) -> None:
+        try:
+            if img is not None and cv2.imwrite(str(out_dir / name), img):
+                written.append(name)
+        except Exception:
+            pass
+
+    _put("snapshot.png", snap_color)
+    _put("depth_mm.png", snap_depth)
+    _put("annotated.jpg", snap_display)
+    mask = getattr(best, "mask", None)
+    _put("mask.png", None if mask is None else (mask > 0).astype(np.uint8) * 255)
+    return written
+
+
+def _side_exec_dict(status: str = "pending",
+                    rep: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """info.json "execution" block — identical field names whether the run
+    is pending, finished, aborted at confirm, or estopped mid-motion."""
+    rep = rep or {}
+    return {
+        "ok": bool(rep.get("ok")),
+        "status": rep.get("status") or status,
+        "estop_triggered": bool(rep.get("estop_triggered")),
+        "held_low": bool(rep.get("held_low")),
+        "tracking": rep.get("tracking"),
+        "q_err_deg": rep.get("q_err_deg"),
+        "close_info": rep.get("close_info"),
+        "post_grasp_lift_dz_m": rep.get("post_grasp_lift_dz_m"),
+        "final_grasp6d": rep.get("final_grasp6d"),
+        "final_pregrasp6d": rep.get("final_pregrasp6d"),
+    }
+
+
+def _side_record_from_stop(stop_record: dict[str, Any],
+                           bf_info: Optional[dict[str, Any]], best: Any,
+                           confirm_state: str, images: list[str],
+                           servo_dir_rel: Optional[str],
+                           execution: Optional[dict[str, Any]] = None
+                           ) -> dict[str, Any]:
+    """Build the --side info.json record on top of the populated
+    stop_record (same schema as --stop) plus side-specific fields and the
+    artifacts cross-links (Log/trace npz, Log/servo dir, image files)."""
+    rec = dict(stop_record)
+    rec.update({
+        "mode": "side_grasp",
+        "object_length_m": getattr(best, "object_length_m", None),
+        "object_top_xyz_m": (bf_info or {}).get("object_top_xyz_m"),
+        "side_confirm": confirm_state,
+        "attitude_select": (bf_info or {}).get("attitude_select"),
+        "rejected": (bf_info or {}).get("rejected"),
+        "final_grasp6d": (bf_info or {}).get("grasp6d"),
+        "final_pregrasp6d": (bf_info or {}).get("pregrasp6d"),
+        "execution": execution if execution is not None
+        else _side_exec_dict("pending"),
+        # Share the live list: at_grasp.jpg is appended during execution and
+        # must show up in the finalized record's artifacts.images.
+        "artifacts": {"trace_path": None, "servo_dir": servo_dir_rel,
+                      "images": images},
+    })
+    return rec
+
+
+def _side_write_rejected(*, bf_info: Optional[dict[str, Any]], best: Any,
+                         cfg: dict[str, Any], grasp_cfg: dict[str, Any],
+                         K: Any, T_hand_eye: Any, T_cam2base: Any,
+                         approach_mode: str, measure_mode: str,
+                         best_reach_m: Any, plane_fit: Any, plane_corr: Any,
+                         reobserve_record: Optional[dict[str, Any]],
+                         snap_color: Any, snap_depth: Any, snap_display: Any,
+                         args_log: bool,
+                         project_root: Optional[Path] = None) -> Optional[Path]:
+    """Candidate rejected before execution (attitude_select / side gates):
+    still leave a coherent info.json with the planning context, the
+    rejected reason and every candidate's side_gates detail."""
+    root = project_root or PROJECT_ROOT
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_dir = (root / "Log" / "stop"
+                   / f"{stamp}_{str(getattr(best, 'class_name', 'obj')).replace(' ', '_')}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        images = (_side_write_images(out_dir, snap_color=snap_color,
+                                     snap_depth=snap_depth,
+                                     snap_display=snap_display, best=best)
+                  if args_log else [])
+        top = (bf_info or {}).get("object_top_xyz_m")
+        rec = _planning_fields(
+            stamp=stamp, best=best, bf_info=bf_info, grasp6d=None, pre6d=None,
+            approach_mode=approach_mode, measure_mode=measure_mode,
+            best_reach_m=best_reach_m, plane_fit=plane_fit,
+            plane_corr=plane_corr, reobserve_record=reobserve_record,
+            grasp_cfg=grasp_cfg, K=K, T_hand_eye=T_hand_eye,
+            T_cam2base=T_cam2base, cfg=cfg)
+        rec.update({
+            "mode": "side_grasp",
+            "object_length_m": getattr(best, "object_length_m", None),
+            "object_top_xyz_m": top,
+            "object_top_z_m": (None if top is None else float(top[2])),
+            "side_confirm": "rejected",
+            "attitude_select": (bf_info or {}).get("attitude_select"),
+            "rejected": (bf_info or {}).get("rejected"),
+            "execution": _side_exec_dict("rejected"),
+            "artifacts": {"trace_path": None, "servo_dir": None,
+                          "images": images},
+        })
+        _write_stop_info(rec, out_dir)
+        print(f"[Side] info.json -> {out_dir.relative_to(root)}/info.json")
+        return out_dir
+    except Exception as exc:
+        print(f"[Side][WARN] info.json 写入失败: {exc}")
+        return None
+
+
+def _side_finish_record(rec: dict[str, Any], out_dir: Path, *,
+                        exec_report: Optional[dict[str, Any]],
+                        trace_path: Optional[str],
+                        held_low: Any = None) -> None:
+    """Finalize the --side info.json after execution: fill execution from
+    the exec_report sink and link the dumped 500 Hz trace npz."""
+    try:
+        ex = _side_exec_dict("done", exec_report)
+        if held_low:
+            ex["held_low"] = True
+        rec["execution"] = ex
+        art = rec.setdefault("artifacts", {})
+        art["trace_path"] = trace_path
+        _write_stop_info(rec, out_dir)
+        print(f"[Side] execution={ex.get('status')} ok={ex.get('ok')} "
+              f"-> {out_dir.relative_to(PROJECT_ROOT)}/info.json")
+    except Exception as exc:
+        print(f"[Side][WARN] info.json 回写失败: {exc}")
+
+
+def _trace_dump_normal(grasp_driver: Any) -> Optional[str]:
     """Normal-mode counterpart of the IK session's motion_trace.npz: one
-    dump per G flow so motion_trace_report can compare like segments."""
+    dump per G flow so motion_trace_report can compare like segments.
+    Returns the project-relative trace path (for info.json artifacts)."""
     tr = getattr(grasp_driver, "_trace", None)
     if tr is None or not tr.enabled:
-        return
+        return None
     stamp = time.strftime("%Y%m%d-%H%M%S")
     p = tr.dump(PROJECT_ROOT / "Log" / "trace" / f"{stamp}_normal.npz")
-    if p is not None:
-        tr.mark("idle")
-        print(f"[Trace] {p.relative_to(PROJECT_ROOT)}")
+    if p is None:
+        return None
+    tr.mark("idle")
+    rel = str(p.relative_to(PROJECT_ROOT))
+    print(f"[Trace] {rel}")
+    return rel
 
 
 def _estop_recover(es: Any, controller: Any, cam: Any, window_name: str, display_scale: float) -> bool:
@@ -166,1730 +572,6 @@ def _estop_recover(es: Any, controller: Any, cam: Any, window_name: str, display
     return end_kind.startswith("ready")
 
 
-def _cam_to_base(T_hand_eye: np.ndarray, grasp_driver: GraspDriver, cfg: dict[str, Any]) -> np.ndarray:
-    return compose_cam_to_base_transform(grasp_driver.get_tcp_pose(), T_hand_eye, cfg)
-
-
-def _ik_chain_for_plan(
-    controller: Optional[RebotArmEndPose],
-    ready_cfg: dict[str, Any],
-) -> tuple[Any, np.ndarray]:
-    """(ik_check, q_seed) matching move_to_traj's single-seed chain (G1).
-
-    With a connected arm the seed is the CURRENT measured joints — exactly
-    what move_to_traj uses. Offline the same model is loaded standalone and
-    the chain starts at the ready-pose IK solution.
-    """
-    if controller is not None and getattr(controller, "_running", False):
-        q = np.asarray(controller.rebotarm.get_state(request_feedback=False)[0][: controller._n], dtype=np.float64)
-        return make_controller_ik_check(controller), q
-
-    from reBotArm_control_py.kinematics.inverse_kinematics import IKParams, pos_rot_to_se3, solve_ik
-    from reBotArm_control_py.kinematics.robot_model import get_end_effector_frame, load_robot_model
-
-    model = load_robot_model()
-    data = model.createData()
-    fid = model.getFrameId(get_end_effector_frame())
-    params = IKParams(max_iter=200, tolerance=1e-4, step_size=0.5, damping=1e-6)
-
-    class _NS:
-        pass
-
-    ns = _NS()
-    ns._model, ns._data, ns._end_frame_id = model, data, fid
-    ns._n, ns._ik_solver_params = 6, params
-    T_ready = pos_rot_to_se3(
-        np.array([ready_cfg.get("x", 0.25), ready_cfg.get("y", 0.0), ready_cfg.get("z", 0.35)], dtype=np.float64),
-        roll=float(ready_cfg.get("roll", 0.0)),
-        pitch=float(ready_cfg.get("pitch", 0.7)),
-        yaw=float(ready_cfg.get("yaw", 0.0)),
-    )
-    r = solve_ik(model, data, fid, T_ready, np.zeros(6), params, controlled_joints=6)
-    q_seed = np.asarray(r.q[:6], dtype=np.float64) if r.success else np.zeros(6)
-    return make_controller_ik_check(ns), q_seed
-
-
-def _retreat_to_ready(
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    ready_cfg: dict[str, Any],
-    grasp6d: tuple[float, ...],
-    pre6d: tuple[float, ...],
-    retreat6d: Optional[tuple[float, ...]],
-    pregrasp_offset_m: float,
-) -> bool:
-    """Back out of the grasp pose and return to ready.
-
-    Returns True when the arm reached ready. Returns False when BOTH the
-    retreat IK and the straight-up lift were infeasible and the arm is
-    holding the LOW pose — callers must then NOT mount J1-free compliance
-    (pushing J1 from the low pose sweeps the arm across the table); only Q
-    exit or Ctrl+Space retrace may follow."""
-    if retreat6d is None:
-        retreat6d = pre6d
-    print("[Grasp] Retreat to pregrasp")
-    if controller.move_to_traj(*retreat6d, duration=1.5):
-        _wait_motion(controller, 1.5)
-    else:
-        # Planned retreat IK failed (e.g. the taught tool-x back-out jams
-        # a joint at its limit): fall back to a straight-up lift from the
-        # measured TCP pose so the fingers still clear the block.
-        chk = _lift_ik_check(controller)
-        alt6d = None
-        if chk is not None:
-            cur6d = tuple(float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose()))
-            alt6d = _feasible_lift6d(chk[0], chk[1], cur6d, pregrasp_offset_m)
-        if alt6d is not None:
-            print(f"[Grasp] retreat IK failed — straight-up lift dz=+{(alt6d[2] - cur6d[2]) * 100:.1f} cm instead")
-            if controller.move_to_traj(*alt6d, duration=1.5):
-                _wait_motion(controller, 1.5)
-        else:
-            # R3: a blind Cartesian line from the grasp pose to ready drags
-            # the arm diagonally through the block and table — most likely
-            # exactly where retreat already proved unreachable. Hold the
-            # current configuration rigidly and let the operator decide:
-            # Q exits via the measured fold path, Ctrl+Space retraces.
-            print("[Grasp][WARN] 后退 IK 与直上抬升均不可行——保持当前构型，"
-                  "请托住/处理后按 Enter 继续（不会自动回 ready）")
-            try:
-                input("[Grasp] Enter 继续（臂仍刚性保持当前位姿）：")
-            except (EOFError, KeyboardInterrupt):
-                pass
-            if grasp_driver is not None:
-                grasp_driver.rest_gripper()
-            return False
-    print("[Grasp] Return ready")
-    _move_ready(controller, ready_cfg)
-    # --stop ends with the jaw parked at rest (near-closed) — the earlier
-    # version left it hanging open until the exit path released it.
-    if grasp_driver is not None:
-        grasp_driver.rest_gripper()
-    return True
-
-
-def _attempt_close(
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    grasp6d: tuple[float, ...],
-    *,
-    pre6d: tuple[float, ...],
-    ready_cfg: dict[str, Any],
-    pregrasp_offset_m: float = 0.08,
-    stop_hook: Optional[Callable[[tuple[float, ...], tuple[float, ...]], Optional[tuple[float, ...]]]] = None,
-    pre_close_check: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
-    wrap_informative: bool = False,
-    max_joint_vel: float = 0.9,
-    held_out: Optional[list] = None,
-) -> dict[str, Any]:
-    """Descend to ``grasp6d``, run ``pre_close_check``, and close the gripper (no ready return)."""
-    print("[Grasp] Move to grasp")
-    dur_grasp = 1.5
-    if hasattr(controller, "_model") and getattr(controller, "_running", False):
-        try:
-            q_seed = _read_arm_joint_positions(controller)
-            ik_check = make_controller_ik_check(controller)
-            T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(*pre6d)
-            T_goal = pose6d_to_mat4(*grasp6d)
-            safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=1.5, max_joint_vel=max_joint_vel)
-            if safe_dur is None:
-                print("[Grasp] Grasp safe duration IK check failed")
-                return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
-            dur_grasp = safe_dur
-            if info.get("extended"):
-                print(f"[Motion] 抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
-        except Exception:
-            pass
-    if not controller.move_to_traj(*grasp6d, duration=dur_grasp):
-        print("[Grasp] Grasp IK failed")
-        return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
-    _wait_motion(controller, dur_grasp)
-
-    wrap_res: Optional[dict[str, Any]] = None
-    if pre_close_check is not None:
-        if wrap_informative:
-            try:
-                wrap_res = pre_close_check(grasp6d, wrap_informative=True)
-            except TypeError:
-                wrap_res = pre_close_check(grasp6d)
-        else:
-            wrap_res = pre_close_check(grasp6d)
-        if stop_hook is None and wrap_res is not None and not wrap_res["pass"]:
-            print("[Grasp][WARN] wrap check 未通过，不闭合")
-            return {"status": "wrap_check_fail", "ok": False, "wrap_res": wrap_res, "grasp6d": grasp6d}
-
-    if stop_hook is not None:
-        # --stop: hold rigidly at the grasp pose with the gripper open, let the
-        # operator inspect, then back out along the approach before going ready.
-        print("[Grasp] --stop: holding at grasp pose, gripper stays open")
-        retreat6d = stop_hook(grasp6d, pre6d)
-        ready_ok = _retreat_to_ready(
-            controller,
-            grasp_driver,
-            ready_cfg,
-            grasp6d,
-            pre6d,
-            retreat6d,
-            pregrasp_offset_m,
-        )
-        if held_out is not None and not ready_ok:
-            held_out.append(True)
-        return {"status": "stop_hook", "ok": False, "wrap_res": wrap_res,
-                "grasp6d": grasp6d, "held_low": not ready_ok}
-
-    print("[Grasp] Closing")
-    ok = bool(grasp_driver.grasp())
-    print("[Grasp] Holding object" if ok else "[Grasp] Empty grasp")
-    return {
-        "status": "holding" if ok else "empty_grasp",
-        "ok": ok,
-        "wrap_res": wrap_res,
-        "grasp6d": grasp6d,
-    }
-
-
-def _wait_retry_confirm(
-    *,
-    key_poll: Optional[Callable[[], int]] = None,
-    estop_check: Callable[[], None] = _estop_check,
-    cam: Any = None,
-    window_name: str = "Main - Ordinary Grasp",
-    display_scale: float = 0.5,
-) -> str:
-    """Wait indefinitely with motors holding until Enter/G confirm or C/Esc abort."""
-    while True:
-        estop_check()
-        if key_poll is not None:
-            raw_key = int(key_poll())
-        else:
-            if cam is not None:
-                try:
-                    frame, _ = cam.get_frame()
-                except Exception:
-                    frame = None
-                if frame is not None:
-                    disp = frame.copy()
-                    cv2.putText(
-                        disp,
-                        "RETRY READY: Enter/G = descend & grasp | C/Esc = abort & ready",
-                        (10, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.75,
-                        (0, 215, 255),
-                        2,
-                    )
-                    if display_scale != 1.0:
-                        disp = cv2.resize(
-                            disp, None, fx=display_scale, fy=display_scale, interpolation=cv2.INTER_AREA
-                        )
-                    cv2.imshow(window_name, disp)
-            raw_key = int(cv2.waitKey(30))
-        if raw_key < 0:
-            continue
-        k = raw_key & 0xFF
-        if k in (13, 10, ord("g"), ord("G")):
-            return "confirm"
-        if k in (ord("c"), ord("C"), 27):
-            return "abort"
-
-
-def _retry_grasp(
-    *,
-    trigger: str,
-    attempt1_grasp6d: tuple[float, ...],
-    attempt1_pre6d: tuple[float, ...],
-    attempt1_base_z: float,
-    attempt1_base_pre_z: float,
-    attempt1_dz_tilt: float,
-    attempt1_wrap_res: Optional[dict[str, Any]],
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    ready_cfg: dict[str, Any],
-    retry_cfg: RetryConfig,
-    servo_ctx: ServoContext,
-    vs_cfg: ServoConfig,
-    insertion_depth_m: float,
-    session_dir: Path,
-    obj_top_xyz: Optional[Any] = None,
-    attempt1_servo_result: Optional[Any] = None,
-    pregrasp_offset_m: float = 0.08,
-    cam: Any = None,
-    window_name: str = "Main - Ordinary Grasp",
-    display_scale: float = 0.5,
-    key_poll: Optional[Callable[[], int]] = None,
-    estop_check: Callable[[], None] = _estop_check,
-    held_out: Optional[list] = None,
-) -> bool:
-    """Close-range grasp retry loop implementing the RetryState state machine."""
-    state = RetryState(
-        attempt=1,
-        phase="closed_low",
-        trigger=trigger,
-        closes=1 if trigger == "empty_grasp" else 0,
-        used_norm_m=0.0,
-    )
-    attempts_log: list[dict[str, Any]] = [
-        {
-            "attempt": 1,
-            "outcome": trigger,
-            "grasp6d": [float(v) for v in attempt1_grasp6d],
-            "wrap_check": attempt1_wrap_res,
-        }
-    ]
-    total_offset = np.zeros(3, dtype=np.float64)
-    if attempt1_servo_result is not None and getattr(attempt1_servo_result, "offset", None):
-        for i, val in enumerate(attempt1_servo_result.offset[:3]):
-            total_offset[i] = float(val)
-
-    cur_grasp6d = attempt1_grasp6d
-    cur_pre6d = attempt1_pre6d
-    cur_base_z = float(attempt1_base_z)
-    orig_half_span = float(servo_ctx.finger_half_span_m)
-    final_status = trigger
-    final_holding = False
-    should_move_ready = True
-    attempt_num = 1
-    current_entry: dict[str, Any] = {}
-    pending_servo_res: Any = None
-    pending_opening_m = FULL_OPEN_M
-    pending_open_reason = "uncalibrated_full_open"
-    pending_wrap_info = False
-    pending_dz_tilt = float(attempt1_dz_tilt)
-    pending_grasp6d = cur_grasp6d
-
-    try:
-        while True:
-            act = next_action(state, retry_cfg)
-            if act == "return_ready":
-                if state.abort_reason is not None:
-                    final_status = state.abort_reason
-                break
-
-            if act == "retreat_keep_gripper":
-                print(
-                    f"[Retry] 后退至预抓取位（保持夹爪当前状态不张开）"
-                    f" xyz=({cur_pre6d[0]:+.3f},{cur_pre6d[1]:+.3f},{cur_pre6d[2]:+.3f})"
-                )
-                if controller.move_to_traj(*cur_pre6d, duration=1.5):
-                    _wait_motion(controller, 1.5)
-                    state.phase = "at_pregrasp_unopened"
-                else:
-                    chk = _lift_ik_check(controller)
-                    alt6d = None
-                    if chk is not None:
-                        cur_tcp6d = tuple(float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose()))
-                        alt6d = _feasible_lift6d(chk[0], chk[1], cur_tcp6d, pregrasp_offset_m)
-                    if alt6d is not None and controller.move_to_traj(*alt6d, duration=1.5):
-                        _wait_motion(controller, 1.5)
-                    state.abort_reason = "retreat_ik_failed"
-                    final_status = "retreat_ik_failed"
-                    print("[Retry][WARN] 后退至预抓取位 IK 失败，终止重试并归位")
-                continue
-
-            if act == "open_full":
-                attempt_num = state.attempt + 1
-                current_entry = {
-                    "attempt": attempt_num,
-                    "servo_dir": f"attempt_{attempt_num}/servo",
-                }
-                print(f"[Retry] Attempt {attempt_num}: 预抓取位全开夹爪 ({FULL_OPEN_M:.3f} m)")
-                grasp_driver.open_gripper(FULL_OPEN_M)
-                state.phase = "open_full"
-                continue
-
-            if act == "re_servo":
-                remain = float(retry_cfg.total_correction_cap_m) - state.used_norm_m
-                if remain < 1e-4:
-                    state.abort_reason = "cap_reached"
-                    final_status = "cap_reached"
-                    current_entry["outcome"] = "cap_reached"
-                    attempts_log.append(current_entry)
-                    print("[Retry][WARN] 重试累计修正量已达上限，终止重试并归位")
-                    continue
-
-                attempt_servo_dir = session_dir / f"attempt_{attempt_num}" / "servo"
-                attempt_logger = ServoLogger(attempt_servo_dir)
-                vs_attempt = _dc_replace(
-                    vs_cfg,
-                    cumulative_limit_m=min(float(vs_cfg.cumulative_limit_m), remain),
-                )
-                cur_obj_top = (
-                    (np.asarray(obj_top_xyz, dtype=np.float64).reshape(3) + total_offset)
-                    if obj_top_xyz is not None
-                    else None
-                )
-                pending_servo_res = run_visual_servo(
-                    servo_ctx,
-                    vs_attempt,
-                    grasp6d=cur_grasp6d,
-                    pre6d=cur_pre6d,
-                    insertion_depth_m=insertion_depth_m,
-                    logger=attempt_logger,
-                    z_lift_m=pending_dz_tilt,
-                    object_top_xyz=cur_obj_top,
-                )
-                current_entry["servo_reason"] = pending_servo_res.reason.value
-                current_entry["last_jaw_width_m"] = pending_servo_res.last_jaw_width_m
-                current_entry["last_pick_conf"] = pending_servo_res.last_pick_conf
-
-                if pending_servo_res.reason in (Termination.FEEDBACK_LOST, Termination.ESTOP_INACTIVE):
-                    state.abort_reason = pending_servo_res.reason.value
-                    final_status = pending_servo_res.reason.value
-                    current_entry["outcome"] = pending_servo_res.reason.value
-                    attempts_log.append(current_entry)
-                    should_move_ready = False
-                    print(f"[Retry][ERROR] 伺服安全中止 ({pending_servo_res.reason.value})，原地刚性保持")
-                    continue
-
-                if pending_servo_res.reason in (
-                    Termination.TARGET_LOST,
-                    Termination.FRAME_FAILED,
-                    Termination.IK_FAILED,
-                ):
-                    reason_str = f"servo_{pending_servo_res.reason.value}"
-                    state.abort_reason = reason_str
-                    final_status = reason_str
-                    current_entry["outcome"] = reason_str
-                    attempts_log.append(current_entry)
-                    print(f"[Retry][WARN] 重试伺服中止 ({reason_str})，退回 ready")
-                    continue
-
-                raw_off = np.zeros(3, dtype=np.float64)
-                for i, val in enumerate(pending_servo_res.offset[:3]):
-                    raw_off[i] = float(val)
-                capped_off, new_used, was_capped = cap_retry_offset(
-                    raw_off, state.used_norm_m, retry_cfg.total_correction_cap_m
-                )
-                if was_capped and float(np.linalg.norm(capped_off)) < 1e-4 and float(np.linalg.norm(raw_off)) > 1e-3:
-                    state.abort_reason = "cap_reached"
-                    final_status = "cap_reached"
-                    current_entry["offset_m"] = [0.0, 0.0, 0.0]
-                    current_entry["offset_capped"] = True
-                    current_entry["used_norm_m"] = float(state.used_norm_m)
-                    current_entry["outcome"] = "cap_reached"
-                    attempts_log.append(current_entry)
-                    print("[Retry][WARN] 重试累计修正量触及上限，退回 ready")
-                    continue
-
-                state.used_norm_m = new_used
-                total_offset = total_offset + capped_off
-                cur_base_z = cur_base_z + float(capped_off[2])
-                cur_grasp6d = (
-                    cur_grasp6d[0] + float(capped_off[0]),
-                    cur_grasp6d[1] + float(capped_off[1]),
-                    cur_base_z + pending_dz_tilt,
-                    cur_grasp6d[3],
-                    cur_grasp6d[4],
-                    cur_grasp6d[5],
-                )
-                cur_pre6d = (
-                    cur_pre6d[0] + float(capped_off[0]),
-                    cur_pre6d[1] + float(capped_off[1]),
-                    cur_pre6d[2] + float(capped_off[2]),
-                    cur_pre6d[3],
-                    cur_pre6d[4],
-                    cur_pre6d[5],
-                )
-                current_entry["offset_m"] = [float(v) for v in capped_off[:3]]
-                current_entry["offset_capped"] = bool(was_capped)
-                current_entry["used_norm_m"] = float(state.used_norm_m)
-                state.phase = "servoed"
-                continue
-
-            if act == "open_target_width":
-                pending_opening_m, pending_open_reason, pending_wrap_info = plan_jaw_opening(
-                    None if pending_servo_res is None else pending_servo_res.last_jaw_width_m,
-                    retry_cfg.jaw_margin_m,
-                    retry_cfg.min_open_m,
-                    FULL_OPEN_M,
-                )
-                current_entry["opening_m"] = float(pending_opening_m)
-                current_entry["opening_reason"] = pending_open_reason
-                current_entry["wrap_informative"] = bool(pending_wrap_info)
-                print(
-                    f"[Retry] Attempt {attempt_num}: 调整夹爪开口 -> "
-                    f"{pending_opening_m * 1000:.1f} mm ({pending_open_reason})"
-                )
-                if abs(pending_opening_m - FULL_OPEN_M) > 1e-6:
-                    grasp_driver.open_gripper(distance_m=pending_opening_m)
-                state.phase = "jaw_set"
-                continue
-
-            if act == "wait_confirm":
-                _, _, _, rxg, ryg, rzg = cur_grasp6d
-                y_axis = pose6d_to_mat4(0, 0, 0, rxg, ryg, rzg)[:3, 1]
-                raw_dz = tilt_raise_m(pending_opening_m / 2.0, float(y_axis[2]))
-                pending_dz_tilt = raw_dz if raw_dz > 1e-4 else 0.0
-                pending_grasp6d = (
-                    cur_grasp6d[0],
-                    cur_grasp6d[1],
-                    cur_base_z + pending_dz_tilt,
-                    rxg,
-                    ryg,
-                    rzg,
-                )
-                current_entry["tilt_raise_m"] = float(pending_dz_tilt)
-                current_entry["grasp6d"] = [float(v) for v in pending_grasp6d]
-
-                off_vec = current_entry.get("offset_m", [0.0, 0.0, 0.0])
-                conf_val = None if pending_servo_res is None else pending_servo_res.last_pick_conf
-                conf_str = f"{conf_val:.3f}" if conf_val is not None else "N/A"
-                print(
-                    f"[Retry] 方案就绪 (attempt={attempt_num}): opening={pending_opening_m * 1000:.1f}mm "
-                    f"({pending_open_reason}) offset=({off_vec[0] * 1000:+.1f},{off_vec[1] * 1000:+.1f})mm "
-                    f"used={state.used_norm_m * 1000:.1f}/{retry_cfg.total_correction_cap_m * 1000:.1f}mm "
-                    f"rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f}) tilt_z={pending_dz_tilt * 1000:.1f}mm conf={conf_str}"
-                )
-                print("[Retry] 原地刚性保持中 — 按 Enter 或 G 确认下探闭爪，按 C 或 Esc 放弃并回 ready")
-                decision = _wait_retry_confirm(
-                    key_poll=key_poll,
-                    estop_check=estop_check,
-                    cam=cam,
-                    window_name=window_name,
-                    display_scale=display_scale,
-                )
-                current_entry["confirm"] = decision
-                if decision == "confirm":
-                    state.confirmed = True
-                    state.phase = "awaiting_confirm"
-                else:
-                    state.confirmed = False
-                    state.abort_reason = "operator_abort"
-                    final_status = "operator_abort"
-                    current_entry["outcome"] = "operator_abort"
-                    attempts_log.append(current_entry)
-                    state.phase = "awaiting_confirm"
-                    print("[Retry] 操作员取消重试，返回 ready")
-                continue
-
-            if act == "descend_and_close":
-                state.attempt = attempt_num
-                servo_ctx.finger_half_span_m = float(pending_opening_m) / 2.0
-
-                def _attempt_pre_close(g6d: tuple[float, ...], *, wrap_informative: bool = False) -> Optional[dict[str, Any]]:
-                    attempt_ref = (
-                        (np.asarray(obj_top_xyz, dtype=np.float64).reshape(3) + total_offset)
-                        if obj_top_xyz is not None
-                        else None
-                    )
-                    wres = wrap_check(
-                        servo_ctx,
-                        vs_cfg,
-                        grasp6d=g6d,
-                        insertion_depth_m=insertion_depth_m,
-                        logger=attempt_logger,
-                        z_lift_m=float(pending_dz_tilt),
-                        object_top_xyz=attempt_ref,
-                        pixel_wrap_informative_only=bool(wrap_informative),
-                    )
-                    if pending_servo_res is not None:
-                        attempt_logger.write_summary(pending_servo_res, wrap=wres)
-                    return wres
-
-                close_res = _attempt_close(
-                    controller,
-                    grasp_driver,
-                    pending_grasp6d,
-                    pre6d=cur_pre6d,
-                    ready_cfg=ready_cfg,
-                    pregrasp_offset_m=pregrasp_offset_m,
-                    stop_hook=None,
-                    pre_close_check=_attempt_pre_close,
-                    wrap_informative=pending_wrap_info,
-                    held_out=held_out,
-                )
-                outcome = str(close_res["status"])
-                current_entry["wrap_check"] = close_res.get("wrap_res")
-                current_entry["outcome"] = outcome
-                attempts_log.append(current_entry)
-                cur_grasp6d = pending_grasp6d
-
-                if outcome == "holding":
-                    final_status = "holding"
-                    final_holding = True
-                    break
-                if outcome == "ik_failed":
-                    state.abort_reason = "grasp_ik_failed"
-                    final_status = "grasp_ik_failed"
-                    break
-                if outcome == "empty_grasp":
-                    state.closes += 1
-                    state.trigger = "empty_grasp"
-                    state.phase = "closed_low"
-                    state.confirmed = False
-                    final_status = "empty_grasp"
-                    continue
-                if outcome == "wrap_check_fail":
-                    state.trigger = "wrap_check_fail"
-                    state.phase = "closed_low"
-                    state.confirmed = False
-                    final_status = "wrap_check_fail"
-                    continue
-                final_status = outcome
-                break
-
-        if should_move_ready:
-            if final_status == "wrap_check_fail":
-                if not _retreat_to_ready(
-                    controller,
-                    grasp_driver,
-                    ready_cfg,
-                    cur_grasp6d,
-                    cur_pre6d,
-                    None,
-                    pregrasp_offset_m,
-                ) and held_out is not None:
-                    held_out.append(True)
-            else:
-                print("[Grasp] Return ready")
-                _move_ready(controller, ready_cfg)
-        elif held_out is not None:
-            # servo safety abort (feedback lost / estop inactive) — the arm
-            # is deliberately held wherever it is; mounting J1-free
-            # compliance here would be just as wrong as at the low pose.
-            held_out.append(True)
-        return final_holding
-    except EStopAbort:
-        final_status = "estop"
-        state.abort_reason = "estop"
-        raise
-    finally:
-        servo_ctx.finger_half_span_m = orig_half_span
-        try:
-            session_dir.mkdir(parents=True, exist_ok=True)
-            log_payload = {
-                "enabled": bool(retry_cfg.enabled),
-                "max_retries": int(retry_cfg.max_retries),
-                "trigger": trigger,
-                "total_correction_cap_m": float(retry_cfg.total_correction_cap_m),
-                "cap_source": retry_cfg.cap_source,
-                "jaw_margin_m": retry_cfg.jaw_margin_m,
-                "min_open_m": retry_cfg.min_open_m,
-                "used_norm_m": float(state.used_norm_m),
-                "final_status": final_status,
-                "abort_reason": state.abort_reason,
-                "attempts": attempts_log,
-            }
-            (session_dir / "retry_log.json").write_text(
-                json.dumps(log_payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except Exception as exc:
-            print(f"[Retry][WARN] 写入 retry_log.json 失败: {exc}")
-
-
-def _execute_grasp(
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    grasp6d: tuple[float, ...],
-    pre6d: tuple[float, ...],
-    ready_cfg: dict[str, Any],
-    dry_run: bool,
-    table_z_m: float = 0.04,
-    pregrasp_offset_m: float = 0.08,
-    finger_half_span_m: float = 0.0,
-    tabletop_rpy: Optional[tuple[float, float, float]] = None,
-    stop_hook: Optional[Callable[[tuple[float, ...], tuple[float, ...]], None]] = None,
-    pregrasp_adjust_hook: Optional[Callable[..., Optional[tuple[float, ...]]]] = None,
-    pre_close_check: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
-    retry_runner: Optional[Callable[..., bool]] = None,
-    max_joint_vel: float = 0.9,
-    held_out: Optional[list] = None,
-) -> bool:
-    xg, yg, zg, rxg, ryg, rzg = grasp6d
-    xp, yp, zp, rxp, ryp, rzp = pre6d
-
-    print(f"[Grasp] pregrasp  xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
-    print(f"[Grasp] grasp     xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
-
-    # Hand-eye + tool-x approach can map a table object above the hover pose
-    # (last run: grasp z=+0.564 while ready z=0.3). For tabletop pick, drop
-    # straight down onto table_z. Orientation: the base-frame path's own yaw
-    # (tabletop_rpy) keeps the object's short axis; otherwise legacy behaviour
-    # reuses the ready orientation.
-    table_ceiling = float(table_z_m) + 0.10
-    if zg > table_ceiling or zg > zp + 1e-6:
-        if tabletop_rpy is not None:
-            rx_c, ry_c, rz_c = (float(v) for v in tabletop_rpy)
-            rpy_src = "base-frame grasp rpy (keeps object short-axis yaw)"
-        else:
-            rx_c = float(ready_cfg.get("roll", 0.0))
-            ry_c = float(ready_cfg.get("pitch", 0.7))
-            rz_c = float(ready_cfg.get("yaw", 0.0))
-            rpy_src = "ready rpy"
-        zg_new = float(table_z_m)
-        zp_new = zg_new + float(pregrasp_offset_m)
-        print(
-            "[Grasp] Tabletop correction: target is above the table "
-            f"(grasp z={zg:+.3f} m). Keeping xy=({xg:+.3f},{yg:+.3f}), "
-            f"set grasp z={zg_new:+.3f}, pregrasp z={zp_new:+.3f}, "
-            f"and use {rpy_src} so the arm descends instead of reaching up."
-        )
-        zg, zp = zg_new, zp_new
-        xp, yp = xg, yg
-        rxg, ryg, rzg = rx_c, ry_c, rz_c
-        rxp, ryp, rzp = rx_c, ry_c, rz_c
-        print(f"[Grasp] corrected pregrasp xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
-        print(f"[Grasp] corrected grasp    xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
-
-    base_zg = zg
-    base_zp = zp
-    dz_tilt = 0.0
-    if finger_half_span_m > 0.0:
-        # Opening direction is tool-Y. When it is not horizontal (roll on a
-        # tilted tool), one fingertip sits lower by half_span * |Y_z|.
-        # Raise the target by that amount so the lower finger clears the table.
-        y_axis = pose6d_to_mat4(0, 0, 0, rxg, ryg, rzg)[:3, 1]
-        dz = tilt_raise_m(finger_half_span_m, float(y_axis[2]))
-        if dz > 1e-4:
-            dz_tilt = dz
-            zg += dz
-            zp += dz
-            print(f"[Grasp] tilt compensation: finger axis z={y_axis[2]:+.2f}, raise {dz*100:.1f} cm -> grasp z={zg:+.3f}, pregrasp z={zp:+.3f}")
-
-    if dry_run:
-        print("[Grasp] dry run; skip motion")
-        return False
-
-    print("[Grasp] Open gripper")
-    grasp_driver.open_gripper()
-
-    print("[Grasp] Move to pregrasp")
-    dur_pre = 2.0
-    if hasattr(controller, "_model") and getattr(controller, "_running", False):
-        try:
-            q_seed = _read_arm_joint_positions(controller)
-            ik_check = make_controller_ik_check(controller)
-            T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp)
-            T_goal = pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp)
-            safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=2.0, max_joint_vel=max_joint_vel)
-            if safe_dur is None:
-                print("[Grasp] Pregrasp safe duration IK check failed")
-                return False
-            dur_pre = safe_dur
-            if info.get("extended"):
-                print(f"[Motion] 预抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
-        except Exception:
-            pass
-    if not controller.move_to_traj(xp, yp, zp, rxp, ryp, rzp, duration=dur_pre):
-        print("[Grasp] Pregrasp IK failed")
-        return False
-    _wait_motion(controller, dur_pre)
-
-    # G3 / wrist visual servo at the pregrasp pose.
-    if pregrasp_adjust_hook is not None:
-        try:
-            d = pregrasp_adjust_hook(
-                xg,
-                yg,
-                zg=zg,
-                pre6d=(xp, yp, zp, rxp, ryp, rzp),
-                grasp6d=(xg, yg, zg, rxg, ryg, rzg),
-                dz_tilt=dz_tilt,
-            )
-        except EStopAbort:
-            raise
-        except ServoAbort as exc:
-            print(f"[Grasp][ERROR] 伺服安全中止 ({exc.reason.value})，保持当前构型，不下降、不闭爪")
-            return False
-        except Exception as exc:
-            print(f"[Grasp] pregrasp adjust failed: {exc}")
-            d = None
-        if d is not None:
-            xg += d[0]
-            yg += d[1]
-            xp += d[0]
-            yp += d[1]
-            dz_msg = ""
-            if len(d) >= 3:
-                zg += d[2]
-                zp += d[2]
-                base_zg += d[2]
-                base_zp += d[2]
-                dz_msg = f" dz={d[2]*1000:+.1f}mm"
-            print(f"[Grasp] pregrasp adjust applied: dx={d[0]*1000:+.1f}mm dy={d[1]*1000:+.1f}mm{dz_msg}")
-
-    held = held_out if held_out is not None else []
-    attempt_res = _attempt_close(
-        controller,
-        grasp_driver,
-        (xg, yg, zg, rxg, ryg, rzg),
-        pre6d=(xp, yp, zp, rxp, ryp, rzp),
-        ready_cfg=ready_cfg,
-        pregrasp_offset_m=pregrasp_offset_m,
-        stop_hook=stop_hook,
-        pre_close_check=pre_close_check,
-        wrap_informative=False,
-        max_joint_vel=max_joint_vel,
-        held_out=held,
-    )
-    status = str(attempt_res["status"])
-    if status in ("stop_hook", "ik_failed"):
-        return False
-
-    if status in ("empty_grasp", "wrap_check_fail") and retry_runner is not None and stop_hook is None:
-        return bool(
-            retry_runner(
-                trigger=status,
-                attempt1_grasp6d=(xg, yg, zg, rxg, ryg, rzg),
-                attempt1_pre6d=(xp, yp, zp, rxp, ryp, rzp),
-                attempt1_base_z=base_zg,
-                attempt1_base_pre_z=base_zp,
-                attempt1_dz_tilt=dz_tilt,
-                attempt1_wrap_res=attempt_res.get("wrap_res"),
-                held_out=held,
-            )
-        )
-
-    if status == "wrap_check_fail":
-        if not _retreat_to_ready(
-            controller,
-            grasp_driver,
-            ready_cfg,
-            (xg, yg, zg, rxg, ryg, rzg),
-            (xp, yp, zp, rxp, ryp, rzp),
-            None,
-            pregrasp_offset_m,
-        ):
-            held.append(True)
-        return False
-
-    print("[Grasp] Return ready")
-    _move_ready(controller, ready_cfg)
-    return bool(attempt_res["ok"])
-
-
-def _reobserve(
-    controller: RebotArmEndPose,
-    cam: Any,
-    model: Any,
-    grasp_driver: GraspDriver,
-    yolo_opts: dict[str, Any],
-    K: np.ndarray,
-    depth_quantile: float,
-    obj_est: np.ndarray,
-    cls_name: str,
-    T_hand_eye: np.ndarray,
-    cfg: dict[str, Any],
-    reobs: dict[str, Any],
-) -> dict[str, Any]:
-    """G2: move the camera to a pose whose optical axis crosses `obj_est` at
-    cam_dist_m, re-detect, and re-associate by class + predicted pixel.
-
-    Returns a record dict. record["used"] is True only when the second
-    observation succeeded; on any failure the caller keeps the first
-    detection (record["reason"] explains why).
-    """
-    obs6d = observe_pose_for(obj_est, float(reobs.get("cam_dist_m", 0.27)), T_hand_eye)
-    rec: dict[str, Any] = {"observe6d": obs6d, "used": False}
-    if not controller.move_to_traj(*obs6d, duration=2.0):
-        rec["reason"] = "observe_ik_failed"
-        return rec
-    _wait_motion(controller, 2.0)
-    c2, d2 = cam.get_frame()
-    if c2 is None or d2 is None:
-        rec["reason"] = "frame_capture_failed"
-        return rec
-    res2 = model.predict(
-        c2,
-        verbose=False,
-        device=yolo_opts.get("device", "cpu"),
-        conf=float(yolo_opts.get("conf", 0.25)),
-        iou=float(yolo_opts.get("iou", 0.45)),
-    )
-    grasps2 = estimate_grasps(res2, d2, K, depth_quantile=depth_quantile)
-    T2 = _cam_to_base(T_hand_eye, grasp_driver, cfg)
-    pred_px = predict_pixel(obj_est, T2, K)
-    pick = reassociate_grasp(
-        grasps2,
-        cls_name,
-        pred_px,
-        float(reobs.get("max_reassoc_px", 80.0)),
-        any_class=True,
-    )
-    if pick is None:
-        rec["reason"] = "assoc_lost"
-        rec["predicted_px"] = pred_px
-        return rec
-    rec.update(
-        used=True,
-        best=pick,
-        color=c2,
-        depth=d2,
-        grasps=grasps2,
-        results=res2,
-        T_cam2base=T2,
-        reassoc_px=(math.hypot(pick.center_px[0] - pred_px[0], pick.center_px[1] - pred_px[1])
-                    if pred_px is not None else None),
-    )
-    return rec
-
-
-def _fit_plane_and_correct(
-    snap_depth: np.ndarray,
-    K: np.ndarray,
-    T_cam2base: np.ndarray,
-    grasps: list[GraspPose],
-    table_z_m: float,
-    grasp_cfg: dict[str, Any],
-) -> tuple[np.ndarray, Optional[dict[str, Any]], dict[str, Any]]:
-    """H2: RANSAC the table in this frame (excluding all detection masks) and
-    correct T_cam2base so its normal is +Z / its height is table_z_m."""
-    excl: Optional[np.ndarray] = None
-    for g in grasps:
-        m = getattr(g, "mask", None)
-        if m is not None:
-            b = np.asarray(m) > 0
-            excl = b if excl is None else (excl | b)
-    plane = fit_table_plane_base(
-        snap_depth,
-        K,
-        T_cam2base,
-        exclude_mask=excl,
-        min_inliers=int(grasp_cfg.get("plane_correction_min_inliers", 5000)),
-    )
-    if plane is None:
-        return T_cam2base, None, {"applied": False, "reason": "fit_failed_or_sparse"}
-    T_new, corr = apply_plane_correction(
-        T_cam2base,
-        plane,
-        table_z_m,
-        max_tilt_deg=float(grasp_cfg.get("plane_correction_max_tilt_deg", 5.0)),
-    )
-    return T_new, plane, corr
-
-
-def _render_display(
-    image: np.ndarray,
-    grasps: list[GraspPose],
-    best: Optional[GraspPose],
-    status_text: str,
-    *,
-    T_cam2base: Optional[np.ndarray] = None,
-    j1_limits: Optional[tuple[float, float]] = None,
-    j1_margin_rad: float = 0.0,
-) -> np.ndarray:
-    display = image.copy()
-    for grasp in grasps:
-        draw_grasp(display, grasp)
-        if T_cam2base is not None and getattr(grasp, "is_valid", False) and hasattr(grasp, "position"):
-            p = T_cam2base[:3, :3] @ np.asarray(grasp.position, dtype=np.float64) + T_cam2base[:3, 3]
-            needed_rad = j1_needed_rad((p[0], p[1]))
-            needed_deg = math.degrees(needed_rad)
-            is_j1_out = False
-            if j1_limits is not None:
-                margin = j1_reach_margin_rad((p[0], p[1]), j1_limits[0], j1_limits[1])
-                is_j1_out = bool(margin < j1_margin_rad)
-
-            x1, y1, x2, y2 = grasp.bbox_xyxy
-            if is_j1_out:
-                cv2.rectangle(display, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                j1_text = f"J1:{needed_deg:+.1f} deg J1 OUT"
-                t_color = (0, 0, 255)
-            else:
-                j1_text = f"J1:{needed_deg:+.1f} deg"
-                t_color = (0, 255, 0)
-
-            ty = max(15, y1 - 6)
-            cv2.putText(display, j1_text, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.45, t_color, 1, cv2.LINE_AA)
-
-    cv2.putText(display, status_text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2)
-    if best is not None:
-        x_m, y_m, z_m = best.position.tolist()
-        best_text = (
-            f"best={best.class_name} conf={best.conf:.2f} "
-            f"xyz=({x_m:+.3f},{y_m:+.3f},{z_m:+.3f}) jaw={best.jaw_width_m * 100:.1f}cm"
-        )
-        cv2.putText(
-            display,
-            best_text,
-            (10, display.shape[0] - 12),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (120, 255, 140),
-            2,
-        )
-    return display
-
-
-def get_max_joint_vel(cfg: dict[str, Any]) -> float:
-    """Read max joint velocity limit (rad/s) following task §3.2.
-    Checks robot.motion_limits.max_joint_vel_rad_s first; if null,
-    falls back to ik_candidates.motion.exec_joint_vel (default 0.9)."""
-    lim = cfg.get("robot", {}).get("motion_limits", {}) or {}
-    val = lim.get("max_joint_vel_rad_s")
-    if val is not None:
-        return float(val)
-    ik_motion = cfg.get("ik_candidates", {}).get("motion", {}) or {}
-    return float(ik_motion.get("exec_joint_vel", 0.9))
-
-
-def _print_best_grasp(grasp: GraspPose) -> None:
-    tcp_rotation = canonicalize_parallel_gripper_tcp_rotation(grasp.tcp_rotation)
-    print("\n[G] Best grasp:")
-    print(f"  class={grasp.class_name} conf={grasp.conf:.3f}")
-    print(f"  center_px={grasp.center_px} angle_deg={grasp.angle_deg:.2f}")
-    print(f"  jaw_width_m={grasp.jaw_width_m:.4f} object_length_m={grasp.object_length_m:.4f}")
-    print(f"  position_xyz={grasp.position.tolist()}")
-    print(f"  grasp_rpy={rotation_matrix_to_euler_zyx(grasp.rotation).tolist()}")
-    print(f"  tcp_rpy={rotation_matrix_to_euler_zyx(tcp_rotation).tolist()}")
-
-
-def _tracking_report(target6d: tuple[float, ...], T_actual: np.ndarray) -> dict[str, Any]:
-    """Commanded grasp pose vs FK of measured joints (execution error only)."""
-    from utils.transforms import pose6d_to_mat4
-
-    T_target = pose6d_to_mat4(*target6d)
-    err = np.asarray(T_actual[:3, 3]) - T_target[:3, 3]
-    R_err = T_target[:3, :3].T @ np.asarray(T_actual[:3, :3])
-    rot_err_deg = math.degrees(math.acos(float(np.clip((np.trace(R_err) - 1.0) / 2.0, -1.0, 1.0))))
-    return {
-        "target_xyz_m": T_target[:3, 3].tolist(),
-        "actual_xyz_m": np.asarray(T_actual[:3, 3]).tolist(),
-        "err_xyz_mm": (err * 1000.0).tolist(),
-        "err_norm_mm": float(np.linalg.norm(err) * 1000.0),
-        "rot_err_deg": rot_err_deg,
-        "reach_xy_m": float(math.hypot(target6d[0], target6d[1])),
-    }
-
-
-def _to_jsonable(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, (np.floating, np.integer)):
-        return value.item()
-    if isinstance(value, dict):
-        return {k: _to_jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_jsonable(v) for v in value]
-    return value
-
-
-def _parse_teach_joints(spec: str) -> list[bool]:
-    """'--teach-joints j1,j2,j4' → 6-bool mask over joint1..joint6.
-
-    Accepts 'j2', 'joint2', or '2'. Bad input raises ValueError — never
-    silently falls back to all joints (task book §4).
-    """
-    names = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
-    mask = [False] * 6
-    parts = [p.strip().lower() for p in str(spec).split(",") if p.strip()]
-    if not parts:
-        raise ValueError("--teach-joints is empty")
-    for p in parts:
-        if p.startswith("joint"):
-            key = p
-        elif p.startswith("j") and p[1:].isdigit():
-            key = "joint" + p[1:]
-        elif p.isdigit():
-            key = "joint" + p
-        else:
-            key = p
-        if key not in names:
-            raise ValueError(f"unknown joint {p!r} in --teach-joints")
-        mask[names.index(key)] = True
-    return mask
-
-
-def _read_arm_joint_positions(controller: Any) -> np.ndarray:
-    """Read current arm joint positions (rad) from RebotArmEndPose (reuses controller.rebotarm.get_state) or offline mock."""
-    n = int(getattr(controller, "_n", 6))
-    rebotarm = getattr(controller, "rebotarm", None)
-    if rebotarm is not None and hasattr(rebotarm, "get_state"):
-        return np.asarray(rebotarm.get_state(request_feedback=False)[0][:n], dtype=np.float64).copy()
-    if hasattr(controller, "get_joint_positions"):
-        return np.asarray(controller.get_joint_positions(), dtype=np.float64)[:n].copy()
-    arm_group = getattr(controller, "_arm_group", None)
-    if arm_group is not None and hasattr(arm_group, "get_positions"):
-        return np.asarray(arm_group.get_positions(request_feedback=False)[:n], dtype=np.float64).copy()
-    raise AttributeError("controller has no rebotarm.get_state or get_joint_positions")
-
-
-def _create_free_j1_teach_lock(
-    controller: Any,
-    grasp_driver: Any,
-    grasp_cfg: Optional[dict[str, Any]] = None,
-    *,
-    timeout_s: float = 120.0,
-    table_z_fn: Any = None,
-    log: Callable[[str], None] = print,
-) -> TeachLock:
-    """Create the shared J1-only always_follow TeachLock used by --free-j1 and table_span_measure."""
-    from reBotArm_control_py.actuator import load_gravity_compensation_config
-
-    gcfg = grasp_cfg or {}
-    j1_mask = _parse_teach_joints("j1")
-    kin = TeachKinematics.for_arm(grasp_driver._model, controller._n)
-    teach_params = load_gravity_compensation_config("velocity_lock")
-    j1_limits_lo = np.asarray(grasp_driver._model.lowerPositionLimit[: controller._n], dtype=np.float64).copy()
-    j1_limits_hi = np.asarray(grasp_driver._model.upperPositionLimit[: controller._n], dtype=np.float64).copy()
-    deep_kw: dict[str, Any] = {}
-    dc_period = (getattr(grasp_driver, "_deep_check_cfg", None) or {}).get("period_ticks")
-    if dc_period is not None:
-        deep_kw["deep_check_period_ticks"] = int(dc_period)
-    return TeachLock(
-        n_joints=controller._n,
-        kin=kin,
-        hold_kp=np.asarray(grasp_driver._arm_group._mit_kp, dtype=np.float64),
-        hold_kd=np.asarray(grasp_driver._arm_group._mit_kd, dtype=np.float64),
-        params=teach_params,
-        teach_mask=np.asarray(j1_mask, dtype=bool),
-        joint_names=tuple(jc.name for jc in grasp_driver._arm_group._jcfgs),
-        joint_lo=j1_limits_lo,
-        joint_hi=j1_limits_hi,
-        joint_limits_rad=(j1_limits_lo, j1_limits_hi),
-        fingertip_beyond_tcp_m=float(gcfg.get("fingertip_beyond_tcp_m", 0.0)),
-        jaw_half_span_m=float(gcfg.get("finger_half_span_m", 0.04)),
-        table_z_fn=table_z_fn,
-        timeout_s=float(timeout_s),
-        always_follow=True,
-        log=log,
-        **deep_kw,
-    )
-
-
-def _mount_free_j1(
-    controller: Any,
-    grasp_driver: Any,
-    grasp_cfg: Optional[dict[str, Any]] = None,
-    log: Callable[[str], None] = print,
-) -> tuple[TeachLock, np.ndarray, float]:
-    """Mount J1 always_follow TeachLock at ready pose and start compliant following."""
-    q_ready = _read_arm_joint_positions(controller)
-    session = _create_free_j1_teach_lock(
-        controller,
-        grasp_driver,
-        grasp_cfg,
-        timeout_s=float("inf"),
-        log=log,
-    )
-    grasp_driver.attach_teach_lock(session)
-    session.request_begin()
-    return session, q_ready, time.monotonic()
-
-
-def _stiffen_teach_lock(session: Any, controller: Any, grasp_driver: Any) -> Optional[np.ndarray]:
-    """Request stiffen on an active TeachLock, wait for handover, detach lock, and preserve q_target."""
-    handover: Optional[np.ndarray] = None
-    if session is not None and getattr(session, "active", False):
-        if hasattr(session, "request_stiffen"):
-            session.request_stiffen()
-        else:
-            session.request_abort("stiffen")
-        deadline = time.monotonic() + float(getattr(session, "_transition_duration", 0.5)) + 1.5
-        while session.active and time.monotonic() < deadline:
-            time.sleep(0.01)
-        handover = session.take_handover()
-        grasp_driver.attach_teach_lock(None)
-        if handover is not None and hasattr(controller, "_q_target"):
-            controller._q_target = handover.copy()
-    elif session is not None and grasp_driver is not None:
-        grasp_driver.attach_teach_lock(None)
-    return handover
-
-
-def _stiffen_j1_and_update_ready(
-    session: Any,
-    controller: Any,
-    grasp_driver: Any,
-    cfg: dict[str, Any],
-    ready_cfg: dict[str, Any],
-    q_ready_orig: Optional[np.ndarray],
-    log: Callable[[str], None] = print,
-) -> tuple[Optional[dict[str, Any]], bool]:
-    """Stiffen J1, detach teach lock, and update ready pose via FK."""
-    _stiffen_teach_lock(session, controller, grasp_driver)
-
-    q_meas = _read_arm_joint_positions(controller)
-    j1_lo = float(grasp_driver._model.lowerPositionLimit[0])
-    j1_hi = float(grasp_driver._model.upperPositionLimit[0])
-    end_margin_deg = get_end_margin_deg(cfg)
-    end_margin_rad = math.radians(end_margin_deg)
-
-    near_lo = (q_meas[0] - j1_lo) < end_margin_rad
-    near_hi = (j1_hi - q_meas[0]) < end_margin_rad
-    if near_lo or near_hi:
-        log(
-            f"[Free-J1][WARN] J1 接近限位 (离限位 < {end_margin_deg:.1f}°)，"
-            f"已用当前角度更新 ready，请注意工作空间范围"
-        )
-    # 不 return，继续 FK 更新
-
-    orig_q = q_ready_orig if q_ready_orig is not None else q_meas
-    override_data = _update_ready_cfg_for_j1(
-        j1_rad=float(np.clip(q_meas[0], j1_lo, j1_hi)),
-        orig_j2_j6=orig_q[1:6],
-        model=grasp_driver._model,
-        n_joints=controller._n,
-        ready_cfg=ready_cfg,
-        log=log,
-    )
-    return override_data, True
-
-
-def _decompose_teach_delta(
-    T_taught: np.ndarray,
-    T_ref: np.ndarray,
-    obj_xy: tuple[float, float],
-    q_taught: Optional[np.ndarray] = None,
-    q_ref: Optional[np.ndarray] = None,
-) -> dict[str, Any]:
-    """§3 delta decomposition: base xyz + radial/tangential/vertical (mm, split
-    along the object's azimuth) + tilt / jaw-level / yaw diffs (deg) + joints."""
-    p_d = (np.asarray(T_taught[:3, 3]) - np.asarray(T_ref[:3, 3])) * 1000.0
-    az = math.atan2(float(obj_xy[1]), float(obj_xy[0]))
-    ca, sa = math.cos(az), math.sin(az)
-
-    def _angles(T: np.ndarray) -> tuple[float, float, float]:
-        tx, ty = T[:3, 0], T[:3, 1]
-        tilt = math.degrees(math.acos(float(np.clip(-float(tx[2]), -1.0, 1.0))))
-        jaw = math.degrees(math.asin(float(np.clip(abs(float(ty[2])), -1.0, 1.0))))
-        yaw = math.atan2(float(ty[1]), float(ty[0]))
-        return tilt, jaw, yaw
-
-    t1, j1, y1 = _angles(T_taught)
-    t0, j0, y0 = _angles(T_ref)
-    # parallel gripper: +y / -y are the same grasp → yaw diff is mod-180
-    yaw_diff = math.degrees((y1 - y0 + math.pi / 2) % math.pi - math.pi / 2)
-    out: dict[str, Any] = {
-        "xyz_mm": p_d.tolist(),
-        "radial_mm": float(p_d[0] * ca + p_d[1] * sa),
-        "tangential_mm": float(-p_d[0] * sa + p_d[1] * ca),
-        "vertical_mm": float(p_d[2]),
-        "tilt_diff_deg": float(t1 - t0),
-        "jaw_off_level_diff_deg": float(j1 - j0),
-        "yaw_diff_deg": float(yaw_diff),
-    }
-    if q_taught is not None and q_ref is not None:
-        out["joint_diff_deg"] = np.degrees(np.asarray(q_taught) - np.asarray(q_ref)).tolist()
-    return out
-
-
-def _teach_retreat6d(T_taught: np.ndarray, pregrasp_offset_m: float) -> tuple[float, ...]:
-    """Retreat pose = taught position backed out along the TAUGHT tool-x
-    by pregrasp_offset_m, orientation unchanged (task book §1)."""
-    from utils.transforms import mat4_to_pose6d
-
-    T = np.asarray(T_taught, dtype=np.float64).copy()
-    T[:3, 3] = np.asarray(T_taught[:3, 3]) - np.asarray(T_taught[:3, 0]) * float(pregrasp_offset_m)
-    return tuple(float(v) for v in mat4_to_pose6d(T))
-
-
-def _write_stop_info(record: dict[str, Any], out_dir: Path) -> None:
-    (out_dir / "info.json").write_text(
-        json.dumps(_to_jsonable(record), indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-def _compute_alt_modes(
-    teach_ctx: dict[str, Any],
-    q_seed: np.ndarray,
-) -> dict[str, Any]:
-    """§3 alt_modes: recompute camera_ray / top_down / steepest grasp6d from
-    the SAME snapshot — offline only, never executed."""
-    from utils.transforms import transform_grasp_pose_to_base as _t2b
-
-    out: dict[str, Any] = {}
-    best = teach_ctx["best"]
-    snap_depth = teach_ctx["snap_depth"]
-    K = teach_ctx["K"]
-    T2 = teach_ctx["T_cam2base"]
-    gcfg = teach_ctx["grasp_cfg"]
-    try:
-        g, _p = _t2b(
-            best.position, best.tcp_rotation, T2,
-            teach_ctx["pregrasp_offset_m"],
-            insertion_depth_m=teach_ctx["insertion_depth_m"],
-        )
-        out["camera_ray"] = {"grasp6d": [float(v) for v in g]}
-    except Exception as exc:
-        out["camera_ray"] = {"error": str(exc)}
-    for mode in ("top_down", "steepest"):
-        try:
-            ik_check, q0 = None, None
-            if mode == "steepest":
-                # private model+data → no race with the 500 Hz control loop;
-                # seed = the current measured joints (same-as-move_to_traj).
-                ik_check, _ready_q = _ik_chain_for_plan(None, teach_ctx["ready_cfg"])
-                q0 = np.asarray(q_seed, dtype=np.float64)
-            g6, _p6, info = build_base_frame_grasp(
-                best, snap_depth, K, T2,
-                approach_mode=mode,
-                measure_mode="top_surface",
-                ready_pitch_rad=float(teach_ctx["ready_cfg"].get("pitch", 0.7)),
-                fixed_pitch_rad=gcfg.get("fixed_pitch_rad"),
-                pregrasp_offset_m=teach_ctx["pregrasp_offset_m"],
-                insertion_depth_m=teach_ctx["insertion_depth_m"],
-                table_z_m=teach_ctx["table_z_m"],
-                min_base_z_m=float(gcfg.get("min_base_z_m", -0.01)),
-                fingertip_clearance_m=float(gcfg.get("fingertip_clearance_m", 0.005)),
-                top_band_m=float(gcfg.get("top_band_m", 0.008)),
-                erode_px=int(gcfg.get("mask_erode_px", 3)),
-                min_cloud_points=int(gcfg.get("min_cloud_points", 30)),
-                ik_check=ik_check,
-                q_seed=q0,
-                steepest_max_tilt_deg=float(gcfg.get("steepest_max_tilt_deg", 40.0)),
-                steepest_step_deg=float(gcfg.get("steepest_step_deg", 5.0)),
-                steepest_square_ratio=float(gcfg.get("steepest_square_ratio", 1.3)),
-                steepest_max_open_m=float(gcfg.get("steepest_max_open_m", 0.075)),
-                fingertip_beyond_tcp_m=float(gcfg.get("fingertip_beyond_tcp_m", 0.0)),
-                table_plane=teach_ctx.get("table_plane"),
-            )
-            out[mode] = {"grasp6d": None if g6 is None else [float(v) for v in g6],
-                         "info": None if info is None else {
-                             "tilt_deg": info.get("tilt_deg"),
-                             "tilt_dir": info.get("tilt_dir"),
-                             "open_axis": info.get("open_axis"),
-                             "rejected": info.get("rejected"),
-                         }}
-        except Exception as exc:
-            out[mode] = {"error": str(exc)}
-    return out
-
-
-def _pick_taught_object(grasps: list, class_name: str):
-    """Same-class detection with the highest confidence; the taught object
-    fills most of the wrist view at this range."""
-    cands = [g for g in grasps if getattr(g, "class_name", None) == class_name]
-    if not cands:
-        return None
-    return max(cands, key=lambda g: float(getattr(g, "conf", 0.0)))
-
-
-def _teach_close_grasp(
-    cam: Any,
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    grasp6d: tuple[float, ...],
-    teach_ctx: dict[str, Any],
-    out_dir: Path,
-    record: dict[str, Any],
-) -> dict[str, Any]:
-    """Vision close-grasp at the held taught pose (requested): re-detect the
-    taught object on the live wrist frame, micro-center the TCP on its
-    measured base xy (bounded — vision refines the teach, never overrides
-    it), then close the gripper and photograph the result. Missing/failed
-    detection still closes at the taught pose — the human teach is truth."""
-    rec: dict[str, Any] = {}
-    record["teach"]["close_grasp"] = rec
-    c3, d3 = cam.get_frame()
-    if c3 is None or d3 is None:
-        rec["reason"] = "frame_failed"
-    else:
-        T_now = grasp_driver.get_tcp_pose()
-        res3 = teach_ctx["model"].predict(
-            c3, verbose=False,
-            device=teach_ctx["yolo_opts"].get("device", "cpu"),
-            conf=float(teach_ctx["yolo_opts"].get("conf", 0.25)),
-            iou=float(teach_ctx["yolo_opts"].get("iou", 0.45)),
-        )
-        grasps3 = estimate_grasps(res3, d3, teach_ctx["K"],
-                                  depth_quantile=teach_ctx["depth_quantile"])
-        T3 = _cam_to_base(teach_ctx["T_hand_eye"], grasp_driver, teach_ctx["cfg"])
-        pick = _pick_taught_object(grasps3, teach_ctx["class_name"])
-        rec["detected"] = pick is not None
-        if pick is None:
-            rec["reason"] = "not_detected"
-        else:
-            rec["conf"] = float(getattr(pick, "conf", 0.0))
-            meas = None
-            if getattr(pick, "mask", None) is not None:
-                meas = measure_top_surface_base(d3, pick.mask, teach_ctx["K"], T3)
-            if meas is not None:
-                obj_x, obj_y, src = float(meas["x"]), float(meas["y"]), "top_surface"
-            else:
-                # depth unreliable at this range → RGB centroid at the known
-                # object-top height (same fallback as the G3 path)
-                top_z = float(grasp6d[2]) + float(teach_ctx["insertion_depth_m"])
-                obj_x, obj_y = centroid_to_base_xy(pick.center_px, top_z, T3, teach_ctx["K"])
-                src = "rgb_centroid"
-            dx, dy = obj_x - float(T_now[0, 3]), obj_y - float(T_now[1, 3])
-            n = math.hypot(dx, dy)
-            max_adj = float(teach_ctx.get("close_grasp_max_adjust_m", 0.025))
-            clipped = n > max_adj
-            if clipped:
-                dx, dy = dx / n * max_adj, dy / n * max_adj
-            rec.update(obj_xy=[obj_x, obj_y], dx_m=dx, dy_m=dy,
-                       clipped=clipped, source=src)
-            if n > 1e-3:
-                p6 = mat4_to_pose6d(np.asarray(T_now, dtype=np.float64))
-                adj6d = (p6[0] + dx, p6[1] + dy, p6[2], p6[3], p6[4], p6[5])
-                rec["moved"] = bool(controller.move_to_traj(*adj6d, duration=0.8))
-                if rec["moved"]:
-                    _wait_motion(controller, 1.0)
-    # measured pose right before closing — this is the "initial grasp pose"
-    # the operator means: where the block was actually picked, and where the
-    # place step should return to.
-    rec["close_pose6d"] = [float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose())]
-    ok = bool(grasp_driver.grasp(timeout=5.0))
-    rec["contact"] = ok
-    cg, _ = cam.get_frame()
-    if cg is not None:
-        cv2.imwrite(str(out_dir / "gripped.jpg"), cg)
-        rec["photo"] = "gripped.jpg"
-    print(f"[Teach] close-grasp: detected={rec.get('detected')} "
-          f"moved={rec.get('moved')} contact={ok}")
-    _write_stop_info(record, out_dir)
-    return rec
-
-
-def _teach_carry_to_ready(
-    controller: RebotArmEndPose,
-    ready_cfg: dict[str, Any],
-    lift6d: tuple[float, ...],
-) -> bool:
-    """Carry the just-gripped block to the ready pose: lift along the close
-    pose's tool-x back-out first, then go ready. The gripper is never
-    touched — the block stays held. False = lift IK failed, still at the
-    grasp pose (do NOT attempt the long carry)."""
-    print("[Teach] lifting + carrying block to ready")
-    if not controller.move_to_traj(*lift6d, duration=1.5):
-        print("[Teach] lift IK failed — holding at grasp pose")
-        return False
-    _wait_motion(controller, 1.5)
-    _move_ready(controller, ready_cfg)
-    return True
-
-
-def _teach_release(
-    cam: Any,
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    out_dir: Path,
-    record: dict[str, Any],
-    place6d: tuple[float, ...],
-    lift6d: Optional[tuple[float, ...]],
-    carried: bool,
-) -> bool:
-    """Place-back step: put the block back where it was picked. When the
-    carry reached ready, retrace it ready -> lift6d -> place6d first; then
-    open the gripper (open_gripper, not release_gripper — no re-clamp).
-    False = a move failed and the block is still held; the caller keeps
-    release_wait so the operator can retry."""
-    if carried:
-        if not controller.move_to_traj(*lift6d, duration=3.0):
-            print("[Teach] place IK failed — still holding the block; press Q/C to retry")
-            return False
-        _wait_motion(controller, 3.0)
-        if not controller.move_to_traj(*place6d, duration=1.5):
-            print("[Teach] place IK failed — still holding the block; press Q/C to retry")
-            return False
-        _wait_motion(controller, 1.5)
-    rec: dict[str, Any] = {
-        "place6d": [float(v) for v in place6d],
-        "lift6d": None if lift6d is None else [float(v) for v in lift6d],
-        "carried": bool(carried),
-    }
-    grasp_driver.open_gripper()
-    rec["released"] = True
-    cr, _ = cam.get_frame()
-    if cr is not None:
-        cv2.imwrite(str(out_dir / "released.jpg"), cr)
-        rec["photo"] = "released.jpg"
-    record.setdefault("teach", {})["place"] = rec
-    _write_stop_info(record, out_dir)
-    print(f"[Teach] placed block back at grasp pose -> {out_dir.name}/released.jpg")
-    return True
-
-
-def _stop_inspection(
-    cam: Any,
-    controller: RebotArmEndPose,
-    grasp_driver: GraspDriver,
-    window_name: str,
-    display_scale: float,
-    record: dict[str, Any],
-    out_dir: Path,
-    grasp6d: tuple[float, ...],
-    pre6d: tuple[float, ...],
-    teach_ctx: Optional[dict[str, Any]] = None,
-) -> Optional[tuple[float, ...]]:
-    """Hold at the grasp pose; save diagnostics; optional teach branch.
-
-    teach_ctx (None ⇔ --teach off) carries the TeachLock construction args
-    and the snapshot data needed for delta/alt_modes recording.
-    Returns the retreat pose6d (the place-back lift after a carried place,
-    else the taught tool-x retreat when a teach result exists, otherwise
-    None → caller keeps the planned pregrasp).
-    """
-    time.sleep(0.5)
-    n = len(controller._q_target)
-    q_cmd = np.array(controller._q_target, dtype=np.float64)
-    q_meas = np.asarray(controller.rebotarm.get_state(request_feedback=False)[0][:n], dtype=np.float64)
-    T_stop = grasp_driver.get_tcp_pose()
-    report = _tracking_report(grasp6d, T_stop)
-    record.update(
-        final_grasp6d=grasp6d,
-        final_pregrasp6d=pre6d,
-        tracking=report,
-        q_cmd_rad=q_cmd,
-        q_meas_rad=q_meas,
-        q_err_deg=np.degrees(q_meas - q_cmd),
-        T_stop_actual=T_stop,
-    )
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    wrist_color, _ = cam.get_frame()
-    if wrist_color is not None:
-        cv2.imwrite(str(out_dir / "at_grasp.jpg"), wrist_color)
-    _write_stop_info(record, out_dir)
-
-    e = report["err_xyz_mm"]
-    print(f"[Stop] reach_xy={report['reach_xy_m']:.3f} m")
-    print(f"[Stop] target xyz={tuple(round(v, 4) for v in report['target_xyz_m'])}")
-    print(f"[Stop] actual xyz={tuple(round(v, 4) for v in report['actual_xyz_m'])}")
-    print(f"[Stop] FK tracking err = ({e[0]:+.1f},{e[1]:+.1f},{e[2]:+.1f}) mm  |{report['err_norm_mm']:.1f}| mm  rot={report['rot_err_deg']:.2f} deg")
-    print(f"[Stop] joint err deg = {np.round(np.degrees(q_meas - q_cmd), 2).tolist()}")
-    print(f"[Stop] saved -> {out_dir}")
-
-    session: Optional[TeachLock] = None
-    if teach_ctx is not None:
-        session = TeachLock(
-            n_joints=n,
-            kin=teach_ctx["kin"],
-            hold_kp=np.asarray(grasp_driver._arm_group._mit_kp, dtype=np.float64),
-            hold_kd=np.asarray(grasp_driver._arm_group._mit_kd, dtype=np.float64),
-            params=teach_ctx["params"],
-            teach_mask=np.asarray(teach_ctx["mask"], dtype=bool),
-            joint_names=teach_ctx["joint_names"],
-            joint_lo=np.asarray(teach_ctx["joint_lo"], dtype=np.float64),
-            joint_hi=np.asarray(teach_ctx["joint_hi"], dtype=np.float64),
-            fingertip_beyond_tcp_m=float(teach_ctx["fingertip_beyond_tcp_m"]),
-            jaw_half_span_m=float(teach_ctx["jaw_half_span_m"]),
-            table_z_fn=teach_ctx["table_z_fn"],
-            timeout_s=float(teach_ctx.get("timeout_s", 120.0)),
-            log=print,
-        )
-        session.ref_pos = np.asarray(T_stop[:3, 3], dtype=np.float64)
-        grasp_driver.attach_teach_lock(session)
-        record.setdefault("teach_aborts", [])
-        print("[Stop] Enter=start teach (hold the gripper first)  C/Space = back out  Q = record + grip + carry to ready (Q again = place back + quit)  Esc = quit")
-    else:
-        print("[Stop] Photograph the fingers vs object now. C/Space/Enter = back out, Q/Esc = back out and quit")
-
-    retreat6d: Optional[tuple[float, ...]] = None
-    stiff_2s_at: Optional[float] = None
-    release_wait = False  # after close-grasp: block held, awaiting place-back confirm
-    place6d = grasp6d     # release target = where the block was picked
-    lift6d: Optional[tuple[float, ...]] = None  # straight-up lift above place6d (first Q)
-    carried = False       # True once the block has ridden up to the ready pose
-    hint = ""
-    hint_until = 0.0
-
-    def _finalize_teach() -> None:
-        """Harvest session.result into record + rewrite info.json."""
-        nonlocal retreat6d
-        res = session.result
-        if res is None:
-            return
-        if session.history:
-            record["teach_history"] = session.history
-        record["teach"] = res
-        T_t = np.asarray(res["T_taught"], dtype=np.float64)
-        obj_xy = (float(grasp6d[0]), float(grasp6d[1]))
-        from utils.transforms import pose6d_to_mat4
-        T_plan = pose6d_to_mat4(*grasp6d)
-        qt = np.asarray(res["q_taught_rad"], dtype=np.float64)
-        record["delta"] = {
-            "delta_vs_actual": _decompose_teach_delta(T_t, T_stop, obj_xy, qt, q_meas),
-            "delta_vs_planned": _decompose_teach_delta(T_t, T_plan, obj_xy, qt, q_cmd),
-        }
-        record["alt_modes"] = _compute_alt_modes(teach_ctx, q_meas)
-        record["retreat6d"] = _teach_retreat6d(T_t, float(teach_ctx["pregrasp_offset_m"]))
-        retreat6d = record["retreat6d"]
-        _write_stop_info(record, out_dir)
-        d = record["delta"]["delta_vs_actual"]
-        print(f"[Teach] taught saved — Δ(actual) radial={d['radial_mm']:+.1f} tang={d['tangential_mm']:+.1f} vert={d['vertical_mm']:+.1f} mm")
-
-    try:
-        while True:
-            frame, _ = cam.get_frame()
-            if frame is not None:
-                display = frame.copy()
-                lines = [
-                    "STOP @ grasp pose (gripper open)  C=continue  "
-                    + ("Q=save+grip+carry  Enter=teach" if teach_ctx else "Q=back out+quit"),
-                    f"FK err ({e[0]:+.0f},{e[1]:+.0f},{e[2]:+.0f}) mm  reach {report['reach_xy_m']:.3f} m",
-                    f"log: {out_dir.name}",
-                ]
-                if release_wait:
-                    lines = [f"HOLDING OBJECT @ {'ready' if carried else 'grasp pose'}  Q=place+quit  C=place+continue"]
-                elif session is not None and session.active:
-                    lines = [
-                        f"TEACH {session.state}/{session.lock_status}  Enter=freeze+record  Esc=abort",
-                        f"tip_z={session.fingertip_z if session.fingertip_z is not None else float('nan'):+.3f} m"
-                        + (f"  delta={np.round(session.delta_vs_ref, 1).tolist()} mm" if session.delta_vs_ref is not None else ""),
-                        ("!! " + session.warn_text) if session.warn_text else "",
-                    ]
-                if hint and time.monotonic() < hint_until:
-                    lines.append(hint)
-                for i, text in enumerate(lines):
-                    if not text:
-                        continue
-                    cv2.putText(display, text, (10, 28 + 28 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 215, 255), 2)
-                if display_scale != 1.0:
-                    display = cv2.resize(display, None, fx=display_scale, fy=display_scale, interpolation=cv2.INTER_AREA)
-                cv2.imshow(window_name, display)
-            key = cv2.waitKey(30) & 0xFF
-            _estop_check()  # Ctrl+Space while holding / teaching → unwind --stop
-
-            # ---- teach session event harvest + deferred 2 s re-read ----
-            if session is not None:
-                for kind, pl in session.pop_events():
-                    if kind == "abort":
-                        record["teach_aborts"].append(pl)
-                        print(f"[Teach] aborted: {pl['reason']} — stiffening back to hold")
-                    elif kind == "stiffen_done":
-                        c4, _ = cam.get_frame()
-                        if c4 is not None:
-                            cv2.imwrite(str(out_dir / "taught.jpg"), c4)
-                        _finalize_teach()
-                        stiff_2s_at = time.monotonic() + 2.0
-                if stiff_2s_at is not None and time.monotonic() >= stiff_2s_at:
-                    stiff_2s_at = None
-                    q2 = np.asarray(
-                        controller.rebotarm.get_state(request_feedback=False)[0][:n],
-                        dtype=np.float64,
-                    )
-                    session.mark_q_stiff_2s(q2)
-                    _finalize_teach()
-
-            # ---- key routing (task book §1) ----
-            if session is not None and session.active:
-                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
-                    # window closed mid-teach: never orphan a compliant arm
-                    session.request_abort("window closed")
-                elif key in (13, 10):  # Enter
-                    ans = session.request_finish()
-                    if ans == "not_locked":
-                        hint = "[Teach] FOLLOWING — release and hold still first"
-                        hint_until = time.monotonic() + 1.5
-                    elif ans == "inactive":
-                        hint = ""
-                elif key == 27:
-                    session.request_abort("esc")
-            else:
-                # STOP state. With --teach: Enter = start teach (first press),
-                # Enter again while LOCKED = freeze+record. Backing out is
-                # C/Space only; without --teach Enter keeps its old meaning.
-                if teach_ctx is not None and key in (13, 10) and not release_wait:
-                    if not session.wants_arm and session.request_begin():
-                        print("[Teach] SOFTEN → hand-guide; Enter while LOCKED freezes+records, Esc aborts")
-                elif cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1 or key in (ord("q"), ord("Q"), 27):
-                    if release_wait:
-                        # second Q: put the block back where it was picked,
-                        # then leave. A failed place keeps release_wait so
-                        # Q/C can retry — unless the window is already gone
-                        # (no one left to retry), which still quits below.
-                        if _teach_release(cam, controller, grasp_driver, out_dir,
-                                          record, place6d, lift6d, carried):
-                            if lift6d is not None:
-                                retreat6d = lift6d
-                        elif key in (ord("q"), ord("Q"), 27):
-                            continue
-                    elif session is not None and session.result is not None:
-                        # Q after a successful teach = evidence capture at the
-                        # held taught pose (photo + joints + IK round-trip),
-                        # then vision close-grasp and a carry up to the ready
-                        # pose, awaiting the place-back confirm.
-                        if stiff_2s_at is not None:
-                            # deferred post-stiffen re-read still pending → take
-                            # it now so teach.q_stiff_2s is populated
-                            q2 = np.asarray(
-                                controller.rebotarm.get_state(request_feedback=False)[0][:n],
-                                dtype=np.float64,
-                            )
-                            session.mark_q_stiff_2s(q2)
-                            stiff_2s_at = None
-                        cq, _ = cam.get_frame()
-                        if cq is not None:
-                            cv2.imwrite(str(out_dir / "taught_quit.jpg"), cq)
-                        q_quit = np.asarray(
-                            controller.rebotarm.get_state(request_feedback=False)[0][:n],
-                            dtype=np.float64,
-                        )
-                        T_quit = grasp_driver.get_tcp_pose()
-                        rec = {
-                            "photo": "taught_quit.jpg",
-                            "q_meas_rad": q_quit.tolist(),
-                            "q_meas_deg": np.degrees(q_quit).tolist(),
-                            "T_tcp": T_quit.tolist(),
-                        }
-                        try:
-                            # independent model → no race with the control loop;
-                            # records whether the held pose re-solves cleanly
-                            ik_check, _rq = _ik_chain_for_plan(None, teach_ctx["ready_cfg"])
-                            q_ik = ik_check(np.asarray(T_quit, dtype=np.float64), q_quit)
-                            rec["q_ik_rad"] = None if q_ik is None else np.asarray(q_ik).tolist()
-                            if q_ik is not None:
-                                rec["ik_vs_meas_deg"] = np.degrees(np.asarray(q_ik) - q_quit).tolist()
-                        except Exception as exc:
-                            rec["ik_error"] = str(exc)
-                        record["teach"]["quit_capture"] = rec
-                        (out_dir / "taught_pose.json").write_text(
-                            json.dumps({
-                                "source": "teach", "stamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "q_meas_rad": rec["q_meas_rad"], "q_meas_deg": rec["q_meas_deg"],
-                                "q_ik_rad": rec.get("q_ik_rad"), "T_tcp": rec["T_tcp"],
-                            }, ensure_ascii=False, indent=2))
-                        _write_stop_info(record, out_dir)
-                        print(f"[Teach] quit capture -> {out_dir.name}/taught_quit.jpg + taught_pose.json")
-                        # vision close-grasp at the held pose, then CARRY the
-                        # block to ready: lift along the close pose's tool-x
-                        # back-out first (gripper stays holding). Second Q / C
-                        # puts it back at place6d (close_pose6d — the real
-                        # "initial grasp position").
-                        cg_rec = _teach_close_grasp(cam, controller, grasp_driver,
-                                                    grasp6d, teach_ctx, out_dir, record)
-                        cp = cg_rec.get("close_pose6d")
-                        place6d = tuple(float(v) for v in cp) if cp else grasp6d
-                        # straight-up (+z) lift, largest IK-feasible dz — the
-                        # fixed tool-x back-out jams J4 at its limit on
-                        # straight-down grasps and barely leaves the table on
-                        # tilted ones. Fakes without a model keep the old
-                        # tool-x formula.
-                        chk = _lift_ik_check(controller)
-                        if chk is not None:
-                            lift6d = _feasible_lift6d(
-                                chk[0], chk[1], place6d,
-                                float(teach_ctx["pregrasp_offset_m"]),
-                            )
-                        else:
-                            from utils.transforms import pose6d_to_mat4
-                            lift6d = _teach_retreat6d(
-                                pose6d_to_mat4(*place6d),
-                                float(teach_ctx["pregrasp_offset_m"]),
-                            )
-                        if lift6d is None:
-                            print("[Teach] no reachable straight-up lift ≥ 2 cm — holding at grasp pose")
-                        else:
-                            print(f"[Teach] lift dz=+{(lift6d[2] - place6d[2]) * 100:.1f} cm")
-                            carried = _teach_carry_to_ready(controller, teach_ctx["ready_cfg"], lift6d)
-                        release_wait = True
-                        continue
-                    record["quit"] = True
-                    break
-                elif key in (ord("c"), ord("C"), ord(" ")) or (teach_ctx is None and key in (13, 10)):
-                    if release_wait:
-                        if _teach_release(cam, controller, grasp_driver, out_dir,
-                                          record, place6d, lift6d, carried):
-                            if lift6d is not None:
-                                retreat6d = lift6d
-                        else:
-                            continue  # place failed — stay holding, allow retry
-                    break
-    finally:
-        # Let a just-triggered STIFFEN finish its ramp before detaching, then
-        # always restore the normal controller path. Deadline covers the full
-        # transition_duration (config may lengthen it, e.g. teach 3 s).
-        if session is not None:
-            deadline = time.monotonic() + float(session._transition_duration) + 1.5
-            while session.active and time.monotonic() < deadline:
-                time.sleep(0.02)
-            grasp_driver.attach_teach_lock(None)
-
-    return retreat6d
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Ordinary short-axis grasp demo")
     parser.add_argument("--config", default="config/default.yaml")
@@ -1921,10 +603,35 @@ def parse_args() -> argparse.Namespace:
              "raised pregrasp pose, then 1/2/3 grasps with the chosen solution. Esc aborts smoothly.",
     )
     parser.add_argument(
+        "--side",
+        action="store_true",
+        help="lateral-grasp preference for this run: overrides "
+             "grasp_pipeline.grasp.attitude_select in memory to mode=scored "
+             "with the presets.prefer_side weights (yaml untouched), plus "
+             "the full safety layer (startup gates, per-sample clearance, "
+             "human confirm, side_fallback). Requires a measured "
+             "attitude_select.finger_half_thickness_m and "
+             "grasp.fingertip_beyond_tcp_m; cannot be combined with --IK/--no-estop",
+    )
+    parser.add_argument(
+        "--side-bias",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="only with --side: multiplies the prefer_side tilt_pref weight "
+             "(0..5, default 1.0); amplifies the lateral preference, all "
+             "other weights unchanged",
+    )
+    parser.add_argument(
         "--no-estop",
         dest="no_estop",
         action="store_true",
         help="disable the global Ctrl+Space e-stop (freeze + slow retrace to ready)",
+    )
+    parser.add_argument(
+        "--log",
+        action="store_true",
+        help="详细记录：500 Hz 轨迹 npz + 拍照/掩码/候选图 -> Log/",
     )
     return parser.parse_args()
 
@@ -1958,10 +665,43 @@ def _release_on_q(
         estop_ctx("idle (live view)")
 
 
+def _effective_side_observe_tilt(
+    cfg_tilt_deg: Optional[float],
+    reach_m: float,
+    winner_family: Optional[str] = None,
+) -> Optional[float]:
+    """Reach-adaptive side-observe tilt (2026-11-22 --side task book T5).
+
+    P5: a rigid 35 deg squint observe fails IK at short reach (193633 /
+    193656 observe_ik_failed) while a top-down observe over a side winner
+    loses the wrist-halfway benefit at far reach. Ramp the configured tilt
+    in by distance: <=0.42 m straight down, >=0.52 m full tilt, linear in
+    between. A top winner always observes straight down (the side pregrasp
+    it predicts does not exist). ``None`` / non-positive config passes
+    through unchanged so legacy configs are bit-identical.
+    """
+    if cfg_tilt_deg is None or float(cfg_tilt_deg) <= 0.0:
+        return cfg_tilt_deg
+    if winner_family == "top" or float(reach_m) <= 0.42:
+        return 0.0
+    if float(reach_m) < 0.52:
+        return float(cfg_tilt_deg) * (float(reach_m) - 0.42) / 0.10
+    return float(cfg_tilt_deg)
+
+
 def main() -> int:
     args = parse_args()
     if args.ik and (args.stop or args.teach):
         print("[Error] --IK cannot be combined with --stop/--teach")
+        return 2
+    if args.side and args.ik:
+        print("[Error] --side cannot be combined with --IK (--IK has its own flow)")
+        return 2
+    if args.side_bias is not None and not args.side:
+        print("[Error] --side-bias only applies together with --side")
+        return 2
+    if args.side_bias is not None and not (0.0 <= float(args.side_bias) <= 5.0):
+        print(f"[Error] --side-bias must be in [0, 5], got {args.side_bias}")
         return 2
     if args.teach:
         args.stop = True
@@ -1971,6 +711,87 @@ def main() -> int:
         print(f"[Error] {exc}")
         return 2
     cfg = load_config(PROJECT_ROOT / args.config)
+    # --log overrides robot.motion_trace.enabled from the yaml: detailed
+    # recording (500 Hz npz + Log/ image dumps) only happens with the flag.
+    mt = cfg.setdefault("robot", {}).setdefault("motion_trace", {})
+    mt["enabled"] = bool(args.log)
+
+    # --side: scored + presets.prefer_side in memory only (yaml untouched),
+    # then the §2 startup gates — every failure prints the reason and exits 2
+    # here, long before cam.open()/grasp_driver.start() touch hardware.
+    side_bias = 1.0 if args.side_bias is None else float(args.side_bias)
+    if args.side:
+        grasp_cfg = (cfg.get("grasp_pipeline") or {}).get("grasp")
+        try:
+            apply_side_preset(grasp_cfg, bias=side_bias)
+        except ValueError as exc:
+            print(f"[Error] {exc}")
+            return 2
+        # §2 remaining gates (all before any hardware):
+        if float(grasp_cfg.get("fingertip_beyond_tcp_m") or 0.0) <= 0.0:
+            print("[Error] --side: grasp.fingertip_beyond_tcp_m <= 0 — "
+                  "0 means 'unmeasured, fingertips assumed on the TCP'; a "
+                  "lateral tilt sinks the lowest fingertip, so the real "
+                  "value must be measured and filled into "
+                  "config/default.yaml first")
+            return 2
+        if args.no_estop:
+            print("[Error] --side cannot be combined with --no-estop "
+                  "(lateral approach requires the e-stop)")
+            return 2
+        # 2026-11-22 --side S6 task book T1: with require_evdev_on_side the
+        # hardware Ctrl+Space chord is the ONLY reliable lateral-approach
+        # e-stop — verify a readable /dev/input keyboard node BEFORE any
+        # hardware is initialised (checked before cam.open/grasp_driver).
+        if (not args.dry_run
+                and bool((cfg.get("estop") or {})
+                         .get("require_evdev_on_side", False))):
+            # 2026-11-23 Phase-2 T5: precise session diagnosis — the user
+            # already in /etc/group but pre-dating the usermod gets the
+            # relogin hint instead of the (wrong) usermod command.
+            from utils.estop import _keyboard_event_nodes, diagnose_evdev_access
+            _ev_nodes = _keyboard_event_nodes()
+            _ev_ok, _ev_why = diagnose_evdev_access(_ev_nodes)
+            if not _ev_ok:
+                if _ev_why == "relogin_needed":
+                    print("[Error] --side: estop.require_evdev_on_side is true "
+                          "but current session has not refreshed group 'input' "
+                          "(already in /etc/group) — log out/re-login once or "
+                          "run via: sg input -c '...'")
+                else:
+                    print("[Error] --side: estop.require_evdev_on_side is true "
+                          "but /dev/input/event* is not readable — run "
+                          "'sudo usermod -aG input $USER' and re-login so "
+                          "hardware Ctrl+Space is active")
+                return 2
+        if not bool(((cfg.get("robot") or {}).get("motion_smoothing") or {})
+                    .get("enabled", True)):
+            print("[Error] --side: robot.motion_smoothing.enabled is false — "
+                  "the runtime tracking monitor depends on the smooth "
+                  "stream; disabling smoothing disables auto-protection")
+            return 2
+        if not bool(((cfg.get("estop") or {}).get("monitor") or {})
+                    .get("enabled", True)):
+            print("[Error] --side: estop.monitor.enabled is false — "
+                  "runtime tracking/limit monitoring must stay on")
+            return 2
+        if ((grasp_cfg.get("attitude_select") or {})
+                .get("side_extra_clearance_m", None)) is None:
+            print("[Side] side_extra_clearance_m=null — 使用现有 "
+                  "finger/body_clearance_m 阈值；如需更大余量请量后填入 yaml")
+        print(f"[Side] 横向偏好已开启 preset=prefer_side bias={side_bias:g}")
+
+    # J1-lead (grasp_pipeline.grasp.j1_lead): enabled:true with a null
+    # parameter is a startup error — null is not treated as 0. Validated
+    # here, before any hardware is touched.
+    try:
+        j1lead_cfg = parse_j1lead_config(
+            ((cfg.get("grasp_pipeline") or {}).get("grasp") or {}))
+    except ValueError as exc:
+        print(f"[Error] {exc}")
+        return 2
+    # _j1_lead's clearance/verify/monitor limits read the ACTIVE config.
+    set_j1lead_config(cfg)
 
     robot_cfg = cfg.get("robot", {})
     ensure_rebot_sdk_in_syspath(robot_cfg.get("repo_root"))
@@ -1988,6 +809,7 @@ def main() -> int:
 
     last_results: list[Any] = []
     last_grasps: list[GraspPose] = []
+    att_failed_keys: list[str] = []   # attitude_select failed-variant penalties (S3)
     frozen = False
     last_display: Optional[np.ndarray] = None
     frame_index = 0
@@ -2010,6 +832,8 @@ def main() -> int:
     grasp_driver: Optional[GraspDriver] = None
     T_hand_eye: Optional[np.ndarray] = None
     yolo_opts: dict[str, Any] = {}
+    live_worker: Optional[_LiveInferWorker] = None
+    _ui_ka: Optional[_MotionUIKeepalive] = None
     robot_ready = False
     estop: Any = None
     estop_hotkeys: Any = None
@@ -2030,6 +854,9 @@ def main() -> int:
         yolo_cfg = cfg.get("yolo", {})
         gp_cfg = cfg.get("grasp_pipeline", {})
         grasp_cfg = gp_cfg.get("grasp", {})
+        # attitude_select: legacy (default) never builds a pool; scored mode
+        # with missing/illegal fields raises ValueError at startup.
+        att_cfg = parse_attitude_config(grasp_cfg)
 
         model_name = yolo_cfg.get("model_name", "yoloe-26s-seg.pt")
         pregrasp_offset_m = float(grasp_cfg.get("pregrasp_offset_m", 0.08))
@@ -2037,6 +864,34 @@ def main() -> int:
         depth_quantile = float(grasp_cfg.get("depth_quantile", 0.75))
         infer_every = max(1, int(gp_cfg.get("infer_every_live", 2)))
         startup_retry_cfg = parse_retry_config(grasp_cfg.get("retry"), grasp_cfg.get("visual_servo"))
+        # descend_lin_vel_m_s: null = legacy 1.5 s nominal descend; >0 plans
+        # the pregrasp->grasp leg at that TCP speed (ValueError on bad value).
+        descend_lin_vel_m_s = parse_descend_lin_vel_m_s(grasp_cfg)
+        # to_pregrasp_lin_vel_m_s: null = legacy 2.0 s nominal; >0 plans the
+        # current->pregrasp leg at that TCP speed (ValueError on bad value).
+        to_pregrasp_lin_vel_m_s = parse_to_pregrasp_lin_vel_m_s(grasp_cfg)
+        # descend_min_duration_s: null = no floor (legacy nominal); >0 clamps
+        # the descend duration up from below (ValueError on bad value).
+        descend_min_duration_s = parse_descend_min_duration_s(grasp_cfg)
+        # descend_ease_out_alpha: 0 = symmetric min-jerk (legacy); (0,2]
+        # re-times the descend profile — fast far out, gentle near the object.
+        descend_ease_out_alpha = parse_descend_ease_out_alpha(grasp_cfg)
+        # pregrasp_settle_s / descend_settle_s: 0 = the legacy 0 ms chain;
+        # >0 = e-stop-aware dwell after the leg so overshoot decays first.
+        pregrasp_settle_s = parse_settle_s(grasp_cfg, "pregrasp_settle_s")
+        descend_settle_s = parse_settle_s(grasp_cfg, "descend_settle_s")
+        # --side S7 柔刹组（默认 null = 沿用全局值）: PTP 段线速度/时长
+        # 下限/末端 settle，只作用关节空间推入，不动全局 descend 语义。
+        side_descend = parse_side_descend(grasp_cfg)
+        # robot.motion_limits.max_joint_vel_rad_s startup gate: null = uniform
+        # exec_joint_vel fallback; positive scalar / length-6 positive array =
+        # uniform / per-joint cap. Illegal values raise ValueError here —
+        # before any motor is powered.
+        get_max_joint_vel(cfg)
+        # 2026-11-23 Phase-2 T2: same startup gate for the global
+        # max_joint_jerk_rad_s3 floor (null = off; illegal -> ValueError
+        # before any motor power).
+        get_max_joint_jerk(cfg)
         print(
             f"[Retry] enabled={startup_retry_cfg.enabled} max_retries={startup_retry_cfg.max_retries} "
             f"cap={startup_retry_cfg.total_correction_cap_m:.3f}m ({startup_retry_cfg.cap_source}) "
@@ -2049,6 +904,76 @@ def main() -> int:
 
         print(f"=== Load YOLO: {model_name} ===")
         model, yolo_opts = load_yolo(cfg, project_root=PROJECT_ROOT)
+
+        def _predict_live(img: np.ndarray) -> list[Any]:
+            """Live-preview YOLO — FP16 autocast on CUDA (10.8 ms vs
+            17.6-19.0 ms FP32, identical boxes/conf on real snapshots).
+            Snapshot/reobserve/servo keep the plain FP32 model.predict
+            (bit-identical); anything that is not CUDA, or an autocast
+            failure, falls back to the same FP32 call."""
+            device = str(yolo_opts.get("device", "cpu"))
+            if device.startswith("cuda"):
+                try:
+                    import torch
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        return model.predict(
+                            img,
+                            verbose=False,
+                            device=device,
+                            conf=float(yolo_opts.get("conf", 0.25)),
+                            iou=float(yolo_opts.get("iou", 0.45)),
+                        )
+                except Exception:
+                    pass
+            return model.predict(
+                img,
+                verbose=False,
+                device=device,
+                conf=float(yolo_opts.get("conf", 0.25)),
+                iou=float(yolo_opts.get("iou", 0.45)),
+            )
+
+        def _run_live_infer(color_bgr: np.ndarray, depth_mm: np.ndarray) -> tuple[list[Any], list[GraspPose]]:
+            res = _predict_live(color_bgr)
+            return res, estimate_grasps(res, depth_mm, K, depth_quantile=depth_quantile)
+
+        # YOLO CUDA guard + warmup (utils/yolo_utils.py stays untouched):
+        # a configured cuda* device falls back to cpu when no usable CUDA is
+        # present; a confirmed cuda device then runs ONE dummy predict here —
+        # before Init robot / grasp_driver.start() powers the motors — so the
+        # ~2 s CUDA kernel JIT cannot stall the 500 Hz control thread on the
+        # first live inference. Everything is wrapped so mocked _FakeYolo /
+        # model=None stubs in offline checks are unaffected.
+        if model is not None and str(yolo_opts.get("device", "")).startswith("cuda"):
+            try:
+                import torch
+                cuda_ok = bool(torch.cuda.is_available())
+            except Exception:
+                cuda_ok = False
+            if not cuda_ok:
+                print("[YOLO][WARN] CUDA 不可用，自动回退 device='cpu'")
+                yolo_opts["device"] = "cpu"
+        if model is not None and str(yolo_opts.get("device", "")).startswith("cuda") \
+                and not args.dry_run:
+            try:
+                t_warm = time.perf_counter()
+                dummy = np.zeros(
+                    (int(cam_cfg.get("color_height", 720)),
+                     int(cam_cfg.get("color_width", 1280)), 3),
+                    dtype=np.uint8)
+                model.predict(
+                    dummy,
+                    verbose=False,
+                    device=yolo_opts["device"],
+                    conf=float(yolo_opts.get("conf", 0.25)),
+                    iou=float(yolo_opts.get("iou", 0.45)),
+                )
+                _predict_live(dummy)   # FP16 kernel JIT too — the live
+                # path's first autocast cannot stall inside the 30 FPS loop
+                print(f"[YOLO] CUDA 预热完成 device={yolo_opts['device']} "
+                      f"({time.perf_counter() - t_warm:.2f} s)")
+            except Exception as exc:
+                print(f"[YOLO][WARN] CUDA 预热失败（{exc}）——首次推理可能短暂卡顿")
 
         print("=== Init robot ===")
         selected = selected_arm_config(robot_cfg.get("repo_root"))
@@ -2063,6 +988,7 @@ def main() -> int:
             monitor_config=(cfg.get("estop") or {}).get("monitor"),
             trace_config=robot_cfg.get("motion_trace"),
             friction_ff=robot_cfg.get("friction_ff"),
+            inertia_ff=robot_cfg.get("inertia_ff"),
             deep_check_config=robot_cfg.get("deep_check"),
         )
         grasp_driver.start()
@@ -2074,6 +1000,39 @@ def main() -> int:
             estop, estop_hotkeys = _estop_install(cfg.get("estop"), controller, grasp_driver, PROJECT_ROOT)
             if estop is not None and not estop_hotkeys.global_ok:
                 estop_warn = "E-STOP HOTKEY NOT GLOBAL: press E here (see terminal)"
+
+        # --side safety env: clearance/collision planner + gate tunables.
+        # Built once; the per-G table_z_fn / block scene are refreshed inside
+        # the G flow. A missing planner fails CLOSED — every non-top
+        # candidate is then rejected by the gates.
+        side_env = None
+        if args.side:
+            try:
+                _lift_ik_check_fn = make_controller_ik_check(
+                    controller, min_joint_margin_rad=math.radians(5.0))
+            except Exception:
+                _lift_ik_check_fn = None
+            side_env = build_side_env(
+                controller, cfg, att_cfg=att_cfg, grasp_cfg=grasp_cfg,
+                ik_cfg=grasp_cfg.get("ik_candidates") or {},
+                lift_ik_check=_lift_ik_check_fn,
+                abort_check=_estop_check, log=print)
+            _scs = str(side_env.collision_status)
+            if _scs.startswith("checked"):
+                print(f"[Side] COLLISION CHECKED: 网格自碰撞+桌面+方块+相机支架 ({_scs})")
+            elif _scs == "disabled":
+                print("[Side] COLLISION UNCHECKED: ik_candidates.collision.enabled=false，"
+                      "仅做桌面间隙检查 — 不把'没报碰撞'当成安全")
+            else:
+                print(f"[Side] COLLISION UNCHECKED: 相机支架未建模/碰撞模型不可用 ({_scs})，"
+                      "仅做桌面间隙检查 — 不把'没报碰撞'当成安全")
+            if side_env.planner is None:
+                print(f"[Side][WARN] 间隙校验器不可用 ({side_env.planner_error}) — "
+                      "所有非 top 候选将被拒绝")
+            if side_env.extra_clearance_m is None:
+                print("[Side] side_extra_clearance_m=null — 使用现有间隙阈值")
+            if not args.log:
+                print("[Side] 建议同时加 --log：info.json/轨迹记录对横向抓取排查必需")
 
         print("[Robot] Move ready")
         _estop_ctx("startup move to ready")
@@ -2096,8 +1055,37 @@ def main() -> int:
             )
             j1_soft_active = True
 
+        # T3: async latest-slot inference worker (main thread only submits
+        # frames + polls results — YOLO never blocks the 30 FPS loop).
+        live_worker = _LiveInferWorker(_run_live_infer)
+        # T4: static-frame keepalive while a G executes — same pattern as
+        # IKSession._poll_motion 'static' view (dirty imshow + throttled
+        # waitKey(1) pump; zero camera reads during motion).
+        _ui_ka = _MotionUIKeepalive(window_name, display_scale,
+                                  display_fn=lambda: last_display)
+        _show_scaled = _ui_ka.show_scaled
+
+        def _enter_motion_ui() -> None:
+            """G pressed: park the infer worker (0 cam/0 YOLO/0 GIL) and
+            hook safe_exit's wait loops so they keep the window alive."""
+            if live_worker is not None:
+                live_worker.quiesce()
+            _ui_ka.reset()
+            _safe_exit_mod._ui_stage_hook = _ui_ka.stage_hook
+            _safe_exit_mod._ui_pump_hook = _ui_ka.pump_hook
+
+        def _leave_motion_ui() -> None:
+            """Back to live preview: unhook UI pumping, re-arm inference."""
+            _safe_exit_mod._ui_pump_hook = None
+            _safe_exit_mod._ui_stage_hook = None
+            _ui_ka.reset()
+            if live_worker is not None:
+                live_worker.resume()
+
         while True:
 
+            _leave_motion_ui()   # idempotent — every path back to live
+            # preview unhooks UI pumping and re-arms the infer worker
             if j1_soft_active:
                 now_mono = time.monotonic()
                 if now_mono - j1_last_diag_t >= 1.0:
@@ -2141,15 +1129,19 @@ def main() -> int:
                 fps_counter = 0
                 fps_timer = now
 
-            if not frozen and (frame_index % infer_every == 0 or not last_results):
-                last_results = model.predict(
-                    color_bgr,
-                    verbose=False,
-                    device=yolo_opts.get("device", "cpu"),
-                    conf=float(yolo_opts.get("conf", 0.25)),
-                    iou=float(yolo_opts.get("iou", 0.45)),
-                )
-                last_grasps = estimate_grasps(last_results, depth_mm, K, depth_quantile=depth_quantile)
+            if not frozen:
+                if not last_results:
+                    # First live frame runs inference synchronously so the
+                    # very first displayed frame already carries the box
+                    # (also keeps the scripted key-queue tests identical:
+                    # [G] then sees results instantly, same as before).
+                    last_results, last_grasps = _run_live_infer(color_bgr, depth_mm)
+                else:
+                    done = live_worker.poll()
+                    if done is not None:
+                        last_results, last_grasps = done
+                    if frame_index % infer_every == 0:
+                        live_worker.submit(color_bgr, depth_mm)
 
             lock_st = j1_teach_session.lock_status if (j1_soft_active and j1_teach_session is not None) else "HOLD"
             if need_ready:
@@ -2228,6 +1220,9 @@ def main() -> int:
                 continue
 
             if key in (ord("g"), ord("G")):
+                _enter_motion_ui()   # T3+T4: quiesce the infer worker, then
+                # hook safe_exit's waits — the window stays alive through the
+                # whole synchronous G on static frames (0 cam / 0 YOLO / 0 GIL)
                 new_override, ok = _stiffen_j1_and_update_ready(
                     j1_teach_session, controller, grasp_driver, cfg, ready_cfg, q_ready_orig
                 )
@@ -2267,6 +1262,15 @@ def main() -> int:
                 )
                 snap_grasps = estimate_grasps(snap_results, snap_depth, K, depth_quantile=depth_quantile)
                 stop_record: dict[str, Any] = {}
+                # --side per-G logging state (reset every G): session dir,
+                # written image names, servo dir link, the unified record
+                # and the execution-report sink filled by _execute_grasp.
+                side_dir: Optional[Path] = None
+                side_images: list[str] = []
+                servo_dir_rel: Optional[str] = None
+                side_record: Optional[dict[str, Any]] = None
+                exec_report: dict[str, Any] = {}
+                pre_close_photo: Optional[Callable[[], None]] = None
 
                 T_cam2base: Optional[np.ndarray] = None
                 if T_hand_eye is not None:
@@ -2336,6 +1340,8 @@ def main() -> int:
                 last_display = snap_display
                 last_results = snap_results
                 last_grasps = snap_grasps
+                _show_scaled(snap_display)   # T4: the frozen SNAPSHOT hits the
+                # window now — not 12-18 s later when the G flow returns
 
                 if T_hand_eye is None or T_cam2base is None:
                     print("[G] Hand-eye calibration unavailable")
@@ -2439,6 +1445,7 @@ def main() -> int:
                             T_cam2base=T_cam2base, j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
                         )
                         last_display = snap_display
+                        _show_scaled(snap_display)
                         retry["n"] += 1
                     if ik_res.get("quit"):
                         break
@@ -2460,17 +1467,316 @@ def main() -> int:
                 # (base-frame paths only; falls back to the first detection).
                 reobs = grasp_cfg.get("reobserve") or {}
                 reobserve_record: Optional[dict[str, Any]] = None
-                if reobs.get("enabled") and not args.dry_run and approach_mode != "camera_ray" \
-                        and controller is not None:
-                    obj_est = T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64) + T_cam2base[:3, 3]
+                att_scored = (
+                    att_cfg is not None and att_cfg.mode == "scored"
+                    and approach_mode == "steepest"
+                )
+                # --side (scored+steepest): observe from behind-above along
+                # the approach radial instead of straight down — wrist sits
+                # halfway to the side pregrasp branch and the observe IK stays
+                # solvable at far reach. Other modes keep the straight-down
+                # observe_pose_for.
+                _side_obs_tilt = (
+                    float(reobs.get("side_observe_tilt_deg") or 0.0)
+                    if att_scored else None
+                )
+                # 2026-11-21 --side ready 位预规划（任务书 T4）：G 按下后臂停
+                # 在 ready 不动，先以 q_obs_est 种子跑完全池 select_-
+                # attitude_grasp 并原地弹 [Side] 确认；拒绝/放弃=全程 0 运动。
+                # 确认后以关节空间 PTP 飞向朝进刀方位偏转 50%（限 ±35°）的
+                # 斜视 observe，只重验预选 Top-3 短名单（~30-50 ms 免二次确认），
+                # 短名单全挂自动回退全池。side_preplan_enabled:false 回退旧时序。
+                side_preplan = bool(
+                    side_env is not None
+                    and att_scored
+                    and reobs.get("enabled")
+                    and bool(reobs.get("side_preplan_enabled", True))
+                    and not args.dry_run
+                    and not args.stop
+                    and controller is not None
+                )
+
+                def _run_attitude_select(cur_best, cur_depth, cur_T_cam2base,
+                                         cur_table_plane, cur_ik_check,
+                                         cur_q_seed, *, prefer_keys=None):
+                    """select_attitude_grasp call site — one shared kwargs
+                    block for the ready preplan, the observe short-list
+                    refine and the legacy post-observe selection. Prefer
+                    keys are only forwarded when given (old mock
+                    signatures keep working)."""
+                    if cur_table_plane is not None:
+                        _tzf = lambda x, y: plane_height_at(cur_table_plane, x, y)  # noqa: E731
+                    else:
+                        _tzf = lambda x, y: float(table_z_m)  # noqa: E731
+                    _prefer_kw = ({} if prefer_keys is None
+                                  else {"prefer_variant_keys": list(prefer_keys)})
+                    return select_attitude_grasp(
+                        cur_best,
+                        cur_depth,
+                        K,
+                        cur_T_cam2base,
+                        table_z_fn=_tzf,
+                        ik_check=cur_ik_check,
+                        q_seed=cur_q_seed,
+                        kin=kinematics_for(controller),
+                        att_cfg=att_cfg,
+                        grasp_cfg=grasp_cfg,
+                        ik_cfg=grasp_cfg.get("ik_candidates") or {},
+                        failed_keys=tuple(att_failed_keys[-8:]),
+                        max_joint_vel=get_max_joint_vel(cfg),
+                        measure_mode=measure_mode,
+                        ready_pitch_rad=float(ready_cfg.get("pitch", 0.7)),
+                        fixed_pitch_rad=grasp_cfg.get("fixed_pitch_rad"),
+                        pregrasp_offset_m=pregrasp_offset_m,
+                        insertion_depth_m=insertion_depth_m,
+                        table_z_m=table_z_m,
+                        min_base_z_m=float(grasp_cfg.get("min_base_z_m", -0.01)),
+                        fingertip_clearance_m=float(grasp_cfg.get("fingertip_clearance_m", 0.005)),
+                        top_band_m=float(grasp_cfg.get("top_band_m", 0.008)),
+                        erode_px=int(grasp_cfg.get("mask_erode_px", 3)),
+                        min_cloud_points=int(grasp_cfg.get("min_cloud_points", 30)),
+                        steepest_max_tilt_deg=steepest_max_tilt,
+                        steepest_step_deg=float(grasp_cfg.get("steepest_step_deg", 5.0)),
+                        steepest_square_ratio=float(grasp_cfg.get("steepest_square_ratio", 1.3)),
+                        steepest_max_open_m=float(grasp_cfg.get("steepest_max_open_m", 0.075)),
+                        fingertip_beyond_tcp_m=float(grasp_cfg.get("fingertip_beyond_tcp_m", 0.0)),
+                        table_plane=cur_table_plane,
+                        max_reach_m=max_reach,
+                        side=side_env,
+                        **_prefer_kw,
+                    )
+
+                def _psi_from_grasp6d(g6d):
+                    """Tool-x (infeed axis) horizontal azimuth of a grasp6d —
+                    the winning approach direction that biases the side
+                    observe pose. MUST be R[:, 0]: jaw_sign=-1 templates
+                    rotate the gripper 180° about tool-x, flipping tool_z
+                    (R[:, 2]) while the infeed direction stays put — a
+                    tool_z read would bias the observe azimuth by 180°."""
+                    _tx = pose6d_to_mat4(*g6d)[:3, 0]
+                    if math.hypot(float(_tx[0]), float(_tx[1])) <= 1e-3:
+                        return None
+                    return math.atan2(float(_tx[1]), float(_tx[0]))
+
+                def _extract_prefer_keys(info, limit=3):
+                    """Top-N non-top variant_keys from the selection record —
+                    the short-list the post-observe refine validates first."""
+                    _asel_ = (info or {}).get("attitude_select") or {}
+                    _keys: list[str] = []
+                    for _r in (_asel_.get("ranking") or []):
+                        if str(_r.get("family") or "") == "top":
+                            continue
+                        _k = _r.get("variant_key")
+                        if _k and str(_k) not in _keys:
+                            _keys.append(str(_k))
+                        if len(_keys) >= int(limit):
+                            break
+                    if not _keys:
+                        _k = _asel_.get("variant_key")
+                        if _k and str(_asel_.get("family") or "") != "top":
+                            _keys.append(str(_k))
+                    return _keys
+
+                def _side_begin_record() -> None:
+                    """The `elif side_env is not None and not args.dry_run`
+                    session-dir block, hoisted into a helper so an
+                    abort/e-stop at the ready-position confirm leaves the
+                    same coherent Log/stop record."""
+                    nonlocal side_dir, side_images
+                    if side_dir is not None:
+                        return
+                    _stamp = time.strftime("%Y%m%d-%H%M%S")
+                    side_dir = (PROJECT_ROOT / "Log" / "stop"
+                                / f"{_stamp}_{best.class_name.replace(' ', '_')}")
+                    side_dir.mkdir(parents=True, exist_ok=True)
+                    if args.log:
+                        side_images = _side_write_images(
+                            side_dir, snap_color=snap_color,
+                            snap_depth=snap_depth, snap_display=snap_display,
+                            best=best)
+                    stop_record.update(_planning_fields(
+                        stamp=_stamp, best=best, bf_info=bf_info,
+                        grasp6d=grasp6d, pre6d=pre6d,
+                        approach_mode=approach_mode, measure_mode=measure_mode,
+                        best_reach_m=best_reach_m, plane_fit=plane_fit,
+                        plane_corr=plane_corr,
+                        reobserve_record=reobserve_record, grasp_cfg=grasp_cfg,
+                        K=K, T_hand_eye=T_hand_eye, T_cam2base=T_cam2base,
+                        cfg=cfg))
+
+                def _remount_free_j1() -> None:
+                    """Re-mount the J1 TeachLock after a ready-position abort
+                    or a post-retreat reject — same remount the post-grasp
+                    path performs (callers only reach this at ready)."""
+                    nonlocal j1_teach_session, q_ready_orig, j1_soft_start_t
+                    nonlocal j1_soft_active
+                    if not need_ready:
+                        j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                            controller, grasp_driver, grasp_cfg, log=print
+                        )
+                        j1_soft_active = True
+
+                def _run_side_prompt(_lines) -> str:
+                    """side_confirm_prompt invocation shared by the
+                    ready-position and post-observe confirms — same stdin
+                    poll / e-stop check / OpenCV hint-render seams."""
+                    def _side_render(msg: str) -> None:
+                        try:
+                            if last_display is not None:
+                                _disp = last_display.copy()
+                                cv2.putText(_disp, msg, (10, 90),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                                            (0, 0, 255), 2)
+                                _show_scaled(_disp)   # keep display_scale —
+                                # full-res imshow jumped the window to 1280x720
+                        except Exception:
+                            pass
+
+                    return side_confirm_prompt(
+                        _lines,
+                        line_poll=_side_stdin_poll,
+                        estop_check=_estop_check,
+                        render=_side_render,
+                        log=print)
+
+                tabletop_rpy: Optional[tuple[float, float, float]] = None
+                bf_info: Optional[dict[str, Any]] = None
+                _side_skip_confirm = False
+                ik_check = None
+                q_seed = None
+
+                if side_preplan:
+                    # ===== --side ready 位预规划四步状态机 =====
+                    # Step 1 — ready 位全池预规划（机械臂全程不动）。以纯径向
+                    # observe 位姿估算 q_obs_est 做选型种子（离线回放 6 组真机
+                    # 数据与 observe 实测选型一致率 6/6）。
+                    obj_est = (T_cam2base[:3, :3]
+                               @ np.asarray(best.position, dtype=np.float64)
+                               + T_cam2base[:3, 3])
+                    _ik_margin = math.radians(float(att_cfg.ik_margin_deg))
+                    ik_check, q_seed = _ik_chain_for_plan(
+                        controller, ready_cfg, min_joint_margin_rad=_ik_margin)
+                    # T5: the ready-seated candidate ranking seeds from the
+                    # observe pose — scale the tilt by reach so a short
+                    # reach no longer estimates a squint pose that cannot
+                    # exist (winner family unknown yet -> distance only).
+                    _obs_tilt_est = _effective_side_observe_tilt(
+                        _side_obs_tilt, float(best_reach_m or 0.0),
+                        winner_family=None)
+                    _obs_dist = (
+                        float(reobs.get("side_cam_dist_m")
+                              or reobs.get("cam_dist_m", 0.27))
+                        if (_obs_tilt_est or 0.0) > 0.0
+                        else float(reobs.get("cam_dist_m", 0.27)))
+                    obs6d_est = (
+                        side_observe_pose_for(
+                            obj_est, _obs_dist, T_hand_eye,
+                            tilt_from_vertical_deg=float(_obs_tilt_est))
+                        if (_obs_tilt_est or 0.0) > 0.0
+                        else observe_pose_for(obj_est, _obs_dist, T_hand_eye))
+                    q_preplan_seed = q_seed
+                    if obs6d_est is not None and ik_check is not None:
+                        _q_obs_est = ik_check(
+                            pose6d_to_mat4(*obs6d_est), q_seed)
+                        if _q_obs_est is not None:
+                            q_preplan_seed = _q_obs_est
+                    print("[Side] ready 位预规划：全池校验中（机械臂不动）…")
+                    grasp6d, pre6d, bf_info = _run_attitude_select(
+                        best, snap_depth, T_cam2base, table_plane,
+                        ik_check, q_preplan_seed)
+                    if grasp6d is None:
+                        # 近端无解——臂从未离开 ready，直接落盘拒绝记录并 continue
+                        print(f"[G] {bf_info.get('rejected', 'no attitude candidate')}")
+                        _side_write_rejected(
+                            bf_info=bf_info, best=best, cfg=cfg,
+                            grasp_cfg=grasp_cfg, K=K, T_hand_eye=T_hand_eye,
+                            T_cam2base=T_cam2base,
+                            approach_mode=approach_mode,
+                            measure_mode=measure_mode,
+                            best_reach_m=best_reach_m, plane_fit=plane_fit,
+                            plane_corr=plane_corr,
+                            reobserve_record=None,
+                            snap_color=snap_color, snap_depth=snap_depth,
+                            snap_display=snap_display, args_log=args.log)
+                        _remount_free_j1()
+                        continue
+                    _pre_asel = bf_info.get("attitude_select") or {}
+                    _pre_vkey = _pre_asel.get("variant_key")
+                    _q_grasp_pre = _pre_asel.get("q_grasp_deg") or None
+                    _prefer_keys = _extract_prefer_keys(bf_info, limit=3)
+                    _psi_plan = _psi_from_grasp6d(grasp6d)
+                    _psi_txt = (f" 进刀方位 {math.degrees(_psi_plan):+.1f}°"
+                                if _psi_plan is not None else "")
+                    print(f"[Side] ready 预规划胜出 {_pre_vkey}{_psi_txt}，"
+                          "待确认后再移动")
+
+                    # Step 2 — ready 位原地人工确认（机械臂不动；放弃=0 运动）
+                    _side_info_pre = (_pre_asel.get("side") or {})
+                    _side_decision = "skipped"
+                    if _side_info_pre.get("confirm_required"):
+                        if bool(getattr(att_cfg, "side_confirm", True)):
+                            _lines = _side_confirm_lines(
+                                _pre_asel, _side_info_pre, grasp6d)
+                            try:
+                                _side_decision = _run_side_prompt(_lines)
+                            except EStopAbort:
+                                _side_begin_record()
+                                side_record = _side_record_from_stop(
+                                    stop_record, bf_info, best, "estop",
+                                    side_images, servo_dir_rel)
+                                side_record["execution"] = _side_exec_dict("estop")
+                                try:
+                                    _write_stop_info(side_record, side_dir)
+                                except Exception as exc:
+                                    print(f"[Side][WARN] info.json 写入失败: {exc}")
+                                need_ready = not _estop_recover(
+                                    estop, controller, cam,
+                                    window_name, display_scale)
+                                frozen = False
+                                last_display = None
+                                _estop_ctx("idle (live view)")
+                                continue
+                        else:
+                            _side_decision = "yaml-disabled"
+                    if _side_decision == "abort":
+                        _side_begin_record()
+                        side_record = _side_record_from_stop(
+                            stop_record, bf_info, best, "abort",
+                            side_images, servo_dir_rel)
+                        side_record["execution"] = _side_exec_dict("abort")
+                        try:
+                            _write_stop_info(side_record, side_dir)
+                        except Exception as exc:
+                            print(f"[Side][WARN] info.json 写入失败: {exc}")
+                        print("[Side] 操作员在 ready 位放弃本次横向抓取"
+                              "（机械臂未移动）")
+                        _remount_free_j1()
+                        continue
+                    _pre_confirmed = (_side_decision == "confirm")
+
+                    # Step 3 — 朝进刀方位偏转的斜视 observe（关节 PTP）+ Top-3
+                    # 短名单精修（~30-50 ms，免二次确认；近距漏检则沿用首帧）。
                     _estop_ctx("G: re-observe move")
                     try:
                         reobserve_record = _reobserve(
                             controller, cam, model, grasp_driver, yolo_opts, K,
-                            depth_quantile, obj_est, best.class_name, T_hand_eye, cfg, reobs,
-                        )
+                            depth_quantile, obj_est, best.class_name,
+                            T_hand_eye, cfg, reobs,
+                            j1lead=j1lead_cfg if not args.stop else None,
+                            # T5: the winning family is known now — a top
+                            # winner (or short reach) observes straight down.
+                            side_observe_tilt_deg=_effective_side_observe_tilt(
+                                _side_obs_tilt, float(best_reach_m or 0.0),
+                                winner_family=_pre_asel.get("family")),
+                            side_observe_azimuth_rad=_psi_plan,
+                            side_observe_azimuth_blend=float(
+                                reobs.get("side_observe_azimuth_blend", 0.5)),
+                            observe_joint_ptp=True,
+                            max_joint_vel=get_max_joint_vel(cfg),
+                            max_joint_jerk=get_max_joint_jerk(cfg))
                     except EStopAbort:
-                        need_ready = not _estop_recover(estop, controller, cam, window_name, display_scale)
+                        need_ready = not _estop_recover(
+                            estop, controller, cam, window_name, display_scale)
                         frozen = False
                         last_display = None
                         _estop_ctx("idle (live view)")
@@ -2484,29 +1790,152 @@ def main() -> int:
                         _print_best_grasp(best)
                         snap_display = _render_display(
                             snap_color, snap_grasps, best, "OBSERVE",
-                            T_cam2base=T_cam2base, j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+                            T_cam2base=T_cam2base, j1_limits=j1_limits,
+                            j1_margin_rad=j1_margin_rad,
                         )
                         last_display = snap_display
+                        _show_scaled(snap_display)   # T4: OBSERVE still-frame
                         last_results = reobserve_record["results"]
                         last_grasps = snap_grasps
                         if grasp_cfg.get("plane_correction"):
                             T_cam2base, plane_fit, plane_corr = _fit_plane_and_correct(
-                                snap_depth, K, T_cam2base, snap_grasps, table_z_m, grasp_cfg
-                            )
+                                snap_depth, K, T_cam2base, snap_grasps,
+                                table_z_m, grasp_cfg)
                             table_plane = plane_fit if (plane_fit is not None and not plane_corr["applied"]) else None
+                        # 观察位实测种子重验：只跑预选 Top-3 短名单（侧门禁
+                        # 不变），全挂自动回退全池。
+                        ik_check, q_seed = _ik_chain_for_plan(
+                            controller, ready_cfg,
+                            min_joint_margin_rad=_ik_margin)
+                        grasp6d, pre6d, bf_info = _run_attitude_select(
+                            best, snap_depth, T_cam2base, table_plane,
+                            ik_check, q_seed, prefer_keys=_prefer_keys)
+                        _post_asel = bf_info.get("attitude_select") or {}
+                        _post_asel["preplan_at_ready"] = {
+                            "variant_key": _pre_vkey,
+                            "psi_deg": (None if _psi_plan is None
+                                        else round(math.degrees(_psi_plan), 1)),
+                            "prefer_keys": list(_prefer_keys),
+                        }
+                        if not bf_info.get("attitude_select"):
+                            bf_info["attitude_select"] = _post_asel
                     else:
                         print(f"[G] Reobserve failed ({reobserve_record.get('reason', '?')}); using first detection")
+                        if reobserve_record.get("moved_to_observe"):
+                            # 臂已在观察位——以实测种子重验预选候选的路径安全
+                            ik_check, q_seed = _ik_chain_for_plan(
+                                controller, ready_cfg,
+                                min_joint_margin_rad=_ik_margin)
+                            grasp6d, pre6d, bf_info = _run_attitude_select(
+                                best, snap_depth, T_cam2base, table_plane,
+                                ik_check, q_seed,
+                                prefer_keys=([str(_pre_vkey)]
+                                             if _pre_vkey else None))
 
-                # G1 chain: seed = current measured joints (wherever the arm
-                # is now — ready or the re-observation pose), exactly like
-                # move_to_traj.
-                ik_check = None
-                q_seed = None
-                if approach_mode == "steepest":
-                    ik_check, q_seed = _ik_chain_for_plan(controller, ready_cfg)
+                    # Step 4 — 精修判定；观察位无解/放弃不得滞留半空
+                    if grasp6d is None:
+                        print(f"[G] {bf_info.get('rejected', 'no attitude candidate')}")
+                        _side_write_rejected(
+                            bf_info=bf_info, best=best, cfg=cfg,
+                            grasp_cfg=grasp_cfg, K=K, T_hand_eye=T_hand_eye,
+                            T_cam2base=T_cam2base,
+                            approach_mode=approach_mode,
+                            measure_mode=measure_mode,
+                            best_reach_m=best_reach_m, plane_fit=plane_fit,
+                            plane_corr=plane_corr,
+                            reobserve_record=reobserve_record,
+                            snap_color=snap_color, snap_depth=snap_depth,
+                            snap_display=snap_display, args_log=args.log)
+                        if reobserve_record.get("moved_to_observe"):
+                            print("[Side] 精修无解——退回 ready")
+                            _trace_mark(grasp_driver, "return_ready")
+                            _estop_ctx("side reject -> ready")
+                            try:
+                                _move_ready_g(
+                                    controller, grasp_driver, ready_cfg,
+                                    j1lead_cfg if not args.stop else None)
+                            except EStopAbort:
+                                need_ready = not _estop_recover(
+                                    estop, controller, cam,
+                                    window_name, display_scale)
+                            _estop_ctx("idle (live view)")
+                        _remount_free_j1()
+                        continue
+                    tabletop_rpy = (grasp6d[3], grasp6d[4], grasp6d[5])
+                    _asel = bf_info.get("attitude_select") or {}
+                    print(
+                        f"[G] attitude_select: family={_asel.get('family')} "
+                        f"source={_asel.get('source')} tilt={_asel.get('tilt_deg')} "
+                        f"score={_asel.get('score')}"
+                    )
+                    print(f"[Grasp] base-frame path: approach={approach_mode} measure={bf_info['measure']['source']}")
+                    # 免二次确认：ready 位已确认且精修结果仍在同一 IK 分支
+                    # （|Δq_grasp|<=25° 微调）或无需确认的候选——复用 confirm。
+                    if _pre_confirmed:
+                        _q_post = _asel.get("q_grasp_deg") or None
+                        _dq = None
+                        if (_q_grasp_pre is not None and _q_post is not None
+                                and len(_q_post) == len(_q_grasp_pre)):
+                            _dq = max(
+                                abs(float(a) - float(b))
+                                for a, b in zip(_q_post, _q_grasp_pre))
+                        if _dq is None or _dq <= 25.0:
+                            _side_skip_confirm = True
+                        else:
+                            print(f"[Side][WARN] observe 精修后关节分支变化 "
+                                  f"{_dq:.1f}°>25°，请二次确认")
+                else:
+                    if reobs.get("enabled") and not args.dry_run and approach_mode != "camera_ray" \
+                            and controller is not None:
+                        obj_est = T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64) + T_cam2base[:3, 3]
+                        _estop_ctx("G: re-observe move")
+                        try:
+                            reobserve_record = _reobserve(
+                                controller, cam, model, grasp_driver, yolo_opts, K,
+                                depth_quantile, obj_est, best.class_name, T_hand_eye, cfg, reobs,
+                                j1lead=j1lead_cfg if not args.stop else None,
+                                side_observe_tilt_deg=_side_obs_tilt,
+                            )
+                        except EStopAbort:
+                            need_ready = not _estop_recover(estop, controller, cam, window_name, display_scale)
+                            frozen = False
+                            last_display = None
+                            _estop_ctx("idle (live view)")
+                            continue
+                        if reobserve_record["used"]:
+                            best = reobserve_record["best"]
+                            snap_color = reobserve_record["color"]
+                            snap_depth = reobserve_record["depth"]
+                            snap_grasps = reobserve_record["grasps"]
+                            T_cam2base = reobserve_record["T_cam2base"]
+                            _print_best_grasp(best)
+                            snap_display = _render_display(
+                                snap_color, snap_grasps, best, "OBSERVE",
+                                T_cam2base=T_cam2base, j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+                            )
+                            last_display = snap_display
+                            _show_scaled(snap_display)   # T4: OBSERVE still-frame
+                            last_results = reobserve_record["results"]
+                            last_grasps = snap_grasps
+                            if grasp_cfg.get("plane_correction"):
+                                T_cam2base, plane_fit, plane_corr = _fit_plane_and_correct(
+                                    snap_depth, K, T_cam2base, snap_grasps, table_z_m, grasp_cfg
+                                )
+                                table_plane = plane_fit if (plane_fit is not None and not plane_corr["applied"]) else None
+                        else:
+                            print(f"[G] Reobserve failed ({reobserve_record.get('reason', '?')}); using first detection")
 
-                tabletop_rpy: Optional[tuple[float, float, float]] = None
-                bf_info: Optional[dict[str, Any]] = None
+                    # G1 chain: seed = current measured joints (wherever the arm
+                    # is now — ready or the re-observation pose), exactly like
+                    # move_to_traj. Scored mode uses attitude_select.ik_margin_deg.
+                    if approach_mode == "steepest":
+                        _ik_margin = (
+                            math.radians(float(att_cfg.ik_margin_deg))
+                            if att_scored else math.radians(10.0)
+                        )
+                        ik_check, q_seed = _ik_chain_for_plan(
+                            controller, ready_cfg, min_joint_margin_rad=_ik_margin)
+
                 if approach_mode == "camera_ray" and measure_mode == "center_pixel":
                     grasp6d, pre6d = transform_grasp_pose_to_base(
                         best.position,
@@ -2515,6 +1944,54 @@ def main() -> int:
                         pregrasp_offset_m,
                         insertion_depth_m=insertion_depth_m,
                     )
+                elif att_scored and not side_preplan:
+                    # attitude_select scored pool: steepest incumbent + taught
+                    # templates + param_sweep, validated on the execution IK
+                    # chain and ranked by the configured weights.
+                    grasp6d, pre6d, bf_info = _run_attitude_select(
+                        best, snap_depth, T_cam2base, table_plane,
+                        ik_check, q_seed)
+                    if grasp6d is None:
+                        print(f"[G] {bf_info.get('rejected', 'no attitude candidate')}")
+                        if side_env is not None and not args.stop and not args.dry_run:
+                            _side_write_rejected(
+                                bf_info=bf_info, best=best, cfg=cfg,
+                                grasp_cfg=grasp_cfg, K=K, T_hand_eye=T_hand_eye,
+                                T_cam2base=T_cam2base,
+                                approach_mode=approach_mode,
+                                measure_mode=measure_mode,
+                                best_reach_m=best_reach_m, plane_fit=plane_fit,
+                                plane_corr=plane_corr,
+                                reobserve_record=reobserve_record,
+                                snap_color=snap_color, snap_depth=snap_depth,
+                                snap_display=snap_display, args_log=args.log)
+                        # 半空滞留修复（2026-11-21）：已飞到观察位却无解时
+                        # 必须先退回 ready 再挂 Free-J1——原实现直接 continue
+                        # 把臂留在了 observe 位。
+                        if (reobserve_record or {}).get("moved_to_observe"):
+                            _trace_mark(grasp_driver, "return_ready")
+                            _estop_ctx("side reject -> ready")
+                            try:
+                                _move_ready_g(
+                                    controller, grasp_driver, ready_cfg,
+                                    j1lead_cfg if not args.stop else None)
+                            except EStopAbort:
+                                need_ready = not _estop_recover(
+                                    estop, controller, cam,
+                                    window_name, display_scale)
+                            _estop_ctx("idle (live view)")
+                        _remount_free_j1()
+                        continue
+                    tabletop_rpy = (grasp6d[3], grasp6d[4], grasp6d[5])
+                    _asel = bf_info.get("attitude_select") or {}
+                    print(
+                        f"[G] attitude_select: family={_asel.get('family')} "
+                        f"source={_asel.get('source')} tilt={_asel.get('tilt_deg')} "
+                        f"score={_asel.get('score')}"
+                    )
+                    print(f"[Grasp] base-frame path: approach={approach_mode} measure={bf_info['measure']['source']}")
+                elif att_scored:
+                    pass   # side_preplan：选型与拒绝处理已在 ready 位四步完成
                 else:
                     steepest_fallback = str(grasp_cfg.get("steepest_fallback", "camera_ray")).strip().lower()
                     grasp6d, pre6d, bf_info = build_base_frame_grasp(
@@ -2542,6 +2019,11 @@ def main() -> int:
                         steepest_max_open_m=float(grasp_cfg.get("steepest_max_open_m", 0.075)),
                         steepest_fallback=steepest_fallback,
                         fingertip_beyond_tcp_m=float(grasp_cfg.get("fingertip_beyond_tcp_m", 0.0)),
+                        # T2-A: floor clamp needs the finger half-thickness
+                        # (ik_candidates key, same source FingerGeom uses).
+                        finger_half_thickness_m=float(
+                            (grasp_cfg.get("ik_candidates") or {})
+                            .get("finger_half_thickness_m", 0.008)),
                         table_plane=table_plane,
                         max_reach_m=max_reach,
                         fallback_max_reach_m=fallback_max_reach,
@@ -2579,39 +2061,23 @@ def main() -> int:
                     stamp = time.strftime("%Y%m%d-%H%M%S")
                     stop_dir = PROJECT_ROOT / "Log" / "stop" / f"{stamp}_{best.class_name.replace(' ', '_')}"
                     stop_dir.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(stop_dir / "snapshot.png"), snap_color)
-                    cv2.imwrite(str(stop_dir / "depth_mm.png"), snap_depth)
-                    cv2.imwrite(str(stop_dir / "annotated.jpg"), snap_display)
-                    if best.mask is not None:
-                        # Instance mask lets Log/stop/* replay the whole
-                        # perception chain (incl. base-frame measure) offline.
-                        cv2.imwrite(str(stop_dir / "mask.png"), (best.mask > 0).astype(np.uint8) * 255)
-                    stop_record.update(
-                        time=stamp,
-                        class_name=best.class_name,
-                        conf=best.conf,
-                        center_px=best.center_px,
-                        angle_deg=best.angle_deg,
-                        jaw_width_m=best.jaw_width_m,
-                        valid_depth_pixels=best.valid_depth_pixels,
-                        position_cam_m=best.position,
-                        rotation_cam=best.rotation,
-                        tcp_rotation_cam=best.tcp_rotation,
-                        approach_mode=approach_mode,
-                        measure_mode=measure_mode,
-                        reach_m=best_reach_m,
-                        plane_fit=plane_fit,
-                        plane_correction=plane_corr,
-                        reobserve=reobserve_record,
-                        base_frame_grasp=bf_info,
-                        K=K,
-                        T_hand_eye=T_hand_eye,
-                        T_cam2base=T_cam2base,
-                        raw_grasp6d=grasp6d,
-                        raw_pregrasp6d=pre6d,
-                        grasp_cfg=grasp_cfg,
-                        hand_eye_compensation_m=cfg.get("calibration", {}).get("hand_eye_compensation_m"),
-                    )
+                    if args.log:
+                        cv2.imwrite(str(stop_dir / "snapshot.png"), snap_color)
+                        cv2.imwrite(str(stop_dir / "depth_mm.png"), snap_depth)
+                        cv2.imwrite(str(stop_dir / "annotated.jpg"), snap_display)
+                        if best.mask is not None:
+                            # Instance mask lets Log/stop/* replay the whole
+                            # perception chain (incl. base-frame measure) offline.
+                            cv2.imwrite(str(stop_dir / "mask.png"), (best.mask > 0).astype(np.uint8) * 255)
+                    stop_record.update(_planning_fields(
+                        stamp=stamp, best=best, bf_info=bf_info,
+                        grasp6d=grasp6d, pre6d=pre6d,
+                        approach_mode=approach_mode, measure_mode=measure_mode,
+                        best_reach_m=best_reach_m, plane_fit=plane_fit,
+                        plane_corr=plane_corr,
+                        reobserve_record=reobserve_record, grasp_cfg=grasp_cfg,
+                        K=K, T_hand_eye=T_hand_eye, T_cam2base=T_cam2base,
+                        cfg=cfg))
 
                     def stop_hook(g6d, p6d, _dir=stop_dir, _rec=stop_record):
                         ctx = None
@@ -2657,6 +2123,14 @@ def main() -> int:
                             cam, controller, grasp_driver, window_name, display_scale,
                             _rec, _dir, g6d, p6d, teach_ctx=ctx,
                         )
+                elif side_env is not None and not args.dry_run:
+                    # --side ordinary grasp: same Log/stop/<stamp>_<class>/
+                    # session dir + stop_record schema as --stop, plus the
+                    # --log planning images. The unified info.json is
+                    # written again right before the human confirm (and
+                    # finalized after execution) so abort/estop/crash all
+                    # leave a coherent record.
+                    _side_begin_record()
 
                 # Wrist visual servo (replaces G3 pregrasp_adjust when enabled).
                 pregrasp_adjust_hook = None
@@ -2708,36 +2182,104 @@ def main() -> int:
                 )
                 if ready_override_data is not None:
                     stop_record["ready_override"] = ready_override_data
-                pa_cfg = grasp_cfg.get("pregrasp_adjust") or {}
                 try:
                     vs_cfg = parse_servo_config(grasp_cfg.get("visual_servo"))
                 except ServoConfigError as exc:
                     print(f"[Servo][ERROR] {exc}；回退非伺服流程")
                     vs_cfg = ServoConfig()
                 retry_cfg = parse_retry_config(grasp_cfg.get("retry"), vs_cfg)
-                if vs_cfg.enabled and pa_cfg.get("enabled"):
-                    print("[Servo][WARN] pregrasp_adjust 被 visual_servo 替代")
-
+                # attitude_select non-top family: servo / wrap / retry tilt
+                # compensation were designed for vertical attitudes — skip them
+                # (one G2 reobserve is the only extra observation) unless the
+                # operator opts in via attitude_select.servo_non_top.
+                _att_sel = (bf_info or {}).get("attitude_select") or {}
+                att_family = str(_att_sel.get("family") or "top")
+                att_non_top = bool(att_scored and not servo_allowed(att_cfg, att_family))
+                # S6 oneshot: for non-top families mount ONLY the single-frame
+                # measure hook — the arm stays frozen, the returned offset is
+                # applied to grasp6d. The vertical pixel wrap check and the
+                # tilt-comp retry stay top-only (finger_gap_px is meaningless
+                # under a lateral wrist flip).
+                # 2026-11-22 --side S6 task book P4: decoupled from the
+                # top-level mode — a configured "iterative" must NOT switch
+                # the --side S6 off; eff_vs_cfg forces oneshot for non-top.
+                run_s6_servo = bool(
+                    vs_cfg.enabled
+                    and (not att_non_top or vs_cfg.oneshot_non_top))
+                run_top_wrap_retry = bool(vs_cfg.enabled and not att_non_top)
+                # S6 姿态族解耦：2D 平面修正（tool-y 横向 + 实时桌面 Z）只
+                # 挂非 top 且显式开启 oneshot_non_top 的 side/oblique；
+                # top / 未开 oneshot_non_top 一律原样，绝不把 plane_2d
+                # 语义泄漏到竖直抓。align_move（pregrasp 物理对正）只随
+                # plane_2d 一起为非 top 开启，--stop 静拍模式禁用。
+                eff_vs_cfg = (
+                    dataclasses.replace(
+                        vs_cfg,
+                        mode="oneshot",
+                        oneshot_plane_2d=bool(vs_cfg.oneshot_plane_2d),
+                        oneshot_align_move=bool(
+                            vs_cfg.oneshot_align_move and not args.stop),
+                    )
+                    if (att_non_top and vs_cfg.oneshot_non_top)
+                    else dataclasses.replace(
+                        vs_cfg,
+                        oneshot_plane_2d=False,
+                        oneshot_align_move=False,
+                    )
+                )
+                # B4 servo_state 提前初始化：即使 run_s6_servo 为 False
+                # （servo 未启用 / 非 top 未开 oneshot_non_top），retry 与
+                # 日志闭包也能安全引用；result 保持 None 即"无伺服结果"。
+                servo_state: dict[str, Any] = {"result": None, "dz_tilt": 0.0}
+                # 2026-11-22 --side S6 task book T3/T4: the planned jaw
+                # opening is computed ONCE — it feeds both the
+                # finger_gap_px full-open gate (jaw_is_full_open below) and
+                # the _execute_grasp jaw_open_m kwarg further down.
+                _planned_jaw_open_m = float(plan_jaw_opening(
+                    float(getattr(best, "jaw_width_m", 0.0) or 0.0),
+                    retry_cfg.jaw_margin_m,
+                    retry_cfg.min_open_m,
+                    FULL_OPEN_M,
+                )[0])
+                if att_non_top:
+                    if run_s6_servo:
+                        print(
+                            f"[Attitude] family={att_family} 非竖直姿态："
+                            "启用 oneshot 近距静拍修终点（跳过竖直 wrap/retry）"
+                        )
+                    else:
+                        print(
+                            f"[Attitude] family={att_family} 非竖直姿态："
+                            "跳过视觉伺服 / wrap 检查 / 重试倾角补偿（仅用 G2 reobserve 一次观测）"
+                        )
                 # B4: set by _execute_grasp/_retry_grasp when the arm could
                 # NOT get back to ready (retreat+lift both infeasible, or a
                 # servo safety abort) — the arm is then held at the LOW pose
                 # and J1-free compliance must NOT be mounted.
                 held_low: list = []
 
-                if vs_cfg.enabled:
+                if run_s6_servo:
+                    # --side: the one-shot frame + servo_log.json land inside
+                    # the same Log/stop/<stamp>_<class>/servo dir so info.json's
+                    # artifacts.servo_dir cross-link stays in one session folder.
                     servo_dir = (
-                        (stop_dir / "servo")
-                        if (args.stop and not args.dry_run)
+                        (side_dir / "servo")
+                        if side_dir is not None
                         else (
-                            PROJECT_ROOT
-                            / "Log"
-                            / "servo"
-                            / f"{time.strftime('%Y%m%d-%H%M%S')}_{best.class_name.replace(' ', '_')}"
-                            / "servo"
+                            (stop_dir / "servo")
+                            if (args.stop and not args.dry_run)
+                            else (
+                                PROJECT_ROOT
+                                / "Log"
+                                / "servo"
+                                / f"{time.strftime('%Y%m%d-%H%M%S')}_{best.class_name.replace(' ', '_')}"
+                                / "servo"
+                            )
                         )
                     )
+                    servo_dir_rel = str(servo_dir.relative_to(PROJECT_ROOT))
                     servo_logger = ServoLogger(servo_dir)
-                    servo_logger.set_config(vs_cfg)
+                    servo_logger.set_config(eff_vs_cfg)
                     servo_logger.set_metadata(
                         object_top_z_m=obj_top_z,
                         calculated_grasp_z_m=calc_grasp_z,
@@ -2803,12 +2345,110 @@ def main() -> int:
                     def _servo_safe_wait(dur: float) -> None:
                         _wait_motion(controller, _last_servo_dur[0])
 
+                    def _servo_side_ptp_move(p6d: tuple[float, ...], dur: float) -> bool:
+                        """2026-11-22 --side S6 task book T4: non-top align leg
+                        reuses the observe->pregrasp joint-PTP chain — a small
+                        Cartesian re-centre routed through joints stays smooth
+                        and monotone (no CLIK reversal at the ~110° J4 flip).
+                        _pregrasp_ptp's internal _run_path is synchronous, so
+                        wait_motion is a no-op for this move fn."""
+                        try:
+                            return _pregrasp_ptp(
+                                controller,
+                                grasp_driver,
+                                pose6d_to_mat4(*p6d),
+                                nominal_s=max(float(dur), 0.45),
+                                max_joint_vel=get_max_joint_vel(cfg),
+                                max_line_dev_m=0.006,
+                                table_z_m=eff_table_z_m,
+                                # 2026-11-22-06 T6: jerk floor from the
+                                # measured no-ring PTP P75 (default.yaml
+                                # oneshot_max_jerk_rad_s3); None = off.
+                                max_joint_jerk=eff_vs_cfg.oneshot_max_jerk_rad_s3,
+                                label="servo-align",
+                            )
+                        except EStopAbort:
+                            raise
+                        except Exception as exc:
+                            print(
+                                f"[Servo][WARN] 对正 PTP 异常（{exc}）——本步不移动"
+                            )
+                            return False
+
+                    def _servo_show_frame(vis_bgr: np.ndarray, tag: str) -> None:
+                        """Refresh the OpenCV window with an annotated servo
+                        frame mid-motion. The scripted-keyboard gate is kept:
+                        a test double waitKey must never be pumped here or it
+                        would eat queued keys (same rule as _MotionUIKeepalive)."""
+                        nonlocal last_display
+                        try:
+                            last_display = np.asarray(vis_bgr)
+                            _show_scaled(last_display, f"[G: {tag}]")
+                            if _waitkey_pumps_real_events(cv2.waitKey):
+                                cv2.waitKey(1)
+                        except Exception:
+                            pass
+
+                    def _servo_ik_precheck(cand_g6d: tuple[float, ...]) -> bool:
+                        """Oneshot correction-point gate: the corrected grasp6d
+                        must stay reachable on the same single-seed IK chain as
+                        move_to_traj (commanded seed first, measured fallback —
+                        mirrors _pregrasp_ptp). No real controller / offline
+                        stub / unreadable seed -> True; the descend's own IK
+                        still bounds the actual move."""
+                        if not (hasattr(controller, "_model")
+                                and getattr(controller, "_running", False)):
+                            return True
+                        try:
+                            n = int(getattr(controller, "_n", 6))
+                            ik_check = make_controller_ik_check(controller)
+                            T_goal = pose6d_to_mat4(*cand_g6d)
+                            seeds: list[np.ndarray] = []
+                            try:
+                                seeds.append(np.asarray(
+                                    controller._q_target[:n], dtype=np.float64))
+                            except Exception:
+                                pass
+                            try:
+                                seeds.append(np.asarray(
+                                    _read_arm_joint_positions(controller),
+                                    dtype=np.float64))
+                            except Exception:
+                                pass
+                            for qs in seeds:
+                                if ik_check(T_goal, qs) is not None:
+                                    return True
+                            return not seeds
+                        except Exception:
+                            return True
+
+                    def _servo_measure_table_z(depth_img, mask_img, center_xyz):
+                        """S6 live-table fn: annulus median around the object
+                        in base frame. T_cam2base re-read each call so a
+                        refreshed hand-eye still applies."""
+                        try:
+                            T_cb = _cam_to_base(T_hand_eye, grasp_driver, cfg)
+                        except Exception:
+                            return None
+                        try:
+                            return measure_local_table_z(
+                                depth_img, mask_img, K, T_cb, center_xyz)
+                        except Exception:
+                            return None
+
                     servo_ctx = ServoContext(
                         get_frame=cam.get_frame,
                         detect=_servo_detect,
                         cam_to_base=lambda: _cam_to_base(T_hand_eye, grasp_driver, cfg),
-                        move=_servo_safe_move,
-                        wait_motion=_servo_safe_wait,
+                        measure_table_z_fn=_servo_measure_table_z,
+                        # 2026-11-22 --side S6 task book T4: non-top explicit
+                        # align moves go through the joint-PTP chain (its
+                        # _run_path is synchronous so wait_motion no-ops);
+                        # top/legacy keeps the Cartesian safe-move pair.
+                        move=(_servo_side_ptp_move
+                              if att_non_top else _servo_safe_move),
+                        wait_motion=((lambda _d: None)
+                                     if att_non_top else _servo_safe_wait),
                         feedback_ok=_servo_feedback_ok,
                         estop_check=_estop_check,
                         estop_present=lambda: _estop_get() is not None,
@@ -2820,16 +2460,50 @@ def main() -> int:
                         finger_half_span_m=float(grasp_cfg.get("finger_half_span_m", 0.04)),
                         table_z_m=eff_table_z_m,
                         fingertip_clearance_m=float(grasp_cfg.get("fingertip_clearance_m", 0.005)),
+                        # 2026-11-23 Phase-2 T1: fingertip/body drop envelope
+                        # for the live-table floor (measured calibration —
+                        # same value attitude_select/ik_candidates carry).
+                        finger_half_thickness_m=float(
+                            (grasp_cfg.get("attitude_select") or {}).get("finger_half_thickness_m")
+                            or (grasp_cfg.get("ik_candidates") or {}).get("finger_half_thickness_m")
+                            or 0.008
+                        ),
                         mask_erode_px=int(grasp_cfg.get("mask_erode_px", 3)),
                         top_band_m=float(grasp_cfg.get("top_band_m", 0.008)),
                         min_cloud_points=int(grasp_cfg.get("min_cloud_points", 30)),
+                        # Oblique/side views: top_surface only — the mask's
+                        # front face would drag cam_position/rgb_centroid
+                        # ~12-18 mm toward the camera and eat the push-in.
+                        allowed_sources=(
+                            ("top_surface",) if att_non_top
+                            else ("top_surface", "cam_position", "rgb_centroid")),
+                        # finger_gap_px midline is calibrated at the 0.090 m
+                        # full-open width — any narrower planned opening
+                        # falls back to the base-frame lateral measure.
+                        jaw_is_full_open=(
+                            abs(_planned_jaw_open_m - FULL_OPEN_M) < 1e-4),
+                        on_annotated_frame=_servo_show_frame,
+                        ik_precheck=_servo_ik_precheck,
+                        # 2026-11-22-06 T3: measured stillness gate —
+                        # sliding-window position ptp on the cached motor
+                        # snapshots (zero CAN frames), bounded by
+                        # oneshot_settle_max_s / oneshot_still_deg.
+                        wait_still=(
+                            lambda min_s: _wait_arm_still(
+                                grasp_driver,
+                                min_s,
+                                max_wait_s=eff_vs_cfg.oneshot_settle_max_s,
+                                still_deg=eff_vs_cfg.oneshot_still_deg)
+                        ),
+                        # 2026-11-23 Phase-3 T1: depth-anchored jaw-midline
+                        # parallax correction; None -> legacy u_mid anchor.
+                        T_hand_eye=T_hand_eye,
                     )
-                    servo_state: dict[str, Any] = {"result": None, "dz_tilt": 0.0}
 
                     if args.dry_run:
                         dry_res = run_visual_servo(
                             servo_ctx,
-                            vs_cfg,
+                            eff_vs_cfg,
                             grasp6d=grasp6d,
                             pre6d=pre6d,
                             insertion_depth_m=insertion_depth_m,
@@ -2855,7 +2529,7 @@ def main() -> int:
                             servo_state["dz_tilt"] = float(dz_tilt)
                             res = run_visual_servo(
                                 servo_ctx,
-                                vs_cfg,
+                                eff_vs_cfg,
                                 grasp6d=grasp6d,
                                 pre6d=pre6d,
                                 insertion_depth_m=insertion_depth_m,
@@ -2870,37 +2544,50 @@ def main() -> int:
                                 Termination.ESTOP_INACTIVE,
                             ):
                                 raise ServoAbort(res.reason)
-                            return res.offset or None
+                            # applied=False (e.g. plane-2d pure-Z safety
+                            # lift whose IK gate failed): the offset is a
+                            # log record only — never apply it.
+                            if not getattr(res, "applied", True):
+                                return None
+                            # Oneshot dead-band / IK-fail results carry an
+                            # all-zero offset — return None so downstream
+                            # prints no "+0.0mm" phantom correction.
+                            if res.offset is None or float(np.linalg.norm(
+                                    np.asarray(res.offset, dtype=np.float64))) < 1e-9:
+                                return None
+                            return res.offset
 
-                        def pre_close_check(g6d, _obj_top=_servo_obj_top):
-                            res = servo_state["result"]
-                            if _obj_top is not None:
-                                ref = np.asarray(_obj_top, dtype=np.float64).copy()
-                                if res is not None and res.offset:
-                                    for i, val in enumerate(res.offset[:3]):
-                                        ref[i] += float(val)
-                                pre_close_ref = ref
-                            else:
-                                pre_close_ref = None
-                            wres = wrap_check(
-                                servo_ctx,
-                                vs_cfg,
-                                grasp6d=g6d,
-                                insertion_depth_m=insertion_depth_m,
-                                logger=servo_logger,
-                                z_lift_m=float(servo_state["dz_tilt"]),
-                                object_top_xyz=pre_close_ref,
-                            )
-                            if res is not None:
-                                servo_logger.write_summary(res, wrap=wres)
-                                stop_record["visual_servo"] = servo_logger.summary_dict(
-                                    res, wrap=wres
+                        if run_top_wrap_retry:
+                            def pre_close_check(g6d, _obj_top=_servo_obj_top):
+                                res = servo_state["result"]
+                                if _obj_top is not None:
+                                    ref = np.asarray(_obj_top, dtype=np.float64).copy()
+                                    if res is not None and res.offset:
+                                        for i, val in enumerate(res.offset[:3]):
+                                            ref[i] += float(val)
+                                    pre_close_ref = ref
+                                else:
+                                    pre_close_ref = None
+                                wres = wrap_check(
+                                    servo_ctx,
+                                    eff_vs_cfg,
+                                    grasp6d=g6d,
+                                    insertion_depth_m=insertion_depth_m,
+                                    logger=servo_logger,
+                                    z_lift_m=float(servo_state["dz_tilt"]),
+                                    object_top_xyz=pre_close_ref,
                                 )
-                            elif wres is not None:
-                                stop_record["visual_servo"] = {"wrap_check": wres}
-                            return wres
+                                if res is not None:
+                                    servo_logger.write_summary(res, wrap=wres)
+                                    stop_record["visual_servo"] = servo_logger.summary_dict(
+                                        res, wrap=wres
+                                    )
+                                elif wres is not None:
+                                    stop_record["visual_servo"] = {"wrap_check": wres}
+                                return wres
 
-                        if retry_cfg.enabled and not args.stop and not args.dry_run:
+                        if (run_top_wrap_retry and retry_cfg.enabled
+                                and not args.stop and not args.dry_run):
                             def _run_retry(
                                 *,
                                 trigger: str,
@@ -2911,12 +2598,14 @@ def main() -> int:
                                 attempt1_dz_tilt: float,
                                 attempt1_wrap_res: Optional[dict[str, Any]],
                                 _servo_ctx=servo_ctx,
-                                _vs_cfg=vs_cfg,
+                                _vs_cfg=eff_vs_cfg,
                                 _retry_cfg=retry_cfg,
                                 _session_dir=servo_dir.parent,
                                 _obj_top=_servo_obj_top,
                                 _state=servo_state,
                                 held_out=None,
+                                exec_report=None,
+                                pre_close_photo=None,
                             ) -> bool:
                                 return _retry_grasp(
                                     trigger=trigger,
@@ -2941,80 +2630,108 @@ def main() -> int:
                                     window_name=window_name,
                                     display_scale=display_scale,
                                     held_out=held_out,
+                                    j1lead=j1lead_cfg if not args.stop else None,
+                                    exec_report=exec_report,
+                                    pre_close_photo=pre_close_photo,
+                                    descend_lin_vel_m_s=descend_lin_vel_m_s,
+                                    to_pregrasp_lin_vel_m_s=to_pregrasp_lin_vel_m_s,
+                                    descend_min_duration_s=descend_min_duration_s,
+                                    descend_ease_out_alpha=descend_ease_out_alpha,
+                                    descend_settle_s=descend_settle_s,
                                 )
 
                             retry_runner = _run_retry
-                # G3: optional single-shot xy micro-adjust at the pregrasp pose.
-                elif pa_cfg.get("enabled") and not args.dry_run:
-                    pa_max = float(pa_cfg.get("max_adjust_m", 0.015))
-                    pa_grasp6d_default = grasp6d
-                    pa_obj_top = obj_top_xyz
-                    pa_class = best.class_name
-                    pa_max_px = float(reobs.get("max_reassoc_px", 80.0)) if isinstance(reobs, dict) else 80.0
-                    pa_rec = stop_record
 
-                    def pregrasp_adjust_hook(
-                        xg,
-                        yg,
-                        *,
-                        zg=None,
-                        grasp6d=pa_grasp6d_default,
-                        dz_tilt=0.0,
-                        _obj_top=pa_obj_top,
-                        **_,
-                    ):
-                        c3, d3 = cam.get_frame()
-                        if c3 is None or d3 is None:
-                            return None
-                        g6d_eff = (
-                            grasp6d
-                            if len(grasp6d) == 6
-                            else (xg, yg, float(zg if zg is not None else pa_grasp6d_default[2]), *pa_grasp6d_default[3:])
+                # --- --side §6 human confirm: a winning NON-TOP candidate
+                # gets a terminal/OpenCV confirm BEFORE any grasp motion.
+                # Everything else (top winner, fallback-top, dry-run,
+                # side_confirm:false in yaml) proceeds unchanged.
+                _side_info = (_att_sel or {}).get("side") or {}
+                _side_decision = "confirm" if _side_skip_confirm else "skipped"
+                if side_dir is not None:
+                    # Write the unified record BEFORE any confirm/motion:
+                    # confirm-abort, confirm-estop, crashes and rejections
+                    # all leave this same info.json on disk.
+                    side_record = _side_record_from_stop(
+                        stop_record, bf_info, best, "pending",
+                        side_images, servo_dir_rel)
+                    try:
+                        _write_stop_info(side_record, side_dir)
+                    except Exception as exc:
+                        print(f"[Side][WARN] info.json 写入失败: {exc}")
+                    if args.log:
+                        def pre_close_photo(_dir=side_dir, _imgs=side_images):
+                            # at_grasp.jpg: scene at the grasp pose right
+                            # before closing. Failure must NOT interrupt
+                            # the grasp — warn and continue.
+                            try:
+                                frame, _depth = cam.get_frame()
+                                if (frame is not None
+                                        and cv2.imwrite(str(_dir / "at_grasp.jpg"), frame)):
+                                    if "at_grasp.jpg" not in _imgs:
+                                        _imgs.append("at_grasp.jpg")
+                            except Exception as exc:
+                                print(f"[Side][WARN] at_grasp.jpg 拍摄失败（不影响抓取）: {exc}")
+                if (side_env is not None and _side_info.get("confirm_required")
+                        and not args.dry_run and not _side_skip_confirm):
+                    if bool(getattr(att_cfg, "side_confirm", True)):
+                        _lines = _side_confirm_lines(_asel, _side_info, grasp6d)
+
+                        try:
+                            _side_decision = _run_side_prompt(_lines)
+                        except EStopAbort:
+                            if side_record is not None and side_dir is not None:
+                                side_record["side_confirm"] = "estop"
+                                side_record["execution"] = _side_exec_dict("estop")
+                                try:
+                                    _write_stop_info(side_record, side_dir)
+                                except Exception as exc:
+                                    print(f"[Side][WARN] info.json 写入失败: {exc}")
+                            need_ready = not _estop_recover(
+                                estop, controller, cam, window_name, display_scale)
+                            frozen = False
+                            last_display = None
+                            _estop_ctx("idle (live view)")
+                            continue
+                    else:
+                        _side_decision = "yaml-disabled"
+                elif args.dry_run and _side_info.get("confirm_required"):
+                    _side_decision = "dry-run"
+                if side_record is not None and side_dir is not None:
+                    side_record["side_confirm"] = _side_decision
+                    try:
+                        _write_stop_info(side_record, side_dir)
+                    except Exception as exc:
+                        print(f"[Side][WARN] info.json 写入失败: {exc}")
+                if _side_decision == "abort":
+                    # §6: any non-y input / Esc / Ctrl-C -> abandon this G,
+                    # arm returns to ready, ZERO grasp motion executed.
+                    if side_record is not None and side_dir is not None:
+                        side_record["execution"] = _side_exec_dict("abort")
+                        try:
+                            _write_stop_info(side_record, side_dir)
+                        except Exception as exc:
+                            print(f"[Side][WARN] info.json 写入失败: {exc}")
+                    print("[Side] 操作员放弃本次横向抓取 — 回到 ready，不执行抓取运动")
+                    _trace_mark(grasp_driver, "return_ready")
+                    _estop_ctx("side confirm abort -> ready")
+                    try:
+                        _move_ready_g(controller, grasp_driver, ready_cfg,
+                                      j1lead_cfg if not args.stop else None)
+                    except EStopAbort:
+                        need_ready = not _estop_recover(
+                            estop, controller, cam, window_name, display_scale)
+                    _estop_ctx("idle (live view)")
+                    if not need_ready:
+                        j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                            controller, grasp_driver, grasp_cfg, log=print
                         )
-                        p_obj = (
-                            np.asarray(_obj_top, dtype=np.float64).reshape(3)
-                            if _obj_top is not None
-                            else object_ref_from_grasp6d(g6d_eff, insertion_depth_m, z_lift_m=float(dz_tilt))
-                        )
-                        T3 = _cam_to_base(T_hand_eye, grasp_driver, cfg)
-                        m3 = measure_object_base(
-                            c3,
-                            d3,
-                            detect=lambda img: model.predict(
-                                img,
-                                verbose=False,
-                                device=yolo_opts.get("device", "cpu"),
-                                conf=float(yolo_opts.get("conf", 0.25)),
-                                iou=float(yolo_opts.get("iou", 0.45)),
-                            ),
-                            K=K,
-                            T_cam2base=T3,
-                            class_name=pa_class,
-                            target_top_xyz=p_obj,
-                            max_reassoc_px=pa_max_px,
-                            depth_quantile=depth_quantile,
-                        )
-                        if m3 is None:
-                            print("[G] Pregrasp adjust: object lost, no correction")
-                            return None
-                        dx = float(m3.xyz_base[0]) - float(p_obj[0])
-                        dy = float(m3.xyz_base[1]) - float(p_obj[1])
-                        n = math.hypot(dx, dy)
-                        if n < 1e-4:
-                            return None
-                        if n > pa_max:
-                            dx, dy = dx / n * pa_max, dy / n * pa_max
-                        pa_rec["pregrasp_adjust"] = {
-                            "dx_m": dx,
-                            "dy_m": dy,
-                            "clipped": n > pa_max,
-                            "source": m3.source,
-                        }
-                        return (dx, dy)
+                        j1_soft_active = True
+                    continue
 
                 _estop_ctx("G: --teach/--stop grasp" if args.stop else "G: normal grasp")
                 try:
-                    _execute_grasp(
+                    _grasp_ok = _execute_grasp(
                         controller,
                         grasp_driver,
                         grasp6d,
@@ -3030,10 +2747,84 @@ def main() -> int:
                         pre_close_check=pre_close_check,
                         retry_runner=retry_runner,
                         max_joint_vel=get_max_joint_vel(cfg),
+                        max_joint_jerk=get_max_joint_jerk(cfg),
                         held_out=held_low,
+                        # ordinary G only: --stop/--teach inspection keeps the
+                        # exact nominal path (args.teach forces args.stop).
+                        j1lead=j1lead_cfg if not args.stop else None,
+                        # reobserve 段已在观察位完成 J1 对准：本段从观察位
+                        # 出发去邻近 pregrasp，若再跑单轴 J1-lead 会先把
+                        # TCP 横向甩偏再拉回（20261119-154725 trace 实测
+                        # ~10.5 cm 往返漂移）。臂没到观察位（observe IK
+                        # 失败/未启用 reobserve）时保持原 lead 行为。
+                        # 2026-11-21 --side 例外（T1-D）：侧抓 pregrasp 在
+                        # 目标物侧面，J1 与观察位差 8°~27°；跳过 lead 会把
+                        # 残余摊进 4.7~6.0 s 慢段、卡在粘滑死区（11-20 trace
+                        # J1 卡死 18% 时间）。故 --side 下不跳过 lead。
+                        pregrasp_j1lead=(not bool(
+                            (reobserve_record or {}).get("moved_to_observe", False))
+                            or bool(args.side)),
+                        # T1-C：非 top 获胜姿态的 observe->pregrasp 段改走
+                        # 关节空间 PTP（~110° J4 翻转不再强迫笛卡尔折返）。
+                        # PTP 失败仍回退 move_to_traj；top 族/legacy 不变。
+                        pregrasp_joint_ptp=bool(
+                            att_scored and att_family in ("oblique", "side")),
+                        # T3: same joint PTP for the pregrasp->grasp push-in
+                        # (monotone min-jerk, no q_meas start reversal);
+                        # 3 mm line-dev guard falls back to move_to_traj.
+                        descend_joint_ptp=bool(
+                            att_scored and att_family in ("oblique", "side")
+                            and not args.stop),
+                        # attitude_select non-top: rise straight up before the
+                        # diagonal return-ready leg (held_out if infeasible).
+                        post_grasp_lift=bool(
+                            att_scored and lift_after_grasp(att_cfg, att_family)),
+                        # --side logging/diagnostics only: execution report
+                        # sink + pre-close photo hook (None unless --side).
+                        exec_report=exec_report if side_record is not None else None,
+                        pre_close_photo=pre_close_photo,
+                        descend_lin_vel_m_s=descend_lin_vel_m_s,
+                        to_pregrasp_lin_vel_m_s=to_pregrasp_lin_vel_m_s,
+                        descend_min_duration_s=descend_min_duration_s,
+                        descend_ease_out_alpha=descend_ease_out_alpha,
+                        pregrasp_settle_s=pregrasp_settle_s,
+                        descend_settle_s=descend_settle_s,
+                        # --side S6/T3: 伺服实测桌面 Z 透传到关节 PTP 段
+                        # 间隙扫描（None -> planner 配置面）；侧抓柔刹三件套
+                        # 只在关节 PTP 推入成功时生效（_attempt_close 内部
+                        # 按 _ptp_done 门控），笛卡尔回退与 top 路径不受影响。
+                        live_table_z_m_fn=lambda: (
+                            None
+                            if servo_state["result"] is None
+                            else getattr(
+                                servo_state["result"], "live_table_z_m", None)),
+                        # 2026-11-22 --side S6 task book T4: when the servo
+                        # physically moved the pregrasp (pre_moved), the
+                        # offset shifts pre6d too — the push-in vector stays
+                        # pure tool_x under the joint-PTP descend.
+                        pregrasp_moved_fn=lambda: bool(
+                            servo_state["result"] is not None
+                            and getattr(
+                                servo_state["result"], "pre_moved", False)),
+                        side_descend_lin_vel_m_s=side_descend["lin_vel_m_s"],
+                        side_descend_min_duration_s=side_descend["min_duration_s"],
+                        side_descend_settle_s=side_descend["settle_s"],
+                        # T3 实际夹爪行程：候选 jaw_width_m + 标定 margin，
+                        # 未标定时 plan_jaw_opening 回 FULL_OPEN_M（=旧全开）。
+                        # 与伺服 jaw_is_full_open 共用 _planned_jaw_open_m。
+                        jaw_open_m=_planned_jaw_open_m,
                     )
+                    if att_scored and not args.stop and not args.dry_run and not _grasp_ok:
+                        _vk = str((_att_sel or {}).get("variant_key") or "")
+                        if _vk and _vk not in att_failed_keys:
+                            att_failed_keys.append(_vk)
+                            print(f"[Attitude] 记录失败候选 {_vk}（下次 G 将按 failed_mode 惩罚）")
                 except EStopAbort:
                     stop_record["estop"] = None if estop is None else dict(estop.report)
+                    if exec_report is not None:
+                        exec_report["status"] = "estop"
+                        exec_report["estop_triggered"] = True
+                        exec_report["held_low"] = bool(held_low) or bool(exec_report.get("held_low"))
                     need_ready = not _estop_recover(estop, controller, cam, window_name, display_scale)
                     if stop_record.get("time"):
                         stop_record["estop"] = dict(estop.report)
@@ -3045,7 +2836,16 @@ def main() -> int:
                     frozen = False
                     last_display = None
                 _estop_ctx("idle (live view)")
-                _trace_dump_normal(grasp_driver)
+                trace_rel = _trace_dump_normal(grasp_driver)
+                if side_record is not None and side_dir is not None:
+                    # side_record is a shallow copy of stop_record taken
+                    # BEFORE the servo hook ran — pull its visual_servo
+                    # summary (oneshot measure + reason) into info.json.
+                    if "visual_servo" in stop_record:
+                        side_record["visual_servo"] = stop_record["visual_servo"]
+                    _side_finish_record(
+                        side_record, side_dir, exec_report=exec_report,
+                        trace_path=trace_rel, held_low=held_low)
                 if stop_record.get("quit"):
                     break
                 if held_low:
@@ -3060,6 +2860,12 @@ def main() -> int:
                     j1_soft_active = True
 
     finally:
+        # T3/T4 teardown first: unhook UI pumping so the shutdown path below
+        # behaves exactly as before, then stop the infer worker thread.
+        _safe_exit_mod._ui_pump_hook = None
+        _safe_exit_mod._ui_stage_hook = None
+        if live_worker is not None:
+            live_worker.close()
         if (
             "j1_teach_session" in locals()
             and j1_teach_session is not None
@@ -3141,3 +2947,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nInterrupted.")
         raise SystemExit(130)
+

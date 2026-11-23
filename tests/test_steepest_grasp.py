@@ -320,8 +320,10 @@ class ReobserveFlowTests(unittest.TestCase):
     def setUpClass(cls):
         sys.path.insert(0, str(SDK))
         import scripts.main as m
+        from utils import grasp_flow as gf
 
         cls.m = m
+        cls.gf = gf
 
     def _setup(self, ik_ok=True, second_grasps=None):
         m = self.m
@@ -337,14 +339,20 @@ class ReobserveFlowTests(unittest.TestCase):
         driver.get_tcp_pose = lambda: np.eye(4)
 
         self._old_est, self._old_c2b, self._old_wait = m.estimate_grasps, m._cam_to_base, m._wait_motion
-        m.estimate_grasps = lambda *a, **kw: (calls.append(("estimate",)) or (second_grasps or []))
-        m._cam_to_base = lambda *a, **kw: np.eye(4)
+        self._old_gf_est, self._old_gf_c2b = self.gf.estimate_grasps, self.gf._cam_to_base
+        est = lambda *a, **kw: (calls.append(("estimate",)) or (second_grasps or []))
+        c2b = lambda *a, **kw: np.eye(4)
+        m.estimate_grasps = est
+        m._cam_to_base = c2b
         m._wait_motion = lambda *a, **kw: calls.append(("wait",))
+        self.gf.estimate_grasps = est
+        self.gf._cam_to_base = c2b
         return calls, ctrl, cam, model, driver
 
     def tearDown(self):
         self.m.estimate_grasps, self.m._cam_to_base, self.m._wait_motion = (
             self._old_est, self._old_c2b, self._old_wait)
+        self.gf.estimate_grasps, self.gf._cam_to_base = self._old_gf_est, self._old_gf_c2b
 
     def test_success_path_and_order(self):
         obj = np.array([0.4, -0.2, 0.03])

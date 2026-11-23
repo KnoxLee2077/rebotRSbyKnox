@@ -1,6 +1,6 @@
 # AGENTS.md — rebotRS 协作规则
 
-## 0. 仓库状态（2026-11-16）
+## 0. 仓库状态（2026-11-22 更新）
 
 **主开发线在 `reference/reBot-DevArm-Grasp/` 官方抓取管线镜像内。**
 11-07 清盘移除的顶层自写应用层（src/rebot_rs、scripts/vision、
@@ -10,9 +10,11 @@ rs_kinematics、rs_grasp、rs_object_view、相机脚本、rs 入口、tests/）
 
 11-07 以来的新代码长在 DevArm-Grasp 镜像里：自写模块在
 `reference/reBot-DevArm-Grasp/utils/`（safe_exit、estop、
-ik_candidates、ik_session、motion_trace、smooth_motion、teach_lock、
-visual_servo、grasp_retry、handeye_verify、base_frame_grasp、
-lift_path、touch_test、rs_kinematics/ 等），离线校验/标定/示教脚本
+grasp_flow、teach_flow、ik_candidates、ik_geometry、arm_planner、
+ik_plan、ik_session、motion_trace、smooth_motion、teach_lock、
+visual_servo、grasp_retry、gripper_contact、handeye_verify、
+base_frame_grasp、attitude_candidates、side_gates、lift_path、
+touch_test、rs_kinematics/ 等），离线校验/标定/示教脚本
 在 `scripts/`（`*_offline_check.py` 系列），离线测试在根 `tests/`。
 对镜像内官方文件的本机改动全部登记在 `scripts/verify_sources.py`
 的 `ALLOWED_LOCAL_MODS`，新增改动必须同步登记。
@@ -21,6 +23,19 @@ lift_path、touch_test、rs_kinematics/ 等），离线校验/标定/示教脚�
 （1.1G，从未入库）、`reference/rebot_control`、`reference/RobstrideSDK`、
 `reference/dofbot_rgbd_reuse` 三个无引用参考仓库及各类缓存残留；
 `archive/` 保留 dm-20261014 与 motorbridge-e2607dc 快照。
+
+2026-11-22 核对状态与防呆记忆（详见 `docs/OPUS对话记录核对与代码状态台账-20261122.md`）：
+- **严禁误删上游快照文件**：`scripts/graspnet_camera_demo.py` 等锁定在
+  `provenance/upstream-lock.json` 中（不在 `ALLOWED_LOCAL_MODS`），删掉会导致 `verify_sources.py` 失败。
+- **已证伪方案勿重加**：J1 闭环积分摩擦补偿 `tau_i` 与开环低速辅助 `fs_assist_nm`
+  已实测+回放双重证伪（Stribeck 负阻尼区自激），J1 粘滑统一在规划层解决
+  （`j1_lead` + 线速度规划 + 非 top 关节空间 PTP）。
+- **核心现行态**：YOLO 已切 `cuda:0`（上电前 JIT 预热 + `_LiveInferWorker` 异步预览）；6 轴分轴限速
+  `[0.9, 0.9, 0.9, 1.5, 1.5, 1.5]`；`--side` 采用 `ready` 预规划 + `35°` 斜视
+  `reobserve`（锁死 `side_observe_azimuth_blend: 0`）+ `param_sweep` `55°~65°`（含
+  `pregrasp_offset_m: 0.062`, `forward_push_m: 0.012`）+ S6 `oneshot_plane_2d` 截面 2D
+  自适应与实时局部桌面防碰 + 关节空间 PTP（专属柔刹 `side_descend_*`）。横/斜抓伺服三板斧
+  （`wrap_non_top` 等）、`camera_bracket` 碰撞包络、`jaw_margin_m` 仍未开启/未标定。
 
 ## 1. 复用优先（硬性要求）
 
@@ -45,14 +60,19 @@ lift_path、touch_test、rs_kinematics/ 等），离线校验/标定/示教脚�
 | RS 硬件配置 | `reference/reBotArm_control_py/config/rebotarm.yaml` → `rebotarm_rs.yaml`（与 `config/rebotarm_rs.yaml` 同） |
 | 视觉抓取管线 | `reference/reBot-DevArm-Grasp/`（YOLOE `object_detection.py`、`ordinary_grasp_pipeline.py`、手眼标定） |
 | 上游完整性校验 | `scripts/verify_sources.py` + `provenance/upstream-lock.json`（`ALLOWED_LOCAL_MODS` 登记本机适配） |
+| SWE 任务书与交接总台账 | `docs/taskbooks/README.md`（按 `YYYYMMDD-NN` 统一归档所有任务书与交接记录） |
 | 总线/挂载 | `scripts/can_up_linux.sh`、`tools/rebot-automount/`、`tools/check_env.py` |
 | 已知隐患 | 官方 `JointGroup.get_positions()` 无反馈回退 `0.0`、`GravityCompensation.start()` 有 `disable_all()` 断电窗口——真机护栏参考 `backup/pre-purge-20261107` 的 `src/rebot_rs/gravity_comp.py` |
 
 ## 3. 验证
 
+本机专用解释器与 Git 路径（系统裸 `python3` 无 `numpy`/依赖，勿误用）：
+- Python：`/home/knox/miniforge3/envs/rebot/bin/python`
+- Git：`/home/knox/miniforge3/bin/git -c safe.directory=/mnt/rebot/rebotRS`
+
 ```bash
-python tools/check_env.py            # 环境/挂载/设备自检
-python scripts/verify_sources.py     # 10 个上游快照逐字节校验（退出码 0）
+/home/knox/miniforge3/envs/rebot/bin/python tools/check_env.py            # 环境/挂载/设备自检
+/home/knox/miniforge3/envs/rebot/bin/python scripts/verify_sources.py     # 10 个上游快照逐字节校验（退出码 0）
 ```
 
 新写的功能必须带离线测试（假电机或合成数据），测试通过才交付。

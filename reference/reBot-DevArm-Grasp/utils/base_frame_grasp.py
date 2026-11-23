@@ -190,6 +190,142 @@ def measure_top_surface_base(
     }
 
 
+def measure_local_table_z(
+    depth_mm: np.ndarray,
+    mask: Optional[np.ndarray],
+    K: np.ndarray,
+    T_cam2base: np.ndarray,
+    obj_xyz_base: Any,
+    *,
+    r_in_m: float = 0.04,
+    r_out_m: float = 0.22,
+    max_depth_m: float = 0.9,
+    min_points: int = 200,
+) -> Optional[float]:
+    """Measure local table Z (m in base frame) in a horizontal annulus around obj_xyz_base."""
+    if depth_mm is None or K is None or T_cam2base is None or obj_xyz_base is None:
+        return None
+    mm = np.asarray(depth_mm, dtype=np.float32)
+    if mm.ndim != 2:
+        return None
+    valid = np.isfinite(mm) & (mm > 0) & (mm < float(max_depth_m) * 1000.0)
+    sel = valid & ~flying_pixels(mm, valid)
+    if mask is not None:
+        m_bin = (np.asarray(mask) > 0).astype(np.uint8)
+        if m_bin.shape != mm.shape:
+            m_bin = cv2.resize(m_bin, (mm.shape[1], mm.shape[0]), interpolation=cv2.INTER_NEAREST)
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        sel &= ~(cv2.dilate(m_bin, k_dil) > 0)
+    vs, us = np.nonzero(sel)
+    if len(us) < int(min_points):
+        return None
+    z_m = mm[vs, us].astype(np.float64) / 1000.0
+    pts_cam = _points_m(us, vs, z_m, np.asarray(K, dtype=np.float64))
+    R_cb = np.asarray(T_cam2base, dtype=np.float64)
+    pts_base = pts_cam @ R_cb[:3, :3].T + R_cb[:3, 3]
+    obj = np.asarray(obj_xyz_base, dtype=np.float64).reshape(3)
+    d_xy = np.hypot(pts_base[:, 0] - float(obj[0]), pts_base[:, 1] - float(obj[1]))
+    ring = (d_xy >= float(r_in_m)) & (d_xy <= float(r_out_m)) & (pts_base[:, 2] < float(obj[2]) - 0.008)
+    if int(np.count_nonzero(ring)) < int(min_points):
+        return None
+    return float(np.median(pts_base[ring, 2]))
+
+
+def measure_protrusion_top_base(
+    depth_mm: np.ndarray,
+    K: np.ndarray,
+    T_cam2base: np.ndarray,
+    *,
+    target_top_xyz: Any,
+    finger_gap_px: Optional[Any] = None,
+    max_reassoc_px: float = 250.0,
+    min_height_m: float = 0.012,
+    max_height_m: float = 0.100,
+    band_m: float = 0.008,
+    min_points: int = 80,
+) -> Optional[dict[str, Any]]:
+    """Pure-3D depth fallback: locate a tabletop protrusion and measure its top.
+
+    2026-11-23 Phase-3 T2 (real-hardware P2): an AprilTag / glare on the top
+    face can blind the RGB detector while the depth ROI still measures the
+    block cleanly (124502: 95.4% valid depth, +60.4 mm over table). Instead
+    of a blind grasp, segment base-frame points standing ``min_height_m``
+    .. ``max_height_m`` above the LOCAL table, keep the connected blob whose
+    centroid re-associates with the planned target's predicted pixel, then
+    reuse :func:`measure_top_surface_base` on that blob — same top-band /
+    min-area-rect math as the RGB-mask path, never an RGB centroid.
+
+    Returns dict(x, y, z_top, n_top, n_used, center_px, mask) or None —
+    None means 'no protrusion found', the caller keeps target_lost.
+    """
+    if depth_mm is None or K is None or T_cam2base is None:
+        return None
+    mm = np.asarray(depth_mm, dtype=np.float32)
+    if mm.ndim != 2:
+        return None
+    T = np.asarray(T_cam2base, dtype=np.float64)
+    K64 = np.asarray(K, dtype=np.float64)
+    valid = np.isfinite(mm) & (mm >= 100.0) & (mm <= 400.0)
+    sel = valid & ~flying_pixels(mm, valid)
+    h_img = int(mm.shape[0])
+    if finger_gap_px is not None:
+        try:
+            v_thr = int(
+                min(float(finger_gap_px[0][1]), float(finger_gap_px[1][1]))
+            ) - 10
+        except (TypeError, ValueError, IndexError):
+            v_thr = h_img - int(round(0.28 * h_img))
+    else:
+        v_thr = h_img - int(round(0.28 * h_img))
+    if 0 < v_thr < h_img:
+        sel[v_thr:, :] = False
+    vs, us = np.nonzero(sel)
+    if len(us) < int(min_points):
+        return None
+    z_m = mm[vs, us].astype(np.float64) / 1000.0
+    pts_cam = _points_m(us, vs, z_m, K64)
+    pts_base = pts_cam @ T[:3, :3].T + T[:3, 3]
+
+    z_tbl = measure_local_table_z(
+        depth_mm, None, K64, T, target_top_xyz)
+    if z_tbl is None or not math.isfinite(float(z_tbl)):
+        z_tbl = float(np.quantile(pts_base[:, 2], 0.25))
+    prot = (pts_base[:, 2] >= float(z_tbl) + float(min_height_m)) & (
+        pts_base[:, 2] <= float(z_tbl) + float(max_height_m))
+    if int(np.count_nonzero(prot)) < int(min_points):
+        return None
+    prot_img = np.zeros(mm.shape, dtype=np.uint8)
+    prot_img[vs[prot], us[prot]] = 1
+    prot_img = cv2.morphologyEx(
+        prot_img, cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    n_cc, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        prot_img, connectivity=8)
+    pred_px = predict_pixel(target_top_xyz, T, K64)
+    if pred_px is None or n_cc <= 1:
+        return None
+    px, py = float(pred_px[0]), float(pred_px[1])
+    best_i, best_d = -1, float(max_reassoc_px)
+    for i in range(1, n_cc):
+        if float(stats[i, cv2.CC_STAT_AREA]) < float(min_points):
+            continue
+        d = float(math.hypot(
+            float(centroids[i][0]) - px, float(centroids[i][1]) - py))
+        if d <= best_d:
+            best_i, best_d = i, d
+    if best_i < 0:
+        return None
+    cc_mask = (labels == best_i).astype(np.uint8)
+    meas = measure_top_surface_base(
+        depth_mm, cc_mask, K64, T,
+        erode_px=0, band_m=band_m, min_points=min_points)
+    if meas is None:
+        return None
+    meas["center_px"] = (float(centroids[best_i][0]), float(centroids[best_i][1]))
+    meas["mask"] = cc_mask
+    return meas
+
+
 # ---------------------------------------------------------------------------
 # H2: per-frame table plane + T_cam2base correction
 # ---------------------------------------------------------------------------
@@ -661,6 +797,84 @@ def observe_pose_for(
     return mat4_to_pose6d(T_tcp)
 
 
+def side_observe_pose_for(
+    target_base: np.ndarray,
+    cam_dist_m: float,
+    T_hand_eye: np.ndarray,
+    tilt_from_vertical_deg: float = 35.0,
+    *,
+    approach_azimuth_rad: Optional[float] = None,
+    azimuth_blend: float = 0.5,
+    max_azimuth_offset_deg: float = 35.0,
+) -> tuple[float, ...]:
+    """TCP 6d pose for --side observation: the camera looks at `target_base`
+    from behind/above along the base->object radial, with the optical axis
+    `tilt_from_vertical_deg` off straight-down (0 -> degenerates to
+    observe_pose_for, 90 -> level view).
+
+    Why: the straight-down observe pose sits at the opposite end of the
+    wrist's range from a ~75-deg side pregrasp (~289 deg of joint travel
+    between them) and its near-vertical wrist runs out of joint margin past
+    r~0.56 m (observe_ik_failed). Tilting the optical axis toward the
+    approach direction parks the wrist halfway toward the side-grasp
+    branch, keeping the reobserve move IK-solvable at full reach and the
+    observe->pregrasp leg short.
+
+    `approach_azimuth_rad` (2026-11-21 --side ready preplan): the winning
+    approach azimuth from the ready-position candidate selection. The pure
+    radial azimuth is rotated toward it by `azimuth_blend` (default 0.5 =
+    halfway), clamped to +/-`max_azimuth_offset_deg` — an obliquely-placed
+    block whose approach sits ~30deg off radial no longer forces the wrist
+    to unwind through a near-radial observe before turning back to the
+    pregrasp branch (170318: 221deg joint travel -> ~141deg). None /
+    non-finite / blend<=0 keeps the historical pure-radial pose
+    bit-identical. The camera still aims at the target either way —
+    cam_pos = target - cam_z*cam_dist by construction.
+
+    Camera position = target - cam_z*cam_dist (inward-radial and above).
+    cam_x starts azimuth-tangent (cross(up, cam_z)); the in-plane roll
+    about cam_z is then set by theta = atan2(T_he[0,0], T_he[0,1]) — the
+    same "tool_x XY tangent-free" alignment observe_pose_for uses, which
+    reduces to its exact frame at tilt=0.
+    """
+    p = np.asarray(target_base, dtype=np.float64)
+    T_he = np.asarray(T_hand_eye, dtype=np.float64)
+    tilt = math.radians(float(tilt_from_vertical_deg))
+    ox, oy = float(p[0]), float(p[1])
+    az_radial = math.atan2(oy, ox) if math.hypot(ox, oy) >= 1e-6 else 0.0
+    if approach_azimuth_rad is None \
+            or not math.isfinite(float(approach_azimuth_rad)) \
+            or float(azimuth_blend) <= 0.0:
+        az = az_radial
+    else:
+        blend = min(max(float(azimuth_blend), 0.0), 1.0)
+        lim = math.radians(max(float(max_azimuth_offset_deg), 0.0))
+        delta = float(np.clip(
+            _ang_diff(float(approach_azimuth_rad), az_radial) * blend,
+            -lim, +lim))
+        az = az_radial + delta
+    ca, sa = math.cos(az), math.sin(az)
+
+    cam_z = np.array([math.sin(tilt) * ca, math.sin(tilt) * sa, -math.cos(tilt)])
+    cam_pos = p - cam_z * float(cam_dist_m)
+
+    cam_x = np.cross(np.array([0.0, 0.0, 1.0]), cam_z)
+    nx = float(np.linalg.norm(cam_x))
+    if nx < 1e-9:
+        return observe_pose_for(p, float(cam_dist_m), T_he)
+    cam_x /= nx
+    cam_y = np.cross(cam_z, cam_x)
+
+    theta = math.atan2(float(T_he[0, 0]), float(T_he[0, 1]))
+    ct, st = math.cos(theta), math.sin(theta)
+    cam_x, cam_y = ct * cam_x + st * cam_y, -st * cam_x + ct * cam_y
+
+    T_cam = np.eye(4)
+    T_cam[:3, :3] = np.column_stack([cam_x, cam_y, cam_z])
+    T_cam[:3, 3] = cam_pos
+    return mat4_to_pose6d(T_cam @ np.linalg.inv(T_he))
+
+
 def predict_pixel(point_base: np.ndarray, T_cam2base: np.ndarray, K: np.ndarray) -> Optional[tuple[float, float]]:
     """Project a base-frame point into pixels of the CURRENT camera pose."""
     T = np.asarray(T_cam2base, dtype=np.float64)
@@ -812,13 +1026,205 @@ def make_controller_ik_check(controller: Any, *, min_joint_margin_rad: float = m
         target = pos_rot_to_se3(T[:3, 3].copy(), T[:3, :3].copy())
         r = solve_ik(model, data, fid, target, np.asarray(q_seed, dtype=np.float64), params, controlled_joints=n)
         if not r.success:
+            check.last_reason = "no_ik"
             return None
         q = np.asarray(r.q[:n], dtype=np.float64)
-        if np.any(q < lo) or np.any(q > hi):
+        bad = np.nonzero((q < lo) | (q > hi))[0]
+        if bad.size:
+            check.last_reason = f"limit J{int(bad[0]) + 1}"
             return None
+        check.last_reason = ""
         return q
 
+    check.last_reason = ""
     return check
+
+
+def _steepest_axis_candidates(grasp: Any, open_xy: np.ndarray, *,
+                              j1_azimuth: float, square_ratio: float,
+                              max_open_m: float) -> tuple[list[tuple[str, np.ndarray]], float]:
+    """Ordered (label, open-axis) list the steepest search tries, plus the
+    object aspect ratio (shared by _solve_steepest and the attitude pool so
+    both enumerate candidates in exactly the same order)."""
+    jaw = float(getattr(grasp, "jaw_width_m", 0.0) or 0.0)
+    obj_len = float(getattr(grasp, "object_length_m", 0.0) or 0.0)
+    ratio = obj_len / jaw if jaw > 1e-6 and obj_len > 0 else float("inf")
+
+    cands: list[tuple[str, np.ndarray]] = [("short", open_xy)]
+    if 0.0 < obj_len <= max_open_m:
+        cands.append(("long", np.array([-open_xy[1], open_xy[0], 0.0])))
+
+    def axis_outward_az(oxy: np.ndarray) -> float:
+        th = math.atan2(float(oxy[1]), float(oxy[0]))
+        return min((th - math.pi / 2.0, th + math.pi / 2.0), key=lambda c: abs(_ang_diff(c, j1_azimuth)))
+
+    # Only near-square objects reorder axes by outward alignment; elongated
+    # blocks keep "short" as candidate #0 at every tilt and try "long" second.
+    if ratio < square_ratio:
+        cands.sort(key=lambda c: abs(_ang_diff(axis_outward_az(c[1]), j1_azimuth)))
+    return cands, ratio
+
+
+def _iter_steepest_poses(
+    target: np.ndarray,
+    open_xy: np.ndarray,
+    grasp: Any,
+    *,
+    j1_azimuth: float,
+    pregrasp_offset_m: float,
+    insertion_depth_m: float,
+    z_floor_m: float,
+    fingertip_beyond_tcp_m: float,
+    max_tilt_deg: float,
+    step_deg: float,
+    square_ratio: float,
+    max_open_m: float,
+    finger_half_thickness_m: float = 0.008,
+):
+    """Yield one pose dict per (tilt, open axis, lean direction) the steepest
+    search evaluates, in the exact order ``_solve_steepest`` tries them.
+
+    Pure geometry — no IK. Each dict carries tilt_rad/tilt_deg, axis/dir
+    labels, the canonicalised TCP rotation ``R``, the grasp/pregrasp/midpoint
+    transforms ``T_g``/``T_p``/``T_m`` and the table-floor diagnostics
+    (``floor_z``, ``clamped``, ``raw_pz``). Shared by ``_solve_steepest``
+    (first feasible wins) and utils/attitude_candidates.py (full scored pool).
+    """
+    cands, _ratio = _steepest_axis_candidates(
+        grasp, open_xy, j1_azimuth=j1_azimuth,
+        square_ratio=square_ratio, max_open_m=max_open_m)
+
+    tilts = [math.radians(t) for t in np.arange(0.0, max_tilt_deg + 1e-9, step_deg)]
+    for tilt in tilts:
+        for label, oxy in cands:
+            th = math.atan2(float(oxy[1]), float(oxy[0]))
+            outward = min((th - math.pi / 2.0, th + math.pi / 2.0), key=lambda c: abs(_ang_diff(c, j1_azimuth)))
+            inward = th + math.pi / 2.0 if abs(_ang_diff(outward, th - math.pi / 2.0)) < 1e-9 else th - math.pi / 2.0
+            azimuths = [("outward", outward)] if tilt < 1e-12 else [("outward", outward), ("inward", inward)]
+            for dir_label, psi in azimuths:
+                R = canonicalize_parallel_gripper_tcp_rotation(_tilted_rotation(oxy, tilt, psi))
+                T_g, T_p, T_m, floor_z, clamped, raw_pz = _poses_for_rotation(
+                    R, target,
+                    pregrasp_offset_m=pregrasp_offset_m,
+                    insertion_depth_m=insertion_depth_m,
+                    z_floor_m=z_floor_m,
+                    fingertip_beyond_tcp_m=fingertip_beyond_tcp_m,
+                    finger_half_thickness_m=finger_half_thickness_m)
+                yield {
+                    "tilt_rad": float(tilt),
+                    "tilt_deg": float(math.degrees(tilt)),
+                    "axis": label,
+                    "dir": dir_label,
+                    "open_xy": np.asarray(oxy, dtype=np.float64),
+                    "R": R,
+                    "T_g": T_g,
+                    "T_p": T_p,
+                    "T_m": T_m,
+                    "floor_z": float(floor_z),
+                    "clamped": bool(clamped),
+                    "raw_pz": float(raw_pz),
+                }
+
+
+# URDF gripper_end_0 (pla7_green.STL) front-lower housing corner in gripper_end (TCP) frame:
+# v_tcp = (-0.0831, ±0.0125, ±0.0340) m -> half height 34 mm, rear offset 83 mm behind TCP.
+PALM_HOUSING_HALF_Z_M: float = 0.034
+PALM_HOUSING_BACK_X_M: float = 0.083
+
+
+def fingertip_floor_drop_m(
+    R: np.ndarray,
+    fingertip_beyond_tcp_m: float = 0.0,
+    finger_half_thickness_m: float = 0.008,
+) -> float:
+    """Vertical drop (m) of the lowest fingertip/body edge below TCP (shared with _poses_for_rotation)."""
+    R_arr = np.asarray(R, dtype=np.float64)
+    tool_x = R_arr[:, 0]
+    tool_z = R_arr[:, 2]
+    return float(
+        float(fingertip_beyond_tcp_m) * abs(float(tool_x[2]))
+        + float(finger_half_thickness_m) * abs(float(tool_z[2]))
+    )
+
+
+def palm_housing_floor_drop_m(
+    R: np.ndarray,
+    palm_half_z_m: float = PALM_HOUSING_HALF_Z_M,
+    palm_back_x_m: float = PALM_HOUSING_BACK_X_M,
+) -> float:
+    """Vertical drop (m) of the gripper front housing bottom corner below TCP.
+
+    In TCP frame the front housing bottom corners sit at (-palm_back_x_m, ±y, ±palm_half_z_m).
+    Their base-Z offset relative to TCP is (-palm_back_x_m * tool_x[2] - palm_half_z_m * |tool_z[2]|),
+    so the drop below TCP is max(0, palm_half_z_m * |tool_z[2]| + palm_back_x_m * tool_x[2]).
+    """
+    R_arr = np.asarray(R, dtype=np.float64)
+    tool_x = R_arr[:, 0]
+    tool_z = R_arr[:, 2]
+    return float(
+        max(0.0, float(palm_half_z_m) * abs(float(tool_z[2])) + float(palm_back_x_m) * float(tool_x[2]))
+    )
+
+
+def _poses_for_rotation(
+    R: np.ndarray,
+    target: np.ndarray,
+    *,
+    pregrasp_offset_m: float,
+    insertion_depth_m: float,
+    z_floor_m: float,
+    fingertip_beyond_tcp_m: float,
+    finger_half_thickness_m: float = 0.008,
+    forward_push_m: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, bool, float]:
+    """(T_grasp, T_pre, T_mid, floor_z, clamped, raw_pz) for one TCP rotation.
+
+    Shared pose construction of the steepest/parametric family: grasp point =
+    measured top centre pushed `insertion_depth_m` straight down base -Z,
+    raised only as far as the fingertip floor demands; pregrasp backs off
+    along -tool_x; midpoint sits halfway between the two positions.
+
+    ``forward_push_m`` (2026-11-22 --side task book T2, default 0 = legacy
+    bit-identical) slides the grasp point horizontally along the infeed
+    direction by ``forward_push_m * |tool_x[:2]|`` = ``forward_push_m *
+    sin(tilt)`` — the finger pad then lands on the block centre instead of
+    the fingertip vertex (pla_left.STL origin sits at the tip, -18 mm off
+    the pad centre: the 194028/194048 empty-grasp scrape). tilt=0 gives
+    tool_x[:2]=0 so vertical poses are strictly unchanged. ``T_p``/``T_m``
+    are built from the shifted ``p_g`` as usual.
+    """
+    tool_x = R[:, 0]
+    tool_z = R[:, 2]
+    p_g = np.asarray(target, dtype=np.float64).copy()
+    p_g[2] -= float(insertion_depth_m)
+    # The fingertips extend `fingertip_beyond_tcp_m` along +tool_x
+    # past the TCP, so the lowest fingertip sits at
+    # p_g.z - L*|tool_x.z| = p_g.z - L*cos(tilt). Clamp the TCP so
+    # that point stays above the measured table + clearance.
+    # (L pending the H0 --stop measurement on a known-height block;
+    # L=0 reproduces the old TCP-at-tip floor.)
+    # 2026-11-21 --side task book (T2-A): the finger BODY also extends
+    # finger_half_thickness_m along +/-tool_z — at tilt the old formula
+    # missed t/2*|tool_z.z| (~7.5 mm at 70 deg, 81% of the true margin),
+    # letting lateral candidates floor-clamp too low. tilt~0 -> tool_z.z~0
+    # -> the new term vanishes and the vertical floor is unchanged.
+    floor_z = z_floor_m + fingertip_floor_drop_m(R, fingertip_beyond_tcp_m, finger_half_thickness_m)
+    raw_pz = float(p_g[2])
+    clamped = raw_pz < floor_z
+    if clamped:
+        p_g[2] = floor_z
+    if float(forward_push_m) != 0.0:
+        p_g[:2] += tool_x[:2] * float(forward_push_m)
+    T_g = np.eye(4)
+    T_g[:3, :3] = R
+    T_g[:3, 3] = p_g
+    T_p = np.eye(4)
+    T_p[:3, :3] = R
+    T_p[:3, 3] = p_g - tool_x * float(pregrasp_offset_m)
+    T_m = np.eye(4)
+    T_m[:3, :3] = R
+    T_m[:3, 3] = 0.5 * (T_p[:3, 3] + T_g[:3, 3])
+    return T_g, T_p, T_m, float(floor_z), bool(clamped), float(raw_pz)
 
 
 def _solve_steepest(
@@ -837,6 +1243,7 @@ def _solve_steepest(
     step_deg: float,
     square_ratio: float,
     max_open_m: float,
+    finger_half_thickness_m: float = 0.008,
 ) -> tuple[Optional[tuple[float, ...]], Optional[tuple[float, ...]], dict[str, Any]]:
     """Minimal tilt from vertical such that pregrasp, grasp and the midpoint
     of the descent are all IK-reachable on the execution chain.
@@ -848,76 +1255,40 @@ def _solve_steepest(
     near-square objects (``ratio < square_ratio``); otherwise short stays first.
     Fails -> (None, None, info).
     """
-    jaw = float(getattr(grasp, "jaw_width_m", 0.0) or 0.0)
-    obj_len = float(getattr(grasp, "object_length_m", 0.0) or 0.0)
-    ratio = obj_len / jaw if jaw > 1e-6 and obj_len > 0 else float("inf")
-
-    cands: list[tuple[str, np.ndarray]] = [("short", open_xy)]
-    if 0.0 < obj_len <= max_open_m:
-        cands.append(("long", np.array([-open_xy[1], open_xy[0], 0.0])))
-
-    def axis_outward_az(oxy: np.ndarray) -> float:
-        th = math.atan2(float(oxy[1]), float(oxy[0]))
-        return min((th - math.pi / 2.0, th + math.pi / 2.0), key=lambda c: abs(_ang_diff(c, j1_azimuth)))
-
-    # Only near-square objects reorder axes by outward alignment; elongated
-    # blocks keep "short" as candidate #0 at every tilt and try "long" second.
-    if ratio < square_ratio:
-        cands.sort(key=lambda c: abs(_ang_diff(axis_outward_az(c[1]), j1_azimuth)))
+    _cands, ratio = _steepest_axis_candidates(
+        grasp, open_xy, j1_azimuth=j1_azimuth,
+        square_ratio=square_ratio, max_open_m=max_open_m)
 
     info: dict[str, Any] = {"search": [], "ratio": ratio}
-    tilts = [math.radians(t) for t in np.arange(0.0, max_tilt_deg + 1e-9, step_deg)]
-    for tilt in tilts:
-        for label, oxy in cands:
-            th = math.atan2(float(oxy[1]), float(oxy[0]))
-            outward = min((th - math.pi / 2.0, th + math.pi / 2.0), key=lambda c: abs(_ang_diff(c, j1_azimuth)))
-            inward = th + math.pi / 2.0 if abs(_ang_diff(outward, th - math.pi / 2.0)) < 1e-9 else th - math.pi / 2.0
-            azimuths = [("outward", outward)] if tilt < 1e-12 else [("outward", outward), ("inward", inward)]
-            for dir_label, psi in azimuths:
-                R = canonicalize_parallel_gripper_tcp_rotation(_tilted_rotation(oxy, tilt, psi))
-                tool_x = R[:, 0]
-                p_g = np.asarray(target, dtype=np.float64).copy()
-                p_g[2] -= float(insertion_depth_m)
-                # The fingertips extend `fingertip_beyond_tcp_m` along +tool_x
-                # past the TCP, so the lowest fingertip sits at
-                # p_g.z - L*|tool_x.z| = p_g.z - L*cos(tilt). Clamp the TCP so
-                # that point stays above the measured table + clearance.
-                # (L pending the H0 --stop measurement on a known-height block;
-                # L=0 reproduces the old TCP-at-tip floor.)
-                floor_z = z_floor_m + float(fingertip_beyond_tcp_m) * abs(float(tool_x[2]))
-                raw_pz = float(p_g[2])
-                clamped = raw_pz < floor_z
-                if clamped:
-                    p_g[2] = floor_z
-                T_g = np.eye(4)
-                T_g[:3, :3] = R
-                T_g[:3, 3] = p_g
-                T_p = np.eye(4)
-                T_p[:3, :3] = R
-                T_p[:3, 3] = p_g - tool_x * float(pregrasp_offset_m)
-                T_m = np.eye(4)
-                T_m[:3, :3] = R
-                T_m[:3, 3] = 0.5 * (T_p[:3, 3] + T_g[:3, 3])
-
-                q_pre = ik_check(T_p, q_seed)
-                ok = q_pre is not None
-                q_g = ik_check(T_g, q_pre) if ok else None
-                ok = q_g is not None
-                q_m = ik_check(T_m, q_pre) if ok else None
-                ok = q_m is not None
-                info["search"].append({
-                    "tilt_deg": round(math.degrees(tilt), 1),
-                    "axis": label,
-                    "dir": dir_label,
-                    "ok": bool(ok),
-                })
-                if ok:
-                    info.update(tilt_deg=round(math.degrees(tilt), 1), tilt_dir=dir_label,
-                                open_axis=label, z_floor_m=floor_z,
-                                chosen_open_dir_xy=oxy[:2].tolist(),
-                                calculated_grasp_z_m=raw_pz,
-                                z_clamped=bool(clamped))
-                    return mat4_to_pose6d(T_g), mat4_to_pose6d(T_p), info
+    for pose in _iter_steepest_poses(
+            target, open_xy, grasp,
+            j1_azimuth=j1_azimuth,
+            pregrasp_offset_m=pregrasp_offset_m,
+            insertion_depth_m=insertion_depth_m,
+            z_floor_m=z_floor_m,
+            fingertip_beyond_tcp_m=fingertip_beyond_tcp_m,
+            max_tilt_deg=max_tilt_deg, step_deg=step_deg,
+            square_ratio=square_ratio, max_open_m=max_open_m,
+            finger_half_thickness_m=finger_half_thickness_m):
+        q_pre = ik_check(pose["T_p"], q_seed)
+        ok = q_pre is not None
+        q_g = ik_check(pose["T_g"], q_pre) if ok else None
+        ok = q_g is not None
+        q_m = ik_check(pose["T_m"], q_pre) if ok else None
+        ok = q_m is not None
+        info["search"].append({
+            "tilt_deg": round(pose["tilt_deg"], 1),
+            "axis": pose["axis"],
+            "dir": pose["dir"],
+            "ok": bool(ok),
+        })
+        if ok:
+            info.update(tilt_deg=round(pose["tilt_deg"], 1), tilt_dir=pose["dir"],
+                        open_axis=pose["axis"], z_floor_m=pose["floor_z"],
+                        chosen_open_dir_xy=pose["open_xy"][:2].tolist(),
+                        calculated_grasp_z_m=pose["raw_pz"],
+                        z_clamped=pose["clamped"])
+            return mat4_to_pose6d(pose["T_g"]), mat4_to_pose6d(pose["T_p"]), info
 
     info["rejected"] = "object too far or unfavourable orientation — move it closer or rotate it"
     return None, None, info
@@ -950,6 +1321,7 @@ def build_base_frame_grasp(
     steepest_fallback: str = "camera_ray",
     fallback_max_reach_m: Optional[float] = None,
     fingertip_beyond_tcp_m: float = 0.0,
+    finger_half_thickness_m: Optional[float] = None,
     table_plane: Optional[dict[str, Any]] = None,
     max_reach_m: float = 0.45,
 ) -> tuple[Optional[tuple[float, ...]], Optional[tuple[float, ...]], dict[str, Any]]:
@@ -1024,13 +1396,19 @@ def build_base_frame_grasp(
                            if table_plane is not None else float(table_z_m))
             z_floor = max(table_z_eff + float(fingertip_clearance_m), float(min_base_z_m))
             info["z_floor_table_m"] = table_z_eff
+            # T2-A: None -> the yaml-measured 8 mm (callers that know their
+            # configured value pass it explicitly; the old missing-term bug
+            # must not silently persist on un-plumbed paths).
+            fht_eff = (0.008 if finger_half_thickness_m is None
+                       else float(finger_half_thickness_m))
             grasp6d, pre6d, st_info = _solve_steepest(
                 target, open_xy, grasp,
                 j1_azimuth=j1_azimuth, ik_check=ik_check, q_seed=q_seed,
                 pregrasp_offset_m=pregrasp_offset_m, insertion_depth_m=insertion_depth_m,
                 z_floor_m=z_floor, fingertip_beyond_tcp_m=fingertip_beyond_tcp_m,
                 max_tilt_deg=steepest_max_tilt_deg, step_deg=steepest_step_deg,
-                square_ratio=steepest_square_ratio, max_open_m=steepest_max_open_m)
+                square_ratio=steepest_square_ratio, max_open_m=steepest_max_open_m,
+                finger_half_thickness_m=fht_eff)
             info.update(st_info)
             info["open_dir_xy"] = st_info.pop("chosen_open_dir_xy", open_xy[:2].tolist())
             if grasp6d is not None or fb_mode == "reject":

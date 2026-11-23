@@ -374,6 +374,10 @@ class EStop:
         self._last_tick: Optional[float] = None
         self._q_out: Optional[np.ndarray] = None
         self.qd_out: Optional[np.ndarray] = None   # MIT velocity feed-forward of _q_out
+        # 2026-11-23 Phase-2 T4: MIT acceleration channel of _q_out — the
+        # FREEZE quartic's analytic qdd so GraspDriver's inertia FF can
+        # brake actively; zeros whenever no ramp is running.
+        self.qdd_out: Optional[np.ndarray] = None
         self._q_end: Optional[np.ndarray] = None
         self.sent_log: Optional[list] = None   # set to [] in simulations
         self.context = "idle"
@@ -538,14 +542,23 @@ class EStop:
             self._worker = threading.Thread(target=self._plan_worker, name="estop-plan", daemon=True)
             self._worker.start()
         qd = None
+        qdd = None
         if st == FREEZE:
             tau = now - self._t0
             if tau >= self._T_ramp:
                 q = self._q_hold
                 self._state = HOLD
             else:
-                q = self._q0 + self._v0 * (tau - tau * tau / (2.0 * self._T_ramp))
-                qd = self._v0 * (1.0 - tau / self._T_ramp)
+                # 2026-11-23 Phase-2 T4: quartic soft-brake (same polynomial
+                # as smooth_motion.stop_profile) — q = q0 + v0*T*(s - s^3 +
+                # s^4/2). Terminal pose still exactly q0 + v0*T/2 = _q_hold,
+                # but qdd(0)=qdd(T)=0: no more ±freeze_decel acceleration
+                # step at either end of the ramp. qdd feeds the inertia FF.
+                s = tau / self._T_ramp
+                s2, s3 = s * s, s * s * s
+                q = self._q0 + self._v0 * self._T_ramp * (s - s3 + 0.5 * s2 * s2)
+                qd = self._v0 * (1.0 - 3.0 * s2 + 2.0 * s3)
+                qdd = (self._v0 / self._T_ramp) * (-6.0 * s + 6.0 * s2)
         elif st == HOLD:
             q = self._q_hold
             if self._plan_ready:
@@ -580,6 +593,7 @@ class EStop:
             q = self._q_end if self._q_end is not None else self._q_hold
         self._q_out = np.array(q, dtype=np.float64)
         self.qd_out = np.zeros(self.n) if qd is None else np.clip(np.asarray(qd, dtype=np.float64), -1.0, 1.0)
+        self.qdd_out = np.zeros(self.n) if qdd is None else np.asarray(qdd, dtype=np.float64)
         if self.sent_log is not None:
             self.sent_log.append((now, self._q_out.copy(), self._state))
         return self._q_out
@@ -749,6 +763,42 @@ def _keyboard_event_nodes() -> list[str]:
             if h.startswith("event"):
                 nodes.append("/dev/input/" + h)
     return nodes
+
+
+def diagnose_evdev_access(nodes: Optional[list[str]] = None) -> tuple[bool, str]:
+    """Precise /dev/input access diagnosis for the --side startup gate
+    (2026-11-23 Phase-2 T5).
+
+    Returns ``(ok, reason)``:
+      * ``(True, "ok")``              — at least one keyboard node is R_OK;
+      * ``(False, "no_device")``      — no keyboard nodes at all;
+      * ``(False, "relogin_needed")`` — the user IS in /etc/group 'input'
+        but this process has not inherited the gid (the usermod landed but
+        the session predates it — log out/in once or run via ``sg input -c``);
+      * ``(False, "not_in_group")``   — nodes exist but are unreadable and
+        the user is not in the input group at all.
+    """
+    if nodes is None:
+        nodes = _keyboard_event_nodes()
+    for p in nodes:
+        try:
+            if os.access(p, os.R_OK):
+                return True, "ok"
+        except Exception:
+            continue
+    if not nodes:
+        return False, "no_device"
+    try:
+        import grp
+        import pwd
+        gr = grp.getgrnam("input")
+        pw = pwd.getpwuid(os.getuid())
+        in_group = (pw.pw_gid == gr.gr_gid) or (pw.pw_name in gr.gr_mem)
+        if in_group and gr.gr_gid not in os.getgroups():
+            return False, "relogin_needed"
+    except (ImportError, KeyError, OSError):
+        pass
+    return False, "not_in_group"
 
 
 class EvdevChord:

@@ -32,7 +32,31 @@ import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
-LOG = PROJECT_ROOT / "Log/stop/20261110-191655_orange_rectangular_block"
+_PREFERRED_LOG = "20261110-191655_orange_rectangular_block"
+
+
+def _resolve_log() -> Path:
+    """Fixture capture dir: prefer the historical 20261110 run; if it was
+    purged fall back to the newest Log/stop capture whose info.json carries
+    the fields plan_trajs needs (T_hand_eye, final_pregrasp6d)."""
+    pref = PROJECT_ROOT / "Log/stop" / _PREFERRED_LOG
+    if (pref / "info.json").exists():
+        return pref
+    cands = sorted((PROJECT_ROOT / "Log/stop").glob("*/info.json"),
+                   key=lambda p: p.parent.name, reverse=True)
+    for p in cands:
+        try:
+            info = json.loads(p.read_text())
+        except Exception:
+            continue
+        if "T_hand_eye" in info and "final_pregrasp6d" in info:
+            return p.parent
+    raise FileNotFoundError(
+        "no usable Log/stop capture (needs info.json with T_hand_eye + "
+        "final_pregrasp6d); run a grasp first")
+
+
+LOG = _resolve_log()
 KP = np.array([50, 150, 150, 50, 50, 50.0])
 KD = np.array([3, 10, 10, 5, 4, 4.0])
 INERTIA = np.array([0.05, 0.15, 0.08, 0.01, 0.005, 0.005])
@@ -60,7 +84,8 @@ def plan_trajs(cfg):
     gcfg = cfg["grasp_pipeline"]["grasp"]
     ik_cfg = gcfg.get("ik_candidates") or {}
     planner, pp, lim = build_planner(np.asarray(info["T_hand_eye"]), gcfg, ik_cfg, lambda x, y: 0.0)
-    q_home = ready_q_offline(planner, cfg["robot"]["ready_pose"], np.asarray(info["q_cmd_rad"]))
+    seed = np.asarray(info.get("q_cmd_rad", np.zeros(6)), dtype=np.float64)[:6]
+    q_home = ready_q_offline(planner, cfg["robot"]["ready_pose"], seed)
     q_meas0 = q_home + SAG
     from reBotArm_control_py.kinematics.inverse_kinematics import pos_rot_to_se3
     x, y, z, rx, ry, rz = info["final_pregrasp6d"]

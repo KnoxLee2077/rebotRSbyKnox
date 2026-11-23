@@ -831,10 +831,15 @@ class IKSession:
         cls = str(getattr(self.best, "class_name", "object")).replace(" ", "_")
         self.out_dir = self.project_root / "Log" / "ik" / f"{stamp}_{cls}"
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(self.out_dir / "snapshot.png"), self.snap_color)
-        cv2.imwrite(str(self.out_dir / "depth_mm.png"), self.snap_depth)
-        if getattr(self.best, "mask", None) is not None:
-            cv2.imwrite(str(self.out_dir / "mask.png"), (np.asarray(self.best.mask) > 0).astype(np.uint8) * 255)
+        # Image dumps share the --log switch (robot.motion_trace.enabled):
+        # gd._trace is None when it is off, so they are skipped entirely.
+        tr = getattr(self.gd, "_trace", None)
+        dump_imgs = tr is not None and tr.enabled
+        if dump_imgs:
+            cv2.imwrite(str(self.out_dir / "snapshot.png"), self.snap_color)
+            cv2.imwrite(str(self.out_dir / "depth_mm.png"), self.snap_depth)
+            if getattr(self.best, "mask", None) is not None:
+                cv2.imwrite(str(self.out_dir / "mask.png"), (np.asarray(self.best.mask) > 0).astype(np.uint8) * 255)
         self.record["retry_of"] = self.retry_of
         self.record.update(time=stamp, class_name=getattr(self.best, "class_name", None),
                            conf=getattr(self.best, "conf", None), K=self.K, T_cam2base=self.T_c2b,
@@ -862,7 +867,8 @@ class IKSession:
               f"short_az={frame['short_az_deg']:.1f}deg ({frame['axis_source']}){extra}  "
               f"planned in {self.record['plan_time_s']:.2f}s")
         self._print_candidates()
-        cv2.imwrite(str(self.out_dir / "candidates.jpg"), self._overlay(self.snap_display, self._cand_lines(), live=False))
+        if dump_imgs:
+            cv2.imwrite(str(self.out_dir / "candidates.jpg"), self._overlay(self.snap_display, self._cand_lines(), live=False))
         self._save()
         feas = [c for c in self.cands if c["feasible"]]
         if not feas:

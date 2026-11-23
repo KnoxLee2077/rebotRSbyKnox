@@ -50,6 +50,8 @@ def run_main(q0, script, inputs):
     M.make_camera = lambda cfg: H.FakeCam()
     M.load_yolo = lambda cfg, project_root=None: (H.SimpleNamespace(predict=lambda *a, **k: []), {})
     M.estimate_grasps = lambda *a, **k: []
+    H._GF.estimate_grasps = M.estimate_grasps
+    H._TF.estimate_grasps = M.estimate_grasps
     base = H.ES  # noqa
     lc0 = M.load_config if not hasattr(M, "_lc0") else M._lc0
     M._lc0 = lc0
@@ -266,14 +268,29 @@ def gripper_case(raw0, driver_path=None):
 
 
 def sc_gripper():
-    print("\n=== gripper start positions (open range 0..4.51 rad physical) — max physical COMMAND over open/grasp/release")
+    # Physical open ceiling follows the LIVE config the driver resolves:
+    # commands stop at _open_soft_limit = 0.98 * angle_open (rs re-zeroed
+    # 2026-11-19 -> 4.8, so 4.70 — below official 5.0). The old hardcoded
+    # 4.51 bound was the pre-recalibration limit.
+    from drivers.robot.grasp_driver import selected_arm_config
+    sel = selected_arm_config(H.CFG["robot"].get("repo_root"))
+    open_hi = 0.98 * abs(float(H.CFG["robot"]["gripper"][sel.arm_type]["angle_open"]))
+    print(f"\n=== gripper start positions (open range 0..{open_hi:.2f} rad physical) — max physical COMMAND over open/grasp/release")
     old = str(H.ROOT / "drivers/robot/grasp_driver.py.bak-20261110-smooth")
+    have_old = Path(old).is_file()
+    if not have_old:
+        # Pre-11-10 driver snapshot was never committed and is unrecoverable;
+        # the BEFORE column is cosmetic — the AFTER assertions below are the
+        # actual 2pi-wrap protection checks and still run on the live driver.
+        print("  [SKIP] BEFORE column: grasp_driver.py.bak-20261110-smooth fixture purged")
     for raw0 in (-6.255, 0.0, 4.51, 4.62, -0.10, -0.40, 5.30):
-        b = gripper_case(raw0, old)
+        b = gripper_case(raw0, old) if have_old else None
         a = gripper_case(raw0)
-        print(f"  raw start {raw0:+.3f}: BEFORE max {b[0]:+.2f} min {b[1]:+.2f} | AFTER max {a[0]:+.2f} min {a[1]:+.2f}"
+        before = f"BEFORE max {b[0]:+.2f} min {b[1]:+.2f}" if b else "BEFORE n/a"
+        print(f"  raw start {raw0:+.3f}: {before} | AFTER max {a[0]:+.2f} min {a[1]:+.2f}"
               f" locked={'yes' if a[2] else 'no'} err={a[3]}")
-        check(f"start {raw0:+.3f}: never beyond 4.51+0.01 physical", a[0] <= 4.52 and a[1] >= -0.16)
+        check(f"start {raw0:+.3f}: never beyond {open_hi:.2f}+0.01 physical",
+              a[0] <= open_hi + 0.01 and a[1] >= -0.16)
 
 
 def main():

@@ -1235,14 +1235,6 @@ def test_execute_grasp_integration() -> None:
     # 7. Missing visual_servo config -> disabled
     assert parse_servo_config(None).enabled is False
 
-    # 5. Both visual_servo and pregrasp_adjust enabled -> prints WARN
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        vs = parse_servo_config({"enabled": True})
-        if vs.enabled and {"enabled": True}.get("enabled"):
-            print("[Servo][WARN] pregrasp_adjust 被 visual_servo 替代")
-    assert "[Servo][WARN]" in buf.getvalue()
-
     print("[PASS] _execute_grasp integration tests")
 
 

@@ -104,10 +104,13 @@ def estimate_grasp(
     depth_quantile: float = 0.75,
 ) -> GraspPose:
     class_name, conf, bbox_xyxy = _detection_meta(result, index)
-    rect_points = _rect_points(result, index, depth_mm.shape, bbox_xyxy)
+    # One GPU->CPU mask copy feeds both the min-area-rect and the depth
+    # gate (was: two float32 copies + two 1280x720 resizes per detection).
+    raw_mask = _instance_mask(result, index, depth_mm.shape)
+    rect_points = _rect_points(result, index, depth_mm.shape, bbox_xyxy, mask=raw_mask)
     center = rect_points.mean(axis=0).astype(np.float32)
 
-    mask = _depth_mask(result, index, depth_mm.shape, rect_points)
+    mask = _depth_mask(result, index, depth_mm.shape, rect_points, mask=raw_mask)
     short_vec_uv, short_len_px = _short_edge(rect_points)
     short_dir_uv = _normalize(short_vec_uv)
     edge_lengths = [float(np.linalg.norm(rect_points[(i + 1) % 4] - rect_points[i])) for i in range(4)]
@@ -349,22 +352,39 @@ def _rect_from_mask(mask: np.ndarray) -> Optional[np.ndarray]:
     return cv2.boxPoints(rect).astype(np.float32)
 
 
+def _instance_mask(result: Any, index: int, image_shape: tuple[int, int]) -> Optional[np.ndarray]:
+    """Binary instance mask at full image resolution — ONE GPU->CPU copy.
+
+    Thresholding at the model's native (low) resolution before the
+    INTER_NEAREST resize is bit-identical to resizing the float32 mask and
+    thresholding after (nearest-neighbour only remaps indices; the 0.5
+    comparison is applied per source pixel either way) while moving 8x
+    fewer bytes (uint8 vs float32 at e.g. 384x640 vs 1280x720)."""
+    masks = getattr(result, "masks", None)
+    boxes = getattr(result, "boxes", None)
+    if masks is not None and boxes is not None and len(masks.data) == len(boxes):
+        raw = masks.data[index].cpu().numpy()
+        mask_u8 = (raw > 0.5).astype(np.uint8)
+        if mask_u8.shape != image_shape:
+            mask_u8 = cv2.resize(mask_u8, (image_shape[1], image_shape[0]), interpolation=cv2.INTER_NEAREST)
+        return mask_u8
+    return None
+
+
 def _rect_points(
     result: Any,
     index: int,
     image_shape: tuple[int, int],
     bbox_xyxy: tuple[int, int, int, int],
+    mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     points = _obb_points(result, index)
     if points is not None:
         return points
 
-    masks = getattr(result, "masks", None)
-    boxes = getattr(result, "boxes", None)
-    if masks is not None and boxes is not None and len(masks.data) == len(boxes):
-        mask = masks.data[index].cpu().numpy()
-        mask = cv2.resize(mask, (image_shape[1], image_shape[0]), interpolation=cv2.INTER_NEAREST)
-        rect = _rect_from_mask((mask > 0.5).astype(np.uint8))
+    mask_u8 = mask if mask is not None else _instance_mask(result, index, image_shape)
+    if mask_u8 is not None:
+        rect = _rect_from_mask(mask_u8)
         if rect is not None:
             return rect
 
@@ -372,13 +392,16 @@ def _rect_points(
     return np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
 
 
-def _depth_mask(result: Any, index: int, image_shape: tuple[int, int], rect_points: np.ndarray) -> np.ndarray:
-    masks = getattr(result, "masks", None)
-    boxes = getattr(result, "boxes", None)
-    if masks is not None and boxes is not None and len(masks.data) == len(boxes):
-        mask = masks.data[index].cpu().numpy()
-        mask = cv2.resize(mask, (image_shape[1], image_shape[0]), interpolation=cv2.INTER_NEAREST)
-        return (mask > 0.5).astype(np.uint8)
+def _depth_mask(
+    result: Any,
+    index: int,
+    image_shape: tuple[int, int],
+    rect_points: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    mask_u8 = mask if mask is not None else _instance_mask(result, index, image_shape)
+    if mask_u8 is not None:
+        return mask_u8
 
     polygon = np.round(rect_points).astype(np.int32)
     mask = np.zeros(image_shape, dtype=np.uint8)

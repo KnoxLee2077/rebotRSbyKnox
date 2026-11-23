@@ -30,6 +30,7 @@ except ImportError:
 
 from drivers.robot.grasp_driver import GRIPPER_MAX_DISTANCE_M, GraspDriver
 from scripts import main as main_mod
+from utils import grasp_flow as grasp_flow_mod
 from utils.estop import EStopAbort
 from utils.grasp_retry import (
     FULL_OPEN_M,
@@ -405,7 +406,7 @@ def test_integration_scenarios() -> None:
     # Case 1: Disabled parity (retry_runner=None) executes 0 retries
     robot_dis = _FakeRobot(grasp_outcomes=[False])
     with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-        main_mod, "_move_ready", side_effect=lambda _c, rc: robot_dis._ready_hook(rc)
+        grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot_dis._ready_hook(rc)
     ):
         ok_dis = main_mod._execute_grasp(
             robot_dis, robot_dis, grasp6d, pre6d, ready_cfg, dry_run=False, finger_half_span_m=0.045
@@ -467,9 +468,9 @@ def test_integration_scenarios() -> None:
             )
 
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot._ready_hook(rc)
-        ), patch.object(main_mod, "run_visual_servo", side_effect=_fake_servo), patch.object(
-            main_mod, "wrap_check", side_effect=_fake_wrap_check
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot._ready_hook(rc)
+        ), patch.object(grasp_flow_mod, "run_visual_servo", side_effect=_fake_servo), patch.object(
+            grasp_flow_mod, "wrap_check", side_effect=_fake_wrap_check
         ):
             ok = main_mod._execute_grasp(
                 robot,
@@ -527,12 +528,12 @@ def test_integration_scenarios() -> None:
             )
 
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot3._ready_hook(rc)
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot3._ready_hook(rc)
         ), patch.object(
-            main_mod,
+            grasp_flow_mod,
             "run_visual_servo",
             return_value=ServoResult((0.004, 0.0), Termination.CONVERGED, True, 1, 0.004, grasp6d, 0.035, 0.90),
-        ), patch.object(main_mod, "wrap_check", side_effect=lambda *a, **k: next(wrap_seq)):
+        ), patch.object(grasp_flow_mod, "wrap_check", side_effect=lambda *a, **k: next(wrap_seq)):
             ok3 = main_mod._execute_grasp(
                 robot3,
                 robot3,
@@ -573,9 +574,9 @@ def test_integration_scenarios() -> None:
             )
 
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot4._ready_hook(rc)
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot4._ready_hook(rc)
         ), patch.object(
-            main_mod,
+            grasp_flow_mod,
             "run_visual_servo",
             return_value=ServoResult((0.003, 0.0), Termination.CONVERGED, True, 1, 0.003, grasp6d, 0.036, 0.88),
         ):
@@ -616,9 +617,9 @@ def test_integration_scenarios() -> None:
                 )
 
             with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-                main_mod, "_move_ready", side_effect=lambda _c, rc: robot5._ready_hook(rc)
+                grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot5._ready_hook(rc)
             ), patch.object(
-                main_mod,
+                grasp_flow_mod,
                 "run_visual_servo",
                 return_value=ServoResult((0.0, 0.0), term_reason, False, 1, 0.0, grasp6d, None, None),
             ):
@@ -656,9 +657,9 @@ def test_integration_scenarios() -> None:
 
         estop_propagated = False
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot6._ready_hook(rc)
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot6._ready_hook(rc)
         ), patch.object(
-            main_mod,
+            grasp_flow_mod,
             "run_visual_servo",
             return_value=ServoResult((0.0, 0.0), Termination.CONVERGED, True, 1, 0.0, grasp6d, 0.036, 0.9),
         ):
@@ -696,12 +697,12 @@ def test_integration_scenarios() -> None:
             )
 
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot7._ready_hook(rc)
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot7._ready_hook(rc)
         ), patch.object(
-            main_mod,
+            grasp_flow_mod,
             "run_visual_servo",
             return_value=ServoResult((0.015, 0.0), Termination.CUMULATIVE_LIMIT, False, 1, 0.015, grasp6d, 0.04, 0.9),
-        ), patch.object(main_mod, "wrap_check", return_value={"pass": True, "status": "ok"}):
+        ), patch.object(grasp_flow_mod, "wrap_check", return_value={"pass": True, "status": "ok"}):
             ok7 = main_mod._execute_grasp(
                 robot7, robot7, grasp6d, pre6d, ready_cfg, dry_run=False, retry_runner=_runner7
             )
@@ -746,9 +747,9 @@ def test_held_low_retreat_failure() -> None:
     builtins.input = lambda prompt="": (_ for _ in ()).throw(EOFError)
     try:
         with patch.object(main_mod, "_wait_motion", lambda *_a, **_k: None), patch.object(
-            main_mod, "_move_ready", side_effect=lambda _c, rc: robot2._ready_hook(rc)
+            grasp_flow_mod, "_move_ready", side_effect=lambda _c, rc: robot2._ready_hook(rc)
         ), patch.object(
-            main_mod, "wrap_check", return_value={"pass": False, "status": "fail"}
+            grasp_flow_mod, "wrap_check", return_value={"pass": False, "status": "fail"}
         ):
             ok2 = main_mod._execute_grasp(
                 robot2, robot2, grasp6d, pre6d, ready_cfg, dry_run=False,

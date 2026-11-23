@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location("grasp_main", GRASP_ROOT / "script
 main = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(main)
 sys.path.insert(0, str(GRASP_ROOT))
+from utils import grasp_flow  # noqa: E402
 from utils.transforms import pose6d_to_mat4  # noqa: E402
 
 try:
@@ -169,6 +170,44 @@ class StopInspectionTests(unittest.TestCase):
     def test_quit_key_sets_flag(self):
         record, _ = self._run([ord("q")])
         self.assertTrue(record["quit"])
+
+    def test_reobserve_record_with_objects_is_json_safe(self):
+        """Regression (2026-11-18 --side --stop run): _reobserve's record
+        carries GraspPose/ndarray/YOLO-Results — info.json crashed with
+        TypeError. The stored copy must drop the raw fields and keep a
+        compact best summary; the live record stays untouched."""
+        from utils.ordinary_grasp import GraspPose
+        g = GraspPose(
+            class_name="block", conf=0.9, bbox_xyxy=(0, 0, 4, 4),
+            center_px=(2, 2), position=np.zeros(3), rotation=np.eye(3),
+            tcp_rotation=np.eye(3), jaw_width_m=0.03, object_length_m=0.06,
+            angle_deg=0.0, rect_points=np.zeros((4, 2)),
+            short_edge_points=np.zeros((2, 2)), valid_depth_pixels=10)
+        rec = {
+            "used": True, "observe6d": (0.1,) * 6, "best": g, "grasps": [g],
+            "results": object(), "color": np.zeros((4, 4, 3), np.uint8),
+            "depth": np.zeros((4, 4), np.uint16), "T_cam2base": np.eye(4),
+            "reassoc_px": 1.5,
+        }
+        pub = main._reobserve_public(rec)
+        self.assertNotIn("color", pub)
+        self.assertNotIn("depth", pub)
+        self.assertNotIn("results", pub)
+        self.assertNotIn("grasps", pub)
+        self.assertEqual(pub["best"]["class_name"], "block")
+        self.assertEqual(pub["n_grasps"], 1)
+        self.assertIs(rec["best"], g, "live record must keep the objects")
+        json.dumps(main._to_jsonable({"reobserve": pub}))
+
+    def test_to_jsonable_unknown_object_degrades_to_str(self):
+        class Weird:
+            pass
+        out = main._to_jsonable({"w": Weird(), "n": 3, "b": True, "z": None})
+        self.assertIsInstance(out["w"], str)
+        self.assertEqual(out["n"], 3)
+        self.assertIs(out["b"], True)
+        self.assertIsNone(out["z"])
+        json.dumps(out)
 
 
 READY6 = (READY["x"], READY["y"], READY["z"], READY["roll"], READY["pitch"], READY["yaw"])
@@ -322,7 +361,7 @@ class StopRetreatFallbackTests(unittest.TestCase):
             return np.zeros(6) if T[2, 3] <= PLACE[2] + 0.03 + 1e-9 else None
 
         with mock.patch.object(main, "_wait_motion"), \
-                mock.patch.object(main, "_lift_ik_check", return_value=(check, np.zeros(6))):
+                mock.patch.object(grasp_flow, "_lift_ik_check", return_value=(check, np.zeros(6))):
             ok = main._execute_grasp(ctrl, drv, GRASP, PRE, READY, dry_run=False, stop_hook=hook)
         self.assertFalse(ok)
         self.assertEqual([c[0] for c in ctrl.calls],

@@ -232,7 +232,6 @@ def _run_main_with_keys(
                 "table_z_m": 0.0,
                 "reobserve": {"enabled": False},
                 "visual_servo": {"enabled": False},
-                "pregrasp_adjust": {"enabled": False},
             },
         },
         "estop": {},

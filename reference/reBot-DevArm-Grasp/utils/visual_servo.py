@@ -18,16 +18,21 @@ import numpy as np
 
 from utils.base_frame_grasp import (
     centroid_to_base_xy,
+    fingertip_floor_drop_m,
     mask_cloud_base,
+    measure_protrusion_top_base,
     measure_top_surface_base,
+    palm_housing_floor_drop_m,
     predict_pixel,
     reassociate_grasp,
 )
-from utils.ordinary_grasp import draw_grasp, estimate_grasps
+from utils.ik_geometry import FingerGeom
+from utils.ordinary_grasp import GraspPose, draw_grasp, estimate_grasps
 from utils.transforms import pose6d_to_mat4
 
 AXES = ("xy", "xyz")
 OFFSET_SOURCES = ("hand_eye", "pixel_ref")
+SERVO_MODES = ("iterative", "oneshot")
 
 
 class ServoConfigError(ValueError):
@@ -54,6 +59,46 @@ class ServoConfig:
     min_overlap_m: Optional[float] = None        # (0, 0.100], null disables cond (b) overlap
     wrap_margin_m: Optional[float] = None        # [0, 0.050], null disables cond (c)
     z_track_tol_m: Optional[float] = None        # [0.0, 0.050], null falls back to table_z + clearance
+    # S6 oneshot: one still frame -> bounded terminal offset, zero servo
+    # micro-moves (the returned offset is applied to grasp6d directly).
+    mode: str = "iterative"                      # "iterative" | "oneshot"
+    oneshot_limit_m: float = 0.018               # (0, 0.050]
+    oneshot_settle_s: float = 0.15               # [0.0, 2.0] — dwell before the single frame
+    oneshot_non_top: bool = False                # allow oneshot on non-top attitudes
+    # S6 2D-plane oneshot (--side non-top): lock the tool-x (approach)
+    # component entirely, correct only tool-y (lateral) and base-z
+    # (vertical), and enforce a live measured-table hard Z floor that no
+    # amplitude cap, deadband or IK halving may weaken. Top families keep
+    # the legacy axis-filtered correction (oneshot_plane_2d=False).
+    oneshot_plane_2d: bool = False               # 2D plane correction (3-elem offset)
+    oneshot_side_insertion_m: float = 0.015      # z_want = z_top_live - this [0, 0.050]
+    oneshot_z_down_limit_m: float = 0.012        # downward z-correction cap (0, 0.050]
+    oneshot_z_up_limit_m: float = 0.018          # upward z-correction cap (0, 0.050]; never caps dz_floor
+    oneshot_live_table_clear_m: float = 0.009    # live table + palm proxy + this [0, 0.050]
+    # 2026-11-22 --side S6 task book T3: explicit pregrasp re-centring —
+    # the plane-2d oneshot physically shifts the pregrasp (ctx.move) so the
+    # block sits on the finger_gap_px midline, then re-shoots a confirm
+    # frame; a lateral error above oneshot_limit_m moves HALF first and
+    # tops up the residual afterwards (each move <= oneshot_limit_m, the
+    # total inside cumulative_limit_m). Default False keeps every legacy
+    # zero-move contract bit-identical.
+    oneshot_align_move: bool = False
+    # 2026-11-22-06 Phase 1 (--side 微调抗抖):
+    # 确认帧先丢弃驱动缓存的旧帧再正式采图（默认 0 = 旧行为逐位不变）；
+    # 停稳改实测滑窗位置极差门禁（wait_still 回调，缺省回退 sleep）；
+    # 确认帧独立残差死区防追噪声补拳；微调步急动度时长下限只作用于
+    # servo-align 的 _pregrasp_ptp（None = 不施加，既有契约不变）。
+    oneshot_drain_frames: int = 0               # [0, 5] 确认帧前丢弃的缓存帧数
+    oneshot_settle_max_s: float = 0.60          # [0.0, 2.0] 实测停稳等待上限
+    oneshot_still_deg: float = 0.12             # (0.0, 2.0] 80ms 窗 6 轴位置极差阈值
+    oneshot_confirm_threshold_m: float = 0.005  # (0, 0.050] 确认帧独立死区（仅未折半）
+    oneshot_max_jerk_rad_s3: Optional[tuple[float, ...]] = None  # 6 轴急动度下限或 None
+    # 2026-11-23 Phase-3 T2: RGB target_lost 时允许纯 3D 深度桌面凸起
+    # 兜底（顶面贴码/反光致 detect 为空但深度 ROI 完好的工况）。默认
+    # False 保持既有 target_lost 契约逐位一致；True 时首帧/确认帧
+    # m is None 走 measure_protrusion_top_base 重建 source=
+    # "depth_protrusion" 的 FrameMeasure 继续对正。
+    oneshot_depth_fallback: bool = False
 
 
 def _is_number(val: Any) -> bool:
@@ -133,6 +178,36 @@ def _check_point2(val: Any, name: str) -> tuple[float, float]:
     if not (np.isfinite(uf) and np.isfinite(vf)):
         raise ServoConfigError(f"{name}: 坐标不能为 NaN 或 Inf")
     return (uf, vf)
+
+
+def _check_jerk6(cfg: dict[str, Any]) -> Optional[tuple[float, ...]]:
+    """oneshot_max_jerk_rad_s3: None | positive finite scalar (-> 6-tuple)
+    | length-6 sequence of positive finite numbers. Bool/<=0/NaN/Inf and
+    wrong lengths are rejected with the parameter-name prefix."""
+    name = "oneshot_max_jerk_rad_s3"
+    if name not in cfg or cfg[name] is None:
+        return None
+    val = cfg[name]
+    if _is_number(val):
+        f = float(val)
+        if not np.isfinite(f) or f <= 0.0:
+            raise ServoConfigError(
+                f"{name}: 必须为正有限数字，当前为 {val!r}")
+        return tuple([f] * 6)
+    if isinstance(val, (list, tuple)) and len(val) == 6:
+        out: list[float] = []
+        for i, v in enumerate(val):
+            if not _is_number(v):
+                raise ServoConfigError(
+                    f"{name}: [{i}] 必须是有限数字，当前为 {v!r}")
+            fv = float(v)
+            if not np.isfinite(fv) or fv <= 0.0:
+                raise ServoConfigError(
+                    f"{name}: [{i}] 必须为正有限数字，当前为 {v!r}")
+            out.append(fv)
+        return tuple(out)
+    raise ServoConfigError(
+        f"{name}: 必须是正有限标量或长度 6 的正有限序列，当前为 {val!r}")
 
 
 def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
@@ -232,6 +307,76 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
             )
         finger_gap_px = (p1, p2)
 
+    mode = cfg.get("mode", "iterative")
+    if mode is None:
+        mode = "iterative"
+    if not isinstance(mode, str) or mode not in SERVO_MODES:
+        raise ServoConfigError(f"mode: 仅允许 {SERVO_MODES}，当前为 {mode!r}")
+
+    oneshot_limit = _check_float(
+        cfg, "oneshot_limit_m", 0.018, 0.0, 0.050, lo_inclusive=False
+    )
+    oneshot_settle = _check_float(cfg, "oneshot_settle_s", 0.15, 0.0, 2.0)
+    if "oneshot_non_top" in cfg and cfg["oneshot_non_top"] is not None:
+        if not isinstance(cfg["oneshot_non_top"], bool):
+            raise ServoConfigError(
+                f"oneshot_non_top: 必须是 bool，当前为 {cfg['oneshot_non_top']!r}"
+            )
+        oneshot_non_top = cfg["oneshot_non_top"]
+    else:
+        oneshot_non_top = False
+
+    if "oneshot_plane_2d" in cfg and cfg["oneshot_plane_2d"] is not None:
+        if not isinstance(cfg["oneshot_plane_2d"], bool):
+            raise ServoConfigError(
+                f"oneshot_plane_2d: 必须是 bool，当前为 {cfg['oneshot_plane_2d']!r}"
+            )
+        oneshot_plane_2d = cfg["oneshot_plane_2d"]
+    else:
+        oneshot_plane_2d = False
+    oneshot_side_insertion_m = _check_float(
+        cfg, "oneshot_side_insertion_m", 0.015, 0.0, 0.050
+    )
+    oneshot_z_down_limit_m = _check_float(
+        cfg, "oneshot_z_down_limit_m", 0.012, 0.0, 0.050, lo_inclusive=False
+    )
+    oneshot_z_up_limit_m = _check_float(
+        cfg, "oneshot_z_up_limit_m", 0.018, 0.0, 0.050, lo_inclusive=False
+    )
+    oneshot_live_table_clear_m = _check_float(
+        cfg, "oneshot_live_table_clear_m", 0.009, 0.0, 0.050
+    )
+    if "oneshot_align_move" in cfg and cfg["oneshot_align_move"] is not None:
+        if not isinstance(cfg["oneshot_align_move"], bool):
+            raise ServoConfigError(
+                f"oneshot_align_move: 必须是 bool，当前为 {cfg['oneshot_align_move']!r}"
+            )
+        oneshot_align_move = cfg["oneshot_align_move"]
+    else:
+        oneshot_align_move = False
+
+    # 2026-11-22-06 Phase 1: drain/settle/confirm-threshold/jerk-floor knobs.
+    oneshot_drain_frames = _check_int(cfg, "oneshot_drain_frames", 0, 0, 5)
+    oneshot_settle_max_s = _check_float(
+        cfg, "oneshot_settle_max_s", 0.60, 0.0, 2.0)
+    oneshot_still_deg = _check_float(
+        cfg, "oneshot_still_deg", 0.12, 0.0, 2.0, lo_inclusive=False)
+    oneshot_confirm_thr = _check_float(
+        cfg, "oneshot_confirm_threshold_m", 0.005, 0.0, 0.050,
+        lo_inclusive=False)
+    oneshot_max_jerk = _check_jerk6(cfg)
+
+    # 2026-11-23 Phase-3 T2: strict bool, default False — legacy
+    # target_lost behaviour stays bit-identical without the flag.
+    if "oneshot_depth_fallback" in cfg and cfg["oneshot_depth_fallback"] is not None:
+        if not isinstance(cfg["oneshot_depth_fallback"], bool):
+            raise ServoConfigError(
+                f"oneshot_depth_fallback: 必须是 bool，当前为 {cfg['oneshot_depth_fallback']!r}"
+            )
+        oneshot_depth_fallback = cfg["oneshot_depth_fallback"]
+    else:
+        oneshot_depth_fallback = False
+
     return ServoConfig(
         enabled=enabled,
         convergence_threshold_m=conv,
@@ -251,6 +396,22 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
         min_overlap_m=min_overlap,
         wrap_margin_m=wrap_margin_m,
         z_track_tol_m=z_track_tol_m,
+        mode=mode,
+        oneshot_limit_m=oneshot_limit,
+        oneshot_settle_s=oneshot_settle,
+        oneshot_non_top=oneshot_non_top,
+        oneshot_plane_2d=oneshot_plane_2d,
+        oneshot_side_insertion_m=oneshot_side_insertion_m,
+        oneshot_z_down_limit_m=oneshot_z_down_limit_m,
+        oneshot_z_up_limit_m=oneshot_z_up_limit_m,
+        oneshot_live_table_clear_m=oneshot_live_table_clear_m,
+        oneshot_align_move=oneshot_align_move,
+        oneshot_drain_frames=oneshot_drain_frames,
+        oneshot_settle_max_s=oneshot_settle_max_s,
+        oneshot_still_deg=oneshot_still_deg,
+        oneshot_confirm_threshold_m=oneshot_confirm_thr,
+        oneshot_max_jerk_rad_s3=oneshot_max_jerk,
+        oneshot_depth_fallback=oneshot_depth_fallback,
     )
 
 
@@ -325,6 +486,52 @@ def compute_offset_from_cam(
     """Offline/online entry point: transform camera-frame point and compute offset."""
     p_base = cam_to_base_point(p_cam, T_cam2base)
     return compute_offset(p_base, target_xyz, axes)
+
+
+def jaw_midline_px_at_depth(
+    u_mid: float,
+    z_cam: float,
+    K: np.ndarray,
+    T_hand_eye: Optional[np.ndarray],
+    fingertip_beyond_tcp_m: float = 0.0,
+) -> float:
+    """Pixel u of the jaw midline re-anchored at camera depth ``z_cam``.
+
+    The calibrated ``u_mid`` (finger_gap_px midpoint) was measured with the
+    block face at the fingertip depth ``z_tip``; at a different depth the
+    camera's ~8 mm offset from the jaw symmetry plane shifts the midline —
+    a pure differential-parallax correction, NEVER the absolute hand-eye
+    reprojection (which carries the unmeasured static hand-eye bias).
+
+    Exact along the tool-x line through the fingertip midpoint:
+    u_ref(z) = cx + (u_mid - cx) * z_tip/z + fx * e_tx.x/e_tx.z * (1 - z_tip/z).
+    Returns ``u_mid`` unchanged when T_hand_eye is None, the geometry is
+    degenerate, or ``z_cam <= 0``.
+    """
+    if T_hand_eye is None or float(z_cam) <= 0.0:
+        return float(u_mid)
+    try:
+        T_tcp2cam = np.linalg.inv(np.asarray(T_hand_eye, dtype=np.float64))
+        p_tip = (
+            T_tcp2cam[:3, :3]
+            @ np.array([float(fingertip_beyond_tcp_m), 0.0, 0.0])
+            + T_tcp2cam[:3, 3]
+        )
+        z_tip = float(p_tip[2])
+        e_tx = T_tcp2cam[:3, 0]
+    except Exception:
+        return float(u_mid)
+    if not (z_tip > 0.05 and abs(float(e_tx[2])) > 0.1):
+        return float(u_mid)
+    K64 = np.asarray(K, dtype=np.float64)
+    cx = float(K64[0, 2])
+    fx = float(K64[0, 0])
+    z = float(z_cam)
+    return float(
+        cx
+        + (float(u_mid) - cx) * z_tip / z
+        + fx * float(e_tx[0]) / float(e_tx[2]) * (1.0 - z_tip / z)
+    )
 
 
 def object_ref_from_grasp6d(
@@ -679,10 +886,13 @@ def measure_object_base(
     sources: tuple[str, ...] = ("top_surface", "rgb_centroid"),
     any_class: bool = True,
     diag_out: Optional[dict[str, Any]] = None,
+    erode_px: int = 3,
+    top_band_m: float = 0.008,
+    min_cloud_points: int = 30,
 ) -> Optional[FrameMeasure]:
     """Single-frame detect -> estimate_grasps -> reassociate -> base xyz.
 
-    Shared by G3 pregrasp_adjust and the visual servo loop. Re-associates over all
+    Shared by the servo loop and external callers. Re-associates over all
     detections that have a ``center_px`` (preferring ``class_name`` and falling
     back across classes when ``any_class=True``); ``g.is_valid`` only gates the
     depth-dependent ``top_surface`` and ``cam_position`` sources so depthless
@@ -732,9 +942,22 @@ def measure_object_base(
     for src in sources:
         if src == "top_surface":
             if pick.is_valid and getattr(pick, "mask", None) is not None:
-                meas = measure_top_surface_base(depth_mm, pick.mask, K, T)
+                meas = measure_top_surface_base(
+                    depth_mm, pick.mask, K, T,
+                    erode_px=erode_px, band_m=top_band_m,
+                    min_points=min_cloud_points)
                 if meas is not None:
-                    z_val = float(meas["z"]) if "z" in meas else float(tgt[2])
+                    # 2026-11-22-06 T1: measure_top_surface_base returns
+                    # "z_top" (quantile top-surface Z), never "z" — reading
+                    # "z" always fell back to tgt[2] and made the confirm
+                    # frame re-report the FIRST frame's dz (cum[2] then
+                    # cancelled it exactly), forcing a duplicate Z move.
+                    if "z_top" in meas and meas["z_top"] is not None:
+                        z_val = float(meas["z_top"])
+                    elif "z" in meas and meas["z"] is not None:
+                        z_val = float(meas["z"])
+                    else:
+                        z_val = float(tgt[2])
                     xyz = np.array(
                         [float(meas["x"]), float(meas["y"]), z_val], dtype=np.float64
                     )
@@ -792,9 +1015,49 @@ class ServoContext:
     finger_half_span_m: float = 0.04
     table_z_m: Optional[float] = None
     fingertip_clearance_m: float = 0.005
+    # 2026-11-23 Phase-2 T1: finger body half-thickness along +/-tool_z —
+    # the live floor takes max(palm housing, fingertip envelope); at
+    # tilt=55-65 deg the palm rear corner lifts (palm_drop->0) while the
+    # fingertip still dips ~9.4 mm below TCP. Default 0.008 = the measured
+    # attitude_select/ik_candidates calibration; top families unchanged.
+    finger_half_thickness_m: float = 0.008
     mask_erode_px: int = 3
     top_band_m: float = 0.008
     min_cloud_points: int = 30
+    # S6 oneshot gates: IK feasibility probe for the corrected grasp6d
+    # (halves/refuses the offset, never moves), and the source whitelist —
+    # lateral views restrict to ("top_surface",) so a degraded mask can't
+    # drag the target toward the camera via the front face (P4).
+    ik_precheck: Optional[Callable[[tuple[float, ...]], bool]] = None
+    allowed_sources: tuple[str, ...] = ("top_surface", "cam_position", "rgb_centroid")
+    # S6 live-table channel: (depth_mm, object_mask|None, obj_xyz_base) ->
+    # local table-plane Z (m, base frame) or None when unmeasurable. The
+    # caller wires base_frame_grasp.measure_local_table_z; only the
+    # oneshot_plane_2d branch consumes it for the hard Z floor.
+    measure_table_z_fn: Optional[
+        Callable[[Any, Optional[Any], Any], Optional[float]]
+    ] = None
+    # 2026-11-22 --side S6 task book T3: finger_gap_px anchors the pixel
+    # midline ONLY at the calibrated full-open jaw width; when the planned
+    # opening differs the caller passes False so the lateral measure falls
+    # back to the base-frame difference instead of a stale pixel anchor.
+    jaw_is_full_open: bool = True
+    # Per-frame annotated preview: (vis_bgr, tag) -> None — refreshes the
+    # OpenCV window on each captured servo frame so the operator sees the
+    # finger-gap midline and the re-centring move live.
+    on_annotated_frame: Optional[Callable[[np.ndarray, str], None]] = None
+    # 2026-11-22-06 T3: measured settle gate — (min_dwell_s) ->
+    # {"elapsed_s", "ptp_deg", "settled"} using the sliding-window
+    # position peak-to-peak (safe_exit._arm_snaps cache, zero CAN frames).
+    # None keeps the legacy ctx.sleep + estop_check dwell bit-identical.
+    wait_still: Optional[
+        Callable[[float], Optional[dict[str, Any]]]
+    ] = None
+    # 2026-11-23 Phase-3 T1: hand-eye TCP->camera transform for the
+    # depth-anchored jaw-midline parallax correction (jaw_midline_px_at_depth).
+    # None keeps the calibrated u_mid anchor bit-identical (all legacy
+    # callers/tests unchanged).
+    T_hand_eye: Optional[np.ndarray] = None
 
 
 class Termination(str, Enum):
@@ -829,6 +1092,19 @@ class ServoResult:
     final_grasp6d: tuple[float, ...]
     last_jaw_width_m: Optional[float] = None
     last_pick_conf: Optional[float] = None
+    # applied=False: offset records the computed correction for logging but
+    # the caller must NOT apply it (e.g. the pure-Z safety lift whose IK
+    # gate failed). Legacy results keep applied=True.
+    applied: bool = True
+    # Last live annulus table measurement (m, base frame) when the
+    # measure_table_z_fn channel produced one — diagnostics only.
+    live_table_z_m: Optional[float] = None
+    # 2026-11-22 --side S6 task book T3: True means offset is the
+    # displacement the arm ALREADY executed at the pregrasp pose (explicit
+    # align); the caller must shift BOTH pre6d and grasp6d by it so the
+    # push-in vector stays pure tool_x. False = arm still at the original
+    # pregrasp and offset only corrects the endpoint.
+    pre_moved: bool = False
 
 
 class ServoLogger:
@@ -867,9 +1143,13 @@ class ServoLogger:
         *,
         grasps: Optional[list] = None,
         predicted_px: Optional[tuple[float, float]] = None,
-    ) -> None:
-        if not self.enabled:
-            return
+        finger_gap_px: Optional[
+            tuple[tuple[float, float], tuple[float, float]]
+        ] = None,
+    ) -> np.ndarray:
+        # 2026-11-22 --side S6 task book T3: the annotated frame is also the
+        # live preview (ctx.on_annotated_frame) — build it unconditionally
+        # and only skip the disk write when the logger is disabled.
         vis = np.asarray(color).copy()
         draw_list = m.grasps if m is not None else (grasps or [])
         pred_pt = m.predicted_px if m is not None else predicted_px
@@ -886,7 +1166,24 @@ class ServoLogger:
             cv2.drawMarker(
                 vis, (rx, ry), (255, 255, 0), cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA
             )
-        cv2.imwrite(str(self.root / f"iter_{it}_annotated.png"), vis)
+        if finger_gap_px is not None:
+            # Cyan finger-tip marks + the open-jaw midline the block must
+            # sit on (calibrated at the 0.090 m full-open width).
+            p1, p2 = finger_gap_px
+            u_mid = int(round(0.5 * (float(p1[0]) + float(p2[0]))))
+            for fp in (p1, p2):
+                cv2.circle(
+                    vis,
+                    (int(round(float(fp[0]))), int(round(float(fp[1])))),
+                    6, (255, 255, 0), 2, cv2.LINE_AA,
+                )
+            cv2.line(
+                vis, (u_mid, 0), (u_mid, vis.shape[0] - 1),
+                (255, 255, 0), 1, cv2.LINE_AA,
+            )
+        if self.enabled:
+            cv2.imwrite(str(self.root / f"iter_{it}_annotated.png"), vis)
+        return vis
 
     def record_iter(
         self,
@@ -901,6 +1198,10 @@ class ServoLogger:
         center_px: Optional[tuple[float, float]] = None,
         predicted_px: Optional[tuple[float, float]] = None,
         detections: Optional[list[dict[str, Any]]] = None,
+        frame_mono_s: Optional[float] = None,
+        drained_frames: Optional[int] = None,
+        settle_s: Optional[float] = None,
+        settle_ptp_deg: Optional[float] = None,
     ) -> None:
         entry: dict[str, Any] = {
             "iter": int(it),
@@ -922,6 +1223,16 @@ class ServoLogger:
         }
         if detections is not None:
             entry["detections"] = detections
+        # 2026-11-22-06 T2/T3: frame timestamp + drain count + measured
+        # settle diagnostics; absent (None) keeps legacy entries identical.
+        if frame_mono_s is not None:
+            entry["frame_mono_s"] = float(frame_mono_s)
+        if drained_frames is not None:
+            entry["drained_frames"] = int(drained_frames)
+        if settle_s is not None:
+            entry["settle_s"] = float(settle_s)
+        if settle_ptp_deg is not None:
+            entry["settle_ptp_deg"] = float(settle_ptp_deg)
         if note:
             entry["note"] = note
         self._iterations.append(entry)
@@ -938,6 +1249,12 @@ class ServoLogger:
             "reason": result.reason.value,
             "final_grasp6d": [float(v) for v in result.final_grasp6d],
             "wrap_check": wrap,
+            # 2026-11-22 --side S6 task book P4: previously dropped —
+            # log whether offset was applied / physically moved at the
+            # pregrasp, plus the live table probe for post-mortems.
+            "applied": bool(result.applied),
+            "pre_moved": bool(result.pre_moved),
+            "live_table_z_m": result.live_table_z_m,
         }
         out.update(self._metadata)
         return out
@@ -987,8 +1304,104 @@ def run_visual_servo(
     last_raw_norm: Optional[float] = None
     last_jaw_width_m: Optional[float] = None
     last_pick_conf: Optional[float] = None
+    # S6 oneshot_plane_2d (--side non-top): the offset tuple carries 3
+    # base-frame components (tool-y lateral + base-z; tool-x locked to 0).
+    # Top/legacy paths keep the n_axes-shaped offset.
+    plane2d = bool(
+        cfg.mode == "oneshot"
+        and cfg.oneshot_plane_2d
+        and cfg.offset_source == "hand_eye"
+    )
+    result_n = 3 if plane2d else n_axes
+    result_offset: Optional[tuple[float, ...]] = None
+    result_applied = True
+    pre_moved = False
+    live_table_z: Optional[float] = None
+    R_g = (
+        pose6d_to_mat4(0.0, 0.0, 0.0, rxg, ryg, rzg) if plane2d else None
+    )
+    palm_drop = palm_housing_floor_drop_m(R_g) if R_g is not None else 0.0
+    # 2026-11-23 Phase-2 T1: the fingertip/body envelope drops BELOW the
+    # palm rear corner at tilt — the old palm-only floor let tilt=55 deg
+    # runs (110758/110819) command grasp z 4.5/1.4 mm above the real table,
+    # the PTP fingertip-clearance gate then refused the joint leg and the
+    # push-in fell back to a 0.91 s unchecked Cartesian dive. tip_drop is
+    # constant for the whole servo run (R_g fixed by grasp6d rpy).
+    # 2026-11-23 Phase-3 T3: full FingerGeom 8-corner envelope — identical
+    # to ArmPlanner.check_points' finger_local @ R.T, so the floor now
+    # counts the +-half_span tool-y corners the 2-term formula dropped
+    # (half_span * |R[2,1]| ~ 4-5 mm at h=+-15 deg roll). With R[2,1]==0
+    # and tool_x not pointing up the min over the 8 points reduces to the
+    # same beyond*|tx.z| + fht*|tz.z| terms as before (bit-identical).
+    tip_drop = (
+        max(
+            0.0,
+            float(
+                -np.min(
+                    (
+                        FingerGeom(
+                            half_span_m=float(ctx.finger_half_span_m),
+                            beyond_tcp_m=float(ctx.fingertip_beyond_tcp_m),
+                            half_thickness_m=float(ctx.finger_half_thickness_m),
+                        ).points_local()
+                        @ R_g[:3, :3].T
+                    )[:, 2]
+                )
+            ),
+        )
+        if R_g is not None else 0.0
+    )
+    # 2026-11-22 --side S6 task book T3: normalized jaw-axis XY direction
+    # for the lateral measure/step. For real --side poses tool_y is exactly
+    # horizontal (norm 1) so this equals tool_y[:2]; a degenerate (vertical
+    # jaw-axis) pose keeps the raw zeros so the legacy lateral projection
+    # stays bit-identical.
+    u_lat = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if R_g is not None:
+        _ty = R_g[:3, 1]
+        _un = float(math.hypot(float(_ty[0]), float(_ty[1])))
+        if _un > 1e-9:
+            u_lat = np.array(
+                [float(_ty[0]) / _un, float(_ty[1]) / _un, 0.0],
+                dtype=np.float64,
+            )
+        else:
+            u_lat = np.array([float(_ty[0]), float(_ty[1]), 0.0],
+                             dtype=np.float64)
 
     def _make_result() -> ServoResult:
+        nonlocal cum_norm
+        # 2026-11-23 Phase-3 T3: a confirm frame may refresh live_table_z
+        # HIGHER while the residual still lands inside a deadband (or on a
+        # log-only frame), leaving the terminal z below the hard floor the
+        # _home_leg_clearance gate then vetoes. On a converged, applied
+        # result recompute the floor from the LAST live measurement and
+        # top the endpoint up to it (S7 push-in z only — no extra pregrasp
+        # move, no offset/limit re-derivation).
+        if (
+            plane2d
+            and converged
+            and bool(result_applied)
+            and result_offset is None
+            and live_table_z is not None
+        ):
+            final_floor_z = float(live_table_z) + max(
+                palm_drop + float(cfg.oneshot_live_table_clear_m),
+                tip_drop + float(ctx.fingertip_clearance_m) + 0.001,
+            )
+            if zg + float(cum[2]) < final_floor_z - 1e-6:
+                if ctx.ik_precheck is None or ctx.ik_precheck(
+                    (
+                        xg + float(cum[0]),
+                        yg + float(cum[1]),
+                        final_floor_z,
+                        rxg,
+                        ryg,
+                        rzg,
+                    )
+                ):
+                    cum[2] = final_floor_z - zg
+                    cum_norm = float(np.linalg.norm(cum))
         final_grasp = (
             xg + float(cum[0]),
             yg + float(cum[1]),
@@ -998,7 +1411,11 @@ def run_visual_servo(
             rzg,
         )
         return ServoResult(
-            offset=tuple(float(cum[i]) for i in range(n_axes)),
+            offset=(
+                result_offset
+                if result_offset is not None
+                else tuple(float(cum[i]) for i in range(result_n))
+            ),
             reason=reason,
             converged=converged,
             iterations=iterations_done,
@@ -1006,7 +1423,300 @@ def run_visual_servo(
             final_grasp6d=final_grasp,
             last_jaw_width_m=last_jaw_width_m,
             last_pick_conf=last_pick_conf,
+            applied=bool(result_applied),
+            live_table_z_m=live_table_z,
+            pre_moved=bool(pre_moved),
         )
+
+    def _live_floor_z(depth_img: Any, mask_img: Any, center_xyz: Any) -> Optional[float]:
+        """S6 live-table hard floor as an ABSOLUTE base-frame Z:
+        annulus-measured table + palm-housing proxy + oneshot_live_table_clear_m.
+        None when unmeasurable (no fn / no depth / no centre / bad value) —
+        the caller then imposes no bound. A commanded grasp z below the
+        returned floor must be lifted; the bound is NEVER re-capped by
+        oneshot_z_up_limit_m and never halved by the IK fallback."""
+        nonlocal live_table_z
+        if (
+            not plane2d
+            or ctx.measure_table_z_fn is None
+            or depth_img is None
+            or center_xyz is None
+        ):
+            return None
+        try:
+            tbl = ctx.measure_table_z_fn(depth_img, mask_img, center_xyz)
+        except Exception as exc:
+            print(f"[Servo][WARN] 实时桌面测量异常（{exc}）——放弃桌面硬下界")
+            return None
+        if tbl is None or not math.isfinite(float(tbl)):
+            return None
+        live_table_z = float(tbl)
+        # 2026-11-23 Phase-2 T1: take the HIGHER of the two envelopes —
+        # palm housing + live clear vs fingertip + fingertip_clearance +
+        # 1 mm FK/IK solver tolerance (arm_planner's 1e-3 m margin). At
+        # tilt the fingertip branch wins; at horizontal poses the palm
+        # branch stays bit-identical to before.
+        palm_need = palm_drop + float(cfg.oneshot_live_table_clear_m)
+        tip_need = tip_drop + float(ctx.fingertip_clearance_m) + 0.001
+        return float(tbl) + max(palm_need, tip_need)
+
+    def _measure_plane2d(
+        m: "FrameMeasure",
+        depth_img: Any,
+        T_cb: np.ndarray,
+        zg_cur: float,
+        target_cur: np.ndarray,
+    ) -> tuple[float, float, float, float, Optional[float]]:
+        """S6 plane-2d residual at the CURRENT (possibly shifted) pose.
+
+        Returns ``(dy_raw, dz_reg, dz_eff, dz_floor, floor_z)``:
+
+        - ``dy_raw`` — lateral jaw-axis error. With a calibrated
+          ``finger_gap_px`` AND a full-open jaw (ctx.jaw_is_full_open) it is
+          measured directly in pixels around the open-jaw midline
+          (camera -> base through ``T_cb``), so arm tracking statics can
+          no longer cancel it out; otherwise it falls back to the classic
+          base-frame target difference projected on ``u_lat``.
+        - ``dz_reg`` — capped insertion-depth z-channel correction.
+        - ``dz_eff`` — ``max(dz_reg, floor_z - zg_cur)``: the live-table
+          hard floor is never truncated by the z caps.
+        - ``dz_floor`` / ``floor_z`` — the floor terms (dz_floor >= 0).
+        """
+        dy_raw = float(
+            np.dot(np.asarray(m.xyz_base, dtype=np.float64) - target_cur, u_lat)
+        )
+        if cfg.finger_gap_px is not None and bool(ctx.jaw_is_full_open):
+            z_cam = 0.0
+            u_obj: Optional[float] = None
+            if m.source in ("top_surface", "depth_protrusion"):
+                # 2026-11-23 Phase-3 T1: re-project the measured 3D
+                # top-surface centre — the oblique-view 2D mask centre
+                # (front face + edge shadow in the bbox) is biased off the
+                # true geometric centre, so it can no longer set dy_raw.
+                try:
+                    p_top_cam = np.linalg.inv(T_cb[:3, :3]) @ (
+                        np.asarray(m.xyz_base, dtype=np.float64) - T_cb[:3, 3]
+                    )
+                    if float(p_top_cam[2]) > 0.0:
+                        z_cam = float(p_top_cam[2])
+                        u_obj = (
+                            float(ctx.K[0, 0]) * float(p_top_cam[0]) / z_cam
+                            + float(ctx.K[0, 2])
+                        )
+                except Exception:
+                    z_cam = 0.0
+                    u_obj = None
+            if u_obj is None:
+                pos = getattr(m.pick, "position", None)
+                try:
+                    if pos is not None and float(pos[2]) > 0.0:
+                        z_cam = float(pos[2])
+                except (TypeError, ValueError, IndexError):
+                    z_cam = 0.0
+                if z_cam <= 0.0:
+                    try:
+                        p_cam = np.linalg.inv(T_cb[:3, :3]) @ (
+                            np.asarray(m.xyz_base, dtype=np.float64) - T_cb[:3, 3]
+                        )
+                        if float(p_cam[2]) > 0.0:
+                            z_cam = float(p_cam[2])
+                    except Exception:
+                        z_cam = 0.0
+                cpx = getattr(m.pick, "center_px", None)
+                if cpx is not None:
+                    u_obj = float(cpx[0])
+            if z_cam > 0.0 and u_obj is not None and float(ctx.K[0, 0]) > 0.0:
+                u_mid = 0.5 * (
+                    float(cfg.finger_gap_px[0][0])
+                    + float(cfg.finger_gap_px[1][0])
+                )
+                # Anchored differential parallax: exact at the fingertip
+                # calibration depth, corrects the ~6 px / 1.6 mm shift at
+                # real block-face depths without inheriting the raw
+                # hand-eye static bias (Phase-3 T1).
+                u_ref = jaw_midline_px_at_depth(
+                    u_mid, z_cam, ctx.K, ctx.T_hand_eye,
+                    ctx.fingertip_beyond_tcp_m)
+                d_cam = np.array(
+                    [
+                        (float(u_obj) - u_ref) * z_cam / float(ctx.K[0, 0]),
+                        0.0,
+                        0.0,
+                    ],
+                    dtype=np.float64,
+                )
+                dy_raw = float(np.dot(T_cb[:3, :3] @ d_cam, u_lat))
+        z_want = float(m.xyz_base[2]) - float(cfg.oneshot_side_insertion_m)
+        dz_reg = float(
+            np.clip(
+                z_want - float(zg_cur),
+                -float(cfg.oneshot_z_down_limit_m),
+                float(cfg.oneshot_z_up_limit_m),
+            )
+        )
+        floor_z = _live_floor_z(
+            depth_img, getattr(m.pick, "mask", None), m.xyz_base
+        )
+        dz_floor = (
+            max(0.0, float(floor_z) - float(zg_cur))
+            if floor_z is not None
+            else 0.0
+        )
+        dz_eff = (
+            max(dz_reg, float(floor_z) - float(zg_cur))
+            if floor_z is not None
+            else dz_reg
+        )
+        return dy_raw, dz_reg, dz_eff, dz_floor, floor_z
+
+    def _depth_fallback_measure(
+        depth_img: Any, T_cb: np.ndarray, tgt: np.ndarray
+    ) -> Optional[FrameMeasure]:
+        """2026-11-23 Phase-3 T2: RGB target_lost but depth usable ->
+        pure-3D tabletop-protrusion re-association (top-face AprilTag /
+        glare blinds YOLOE while the depth ROI still measures the block).
+        Returns a ``depth_protrusion`` FrameMeasure, or None so the caller
+        keeps the legacy target_lost path."""
+        if not cfg.oneshot_depth_fallback or depth_img is None:
+            return None
+        try:
+            meas = measure_protrusion_top_base(
+                depth_img,
+                ctx.K,
+                T_cb,
+                target_top_xyz=tgt,
+                finger_gap_px=cfg.finger_gap_px,
+                max_reassoc_px=cfg.max_reassoc_px,
+            )
+        except Exception as exc:
+            print(f"[Servo][WARN] oneshot-2d: 深度兜底测量异常（{exc}）")
+            return None
+        if meas is None:
+            return None
+        print(
+            "[Servo][WARN] oneshot-2d: RGB 未检出目标，"
+            "启用 3D 深度桌面凸起兜底"
+        )
+        cpx = meas.get("center_px")
+        ci = int(round(float(cpx[0]))) if cpx is not None else 0
+        cj = int(round(float(cpx[1]))) if cpx is not None else 0
+        rect = np.array(
+            [[ci - 2, cj - 2], [ci + 2, cj - 2],
+             [ci + 2, cj + 2], [ci - 2, cj + 2]],
+            dtype=np.float32,
+        )
+        xyz = np.array(
+            [float(meas["x"]), float(meas["y"]), float(meas["z_top"])],
+            dtype=np.float64,
+        )
+        try:
+            pos_cam = np.linalg.inv(T_cb[:3, :3]) @ (xyz - T_cb[:3, 3])
+        except Exception:
+            pos_cam = None
+        pick = GraspPose(
+            class_name=ctx.class_name,
+            conf=None,
+            bbox_xyxy=(ci - 2, cj - 2, ci + 2, cj + 2),
+            center_px=(ci, cj),
+            position=pos_cam,
+            rotation=np.eye(3, dtype=np.float64),
+            tcp_rotation=np.eye(3, dtype=np.float64),
+            jaw_width_m=0.0,
+            object_length_m=0.0,
+            angle_deg=0.0,
+            rect_points=rect,
+            short_edge_points=np.array(
+                [[ci - 2.0, float(cj)], [ci + 2.0, float(cj)]],
+                dtype=np.float32,
+            ),
+            valid_depth_pixels=int(meas.get("n_used", 0)),
+            mask=meas.get("mask"),
+        )
+        return FrameMeasure(
+            pick=pick,
+            xyz_base=xyz,
+            source="depth_protrusion",
+            T_cam2base=T_cb,
+            predicted_px=predict_pixel(xyz, T_cb, ctx.K),
+            grasps=[],
+        )
+
+    def _show_annotated(vis: Optional[np.ndarray], tag: str) -> None:
+        """Push an annotated servo frame to the live preview window — a
+        no-op unless the caller wired ctx.on_annotated_frame."""
+        cb = getattr(ctx, "on_annotated_frame", None)
+        if cb is None or vis is None:
+            return
+        try:
+            cb(np.asarray(vis), str(tag))
+        except Exception:
+            pass
+
+    def _dwell_oneshot(min_s: float) -> Optional[dict[str, Any]]:
+        """2026-11-22-06 T3 settle dwell: prefer the measured
+        ctx.wait_still gate (sliding-window position ptp); fall back to the
+        legacy fixed sleep + estop_check when no gate is wired."""
+        if float(min_s) <= 0.0:
+            return None
+        if ctx.wait_still is not None:
+            res = ctx.wait_still(float(min_s))
+            ctx.estop_check()
+            return res
+        ctx.sleep(float(min_s))
+        ctx.estop_check()
+        return None
+
+    def _grab_fresh_frame(
+        drain_n: int = 0,
+    ) -> tuple[Any, Any, dict[str, Any]]:
+        """2026-11-22-06 T2: drop ``drain_n`` driver-cached stale frames
+        (each followed by an e-stop check), then grab the fresh pair.
+        Returns (color, depth, meta) — meta carries frame_mono_s and
+        drained_frames for ServoLogger.record_iter."""
+        for _ in range(max(0, int(drain_n))):
+            ctx.get_frame()
+            ctx.estop_check()
+        color, depth = ctx.get_frame()
+        return color, depth, {
+            "frame_mono_s": round(float(time.monotonic()), 6),
+            "drained_frames": int(drain_n),
+        }
+
+    def _iter_meta(
+        frame_meta: Optional[dict[str, Any]],
+        dwell: Optional[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """record_iter kwargs for one iteration: frame timestamp/drain
+        count plus the measured settle diagnostics (None fields omitted
+        by record_iter itself)."""
+        out: dict[str, Any] = {}
+        if frame_meta:
+            out["frame_mono_s"] = frame_meta.get("frame_mono_s")
+            out["drained_frames"] = frame_meta.get("drained_frames")
+        if dwell:
+            out["settle_s"] = dwell.get("elapsed_s")
+            out["settle_ptp_deg"] = dwell.get("ptp_deg")
+        return out
+
+    # Per-iteration frame/settle meta, bound by the oneshot branch below;
+    # _rec merges them into every record_iter of that iteration so
+    # servo_log.json carries frame_mono_s / drained_frames / settle_*
+    # without touching the iterative path (which keeps logger.record_iter).
+    f0_meta: Optional[dict[str, Any]] = None
+    f1_meta: Optional[dict[str, Any]] = None
+    f2_meta: Optional[dict[str, Any]] = None
+    dwell0: Optional[dict[str, Any]] = None
+    dwell1: Optional[dict[str, Any]] = None
+    dwell2: Optional[dict[str, Any]] = None
+
+    def _rec(it_idx: int, *args: Any, **kwargs: Any) -> None:
+        frames = {0: f0_meta, 1: f1_meta, 2: f2_meta}
+        dwells = {0: dwell0, 1: dwell1, 2: dwell2}
+        for k, v in _iter_meta(
+                frames.get(int(it_idx)), dwells.get(int(it_idx))
+        ).items():
+            kwargs.setdefault(k, v)
+        logger.record_iter(int(it_idx), *args, **kwargs)
 
     try:
         if not dry_run and not ctx.estop_present():
@@ -1017,6 +1727,966 @@ def run_visual_servo(
         if not dry_run and not ctx.feedback_ok():
             print("[Servo][ERROR] 机械臂反馈无效，拒绝执行伺服运动")
             reason = Termination.FEEDBACK_LOST
+            return _make_result()
+
+        # --- S6 oneshot: one still frame -> one bounded terminal offset ----
+        # Zero servo micro-moves: the returned offset is applied to grasp6d
+        # directly by the caller (pregrasp_adjust_hook), so the arm never
+        # moves for the servo itself. oneshot_settle_s covers the
+        # pregrasp_settle_s that grasp_flow skips while a hook is mounted.
+        if cfg.mode == "oneshot":
+            dwell0 = (
+                _dwell_oneshot(cfg.oneshot_settle_s) if not dry_run else None
+            )
+            diag: dict[str, Any] = {}
+            t_iter0 = time.monotonic()
+            color = depth = None
+            f0_meta: Optional[dict[str, Any]] = None
+            for attempt in range(max(1, int(cfg.max_frame_failures))):
+                iterations_done = attempt + 1
+                color, depth, fmeta = _grab_fresh_frame(
+                    cfg.oneshot_drain_frames)
+                if color is None or depth is None:
+                    _rec(
+                        attempt,
+                        None,
+                        None,
+                        time.monotonic() - t_iter0,
+                        None,
+                        note="frame_failed",
+                        status="frame_failed",
+                        **_iter_meta(fmeta, dwell0),
+                    )
+                    print(
+                        f"[Servo][WARN] oneshot: 相机取帧失败 "
+                        f"({attempt + 1}/{cfg.max_frame_failures})"
+                    )
+                    continue
+                f0_meta = fmeta
+                break
+            if color is None or depth is None:
+                # S6 live floor: even with the colour frame lost, a usable
+                # depth frame still measures the table — lift pure-Z when
+                # the commanded grasp z sits below the hard floor.
+                floor_z = _live_floor_z(depth, None, target)
+                dz_floor = max(0.0, floor_z - zg) if floor_z is not None else 0.0
+                if dz_floor > 0.0:
+                    applied = False
+                    if (ctx.ik_precheck is None
+                            or ctx.ik_precheck(
+                                (xg, yg, zg + dz_floor, rxg, ryg, rzg))):
+                        cum = np.array([0.0, 0.0, dz_floor], dtype=np.float64)
+                        cum_norm = float(dz_floor)
+                        applied = True
+                        print(
+                            f"[Servo] oneshot-2d: 取帧失败但桌面硬下界触发，"
+                            f"纯 Z 安全抬升 {dz_floor * 1000:.1f}mm"
+                        )
+                    else:
+                        print(
+                            "[Servo][WARN] oneshot-2d: 取帧失败且纯 Z 抬升 "
+                            "IK 不可达——不施加偏移"
+                        )
+                    result_offset = (0.0, 0.0, float(dz_floor))
+                    result_applied = applied
+                reason = Termination.FRAME_FAILED
+                return _make_result()
+            it = iterations_done - 1
+
+            logger.save_frame(it, color, depth)
+            T_cam2base = np.asarray(ctx.cam_to_base(), dtype=np.float64)
+            m = measure_object_base(
+                color,
+                depth,
+                detect=ctx.detect,
+                K=ctx.K,
+                T_cam2base=T_cam2base,
+                class_name=ctx.class_name,
+                target_top_xyz=target,
+                max_reassoc_px=cfg.max_reassoc_px,
+                depth_quantile=ctx.depth_quantile,
+                sources=ctx.allowed_sources,
+                any_class=True,
+                diag_out=diag,
+                erode_px=ctx.mask_erode_px,
+                top_band_m=ctx.top_band_m,
+                min_cloud_points=ctx.min_cloud_points,
+            )
+            if m is None:
+                m = _depth_fallback_measure(depth, T_cam2base, target)
+            if m is None:
+                logger.save_annotated(
+                    it,
+                    color,
+                    None,
+                    cfg.ref_px,
+                    grasps=diag.get("grasps"),
+                    predicted_px=diag.get("predicted_px"),
+                )
+                _rec(
+                    it,
+                    None,
+                    None,
+                    time.monotonic() - t_iter0,
+                    None,
+                    note="target_lost",
+                    status="target_lost",
+                    predicted_px=diag.get("predicted_px"),
+                    detections=diag.get("detections", []),
+                )
+                print("[Servo][WARN] oneshot: 目标丢失，按原 grasp6d 抓取")
+                # S6 live floor: the depth frame is still usable even with
+                # the detection lost — lift pure-Z when the commanded grasp
+                # z sits below the measured-table hard floor.
+                floor_z = _live_floor_z(depth, None, target)
+                dz_floor = max(0.0, floor_z - zg) if floor_z is not None else 0.0
+                if dz_floor > 0.0:
+                    applied = False
+                    if (ctx.ik_precheck is None
+                            or ctx.ik_precheck(
+                                (xg, yg, zg + dz_floor, rxg, ryg, rzg))):
+                        cum = np.array([0.0, 0.0, dz_floor], dtype=np.float64)
+                        cum_norm = float(dz_floor)
+                        applied = True
+                        print(
+                            f"[Servo] oneshot-2d: 目标丢失但桌面硬下界触发，"
+                            f"纯 Z 安全抬升 {dz_floor * 1000:.1f}mm"
+                        )
+                    else:
+                        print(
+                            "[Servo][WARN] oneshot-2d: 目标丢失且纯 Z 抬升 "
+                            "IK 不可达——不施加偏移"
+                        )
+                    result_offset = (0.0, 0.0, float(dz_floor))
+                    result_applied = applied
+                reason = Termination.TARGET_LOST
+                return _make_result()
+
+            vis0 = logger.save_annotated(
+                it, color, m, cfg.ref_px, finger_gap_px=cfg.finger_gap_px
+            )
+            jw_raw = getattr(m.pick, "jaw_width_m", None)
+            last_jaw_width_m = (
+                float(jw_raw)
+                if (
+                    getattr(m.pick, "is_valid", False)
+                    and jw_raw is not None
+                    and math.isfinite(float(jw_raw))
+                    and float(jw_raw) > 0.0
+                )
+                else None
+            )
+            conf_raw = getattr(m.pick, "conf", None)
+            last_pick_conf = (
+                float(conf_raw)
+                if (conf_raw is not None and math.isfinite(float(conf_raw)))
+                else None
+            )
+
+            if cfg.offset_source == "hand_eye":
+                raw3 = filter_axes(m.xyz_base - target, cfg.adjust_axes)
+            else:
+                has_depth = (
+                    m.pick.is_valid
+                    and getattr(m.pick, "position", None) is not None
+                    and float(m.pick.position[2]) > 0.0
+                )
+                raw3 = pixel_ref_offset(
+                    m.pick.center_px,
+                    cfg.ref_px,
+                    float(m.pick.position[2]) if has_depth else None,
+                    ctx.K,
+                    T_cam2base[:3, :3],
+                    known_z_m=float(target[2]),
+                    T_cam2base=T_cam2base,
+                    fallback_point_base=target,
+                )
+            raw_axes = raw3[:n_axes]
+            raw_norm = float(np.linalg.norm(raw3))
+            last_raw_norm = raw_norm
+            dt_s = time.monotonic() - t_iter0
+
+            # S6 live floor must be evaluated BEFORE any deadband gate —
+            # a converged-looking error must not bypass the hard Z lift.
+            # The measurement itself moved into _measure_plane2d (2026-11-22
+            # --side S6 task book T3); the locals below are only read inside
+            # the plane2d branch where the measure call assigns them.
+            floor_z: Optional[float] = None
+            dz_floor = 0.0
+
+            if not plane2d and raw_norm < cfg.convergence_threshold_m:
+                _rec(
+                    it,
+                    raw_axes,
+                    np.zeros(result_n, dtype=np.float64),
+                    dt_s,
+                    m.source,
+                    status="ok",
+                    center_px=m.pick.center_px,
+                    predicted_px=m.predicted_px,
+                )
+                converged = True
+                reason = Termination.CONVERGED
+                print(
+                    f"[Servo] oneshot: 已在死区 err={raw_norm * 1000:.1f}mm "
+                    f"(< {cfg.convergence_threshold_m * 1000:.1f}mm)"
+                )
+                return _make_result()
+
+            if plane2d:
+                # S6 2D-plane correction: tool-x (approach) locked to 0, only
+                # tool-y lateral + base-z vertical get corrected. dz is
+                # capped by the z-channel limits; dz_floor is then max()'d
+                # in WITHOUT the up-cap — the hard floor is never truncated.
+                # The residual comes from _measure_plane2d (2026-11-22
+                # --side S6 task book T3): pixel-anchored on the
+                # finger_gap_px midline at full open so base-frame arm
+                # tracking statics can no longer cancel the error.
+                tool_x = R_g[:3, 0]
+                dx_t = float(raw3[0] * float(tool_x[0]) + raw3[1] * float(tool_x[1]))
+                dy_raw, dz_reg, dz_eff, dz_floor, floor_z = _measure_plane2d(
+                    m, depth, T_cam2base, zg, target
+                )
+                z_top_live = float(m.xyz_base[2])
+                print(
+                    f"[Servo] oneshot-2d: tool_x 锁定 {dx_t * 1000:+.1f}mm（不修） "
+                    f"tool_y={dy_raw * 1000:+.1f}mm z_top={z_top_live * 1000:.1f}mm "
+                    f"dz={dz_eff * 1000:+.1f}mm floor={dz_floor * 1000:.1f}mm"
+                )
+                if cfg.oneshot_align_move and not dry_run:
+                    # ---- explicit pregrasp re-centring (2026-11-22 --side
+                    # S6 task book T3): physically shift the pregrasp by the
+                    # measured correction through ctx.move, re-shoot a
+                    # confirmation frame, then top up any residual. A
+                    # lateral error above oneshot_limit_m moves HALF first
+                    # — every single move stays <= oneshot_limit_m and the
+                    # total stays inside cumulative_limit_m.
+                    _show_annotated(vis0, "SERVO: ALIGN")
+                    split_pending = bool(abs(dy_raw) > cfg.oneshot_limit_m)
+                    dy_1 = (
+                        float(
+                            np.clip(
+                                0.5 * dy_raw,
+                                -cfg.oneshot_limit_m,
+                                cfg.oneshot_limit_m,
+                            )
+                        )
+                        if split_pending
+                        else float(dy_raw)
+                    )
+                    step_1 = np.array(
+                        [
+                            dy_1 * float(u_lat[0]),
+                            dy_1 * float(u_lat[1]),
+                            float(dz_eff),
+                        ],
+                        dtype=np.float64,
+                    )
+                    if (
+                        float(np.linalg.norm(step_1))
+                        < cfg.convergence_threshold_m
+                    ):
+                        _show_annotated(vis0, "SERVO: CENTERED")
+                        _rec(
+                            it,
+                            raw_axes,
+                            np.zeros(3, dtype=np.float64),
+                            dt_s,
+                            m.source,
+                            status="ok",
+                            center_px=m.pick.center_px,
+                            predicted_px=m.predicted_px,
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        print("[Servo] oneshot-2d: 对正修正量处于死区——已居中")
+                        return _make_result()
+                    if ctx.ik_precheck is not None and not ctx.ik_precheck(
+                        (
+                            xg + float(step_1[0]),
+                            yg + float(step_1[1]),
+                            zg + float(step_1[2]),
+                            rxg,
+                            ryg,
+                            rzg,
+                        )
+                    ):
+                        # Same fallback ladder as the classic path: half
+                        # lateral (Z never halved) -> pure-Z floor lift ->
+                        # ik_failed.
+                        step_half = np.array(
+                            [
+                                0.5 * float(step_1[0]),
+                                0.5 * float(step_1[1]),
+                                float(step_1[2]),
+                            ],
+                            dtype=np.float64,
+                        )
+                        if (
+                            float(np.linalg.norm(step_half))
+                            >= cfg.convergence_threshold_m
+                            and ctx.ik_precheck(
+                                (
+                                    xg + float(step_half[0]),
+                                    yg + float(step_half[1]),
+                                    zg + float(step_half[2]),
+                                    rxg,
+                                    ryg,
+                                    rzg,
+                                )
+                            )
+                        ):
+                            print(
+                                "[Servo] oneshot-2d: 对正全量 IK 不可达，"
+                                "横向折半（Z 不折半）"
+                            )
+                            step_1 = step_half
+                            split_pending = True
+                        elif dz_floor > 0.0 and ctx.ik_precheck(
+                            (xg, yg, zg + dz_floor, rxg, ryg, rzg)
+                        ):
+                            print(
+                                "[Servo] oneshot-2d: 对正横向不可达，"
+                                "退化为纯 Z 安全抬升"
+                            )
+                            step_1 = np.array(
+                                [0.0, 0.0, dz_floor], dtype=np.float64
+                            )
+                            split_pending = True
+                        else:
+                            print(
+                                "[Servo][WARN] oneshot-2d 对正修正点 IK 不可达，"
+                                "回退原 grasp6d"
+                            )
+                            _rec(
+                                it,
+                                raw_axes,
+                                np.zeros(3, dtype=np.float64),
+                                dt_s,
+                                m.source,
+                                note="ik_failed",
+                                status="ok",
+                                center_px=m.pick.center_px,
+                                predicted_px=m.predicted_px,
+                            )
+                            result_offset = (0.0, 0.0, float(dz_floor))
+                            result_applied = False
+                            reason = Termination.IK_FAILED
+                            return _make_result()
+                    dur_1 = min(max(float(cfg.move_duration_s), 0.3), 1.0)
+                    if not ctx.move(
+                        (
+                            xp + float(step_1[0]),
+                            yp + float(step_1[1]),
+                            zp + float(step_1[2]),
+                            rxp,
+                            ryp,
+                            rzp,
+                        ),
+                        dur_1,
+                    ):
+                        # Pregrasp refused the shift (side clearance / arm
+                        # state) while the corrected grasp point stays
+                        # reachable: the arm keeps its pose and the whole
+                        # offset is handed to S7 exactly like the zero-move
+                        # oneshot contract — pre_moved stays False.
+                        cum = step_1.copy()
+                        cum_norm = float(np.linalg.norm(step_1))
+                        converged = True
+                        reason = Termination.CONVERGED
+                        _rec(
+                            it,
+                            raw_axes,
+                            step_1,
+                            dt_s,
+                            m.source,
+                            note="pregrasp_move_refused",
+                            status="ok",
+                            center_px=m.pick.center_px,
+                            predicted_px=m.predicted_px,
+                        )
+                        print(
+                            "[Servo][WARN] oneshot-2d: pregrasp 对正移动被拒——"
+                            "偏移转交 S7 终点修正"
+                        )
+                        return _make_result()
+                    ctx.wait_motion(dur_1)
+                    dwell1 = _dwell_oneshot(cfg.oneshot_settle_s)
+                    cum = step_1.copy()
+                    cum_norm = float(np.linalg.norm(step_1))
+                    pre_moved = True
+                    if not ctx.feedback_ok():
+                        _rec(
+                            it,
+                            raw_axes,
+                            step_1,
+                            dt_s,
+                            m.source,
+                            note="feedback_lost",
+                            status="ok",
+                            center_px=m.pick.center_px,
+                            predicted_px=m.predicted_px,
+                        )
+                        reason = Termination.FEEDBACK_LOST
+                        return _make_result()
+                    _rec(
+                        it,
+                        raw_axes,
+                        step_1,
+                        dt_s,
+                        m.source,
+                        note="pregrasp_align",
+                        status="ok",
+                        center_px=m.pick.center_px,
+                        predicted_px=m.predicted_px,
+                    )
+                    print(
+                        "[Servo] oneshot-2d: pregrasp 对正移动 "
+                        f"{np.round(step_1 * 1000, 1).tolist()}mm"
+                        + ("（半步，待确认帧）" if split_pending else "")
+                    )
+                    # ---- iter_1: confirmation frame — the operator sees the
+                    # re-centred jaw and the residual is re-measured from a
+                    # fresh frame, never extrapolated.
+                    iterations_done = 2
+                    t_c1 = time.monotonic()
+                    color2, depth2, f1_meta = _grab_fresh_frame(
+                        cfg.oneshot_drain_frames)
+                    if color2 is None or depth2 is None:
+                        _rec(
+                            1,
+                            None,
+                            None,
+                            time.monotonic() - t_c1,
+                            None,
+                            note="frame_failed",
+                            status="frame_failed",
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        print(
+                            "[Servo][WARN] oneshot-2d: 确认帧取帧失败——"
+                            "保留已对正位移进入 S7"
+                        )
+                        return _make_result()
+                    logger.save_frame(1, color2, depth2)
+                    T_cb2 = np.asarray(ctx.cam_to_base(), dtype=np.float64)
+                    # 2026-11-22-06 T1: the block's top Z does NOT rise with
+                    # the arm's executed cum[2] — re-anchor XY only and keep
+                    # the original top-surface Z estimate, otherwise the
+                    # confirm frame re-reports the first frame's dz and the
+                    # same Z correction is applied twice.
+                    target_cur = np.array(
+                        [float(target[0]) + float(cum[0]),
+                         float(target[1]) + float(cum[1]),
+                         float(target[2])],
+                        dtype=np.float64)
+                    diag2: dict[str, Any] = {}
+                    m2 = measure_object_base(
+                        color2,
+                        depth2,
+                        detect=ctx.detect,
+                        K=ctx.K,
+                        T_cam2base=T_cb2,
+                        class_name=ctx.class_name,
+                        target_top_xyz=target_cur,
+                        max_reassoc_px=cfg.max_reassoc_px,
+                        depth_quantile=ctx.depth_quantile,
+                        sources=ctx.allowed_sources,
+                        any_class=True,
+                        diag_out=diag2,
+                        erode_px=ctx.mask_erode_px,
+                        top_band_m=ctx.top_band_m,
+                        min_cloud_points=ctx.min_cloud_points,
+                    )
+                    dt2 = time.monotonic() - t_c1
+                    if m2 is None:
+                        m2 = _depth_fallback_measure(depth2, T_cb2, target_cur)
+                    if m2 is None:
+                        # Confirm frame lost the association — keep the
+                        # executed displacement (never give it back) and
+                        # go straight into the push-in leg.
+                        vis2 = logger.save_annotated(
+                            1,
+                            color2,
+                            None,
+                            cfg.ref_px,
+                            grasps=diag2.get("grasps"),
+                            predicted_px=diag2.get("predicted_px"),
+                            finger_gap_px=cfg.finger_gap_px,
+                        )
+                        _show_annotated(vis2, "SERVO: CONFIRM")
+                        _rec(
+                            1,
+                            None,
+                            None,
+                            dt2,
+                            None,
+                            note="target_lost_confirm",
+                            status="target_lost",
+                            predicted_px=diag2.get("predicted_px"),
+                            detections=diag2.get("detections", []),
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
+                    vis2 = logger.save_annotated(
+                        1,
+                        color2,
+                        m2,
+                        cfg.ref_px,
+                        finger_gap_px=cfg.finger_gap_px,
+                    )
+                    zg_cur = zg + float(cum[2])
+                    (
+                        dy_rem,
+                        dz_reg2,
+                        dz_eff2,
+                        dz_floor2,
+                        floor_z2,
+                    ) = _measure_plane2d(m2, depth2, T_cb2, zg_cur, target_cur)
+                    res2 = float(math.hypot(dy_rem, dz_eff2))
+                    resid_arr = np.array(
+                        [0.0, dy_rem, dz_eff2], dtype=np.float64
+                    )
+                    # 2026-11-22-06 T4: a confirm frame after a FULL first
+                    # step (split_pending False) gets the wider
+                    # oneshot_confirm_threshold_m deadband — mask noise must
+                    # not trigger a blind second punch. A halved first step
+                    # still owes the residual top-up, so it keeps the tight
+                    # convergence_threshold_m.
+                    confirm_thr = (
+                        float(cfg.oneshot_confirm_threshold_m)
+                        if not split_pending
+                        else float(cfg.convergence_threshold_m)
+                    )
+                    if (
+                        not split_pending
+                        and res2 < confirm_thr
+                    ):
+                        _show_annotated(vis2, "SERVO: CENTERED")
+                        _rec(
+                            1,
+                            resid_arr,
+                            np.zeros(3, dtype=np.float64),
+                            dt2,
+                            m2.source,
+                            status="ok",
+                            center_px=m2.pick.center_px,
+                            predicted_px=m2.predicted_px,
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        print(
+                            "[Servo] oneshot-2d: 确认帧残余 "
+                            f"{res2 * 1000:.1f}mm < 死区——已居中"
+                        )
+                        return _make_result()
+                    _show_annotated(vis2, "SERVO: CONFIRM")
+                    # ---- step 2: top up the measured residual inside the
+                    # remaining cumulative budget (single move still capped
+                    # by oneshot_limit_m; the floor lift stays uncapped).
+                    dy_2 = float(
+                        np.clip(
+                            dy_rem,
+                            -cfg.oneshot_limit_m,
+                            cfg.oneshot_limit_m,
+                        )
+                    )
+                    remain = max(
+                        0.0, float(cfg.cumulative_limit_m) - cum_norm
+                    )
+                    v2 = np.array([dy_2, dz_reg2], dtype=np.float64)
+                    n2 = float(np.linalg.norm(v2))
+                    if remain <= 0.0:
+                        v2 = np.zeros(2, dtype=np.float64)
+                    elif n2 > remain:
+                        v2 = v2 * (remain / n2)
+                    dz_2 = (
+                        max(float(v2[1]), float(floor_z2) - zg_cur)
+                        if floor_z2 is not None
+                        else float(v2[1])
+                    )
+                    step_2 = np.array(
+                        [
+                            float(v2[0]) * float(u_lat[0]),
+                            float(v2[0]) * float(u_lat[1]),
+                            dz_2,
+                        ],
+                        dtype=np.float64,
+                    )
+                    if (
+                        float(np.linalg.norm(step_2))
+                        < confirm_thr
+                    ):
+                        _rec(
+                            1,
+                            resid_arr,
+                            np.zeros(3, dtype=np.float64),
+                            dt2,
+                            m2.source,
+                            note="resid_deadband",
+                            status="ok",
+                            center_px=m2.pick.center_px,
+                            predicted_px=m2.predicted_px,
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
+                    cand6d_2 = (
+                        xg + float(cum[0]) + float(step_2[0]),
+                        yg + float(cum[1]) + float(step_2[1]),
+                        zg + float(cum[2]) + float(step_2[2]),
+                        rxg,
+                        ryg,
+                        rzg,
+                    )
+                    if (
+                        ctx.ik_precheck is not None
+                        and not ctx.ik_precheck(cand6d_2)
+                    ):
+                        _rec(
+                            1,
+                            resid_arr,
+                            np.zeros(3, dtype=np.float64),
+                            dt2,
+                            m2.source,
+                            note="resid_ik_failed",
+                            status="ok",
+                            center_px=m2.pick.center_px,
+                            predicted_px=m2.predicted_px,
+                        )
+                        print(
+                            "[Servo][WARN] oneshot-2d: 残余补齐 IK 不可达——"
+                            "保留已对正位移"
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
+                    if not ctx.move(
+                        (
+                            xp + float(cum[0]) + float(step_2[0]),
+                            yp + float(cum[1]) + float(step_2[1]),
+                            zp + float(cum[2]) + float(step_2[2]),
+                            rxp,
+                            ryp,
+                            rzp,
+                        ),
+                        dur_1,
+                    ):
+                        _rec(
+                            1,
+                            resid_arr,
+                            np.zeros(3, dtype=np.float64),
+                            dt2,
+                            m2.source,
+                            note="resid_move_refused",
+                            status="ok",
+                            center_px=m2.pick.center_px,
+                            predicted_px=m2.predicted_px,
+                        )
+                        print(
+                            "[Servo][WARN] oneshot-2d: 残余补齐移动被拒——"
+                            "保留已对正位移"
+                        )
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
+                    ctx.wait_motion(dur_1)
+                    dwell2 = _dwell_oneshot(cfg.oneshot_settle_s)
+                    cum = cum + step_2
+                    cum_norm = float(np.linalg.norm(cum))
+                    if not ctx.feedback_ok():
+                        _rec(
+                            1,
+                            resid_arr,
+                            step_2,
+                            dt2,
+                            m2.source,
+                            note="feedback_lost",
+                            status="ok",
+                            center_px=m2.pick.center_px,
+                            predicted_px=m2.predicted_px,
+                        )
+                        reason = Termination.FEEDBACK_LOST
+                        return _make_result()
+                    _rec(
+                        1,
+                        resid_arr,
+                        step_2,
+                        dt2,
+                        m2.source,
+                        note="pregrasp_align_resid",
+                        status="ok",
+                        center_px=m2.pick.center_px,
+                        predicted_px=m2.predicted_px,
+                    )
+                    print(
+                        "[Servo] oneshot-2d: 残余补齐移动 "
+                        f"{np.round(step_2 * 1000, 1).tolist()}mm"
+                    )
+                    # ---- iter_2: final confirmation frame after the
+                    # top-up — logged + previewed, residual recorded.
+                    iterations_done = 3
+                    t_c2 = time.monotonic()
+                    color3, depth3, f2_meta = _grab_fresh_frame(
+                        cfg.oneshot_drain_frames)
+                    if color3 is not None and depth3 is not None:
+                        logger.save_frame(2, color3, depth3)
+                        T_cb3 = np.asarray(ctx.cam_to_base(), dtype=np.float64)
+                        diag3: dict[str, Any] = {}
+                        # 2026-11-22-06 T1: same XY-only re-anchor as iter_1 —
+                        # keep the original top Z, never target + cum[2].
+                        target_cur2 = np.array(
+                            [float(target[0]) + float(cum[0]),
+                             float(target[1]) + float(cum[1]),
+                             float(target[2])],
+                            dtype=np.float64)
+                        m3 = measure_object_base(
+                            color3,
+                            depth3,
+                            detect=ctx.detect,
+                            K=ctx.K,
+                            T_cam2base=T_cb3,
+                            class_name=ctx.class_name,
+                            target_top_xyz=target_cur2,
+                            max_reassoc_px=cfg.max_reassoc_px,
+                            depth_quantile=ctx.depth_quantile,
+                            sources=ctx.allowed_sources,
+                            any_class=True,
+                            diag_out=diag3,
+                            erode_px=ctx.mask_erode_px,
+                            top_band_m=ctx.top_band_m,
+                            min_cloud_points=ctx.min_cloud_points,
+                        )
+                        dt3 = time.monotonic() - t_c2
+                        if m3 is not None:
+                            vis3 = logger.save_annotated(
+                                2,
+                                color3,
+                                m3,
+                                cfg.ref_px,
+                                finger_gap_px=cfg.finger_gap_px,
+                            )
+                            _show_annotated(vis3, "SERVO: CENTERED")
+                            dy3, _dzr3, dz_e3, _dzf3, _fz3 = _measure_plane2d(
+                                m3,
+                                depth3,
+                                T_cb3,
+                                zg + float(cum[2]),
+                                target_cur2,
+                            )
+                            res3 = float(math.hypot(dy3, dz_e3))
+                            _rec(
+                                2,
+                                np.array([0.0, dy3, dz_e3],
+                                         dtype=np.float64),
+                                np.zeros(3, dtype=np.float64),
+                                dt3,
+                                m3.source,
+                                note=f"final_resid {res3 * 1000:.1f}mm",
+                                status="ok",
+                                center_px=m3.pick.center_px,
+                                predicted_px=m3.predicted_px,
+                            )
+                            print(
+                                "[Servo] oneshot-2d: 终帧残余 "
+                                f"{res3 * 1000:.1f}mm"
+                            )
+                        else:
+                            vis3 = logger.save_annotated(
+                                2,
+                                color3,
+                                None,
+                                cfg.ref_px,
+                                grasps=diag3.get("grasps"),
+                                predicted_px=diag3.get("predicted_px"),
+                                finger_gap_px=cfg.finger_gap_px,
+                            )
+                            _show_annotated(vis3, "SERVO: CONFIRM")
+                            _rec(
+                                2,
+                                None,
+                                None,
+                                dt3,
+                                None,
+                                note="target_lost_final",
+                                status="target_lost",
+                                predicted_px=diag3.get("predicted_px"),
+                                detections=diag3.get("detections", []),
+                            )
+                    converged = True
+                    reason = Termination.CONVERGED
+                    return _make_result()
+                dy_t = dy_raw
+                if cfg.oneshot_limit_m > 0:
+                    dy_t = float(
+                        np.clip(dy_t, -cfg.oneshot_limit_m, cfg.oneshot_limit_m)
+                    )
+                step = np.array(
+                    [dy_t * float(u_lat[0]), dy_t * float(u_lat[1]), dz_eff],
+                    dtype=np.float64,
+                )
+                # Plane deadband: judged on the PLANE components (lateral +
+                # z/floor), not raw3 — a z-only correction must not be
+                # swallowed by an xy-aligned raw error.
+                if float(np.linalg.norm(step)) < cfg.convergence_threshold_m:
+                    _rec(
+                        it,
+                        raw_axes,
+                        np.zeros(3, dtype=np.float64),
+                        dt_s,
+                        m.source,
+                        status="ok",
+                        center_px=m.pick.center_px,
+                        predicted_px=m.predicted_px,
+                    )
+                    converged = True
+                    reason = Termination.CONVERGED
+                    print("[Servo] oneshot-2d: 平面修正量处于死区——已收敛")
+                    return _make_result()
+            else:
+                step = clamp_norm(raw3, cfg.oneshot_limit_m)
+
+            if dry_run:
+                step_log = step if plane2d else step[:n_axes]
+                _rec(
+                    it,
+                    raw_axes,
+                    step_log,
+                    dt_s,
+                    m.source,
+                    note="dry_run",
+                    status="ok",
+                    center_px=m.pick.center_px,
+                    predicted_px=m.predicted_px,
+                )
+                print(
+                    f"[Servo][dry-run] oneshot: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
+                    f"step={np.round(step_log * 1000, 1).tolist()}mm ({m.source})"
+                )
+                reason = Termination.DRY_RUN
+                return _make_result()
+
+            if ctx.ik_precheck is not None:
+                cand6d = (
+                    xg + float(step[0]),
+                    yg + float(step[1]),
+                    zg + float(step[2]),
+                    rxg,
+                    ryg,
+                    rzg,
+                )
+                if not ctx.ik_precheck(cand6d):
+                    if plane2d:
+                        # Fallback ladder: (a) half lateral with the FULL
+                        # max(dz, dz_floor) — the floor is never halved;
+                        # (b) pure-Z (0, 0, dz_floor); (c) fail.
+                        step_half = np.array(
+                            [0.5 * float(step[0]), 0.5 * float(step[1]),
+                             float(step[2])],
+                            dtype=np.float64,
+                        )
+                        cand6d_h = (
+                            xg + float(step_half[0]),
+                            yg + float(step_half[1]),
+                            zg + float(step_half[2]),
+                            rxg,
+                            ryg,
+                            rzg,
+                        )
+                        if (
+                            float(np.linalg.norm(step_half))
+                            >= cfg.convergence_threshold_m
+                            and ctx.ik_precheck(cand6d_h)
+                        ):
+                            print(
+                                "[Servo] oneshot-2d: 全量修正 IK 不可达，"
+                                "横向折半（Z 不折半）"
+                            )
+                            step = step_half
+                        elif dz_floor > 0.0 and ctx.ik_precheck(
+                            (xg, yg, zg + dz_floor, rxg, ryg, rzg)
+                        ):
+                            print(
+                                "[Servo] oneshot-2d: 横向修正不可达，"
+                                "退化为纯 Z 安全抬升"
+                            )
+                            step = np.array(
+                                [0.0, 0.0, dz_floor], dtype=np.float64
+                            )
+                        else:
+                            print(
+                                "[Servo][WARN] oneshot-2d 修正点 IK 不可达，回退原 grasp6d"
+                            )
+                            _rec(
+                                it,
+                                raw_axes,
+                                np.zeros(3, dtype=np.float64),
+                                dt_s,
+                                m.source,
+                                note="ik_failed",
+                                status="ok",
+                                center_px=m.pick.center_px,
+                                predicted_px=m.predicted_px,
+                            )
+                            result_offset = (0.0, 0.0, float(dz_floor))
+                            result_applied = False
+                            reason = Termination.IK_FAILED
+                            return _make_result()
+                    else:
+                        half = 0.5 * step
+                        cand6d_h = (
+                            xg + float(half[0]),
+                            yg + float(half[1]),
+                            zg + float(half[2]),
+                            rxg,
+                            ryg,
+                            rzg,
+                        )
+                        if (
+                            float(np.linalg.norm(half)) >= cfg.convergence_threshold_m
+                            and ctx.ik_precheck(cand6d_h)
+                        ):
+                            print("[Servo] oneshot: 全量修正 IK 不可达，采用折半修正")
+                            step = half
+                        else:
+                            print(
+                                "[Servo][WARN] oneshot 修正点 IK 不可达，回退原 grasp6d"
+                            )
+                            _rec(
+                                it,
+                                raw_axes,
+                                np.zeros(n_axes, dtype=np.float64),
+                                dt_s,
+                                m.source,
+                                note="ik_failed",
+                                status="ok",
+                                center_px=m.pick.center_px,
+                                predicted_px=m.predicted_px,
+                            )
+                            reason = Termination.IK_FAILED
+                            return _make_result()
+
+            cum = step.copy()
+            cum_norm = float(np.linalg.norm(step))
+            converged = True
+            reason = Termination.CONVERGED
+            step_log = step if plane2d else step[:n_axes]
+            _rec(
+                it,
+                raw_axes,
+                step_log,
+                dt_s,
+                m.source,
+                status="ok",
+                center_px=m.pick.center_px,
+                predicted_px=m.predicted_px,
+            )
+            print(
+                f"[Servo] oneshot: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
+                f"修正={np.round(step_log * 1000, 1).tolist()}mm ({m.source})"
+            )
             return _make_result()
 
         for it in range(cfg.max_iterations):
@@ -1060,9 +2730,12 @@ def run_visual_servo(
                 target_top_xyz=target,
                 max_reassoc_px=cfg.max_reassoc_px,
                 depth_quantile=ctx.depth_quantile,
-                sources=("top_surface", "cam_position", "rgb_centroid"),
+                sources=ctx.allowed_sources,
                 any_class=True,
                 diag_out=diag,
+                erode_px=ctx.mask_erode_px,
+                top_band_m=ctx.top_band_m,
+                min_cloud_points=ctx.min_cloud_points,
             )
             if m is None:
                 last_jaw_width_m = None
@@ -1329,8 +3002,11 @@ def depth_wrap_check(
             target_top_xyz=target_top,
             max_reassoc_px=cfg.max_reassoc_px,
             depth_quantile=ctx.depth_quantile,
-            sources=("top_surface", "cam_position", "rgb_centroid"),
+            sources=ctx.allowed_sources,
             any_class=True,
+            erode_px=ctx.mask_erode_px,
+            top_band_m=ctx.top_band_m,
+            min_cloud_points=ctx.min_cloud_points,
         )
         if measure is None:
             return {"pass": False, "status": "no_target", "conf": None}
@@ -1431,8 +3107,11 @@ def wrap_check(
         target_top_xyz=target_top,
         max_reassoc_px=cfg.max_reassoc_px,
         depth_quantile=ctx.depth_quantile,
-        sources=("top_surface", "cam_position", "rgb_centroid"),
+        sources=ctx.allowed_sources,
         any_class=True,
+        erode_px=ctx.mask_erode_px,
+        top_band_m=ctx.top_band_m,
+        min_cloud_points=ctx.min_cloud_points,
     )
     if m is None:
         return {

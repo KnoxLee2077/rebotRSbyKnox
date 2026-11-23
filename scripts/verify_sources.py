@@ -17,7 +17,8 @@ ALLOWED_LOCAL_MODS = {
         "drivers/camera/orbbec_gemini2.py",
         # repo_root, ready_pose with -90 deg J1, prompt classes, table height
         # + grasp_pipeline.grasp.approach_mode/measure_mode switches (far-range accuracy)
-        # + phase-2: steepest/plane_correction/max_reach/reobserve/pregrasp_adjust
+        # + phase-2: steepest/plane_correction/max_reach/reobserve
+        #   (G3 pregrasp_adjust removed 2026-11-20 — superseded by visual_servo)
         # + tremor diagnosis (2026-11): robot.motion_trace {enabled, capacity_s},
         #   ik_candidates.motion_view live|throttled|static + motion_view_period_s
         # + tremor fix (2026-11): ik_candidates.motion.joint_staging
@@ -33,6 +34,11 @@ ALLOWED_LOCAL_MODS = {
         #   (top_down jaw_sign; side heading_offset_deg + jaw_sign).
         # + visual_servo.z_track_tol_m: 0.005 (empirical sag tolerance from z_track_stats.py);
         #   min_base_z_m: 0.015; fingertip_beyond_tcp_m documentation.
+        # + 2026-11-18 gripper contact: robot.gripper.{rs,dm}.contact
+        #   {mode: "off"} only — the 10 estimator params stay at the
+        #   identical hardcoded defaults in GraspDriver.__init__ until the
+        #   Layer-0 calibration replay fills them
+        #   (scripts/gripper_contact_offline_check.py)
         # + 2026-11-14 reach safety: max_reach_m: 0.45; robot.motion_limits.max_joint_vel_rad_s: null
         # + 2026-11-14 J1 workspace: robot.workspace.table_span_j1_deg: null & ready_center_tol_deg: 30
         # + 2026-11-14 physical rest joints: superseded — rest_joints_deg removed;
@@ -44,6 +50,131 @@ ALLOWED_LOCAL_MODS = {
         # + 2026-11-14 safe-exit round 2: rest_settle.mode continuous +
         #   fold_corner_deg/fold_acc_rad_s2/fold_smooth_w (continuous fold
         #   descent knobs; mode=legs keeps the old per-segment replay)
+        # + 2026-11-18 J1-lead: grasp_pipeline.grasp.j1_lead
+        #   {enabled:false, min_delta_deg:3.0, j1_vel_rad_s:0.5} — pre-position
+        #   J1 alone before the slow pregrasp/return-ready Cartesian legs.
+        #   enabled:false is bitwise-identical to before; enabled:true with a
+        #   null param is a startup ValueError (null is not 0).
+        # + 2026-11-19 J1-lead on: enabled:true (min_delta_deg/j1_vel_rad_s
+        #   unchanged) — reobserve/pregrasp/return_ready decouple J1 before
+        #   the slow legs; disabled behaviour byte-identical when off.
+        # + 2026-11-18 --side (GRASP_SIDE_FLAG_SWE 完整安全版):
+        #   attitude_select.side_{extra_clearance_m,confirm,fallback} yaml
+        #   fields; --side/--side-bias CLI (in-memory scored+prefer_side,
+        #   bias only amplifies tilt_pref, [0,5]); §2 startup gates exit-2
+        #   before hardware (missing preset, null fht, fingertip_beyond_tcp
+        #   <=0, --IK/--no-estop, smoothing off, monitor off); side_env
+        #   (utils.side_gates) per-sample <=2deg clearance/collision/
+        #   opening/grip-height/branch/lift gates on non-top candidates;
+        #   §6 side_confirm_prompt before any lateral motion; §7
+        #   side_fallback top(WARN)/reject; §9 per-G info.json +
+        #   COLLISION UNCHECKED banner.
+        # + 2026-11-19 --side calibration: ik_candidates.finger_half_thickness_m
+        #   0.010(UNMEASURED) -> 0.008 (measured, matches attitude_select);
+        #   attitude_select.side_extra_clearance_m 0.005 -> 0.002 (finger
+        #   threshold 5+2=7mm — 0.005 killed 8.6-9.3mm feasible candidates,
+        #   Log/stop/20261119-131625).
+        # + 2026-11-19 descend speed + narrow-opening: grasp.descend_lin_vel_m_s
+        #   {null = legacy fixed 1.5 s nominal | >0 plans the pregrasp->grasp
+        #   leg at that TCP speed via plan_safe_duration}; attitude_select
+        #   weights + all presets gain opening_pen (closing-axis block extent
+        #   / steepest_max_open_m; prefer_side 0.3 -> prefer the narrow edge);
+        #   ik_candidates side_long tcp_height_m 0.0173 -> 0.0240 (17.3 mm
+        #   left ~6.2 mm finger clearance < the 7.0 mm --side gate; 24 mm is
+        #   mid-band for the 30-36 mm blocks).
+        # + 2026-11-20 to_pregrasp speed: grasp.to_pregrasp_lin_vel_m_s
+        #   {null = legacy fixed 2.0 s nominal | >0 plans the current->pregrasp
+        #   leg at that TCP speed via plan_safe_duration}; visual_servo
+        #   move_duration_s 0.5 -> 0.35 (cut J1 low-speed dwell in servo micro-
+        #   adjustments).
+        # + 2026-11-20 per-joint velocity + CUDA + still_deg:
+        #   robot.motion_limits.max_joint_vel_rad_s null -> [0.9,0.9,0.9,
+        #   1.5,1.5,1.5] (J1-J3 rs-06 keep exec_joint_vel 0.9 rad/s, J4-J6
+        #   rs-00 wrist aligned to motion_smoothing.vel_ff_max 1.5 rad/s —
+        #   the ~83 deg wrist turn on lateral observe->pregrasp used to drag
+        #   the leg past 3 s); yolo.device cpu -> "cuda:0" (RTX 4060);
+        #   rest_settle.still_deg null -> [0.5]*6 (folded rest measured
+        #   0.0 deg jitter over the 0.5 s window — the null "never still"
+        #   default raised false alarms). confirm_before_poweroff:true
+        #   untouched.
+        # + 2026-11-21 smooth descend (45 mm side-push overshoot fix,
+        #   Log/trace/20261120-194440_exit.npz): j1_lead.j1_vel_rad_s
+        #   0.85 -> 0.65 (~37 deg/s, still >9x the 4 deg/s stick-slip
+        #   threshold; -42% base-swing kinetic energy); grasp gains
+        #   descend_min_duration_s:1.20 (floor on the speed-planned
+        #   descend nominal, 45 mm 0.82 s -> 1.20 s), descend_ease_out_alpha:
+        #   1.2 (front-loaded time-warp — peak moved into the open stroke,
+        #   gentle final approach, spatial path unchanged),
+        #   pregrasp_settle_s:0.15 / descend_settle_s:0.15 (e-stop-aware
+        #   dwell windows; servo covers its own settle_time_s so the
+        #   pregrasp one only fires when the servo hook is absent).
+        # + 2026-11-21 --side task book: T1-A/B descend_ease_out_alpha
+        #   1.2 -> 0.0 + descend_min_duration_s 1.20 -> 0.95 (symmetric
+        #   quintic keeps the whole push stroke above the <5 deg/s
+        #   Stribeck band; settle 0.15/0.15 unchanged). T2-B
+        #   side_short.tcp_height_m 0.0288 -> 0.0240 (side_long parity;
+        #   28.8mm + J2 gravity lag grazed the 30mm block top). T2-C
+        #   attitude_select.param_sweep null ->
+        #   {tilt_deg:[60,80,5], heading_offset_deg:[-30,30,15],
+        #   open_axes:[short,long], try_inward:false} — fills the
+        #   41-69 deg side-candidate gap; param candidates carry no
+        #   prior_q so _branch_gate does not apply. T2-D weights +
+        #   all presets gain radial_align (tool_x XY vs base->object
+        #   radial dot, prefer_side -0.25 by the tilt_pref:-1.0
+        #   negative-weight convention). T2-E fallback_max_reach_m
+        #   0.45 -> 0.42 (side retreat under r<0.40 conflicts with
+        #   shoulder/elbow; 2cm margin). T3-A max_reach_m 0.60 ->
+        #   0.65 + T3-B steepest_max_tilt_deg 40 -> 55 (0.65m needs
+        #   tilt>=50; >55 covered by the param sweep).
+        # + 2026-11-22 S6 oneshot servo (一帧静拍·直修终点):
+        #   visual_servo.mode iterative|oneshot (default.yaml oneshot —
+        #   0 micro-moves, measured 2.4 s -> 1 frame), oneshot_limit_m
+        #   0.018 / oneshot_settle_s 0.15 / oneshot_non_top true (oblique/
+        #   side get the pure-3D still-frame measure at pregrasp).
+        # + 2026-11-21 --side ready-preplan (P1-P3 fix):
+        #   reobserve.side_preplan_enabled:true (plan+confirm at ready
+        #   before any motion; false restores the old fly-first order)
+        #   + reobserve.side_observe_azimuth_blend:0.5 (tilted observe
+        #   azimuth rotates half way toward the preplanned approach
+        #   azimuth, clamped ±35 deg; 0.0 keeps pure radial).
+        # + 2026-11-22 async live inference: grasp_pipeline.infer_every_live
+        #   3 -> 1 — YOLO moved off the UI thread into _LiveInferWorker
+        #   (capacity-1 latest-frame slot), so the main loop submits every
+        #   frame instead of amortising a ~19 ms FP32 stall every 3rd frame.
+        # + 2026-11-22-05 --side S6 显式居中对正 task book (T1/T2/T3):
+        #   estop.require_evdev_on_side:true — --side 上电前校验 evdev
+        #   键盘节点可读（侧向途中唯一可靠硬件 Ctrl+Space）；
+        #   attitude_select.param_sweep heading_offset_deg [-15,15,15] ->
+        #   [0,0,15] 锁死 0° + fallback_heading_offset_deg [-15,15,15]
+        #   （非 top short 在 h=0 全无解时才追加 ±15° 兜底，见
+        #   utils/attitude_candidates heading_fallback_used）；
+        #   visual_servo.oneshot_align_move:true（非 top pregrasp 显式
+        #   关节 PTP 对正+确认帧，--stop 强制关）+ cumulative_limit_m
+        #   0.025 -> 0.030（两步对正累计上限；oneshot_limit_m 0.018
+        #   单步硬上限不变）；finger_gap_px 注释明确为 0.090m 全开实测
+        #   像素中线基准（u_mid=673.5px，S6 像素直测锚点）。
+        # + 2026-11-22-06 Phase 1 (--side 微调抗抖，实测 20261122-220414..
+        #   220639): robot.friction_ff.j1.overshoot_latch_deg:0.05（J1 减速
+        #   半程 prog>=0.5 且 qm 超前 qc>阈值时本 stream.gen 内前馈单向
+        #   锁存关断，null=关）；visual_servo.oneshot_drain_frames:2
+        #   （确认帧排空驱动缓存旧帧）/ oneshot_settle_max_s:0.60 /
+        #   oneshot_still_deg:0.12（滑窗位置极差停稳门禁）/
+        #   oneshot_confirm_threshold_m:0.005（确认帧独立死区，仅未折半）/
+        #   oneshot_max_jerk_rad_s3:[5.6,12.1,7.4,7.5,12.2,9.2]（220639_exit
+        #   .npz 14 段无振 PTP 的 60*|dq|/T^3 P75，只作用于 servo-align
+        #   微调步）。
+        # + 2026-11-23-01 Phase 2: motion_limits.max_joint_jerk_rad_s3
+        #   （同 P75 常数晋升全局，作用于全部 PTP/J1-lead/两段式回位，
+        #   null=旧行为逐位一致）；robot.inertia_ff（500Hz RNEA 惯性制动
+        #   前馈，只吃 SetpointStream 解析 qdd_cmd）；estop
+        #   freeze_decel_rad_s2 20.0->6.0 / freeze_max_ramp_s 0.08->0.15
+        #   （四次柔刹，复用 motion_smoothing.stop_decel_s）。
+        # + 2026-11-23-02 Phase 3: visual_servo.oneshot_depth_fallback:true
+        #   （RGB target_lost 时纯 3D 深度桌面凸起兜底——124502 实测顶面
+        #   贴码致 detect 空但深度 ROI 95.4% 有效）；attitude_select.
+        #   param_sweep 增 pregrasp_front_clear_m:null（灰度开关，null=
+        #   固定 0.062 逐位一致）/ pregrasp_offset_min_m:0.048 /
+        #   pregrasp_high_block_min_m:0.052（保守自适应退刀夹取界）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -55,7 +186,7 @@ ALLOWED_LOCAL_MODS = {
         #   mask.png/rotation_cam in the --stop record for offline replay
         # + phase-2: H2 per-frame table-plane correction, G1 steepest attitude
         #   (same single-seed IK chain as move_to_traj), G4 reach filter +
-        #   nearer-preference selection, G2 re-observation, G3 pregrasp adjust
+        #   nearer-preference selection, G2 re-observation
         # + phase-3: --teach/--teach-joints hand-guiding branch at the --stop
         #   pose (utils/teach_lock.py session, T/Enter/Esc key state machine,
         #   teach/delta/alt_modes/teach_aborts recording, taught-tool-x retreat)
@@ -95,6 +226,150 @@ ALLOWED_LOCAL_MODS = {
         #   finally-block _wait_operator_poweroff calls pass es + the
         #   allow_unfolded_poweroff config so the prompt can never fade
         #   while the e-stop owns the arm
+        # + --log: CLI override for robot.motion_trace.enabled (detailed
+        #   recording only with the flag, yaml value ignored); gates the
+        #   Log/stop snapshot images (snapshot/depth_mm/annotated/mask)
+        # + 2026-11-16: helpers split to utils/grasp_flow.py +
+        #   utils/teach_flow.py (verbatim move); moved names re-exported
+        #   so scripts.main.* patch targets keep working
+        # + 2026-11-18 J1-lead: parse_j1lead_config startup validation +
+        #   j1lead=j1lead_cfg passed into _execute_grasp/_retry_grasp. The
+        #   lead itself lives in utils/grasp_flow.py and only wraps the two
+        #   ordinary-G return-ready sites + the pregrasp move; startup /
+        #   exit / teach _move_ready callers are untouched.
+        # + 2026-11-19 J1-lead: j1lead=... (None under --stop, same
+        #   convention as _execute_grasp) also passed into _reobserve.
+        # + 2026-11-19 J1-lead step 3: when this G already moved to the
+        #   reobserve pose (reobserve_record.moved_to_observe), pass
+        #   pregrasp_j1lead=False into _execute_grasp — the observe lead
+        #   aligned J1 at full reach, and a second single-axis lead to
+        #   the nearby pregrasp swung the TCP ~10.5 cm sideways and back
+        #   (trace 20261119-154725). No reobserve / observe-IK failure ->
+        #   the pregrasp lead + dur recompute stay unchanged.
+        # + 2026-11 attitude_select: att_cfg parsed once at startup
+        #   (ValueError on illegal scored config); approach_mode=steepest +
+        #   mode:scored routes through select_attitude_grasp instead of
+        #   build_base_frame_grasp; non-top family skips servo/retry and
+        #   passes post_grasp_lift into _execute_grasp;
+        #   failed variant_keys accumulate in att_failed_keys.
+        # + 2026-11-20 cleanup: the legacy G3 pregrasp_adjust branch removed
+        #   (pa_cfg read, the replaced-by-servo WARN and the single-shot xy
+        #   adjust closure) — visual_servo keeps mounting through
+        #   pregrasp_adjust_hook; the yaml key is gone too. Also dropped the
+        #   dead imports left by the grasp_flow split (_dc_replace, functools,
+        #   compose_cam_to_base_transform, draw_grasp) and the two now-unused
+        #   visual_servo names (measure_object_base, object_ref_from_grasp6d).
+        # + 2026-11-18 --side (GRASP_SIDE_FLAG_SWE): --side/--side-bias CLI,
+        #   apply_side_preset(grasp_cfg, bias=) in-memory-only override to
+        #   mode=scored + presets.prefer_side (bias amplifies tilt_pref
+        #   only, range [0,5]); §2 startup gates exit-2 before hardware;
+        #   side_env=build_side_env(...) wired into select_attitude_grasp;
+        #   §6 side_confirm_prompt (y/Enter confirm, else zero-motion abort);
+        #   §7 side_fallback; §9 _side_write_info info.json + banners.
+        # + 2026-11-19 descend_lin_vel_m_s: parse_descend_lin_vel_m_s
+        #   startup validation (null = legacy; <=0/non-numeric ValueError)
+        #   + descend_lin_vel_m_s passed into _execute_grasp/_retry_grasp
+        #   -> _attempt_close's plan_safe_duration nominal.
+        # + 2026-11-20 to_pregrasp_lin_vel_m_s: parse_to_pregrasp_lin_vel_m_s
+        #   startup validation (null = legacy; <=0/non-numeric ValueError)
+        #   + to_pregrasp_lin_vel_m_s passed into _execute_grasp/_retry_grasp.
+        # + 2026-11-20 YOLO cuda + per-joint vel gate: after load_yolo,
+        #   a cuda* device with no usable CUDA warns and falls back to cpu;
+        #   a confirmed cuda device runs one dummy predict (camera-shaped
+        #   zeros) BEFORE "=== Init robot ==="/grasp_driver.start() so the
+        #   ~2 s CUDA kernel JIT cannot stall the 500 Hz control thread on
+        #   the first live inference (dry-run and _FakeYolo/None stubs skip
+        #   it). utils/yolo_utils.py untouched. get_max_joint_vel(cfg) is
+        #   called once in the startup validation block so an illegal
+        #   motion_limits value raises ValueError before any motor power.
+        # + 2026-11-21 smooth descend: parse_descend_min_duration_s /
+        #   parse_descend_ease_out_alpha / parse_settle_s startup validation
+        #   (null -> None/0.0 = legacy; illegal -> ValueError) and the four
+        #   values passed into _execute_grasp (+descend_settle_s into
+        #   _retry_grasp).
+        # + 2026-11-21 --side task book T1-C/T1-D: _execute_grasp gains
+        #   pregrasp_joint_ptp (side mode only) — observe->pregrasp runs
+        #   the joint-space min-jerk PTP in utils/grasp_flow._pregrasp_ptp
+        #   under verify_traj + clearance + watchdog, Cartesian
+        #   move_to_traj stays the fallback; and --side keeps
+        #   pregrasp_j1lead=True after reobserve (side pregrasp sits off
+        #   the object azimuth by 8-27 deg of J1, ordinary G still skips
+        #   the second lead). T2-A: the non-scored build_base_frame_grasp
+        #   call passes ik_cfg finger_half_thickness_m.
+        # + 2026-11-21 --side ready-preplan state machine (P1-P3 fix):
+        #   reobserve.side_preplan_enabled -- G runs the full
+        #   select_attitude_grasp + [Side] confirm while the arm stays at
+        #   ready (reject/abort = zero motion + record + Free-J1 remount);
+        #   confirm flies ready->observe via observe_joint_ptp into the
+        #   azimuth-blended tilted observe (side_observe_azimuth_rad/
+        #   _blend from the winning approach azimuth — _psi_from_grasp6d
+        #   reads tool_x=R[:,0], the infeed axis; tool_z=R[:,2] flips 180°
+        #   under jaw_sign=-1 templates and must NOT be used); the post-observe
+        #   refine re-validates only the preplan Top-3 via
+        #   select_attitude_grasp(prefer_variant_keys=) (no second
+        #   prompt within 25 deg of the preplanned joints; short-list
+        #   miss falls back to the full pool); any post-observe reject/
+        #   abort with moved_to_observe retreats via _move_ready_g first
+        #   — also fixes the legacy att_scored reject path that used to
+        #   leave the arm parked at observe.
+        # + 2026-11-22 S6 oneshot: run_s6_servo / run_top_wrap_retry gate
+        #   split — non-top families mount ONLY the pregrasp_adjust_hook
+        #   (single still frame + IK-prechecked bounded offset, zero servo
+        #   motion); the vertical finger_gap_px wrap check and retry_runner
+        #   stay top-only. ServoContext gains allowed_sources=("top_surface",)
+        #   on non-top (front-face bias) + ik_precheck; servo_dir lands in
+        #   side_dir/servo for --side; the hook maps all-zero offsets to
+        #   None; side_record picks up stop_record["visual_servo"].
+        # + 2026-11-22 smooth preview + G anti-freeze (T3/T4 task book):
+        #   _LiveInferWorker (capacity-1 latest-frame slot; submit replaces,
+        #   poll drains, quiesce parks the thread at 0 CPU/GPU/GIL during
+        #   any arm motion, resume re-arms, close joins <=1 s); live loop
+        #   keeps one synchronous first-frame inference (boxed frame on the
+        #   first paint + q_release_offline_check key timing identical) then
+        #   only submit/poll. _predict_live wraps model.predict in
+        #   torch.amp.autocast(cuda, fp16) when device is cuda* (10.8 ms vs
+        #   17.6-19.0 ms, boxes/conf identical; fallback = plain predict);
+        #   the CUDA warmup block also pre-fires one autocast pass before
+        #   motor power-up. G-press calls _enter_motion_ui (quiesce worker +
+        #   bind safe_exit._ui_{pump,stage}_hook); every return to live
+        #   preview hits _leave_motion_ui at loop top. _MotionUIKeepalive
+        #   (IKSession 'static' motion_view pattern): stage dirty-flag ->
+        #   one _show_scaled imshow + <=12.5 Hz waitKey(1) pumps that are
+        #   skipped when cv2.waitKey is a scripted test double
+        #   (_waitkey_pumps_real_events gate — remaining_keys contract kept);
+        #   E-key e-stop rides the estop._patch_waitkey wrapper.
+        #   SNAPSHOT/RETRY/OBSERVE frames now imshow immediately (were
+        #   rendered but never shown -> 12-18 s frozen window); _side_render
+        #   routes through _show_scaled so the side-confirm prompt keeps
+        #   display_scale 0.5 instead of jumping the window to 1280x720.
+        # + 2026-11-22-05 --side S6 显式居中对正 task book (T1/T3/T4):
+        #   T1 estop.require_evdev_on_side 上电前门禁（--side + 非 dry_run
+        #   时 _keyboard_event_nodes + os.access(R_OK)，无可读节点 exit 2
+        #   ——在 cam.open/grasp_driver 触碰硬件之前）；P4 run_s6_servo
+        #   解耦 mode（非 top 由 eff_vs_cfg 强制 oneshot，顶层 mode 切回
+        #   iterative 不再误关 --side S6）；T4 非 top ctx.move 改走
+        #   _pregrasp_ptp 关节空间对正（wait_motion no-op——_run_path 同步
+        #   跑完），top 族保持 _servo_safe_move/_servo_safe_wait；
+        #   ServoContext 增 jaw_is_full_open（复用 _planned_jaw_open_m
+        #   与 FULL_OPEN_M 比对）+ on_annotated_frame=_servo_show_frame
+        #   （投屏刷新，_waitkey_pumps_real_events 保护不吞假按键）；
+        #   _execute_grasp 调用处增 pregrasp_moved_fn（servo 已物理移动
+        #   pregrasp 时 pre6d 同步平移 d，保持纯 tool_x 推入）；jaw_open_m
+        #   复用 _planned_jaw_open_m；import os 新增。
+        # + 2026-11-22-06 Phase 1: _servo_side_ptp_move 向 _pregrasp_ptp
+        #   传 max_joint_jerk=eff_vs_cfg.oneshot_max_jerk_rad_s3（急动度
+        #   时长下限，仅 servo-align 微调步）；ServoContext 挂
+        #   wait_still=lambda -> _wait_arm_still(grasp_driver, min_s,
+        #   max_wait_s=oneshot_settle_max_s, still_deg=oneshot_still_deg)
+        #   （滑窗位置极差实测停稳，零 CAN 帧）；import 增 _wait_arm_still。
+        # + 2026-11-23-01 Phase 2: import 增 get_max_joint_jerk，启动门禁
+        #   校验后向 _reobserve/_execute_grasp 透传 max_joint_jerk；ServoContext
+        #   构造透传 finger_half_thickness_m（S6 tilt 指尖包络）；GraspDriver
+        #   构造透传 inertia_ff=robot_cfg["inertia_ff"]；evdev 门禁改用
+        #   diagnose_evdev_access 分支文案（relogin_needed vs not_in_group）。
+        # + 2026-11-23-02 Phase 3 T1: ServoContext 增传 T_hand_eye=T_hand_eye
+        #   ——S6 横向对正改用 3D 顶面反投影 + u_mid 锚定差分视差
+        #   （jaw_midline_px_at_depth），None 时旧行为逐位一致。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -120,9 +395,21 @@ ALLOWED_LOCAL_MODS = {
         #   fold_max_dev_deg (null = smoothing off) caps plan deviation;
         #   home+descent legs run the jerk-limited S-curve (0.2 rad/s cap
         #   unchanged, jerk = fold_acc/start_blend_s pending trace evidence)
+        # + 2026-11-23-02 Phase 3 T3: _exit_clearance_planner reads
+        #   grasp_pipeline.grasp.ik_candidates (was the top level — always {}
+        #   so half_thickness silently fell back to 0.010 m vs the configured
+        #   0.008 m, 1.82 mm phantom clearance in _home_leg_clearance; the 7
+        #   descend-PTP fallback legs of 124608_exit.npz all died there).
         "utils/safe_exit.py",
         # GraspPose.mask exposes the instance mask so utils/base_frame_grasp.py
         # can measure the top surface in the base frame (T2)
+        # + 2026-11-22 mask dedup: _instance_mask() does the single
+        #   masks.data[i].cpu() + uint8 threshold + INTER_NEAREST resize;
+        #   _rect_points/_depth_mask take an optional mask= so estimate_grasp
+        #   fetches it ONCE per detection (was: two float32 copies + two
+        #   1280x720 float resizes, 3.0-8.5 ms -> ~1.5 ms). uint8-then-
+        #   resize is bit-identical to float-resize-then-threshold under
+        #   INTER_NEAREST; no-mask results keep the polygon fallback.
         "utils/ordinary_grasp.py",
         # phase-3: _loop_cb routes to the TeachLock session while it wants the
         # arm (active or begin pending); attach_teach_lock wires the per-joint
@@ -138,6 +425,57 @@ ALLOWED_LOCAL_MODS = {
         #   calls it with no extra torque). Teach and e-stop add none.
         #   J1 only, and only while SetpointStream is moving that joint;
         #   clipped to fs_max. Null gains refuse to start.
+        # + 2026-11-20 removed: the falsified fs_assist_nm / v_low_rad_s
+        #   open-loop low-speed assist (_parse_friction keys + the
+        #   copysign add in _j1_friction_extra) —
+        #   j1_stick_replay_offline_check.py found no passing params; law
+        #   is back to scale*fc*tanh(qd/vs) clipped to fs_max.
+        # + 2026-11-20 _monitor_tick reads the cached _mm snapshot
+        #   (_poll_feedback + _jcfgs[:n].get_state(), same pattern as the
+        #   teach branch) instead of get_positions — no per-tick 6-frame
+        #   CAN request, no SDO block, no 0.0 fabrication on a missing
+        #   cache (AGENTS §4). Minimal stubs without _mm keep the
+        #   get_positions fallback.
+        # + 2026-11-22 _cached_arm_q(poll=): shared snapshot reader —
+        #   _send_arm_frame (control thread, poll=True drains RX queue,
+        #   zero frames sent; was 6 request frames/tick via get_positions
+        #   ignoring request_feedback=False) and get_tcp_pose (main/UI
+        #   thread, poll=False — never calls poll_feedback_once, which
+        #   raced the 500 Hz loop on the CAN receive queue). None on any
+        #   missing snapshot -> callers fall back exactly as before
+        #   (never a fabricated 0.0).
+        # + 2026-11-18 gripper contact detection: _closing_contact() swaps
+        #   the CLOSING elif's stall-vel test per gripper.<arm>.contact.mode
+        #   (off=old rule, shadow=old decides+logs divergence, on=
+        #   utils/gripper_contact estimator). torq now unpacked for the
+        #   estimator; _gripper_state_fresh flags real-vs-cached reads;
+        #   grasp() resets the estimator in the CLOSING critical section;
+        #   estimator exceptions degrade to the old rule permanently.
+        #   MIT commands / HOLDING / POSITION / moved+hard_stop priority /
+        #   grasp() timeout fallback / _grip_locked are all unchanged.
+        # + 2026-11-21 ease-out arming: _ease_out_lock + _next_ease_out_alpha,
+        #   arm_next_ease_out(alpha) (validated [0, EASE_OUT_MAX_ALPHA],
+        #   bool/NaN/inf -> ValueError, 0 = retract), _smooth_send_loop
+        #   atomically consumes + clears the value at entry and forwards it
+        #   as smooth_send_loop's ease_out_alpha — single-shot so it can
+        #   never leak into the retreat leg.
+        # + 2026-11-22-06 T5 overshoot latch: _parse_friction gains optional
+        #   j1.overshoot_latch_deg (null/省略=关；bool/<=0/非有限 ->
+        #   ValueError); _j1_friction_extra(now=None) 在 prog>=0.5 减速半程
+        #   且 _cached_arm_q(poll=False) 实测 qm 超前 _q_target[0] 超过
+        #   阈值时把 _fric_latched_gen 置为 st.gen —— 本 gen 内前馈恒 0
+        #   （单向锁存防 500Hz 继电器抖动），下段 stream.load() 自增 gen
+        #   自动解锁；qm 缺失不锁存不合成 0.0（AGENTS §4）。既有 5 键
+        #   friction_ff 字典与 friction_ff_offline_check 零改动兼容。
+        # + 2026-11-23-01 Phase 2 T3/T4: _parse_inertia/_compute_inertia_extra
+        #   （inertia_ff 开关；RNEA(q,qd_cmd,qdd_cmd)-g(q) 只吃 SetpointStream
+        #   解析量、独立 createData、静止/匀速段严格零输出、断反馈回退
+        #   _q_target 绝不合成 0.0 构型、TeachLock 天然隔离）；
+        #   _send_arm_estop 增 qdd 透传惯性制动反扭矩。
+        # + 2026-11-23-02 Phase 3 T3: sdk_move trace mark records the
+        #   ease_out_alpha actually consumed by this segment — trace replay
+        #   can tell alpha=0 (already un-warped) descend legs from legacy
+        #   ease-out-warped ones (offline_check_side_ptp false-fail fix).
         "drivers/robot/grasp_driver.py",
     },
 }
@@ -151,6 +489,19 @@ ALLOWED_LOCAL_MODS = {
 #   vel FF, Condition on existing _lock), smooth_path/blend_start/
 #   smooth_send_loop/deadline_control_loop (tick-gap buckets + cb stats),
 #   tune_runtime.
+#   + 2026-11-21 ease-out time-warp (45 mm side-push overshoot fix):
+#   EASE_OUT_MAX_ALPHA, warp_ease_out(Q, alpha) — pure time
+#   reparameterization via utilde(u)=u+alpha*u*(1-u)^2 resampled with the
+#   same C1 Hermite tangents as SetpointStream.eval (endpoints exact,
+#   rest->rest, spatial path unchanged); ease_out_peak_ratio(alpha) =
+#   max d(mj(utilde))/du / 1.875; smooth_send_loop gained
+#   ease_out_alpha: float = 0.0 applied between smooth_path and
+#   blend_start (info["ease_out_alpha"] recorded).
+#   + 2026-11-20 per-joint velocity: plan_safe_duration max_joint_vel accepts
+#   a 1-D sequence/ndarray (validated by _as_joint_vel_limits: length ==
+#   q_arr.shape[1], finite positive, bool/str/NaN/inf/<=0 -> ValueError) so
+#   J1-J3 and J4-J6 can carry different caps; scalar input keeps the legacy
+#   uniform-limit path bit-identical.
 #   reBot-DevArm-Grasp/utils/motion_trace.py — preallocated ring recorder for
 #   the 500 Hz tick (NaN on missing feedback, never 0.0), mark()/npz dump,
 #   load_trace, band_component + band_tremor (shared 2-20 Hz metric).
@@ -161,6 +512,10 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/scripts/smooth_offline_check.py — before/after MIT
 #   replay: A (move_to_traj CLIK) vs B (IK runner) + B_join/B_cam_<ms>
 #   GIL-hold scenarios, err-band tremor via utils.motion_trace.band_tremor.
+#   + 2026-11-21 fixture resolution: Log dir resolves to the historical
+#   20261110 capture when present, else the newest Log/stop/*/info.json
+#   with T_hand_eye + final_pregrasp6d (old fixture was purged 11-16);
+#   q_cmd_rad seed falls back to zeros (newer captures omit it).
 #   reBot-DevArm-Grasp/scripts/smooth_timing_offline_check.py — PyDLL usleep
 #   GIL-hold injection into deadline_control_loop tick-gap buckets (0/3/10 ms).
 #   reBot-DevArm-Grasp/scripts/motion_trace_offline_check.py — real _loop_cb
@@ -224,6 +579,12 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/utils/safe_exit.py — shared safe shutdown (lift →
 #   ready → measured fold path → verified fade → disconnect, or hold);
 #   official safe_home/end are not modified.
+#   + 2026-11-22 UI keepalive hooks (default None = every wait
+#   byte-identical): _ui_pump_hook / _ui_stage_hook + _pump_ui; hooked
+#   _wait_motion slices the join/sleep into <=80 ms pieces (pump +
+#   _estop_check per piece; rem -= max(step, monotonic dt) so a
+#   mocked-no-op time.sleep still terminates); _watched_wait_motion /
+#   _stream_path pump at loop head + per 20 ms poll tail.
 #   reBot-DevArm-Grasp/scripts/touch_exit_offline_check.py — fake-arm
 #   coverage of the 9 exit cases (order, teach detach step, handover
 #   timeout, missing feedback, lift IK fail, e-stop latch, already-ready,
@@ -263,6 +624,18 @@ ALLOWED_LOCAL_MODS = {
 #   trajectories). ordinary uses T @ grasp.position for xy only; height,
 #   sweep, scoring, approach_method, friction_ff unchanged. Both centres
 #   stored on the frame. grasp.position None falls back to top_surface.
+#   + 2026-11-16 split: implementation moved verbatim into
+#   utils/ik_geometry.py + utils/arm_planner.py + utils/ik_plan.py;
+#   this file is now a re-export facade (all ikc.* / from-import callers
+#   unchanged, incl. private names and ikc.asdict).
+#   reBot-DevArm-Grasp/utils/ik_geometry.py — templates, load_templates,
+#   measure_block_frame, FingerGeom, compose_grasp_pose (from
+#   ik_candidates.py geometry section).
+#   reBot-DevArm-Grasp/utils/arm_planner.py — MotionLimits, ArmPlanner,
+#   trajectory helpers (from ik_candidates.py planner section).
+#   reBot-DevArm-Grasp/utils/ik_plan.py — PlanParams/ScorePolicy scoring,
+#   candidate sources, plan_candidate/plan_group/plan_all (from
+#   ik_candidates.py planning section).
 #   reBot-DevArm-Grasp/scripts/ik_orient_offline_check.py — sweep replay of
 #   20261112-145218 / 144139 / 140755: feasible counts, chosen variant,
 #   branch_tol-only rejects.
@@ -313,6 +686,9 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/utils/ik_session.py — build_planner reads
 #   ik_candidates.center_source (default top_surface, same raise style as
 #   approach_method); [IK] block centre line prints source + dxy(top-ord).
+#   + --log gates the Log/ik image dumps (snapshot/depth_mm/mask.png,
+#   candidates.jpg) on gd._trace.enabled; info.json + motion_trace.npz
+#   gating unchanged.
 #   reBot-DevArm-Grasp/scripts/z_track_stats.py — reads non-teach Log/stop
 #   logs, calculates median/P90/min tracking.err_xyz_mm[2] for z_track_tol_m.
 #   reBot-DevArm-Grasp/scripts/free_j1_offline_check.py — mock-motor verification
@@ -405,6 +781,279 @@ ALLOWED_LOCAL_MODS = {
 #   removed; _create_free_j1_teach_lock passes deep_check period_ticks.
 #   tests/test_j1_always_free.py — MockGraspDriver ctrl-bound feedback
 #   echo; property 4 re-anchored on the measured rest (no rest_joints_deg).
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — grasp execution helpers moved
+#   verbatim from scripts/main.py (retry/servo/close/retreat/render/report);
+#   _wait_motion proxy keeps scripts.main._wait_motion patches working.
+#   + 2026-11-21 smooth descend: parse_descend_min_duration_s /
+#   parse_descend_ease_out_alpha / parse_settle_s (null -> None/0.0 legacy,
+#   illegal -> ValueError); descend_nominal_s gained an optional floor;
+#   _wait_settle e-stop-aware dwell (<=30 ms poll steps, <=0 no-op);
+#   _attempt_close/_execute_grasp/_retry_grasp forward
+#   descend_min_duration_s/descend_ease_out_alpha/descend_settle_s,
+#   _execute_grasp adds the pregrasp_settle_s dwell only when no
+#   pregrasp_adjust_hook is mounted; _attempt_close shrinks
+#   plan_safe_duration's max_joint_vel by ease_out_peak_ratio and arms
+#   grasp_driver.arm_next_ease_out one-shot before move_to_traj (retracted
+#   on failure/exception so it cannot leak into the retreat leg).
+#   + 2026-11-20 per-joint velocity: get_max_joint_vel returns float |
+#   np.ndarray — null keeps the uniform fallback (now resolved via
+#   grasp_pipeline.grasp.ik_candidates.motion first, legacy top-level
+#   ik_candidates.motion still honoured, default 0.9); a length-6 positive
+#   array returns a per-joint cap; anything else raises ValueError at
+#   startup. _execute_grasp/_attempt_close annotations widened only.
+#   + 2026-11-18: _reobserve_public() — JSON-safe view of the _reobserve
+#   record for stop_record/info.json (drops GraspPose/Results/raw frames,
+#   keeps a compact best summary; live record untouched). _to_jsonable
+#   falls back to str() for unknown objects so info.json never crashes.
+#   + 2026-11-18 J1-lead: _j1_lead / _move_ready_g / parse_j1lead_config.
+#   J1-only min-jerk pre-position (safe_exit _minjerk_traj/_run_path/
+#   _make_watchdog/_exit_clearance_planner/_home_leg_clearance + estop
+#   verify_traj) before the ordinary-G pregrasp move_to_traj and the three
+#   return-ready sites (_execute_grasp success, _retry_grasp, _retreat_to_
+#   ready). Descend / startup-rest / exit / teach _move_ready callers are
+#   untouched; every failure falls back to the unchanged move_to_traj.
+#   + 2026-11-22 UI keepalive: _trace_mark notifies
+#   _safe_exit_mod._ui_stage_hook(seg) BEFORE the trace-None check so the
+#   [G: stage] overlay also updates without --log; _wait_settle pumps
+#   _ui_pump_hook inside its 30 ms e-stop poll.
+#   reBot-DevArm-Grasp/utils/teach_flow.py — teach/J1-free/--stop helpers
+#   moved verbatim from scripts/main.py; imports 5 names from grasp_flow.
+#   reBot-DevArm-Grasp/scripts/j1_lead_replay_offline_check.py — npz replay
+#   of gen5/gen9/gen11: original vs J1-lead J1 avg/peak speed, residual J1
+#   excursion inside the following move_to_traj (real IK+CLIK), added time.
+#   tests/test_j1_lead.py — fake-controller + real-RS-URDF suite: disabled
+#   no-op, below-threshold skip, only-J1/speed/verify_traj/goal-endpoint,
+#   IK/clearance/abort fallback, <1 deg residual, _move_ready_g delegation,
+#   _execute_grasp call-sequence identity.
+#   + 2026-11-19 J1-lead step 2 (planning-side decoupling):
+#   _reobserve gains j1lead kwarg (None under --stop) and runs _j1_lead
+#   before its move_to_traj; _execute_grasp recomputes plan_safe_duration
+#   (_pre_dur closure) from the post-lead start when the lead ran;
+#   _move_ready_g becomes _move_ready_staged — leg 1 folds J2..J6 with J1
+#   locked at qa[0], leg 2 rotates J1 alone at j1_vel_rad_s, both under
+#   verify_traj + _home_leg_clearance + the shared watchdog, falling back
+#   to the Cartesian _move_ready on any validation/IK/planner/abort
+#   failure and marking es.mark_rest(controller._q_target) on success.
+#   + 2026-11-19 J1-lead step 3 (reobserve->pregrasp coordination):
+#   _reobserve sets record["moved_to_observe"] once the observe
+#   move_to_traj completes; _execute_grasp gains pregrasp_j1lead
+#   (default True = every other caller unchanged) — False skips only the
+#   pregrasp-leg _j1_lead so J1 rides the Cartesian leg with J5/J6;
+#   return_ready's staged legs and the dur recompute are untouched.
+#   + 2026-11-20 to_pregrasp speed: parse_to_pregrasp_lin_vel_m_s /
+#   to_pregrasp_nominal_s / TO_PREGRASP_NOMINAL_S mirroring the
+#   descend_lin_vel_m_s pattern. _execute_grasp._pre_dur() nominal_s
+#   from to_pregrasp_nominal_s instead of hardcoded 2.0.
+#   tests/test_j1_lead.py — + reobserve->grasp sequence (observe lead
+#   fires, pregrasp lead skipped, staged return still runs) vs the
+#   ready->pregrasp default (lead + recompute + staged return), plus the
+#   observe-IK-failure negative (no flag -> lead stays).
+#   reBot-DevArm-Grasp/scripts/j1_stick_replay_offline_check.py — replay
+#   J1 stick-slip on the 20261119-124910 trace: mark-indexed segments
+#   (seg0=fast, seg4/6/10 slow), Stribeck + kd-lag lumped model, fs_phys/I
+#   inputs + --fit, baseline reproduction gate, "ff off" vs "current fc"
+#   comparison table.
+#   + 2026-11-19 descend stick-slip: --dur re-times the recorded command
+#   via warp_command (planning-side lever 1, descend 1.5s -> 0.9/0.8/0.7s),
+#   --fs-scenarios prints the re-timed matrix per physical-stiction case,
+#   --gate-seg overrides the baseline gate.
+#   + 2026-11-20 cleanup: the falsified closed-loop integral tau_i
+#   experiment removed (simulate() taui branch, d_ti, the --ki/--accum/
+#   --ramp/--cap/--v-slip/--decay-ms/--nslip parameter grid and the "+ ti"
+#   matrix rows) — reactive integral worsens/keeps stick-slip; do not
+#   re-add. The friction_ff() replica lost the legacy assist params with it.
+#
+# 2026-11-18 gripper contact detection (post-review revision):
+#   reBot-DevArm-Grasp/utils/gripper_contact.py — CLOSING contact
+#   estimator, pure math no motor I/O (teach_lock contract). Freshness is
+#   detected by the estimator itself (exact-repeat pos = not a sample; the
+#   driver's st-is-None flag is only a hint), since the motorbridge API
+#   has no feedback age. Speed = horizon displacement |Δpos|/Δt over ~100ms
+#   of fresh samples — never firmware vel (rebotarm.py mechVel note) and
+#   never a regression window that pretends repeated samples are
+#   independent. Verdict = v_H < max(v_floor, drop_ratio*v_free) sustained
+#   confirm_s of FRESH time within eps_pos of the quiet anchor; v_free is
+#   the running median of free-motion samples only. Arming is velocity-
+#   based (replaces the 0.30 rad moved gate -> wide objects covered) +
+#   transient blanking. Three verdicts: "contact" (once per reset),
+#   "unknown" (once per bit-frozen episode, AGENTS §4 dead feedback can
+#   never fake a stall), None. torq is recorded-only until real data shows
+#   it separates (torq_ratio diagnostic). Reuses teach_lock FROZEN_S.
+#   reBot-DevArm-Grasp/scripts/gripper_contact_offline_check.py — old-rule
+#   replica vs estimator confusion table on 13 synthetic scenarios (code
+#   correctness only), Layer-0 measurement (repeat ratio / quant step /
+#   update rate / free-speed baseline), --npz motion_trace replay, --csv
+#   labeled-trace replay + --sweep drop_ratio x confirm_s grid for the
+#   real-data calibration pass that must precede mode:"on".
+#   tests/test_gripper_contact.py — synthetic code-correctness suite.
+#   tests/test_gripper_safety.py — extended _driver() (contact_mode /
+#   contact_est / _gripper_state_fresh / 3-tuple _meas) + mode on/off/
+#   shadow/frozen/exception/reset coverage.
+#
+# 2026-11 attitude_select (SWE task v3, multi-attitude scored G flow):
+#   reBot-DevArm-Grasp/utils/attitude_candidates.py — NEW: attitude_select
+#   config parse (mode legacy|scored, ValueError on illegal scored fields),
+#   AttitudeCandidate pool from three sources (steepest enumeration via
+#   base_frame_grasp._iter_steepest_poses, ik_geometry.load_templates +
+#   ik_plan.TemplateSweepSource + compose_grasp_pose, yaml param_sweep
+#   grid), execution-equivalent validation (pregrasp/grasp/midpoint IK on
+#   the _ik_chain_for_plan seeds + plan_safe_duration 20-pt sampling both
+#   legs + ik_margin_deg inside make_controller_ik_check + finger
+#   half-thickness / grip-height gates), 7-term scoring mapped onto
+#   ik_plan.ScorePolicy (new w_tilt_pref/w_wrist_twist/w_clear_pen default
+#   0 so --IK output is bit-identical), failed_variant penalize/exclude,
+#   family gates (servo_allowed / lift_after_grasp).
+#   + 2026-11-20 per-joint velocity: AttitudeContext.max_joint_vel,
+#   _ctx_from_legacy_info and select_attitude_grasp accept float |
+#   np.ndarray — the old float() cast would TypeError a 6-vector, so the
+#   value now passes through (ndarray copied) into plan_safe_duration's
+#   20-pt leg sampling.
+#   reBot-DevArm-Grasp/scripts/attitude_feasibility_offline_check.py — NEW:
+#   S0 study, reach x azimuth x block-orientation grid, per-source
+#   feasibility + dead-stage histogram + preset winner-family distribution
+#   (--seed ready|reobserve, --jobs, JSON report beside the script).
+#   tests/test_attitude_select.py — scored==legacy regression, lateral
+#   selection under negative tilt_pref, arbitrary template names, param
+#   sweep on/off, fht-null gate, grip-height band, all-fail info, joint
+#   margin + 20-pt path re-check, post-grasp straight lift / held_out,
+#   servo gate helpers.
+#   Extended local files (already documented above, not upstream-tracked):
+#   utils/base_frame_grasp.py (_solve_steepest -> _iter_steepest_poses +
+#   _poses_for_rotation extraction, enumeration order bit-identical),
+#   utils/ik_plan.py (ScorePolicy +3 zero-default weights, score_total .get),
+#   utils/ik_geometry.py (IKTemplate.tcp_height_frac), utils/grasp_flow.py
+#   (_ik_chain_for_plan margin kwarg, _execute_grasp post_grasp_lift).
+#   Upstream-tracked files changed (both already in ALLOWED_LOCAL_MODS):
+#   scripts/main.py + config/default.yaml (see their comment entries).
+#   + 2026-11-18 --side (GRASP_SIDE_FLAG_SWE): apply_side_preset(grasp_cfg,
+#   bias=) — in-memory-only override to mode=scored + presets.prefer_side
+#   for the --side CLI flag; --side-bias [0,5] amplifies tilt_pref only;
+#   §2 startup gates exit-2 before hardware init; utils/side_gates.py
+#   SideGateEnv + per-sample gates + side_confirm_prompt.
+#   + 2026-11-19 --side round 2: side_gates._branch_gate exempts J1 —
+#   the taught-vs-solved check now covers J2..J6 only (J1 tracks object
+#   azimuth, not the elbow/wrist branch; check_ik_templates_j1 already
+#   warns on azimuth mismatch). Dead reason keeps the exempt J1 delta.
+#
+# 2026-11-20 per-joint velocity + YOLO CUDA + still_deg:
+#   tests/test_per_joint_vel_limit.py — scalar 0.9 vs [0.9]*6 bitwise
+#   parity, wrist-dominated leg ~3.0 s -> ~1.8 s under [0.9,0.9,0.9,
+#   1.5,1.5,1.5], big-arm-dominated leg unchanged, select_attitude_grasp
+#   ndarray passthrough (no float() TypeError), illegal-input ValueError
+#   sweep, default.yaml regression (yolo cuda:0 / still_deg 0.5 /
+#   confirm_before_poweroff true / per-joint limits).
+#
+# 2026-11-21 --side lateral-grasp task book (three gated phases):
+#   Phase 1 motion feel: utils/smooth_motion.py plan_safe_duration_joint
+#   (joint-space twin of plan_safe_duration — duration from max joint
+#   displacement via the exact min-jerk 1.875 peak-vel / 5.774 peak-acc
+#   factors plus an acceleration floor);
+#   utils/grasp_flow.py _pregrasp_ptp (opt-in observe->pregrasp joint
+#   min-jerk leg: measured-joints IK seed -> ArmPlanner.joint_segment ->
+#   per-joint vel caps -> estop.verify_traj -> _home_leg_clearance ->
+#   _make_watchdog + _run_path; ANY failure returns False so the caller
+#   falls back to the unchanged Cartesian move_to_traj; e-stop aborts
+#   still propagate); _execute_grasp pregrasp_joint_ptp +
+#   pregrasp_j1lead stays True under --side (side pregrasp J1 offset
+#   8-27 deg) while ordinary G skips the second lead after reobserve.
+#   tests/offline_check_side_ptp.py — 8 tests: joint-monotone PTP vs the
+#   same leg's Cartesian duration (2.78 s vs 5.1 s), per-joint peak caps
+#   (J6 1.50 rad/s at cap), verify/clearance/watchdog fallbacks, J1-lead
+#   residual ~0 deg, 20261121 trace replay (ease_out off -> no zero-speed
+#   plateau, peak <=0.9 rad/s).
+#   Phase 2 candidates: utils/base_frame_grasp.py _poses_for_rotation
+#   gains finger_half_thickness_m (default 0.008) — the fingertip floor
+#   adds t/2*|tool_z[2]| on top of fingertip_beyond_tcp*|tool_x[2]|
+#   (tilt 70 used to lose ~7.5 mm); threaded through
+#   _iter_steepest_poses / _solve_steepest / build_base_frame_grasp.
+#   utils/attitude_candidates.py — _fht_m resolver feeds the new arg in
+#   both candidate iterators; WEIGHT_KEYS + compute_terms +
+#   _print_attitude_report gain radial_align (dot of approach tool_x XY
+#   and base->object radial XY, raw [-1,1]; degenerate ctx.target /
+#   near-vertical approach -> 0). utils/ik_plan.py —
+#   ScorePolicy.w_radial_align default 0 + score_total .get term (--IK
+#   scoring bit-identical).
+#   scripts/offline_candidate_check.py — NEW: single-cell / --random-N
+#   candidate check on the runtime chain (yaml param_sweep, validate_pool,
+#   optional --side gates); --tilt asserts each listed tilt keeps >=1
+#   feasible --source candidate; exit code is the assertion.
+#   scripts/attitude_feasibility_offline_check.py — PRESETS dicts carry
+#   radial_align (prefer_side -0.25).
+#   scripts/estop_offline_check.py — w_side gains radial_align -0.25.
+#   tests/test_poses_for_rotation.py — T2-A numeric floor (tilt70
+#   ~9.2mm vs old ~1.7mm; tilt0 unchanged) + propagation.
+#   tests/test_radial_scoring.py — T2-D: dot extremes, prefer_side
+#   aligned-beats-tangential by 0.25, zero-weight bit-identity, yaml
+#   preset parse.
+#   tests updated: test_attitude_select (weights 9-key + equal-fht
+#   legacy/scored comparison), test_side_flag + test_per_joint_vel_limit
+#   (9-key dicts), test_base_frame_grasp (replay skips side-capture
+#   info.json without 'tracking'), test_smooth_descend (yaml regression
+#   -> alpha 0.0 / min 0.95).
+#
+# 2026-11-22 smooth preview + G anti-freeze (T1..T4 task book):
+#   tests/test_preview_smooth.py — T1 single .cpu()/cv2.resize + bit-
+#   identical mask/rect/position vs the old float32 path; T2 cached-arm-q
+#   zero get_positions / zero main-thread poll_feedback_once (+ None-
+#   snapshot fallback, never 0.0); T3 _LiveInferWorker latest-slot drop,
+#   quiesce parks in-flight-then-silent / resume re-arms / close joins;
+#   T4 _trace_mark stage hook, _wait_motion/_watched/_stream_path/
+#   _wait_settle pumps (no-op-sleep safe), no-hook byte-identity,
+#   _MotionUIKeepalive dirty render + 12.5 Hz throttle + scripted-waitKey
+#   gate.
+#
+# 2026-11-22-05 --side S6 显式居中对正 task book (T1..T5, 除上游登记的两件
+#   外全部为本机自写文件):
+#   reBot-DevArm-Grasp/utils/visual_servo.py — ServoConfig.oneshot_align_move
+#   （默认 False + 严格 bool 校验，旧零移动契约逐位不变）；ServoContext
+#   增 jaw_is_full_open / on_annotated_frame；ServoResult 增 pre_moved；
+#   ServoLogger.summary_dict 补 applied/pre_moved/live_table_z_m；
+#   save_annotated 返回渲染 vis + finger_gap_px 指尖点与青色中线
+#   （enabled=False 仍构造 vis 仅跳过落盘）；plane2d 分支经
+#   _measure_plane2d 直测（finger_gap_px 像素中线消基座静差，非全开/
+#   未标定回退基座差值）；"超 oneshot_limit_m 先走一半、确认帧补剩余"
+#   显式 pregrasp 对正（单步 ≤18mm，累计 ≤cumulative_limit_m，
+#   pregrasp_move_refused 时偏移转交 S7，pre_moved 语义见 ServoResult）。
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — _execute_grasp 增
+#   pregrasp_moved_fn（servo 物理移动 pregrasp 时 shift_pre 同步平移
+#   pre6d/grasp6d，joint-PTP 推入保持纯 tool_x 直线）。
+#   reBot-DevArm-Grasp/utils/attitude_candidates.py — param_sweep 增
+#   fallback_heading_offset_deg（_range_spec 解析，None 缺省逐位不变）；
+#   iter_param_candidates 增 heads_override/axes_override/start_order；
+#   select_attitude_grasp 主池校验后无非 top short 可行解时按 ±heading
+#   兜底追加 short 池（att_info["heading_fallback_used"]）。
+#   tools/check_env.py — hw 组增 'estop evdev (Ctrl+Space)' 只读自检
+#   （复用 _keyboard_event_nodes + os.access R_OK，warn 不改退出码）。
+#   tests/test_oneshot_servo.py — OneshotExplicitAlignAndFingerGapTests
+#   （中线直测消静差/≤18mm 单步对正+确认帧/>18mm 半步+残余补齐/
+#   _execute_grasp pre_moved 契约/summary_dict 字段）+ gate-math
+#   与 default.yaml 断言同步。
+#   tests/test_attitude_select.py / test_side_flag.py — heading 0 锁 +
+#   ±15° 兜底解析与选择契约、--side evdev 启动门禁 exit 2 契约。
+#
+# 2026-11-22-06 --side 近距微调与分段运动抗抖丝滑优化 Phase 1:
+#   reBot-DevArm-Grasp/utils/visual_servo.py — T1 measure_object_base
+#   top_surface 分支改读 meas["z_top"]（兼容旧 "z"），iter_1/iter_2
+#   确认帧 target_cur 仅平移 XY 保留原始顶面 Z（修 cum[2] 自抵消双走 Z）；
+#   T2 ServoConfig.oneshot_drain_frames（默认 0 兼容相等断言）+
+#   _grab_fresh_frame 排空缓存帧 + record_iter 增
+#   frame_mono_s/drained_frames/settle_s/settle_ptp_deg 可选字段；
+#   T3 ServoContext.wait_still 回调 + _dwell_oneshot（缺省回退
+#   sleep+estop_check 逐位不变）；T4 oneshot_confirm_threshold_m
+#   （默认 5mm，仅 split_pending=False 时替代 3mm 死区）。
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — T3 _wait_arm_still：复用
+#   safe_exit._arm_snaps 缓存快照（零 CAN 帧）+ 80ms 滑窗 6 轴位置极差
+#   <=still_deg 判停稳，min_dwell 下限 + max_wait 封顶，假驱动回退
+#   _wait_settle；_attempt_close/_execute_grasp 两处 settle 升级
+#   （s==0 保持零等待）；T6 _pregrasp_ptp 增 max_joint_jerk 可选参
+#   （五次曲线 60*|dq|/T^3 边界急动度下限，只延长不缩短，None=旧行为）。
+#   reBot-DevArm-Grasp/drivers/robot/grasp_driver.py — T5 overshoot
+#   latch（见上方登记注释）。
+#   reBot-DevArm-Grasp/scripts/main.py — wait_still 挂载 +
+#   max_joint_jerk 透传（见上方登记注释）。
+#   tests/test_oneshot_servo.py — 新增 T1..T4/T6 断言；
+#   reference/reBot-DevArm-Grasp/scripts/friction_ff_offline_check.py —
+#   新增 T5 latch 断言（既有断言零改动）。
 
 
 def main() -> int:

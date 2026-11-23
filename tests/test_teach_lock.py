@@ -554,11 +554,11 @@ class TestEx10Parity(unittest.TestCase):
 
 
 class TestMainHelpers(unittest.TestCase):
-    """Pure helpers extracted from scripts/main.py source (avoids importing
-    cv2/ultralytics in the test env)."""
+    """Pure helpers extracted from utils/teach_flow.py source (avoids
+    importing cv2/ultralytics in the test env)."""
 
     def _load_fn(self, start_marker, end_marker):
-        src = (GRASP / "scripts" / "main.py").read_text()
+        src = (GRASP / "utils" / "teach_flow.py").read_text()
         start = src.index(start_marker)
         end = src.index(end_marker)
         ns: dict = {}
@@ -591,7 +591,7 @@ class TestMainHelpers(unittest.TestCase):
 
     def test_retreat_along_taught_tool_x(self):
         sys.path.insert(0, str(GRASP / "utils"))
-        src = (GRASP / "scripts" / "main.py").read_text()
+        src = (GRASP / "utils" / "teach_flow.py").read_text()
         start = src.index("def _teach_retreat6d")
         end = src.index("def _write_stop_info")
         ns: dict = {}

@@ -23,7 +23,15 @@ detection:
 robot:
   repo_root: ../reBotArm_control_py
   motion_limits:
-    max_joint_vel_rad_s: null   # null = use ik_candidates.motion.exec_joint_vel (0.9 rad/s)
+    # null = 全部关节共用 exec_joint_vel (0.9 rad/s)；支持正标量或 6 轴数组 [J1..J6]。
+    # J1-J3 (rs-06 大臂) 保持 0.9 rad/s；J4-J6 (rs-00 轻载腕部) 对齐 motion_smoothing.vel_ff_max (1.5 rad/s)，
+    # 消除横抓 observe->pregrasp 手腕大转角 (~83 deg) 把整段拖慢至 >3s 的瓶颈。
+    max_joint_vel_rad_s: [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]
+    # 2026-11-23 Phase-2 T2 (全链路急动度柔刹): null = 不施加全局急动度时长
+    # 下限（旧行为逐位一致）；支持正标量或 6 轴数组 [J1..J6] (rad/s³)。
+    # 数值复用 20261122-220639_exit.npz 无振段按 60*|dq|/T³ 提取的 P75 分位数
+    # （同 visual_servo.oneshot_max_jerk_rad_s3，只延长过短段，不缩短长段）。
+    max_joint_jerk_rad_s3: [5.6, 12.1, 7.4, 7.5, 12.2, 9.2]
   # Smooth streaming (utils/smooth_motion.py). Same paths and speeds as
   # before; only HOW they reach the motors changes. enabled:false = old SDK path.
   motion_smoothing:
@@ -60,7 +68,22 @@ robot:
       fc_neg_nm: 0.270        # N·m, -qd_cmd sliding friction; source npz: same
       fs_max_nm: 0.750        # |tau_extra| clip, static friction; source npz: same
       v_s_rad_s: 0.0287       # tanh width, rad/s; source npz: same (min of +/-)
-      scale: 0.5              # hardware knob: try 0.5, then 1.0
+      scale: 1.0              # hardware knob: try 0.5, then 1.0
+      # 2026-11-22-06 T5: J1 过冲单向锁存 —— 仅 prog>=0.5 减速半程且实测
+      # qm 超前 qc 超过本阈值时，本 stream.gen 内 friction_ff 关断（防欠阻尼
+      # 回摆被顺推 torque 再激发）；>2x rs-06 编码器 LSB 0.022 deg。
+      # null/省略 = 关闭锁存，纯开环旧行为。
+      overshoot_latch_deg: 0.05
+  # 2026-11-23 Phase-2 T3: 500 Hz 闭环 RNEA 惯性+科氏力矩前馈（utils/
+  # smooth_motion.SetpointStream 解析 qd_cmd/qdd_cmd -> dynamics.compute_
+  # inverse_dynamics - compute_generalized_gravity）。仅吃解析指令轨迹，
+  # 严禁实测速度差分（rs-06 速度量化噪声）。enabled:false/省略 = 纯重力
+  # 前馈旧行为逐位一致；enabled:true 时任一参数为 null 启动即报错。
+  inertia_ff:
+    enabled: true
+    scale: 0.80                      # (0, 1.0] 保守前馈比例，留 20% 裕度防未建模夹持物过补
+    acc_clip_rad_s2: 4.0             # 沿用 ik_candidates.motion.max_joint_acc (4.0 rad/s²)
+    tau_clip_nm: [1.5, 2.0, 1.5, 0.5, 0.5, 0.3]  # 6 轴单轴惯性前馈硬限幅 (N·m)
   gripper:
     dm:
       angle_open: 5.0
@@ -70,26 +93,34 @@ robot:
       default_force: 0.30
       # NOTE: angle_open is UNMEASURED for dm — measure before full opens
       # (see rs comment for why this matters)
+      # CLOSING contact detection (utils/gripper_contact.py): mode off =
+      # official firmware-vel stall rule. shadow/on 标定开启时再填入实测
+      # 参数（GraspDriver 内有完全一致的硬编码默认值）。
+      contact: { mode: "off" }
     rs:
       # Re-zeroed at the closed stop and jogged open with
       # measure_gripper_limit.py: fingers travelled freely to +4.59 rad
-      # (no end-stop seen; tool hard cap 4.8). 4.6 -> full-open command
-      # 0.98*4.6 = 4.51 rad, inside the verified travel. Official default 5.0
-      # (cmd 4.9) is beyond what was verified. The old 2.255 was measured in a
-      # drifted encoder frame and opened only about half.
-      angle_open: 4.6
+      # (no end-stop seen; tool hard cap 4.8). 4.8 -> full-open command
+      # 0.98*4.8 = 4.70 rad — ~0.11 rad past the verified-free travel, below
+      # official 5.0 (cmd 4.9); watch end-stop torque on first opens.
+      # The old 2.255 was measured in a drifted encoder frame and opened
+      # only about half.
+      angle_open: 4.8
       counterclockwise: false
       tau_max: 1.5
       close_torque: 1.5
       default_force: 0.30
+      # See dm contact comment — same detector; 标定开启 shadow/on 时再
+      # 填入实测参数（默认值同 dm，由 GraspDriver 硬编码兜底）。
+      contact: { mode: "off" }
   # 实测折叠归位路径（rebotrs-lift-path-1：rest/points/home，rad）——
   # safe_exit 沿示教路径反走回折叠支撑位。路径相对本文件所在目录解析；
   # null = 拒绝自动归位（只能人工确认断电）。
   lift_path: ../../../config/rs_lift_path.json
   rest_settle:
-    max_vel_rad_s: 0.2        # 回位段速度上限；备份 45°/s 是 kp=400 下测的，现在 hold kp=150 不能照搬
+    max_vel_rad_s: 0.6        # 回位段速度上限；备份 45°/s 是 kp=400 下测的，现在 hold kp=150 不能照搬
     window_s: 0.5             # 到位验证窗口（秒）
-    still_deg: null           # 窗口内每关节位置波动上限 deg（6 值）；null = 未实测 → 一律判不通过，走人工确认
+    still_deg: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]  # 窗口内每关节位置波动上限 deg（6 值）。2026-11-20 实机折叠位 0.5s 窗口实测 6 轴波动均为 0.0 deg，设 0.5 deg 消除假告警
     confirm_before_poweroff: true
     # 回落回放模式（home→rest）：direct = 一段 S 曲线直接从当前构型回静止位
     # （与启动 rest→ready 反向，同一段关节直线），过间隙+verify_traj；规划
@@ -132,7 +163,7 @@ robot:
     roll: 0.0
     pitch: 0.7
     yaw: -0.4363323130
-    duration: 3.0
+    duration: 2.0
   workspace:
     # 桌面左右边界在 J1 上的实测角度 [左_deg, 右_deg]（由 scripts/table_span_measure.py 测得）；null = 未测量，跳过范围检查
     table_span_j1_deg: null
@@ -141,7 +172,7 @@ robot:
 
 yolo:
   model_name: "yoloe-26l-seg.pt"
-  device: "cpu"
+  device: "cuda:0"          # 本机 RTX 4060 实测启用；main.py 在电机上电前做 CUDA JIT 预热，无卡自动回退 cpu
   use_world: true
   custom_classes:
     - "yellow banana"
@@ -160,11 +191,27 @@ yolo:
     - "small red block"
 
 grasp_pipeline:
-  infer_every_live: 3
+  # 2026-11-22: 3 -> 1。实时推理移到 _LiveInferWorker 后台最新帧槽
+  # （容量1覆盖式），主线程每帧只 submit/poll 不阻塞——无需再隔三帧
+  # 才舍得跑一次 YOLO；每帧投递配合 FP16 autocast 绿框 25~30Hz 跟手。
+  infer_every_live: 1
   grasp:
     depth_quantile: 0.5
     pregrasp_offset_m: 0.080
     insertion_depth_m: 0.026
+    # 2026-11-21 --side 底壳擦桌：0.015 -> 0.017。param/steepest 的
+    # floor_z = max(table+clear, min_base_z)+L·|tx.z|+fht·|tz.z|，t75 时
+    # 15+1.3+7.7=24mm 使 TCP 下方 ~19.3mm 的底壳距桌仅 4.7mm；+2mm 后
+    # t75 TCP=26mm、底壳 ~6.7mm。不上 0.019：30mm 积木握高 28+J2 滞后
+    # 2.6=30.6mm 会越顶（side_short 28.8mm 擦顶实录），0.017 留 ~1.4mm。
+    # 2026-11-22 --side 任务书 T1：0.017 -> 0.020。12 把真机日志
+    # （193209..194111）P1：tilt=75° + z_tcp=24.2mm 下 pla7_green 掌壳
+    # 底面距桌仅 ~0~3.9mm；抬角至 55~65° 后本值再 +3mm，掌壳净抬高
+    # 累计 +19~+27mm（RS URDF 0.42~0.64m 全通）。
+    # 2026-11-22 --side S6 任务书 T1：0.020 -> 0.015。实测 55°~60° 斜顶抓
+    # 0.020 叠加 tip_drop 把咬合深度卡死在 5.7~6.5mm（170627/170703 双败）；
+    # --side 侧抓防碰桌改由 visual_servo.oneshot_plane_2d 的实时环域桌面
+    # measure_local_table_z + palm_drop 硬下界接管（不回退擦桌）。
     min_base_z_m: 0.015
     # If composed grasp z is well above the table, descend to this height.
     table_z_m: 0.00
@@ -185,16 +232,185 @@ grasp_pipeline:
     min_cloud_points: 30
     fingertip_clearance_m: 0.005
     # G1 steepest search params (approach_mode=steepest only)
-    steepest_max_tilt_deg: 40.0     # max tilt from vertical
+    # 2026-11-21 --side 任务书 T3-B：40 -> 55。0.65m 处全展臂，tilt<50° 时
+    # IK 不可达（上方空间被压缩），55° 留 5° 余量；>55° 由 param_sweep
+    # 60~80° 候选接管（T2-C 已开）。前置：Phase 2 全部离线门禁通过。
+    steepest_max_tilt_deg: 55.0     # max tilt from vertical
     steepest_step_deg: 5.0          # tilt sweep step
     steepest_square_ratio: 1.3      # long/short axis ratio below = near-square
     steepest_max_open_m: 0.075      # long axis may be the open axis only if the
                                     # long edge fits jaw(9cm) - 1.5cm margin
     steepest_fallback: "camera_ray" # camera_ray | reject: fallback when no horizontal attitude is IK-feasible
+    # 推入段（pregrasp->grasp）规划线速度 m/s。null = 旧行为：固定 1.5 s
+    # nominal 时长（逐位一致）。正值按 pre6d->grasp6d 实际笛卡尔距离 / 该速度
+    # 计算 nominal_s，照常经 plan_safe_duration 的关节限速兜底（只会延长）。
+    # 0.055: 45mm 侧向偏移 -> ~0.82s，把 J1 推出 3.5°/s 粘滑区
+    # （Log/trace/20261119-163330 实测 + j1_stick_replay_offline_check 离线验证）。
+    # <=0 / 非数字 -> 启动 ValueError。
+    # 2026-11-22 --side 任务书 T1：0.055 -> 0.068。194137_exit.npz 实测
+    # 80mm/55mm·s⁻¹=1.455s 慢爬使 J1 陷粘滑区（0.636m 臂端横向摆头
+    # 11.2mm）；提速至 68mm/s 后 50mm 侧推 nominal ~0.74s。
+    descend_lin_vel_m_s: 0.068
+    # 推入段最短时长兜底 s。null = 旧行为：nominal 完全由距离/速度决定。
+    # 正值将 nominal_s 下限抬到该值（只延长不缩短；plan_safe_duration 的关节
+    # 限速兜底仍在其上）。0.95: 1.20 是 ease_out=1.2 下实测的最短安全时间；
+    # alpha=0 对称五次曲线峰速更高，0.95s 已覆盖 45mm 推进全程且关节峰速
+    # 不越上限（2026-11-21 --side 任务书 T1-B）。80mm 斜抓/竖抓仍维持
+    # ~1.45s 不变。<=0 / 非数字 -> 启动 ValueError。
+    # 2026-11-22 --side 任务书 T1：0.95 -> 0.75。param_sweep 短预抓取
+    # 50mm + 前推 12mm 后推入行程缩短，0.75s 对称五次仍全程跨粘滑死区
+    # （12 把真机日志 194137_exit.npz 复盘）。
+    descend_min_duration_s: 0.75
+    # 推入段 Ease-Out 时间扭曲强度（utils/smooth_motion.warp_ease_out）。
+    # 0.0 = 对称五次曲线（旧行为逐位一致）。(0, 2] 把速度峰值前移到前
+    # 1/3 空行程、拉长后 2/3 缓减速贴合段——纯时间重参数化，空间路径与
+    # 碰撞包络不变；峰值速度放大 ~1.17x 由 plan_safe_duration 预算反除
+    # 保持不越上限。2026-11-21 --side 任务书 T1-A 回退 1.2->0.0：ease_out
+    # 拉伸使推进段后 60% 时间速度跌入 Stribeck 粘滑死区（<5°/s）产生弹跳
+    # 顿挫；对称曲线让速度全程跨过死区。
+    # bool / 非数字 / NaN / 越界 -> 启动 ValueError。
+    descend_ease_out_alpha: 0.0
+    # 预抓取到位停稳窗口 s（非竖直姿态跳过 visual_servo 时才有用：伺服
+    # 自身 settle_time_s:0.3 已覆盖，不重复等待）。0.0 = 旧行为 0ms 衔接。
+    # 0.15: to_pregrasp 末尾过冲/晃动衰减后再开始推入，消除实机观测的
+    # "预转急刹后未停稳即推入"晃动。bool/越界 -> 启动 ValueError。
+    pregrasp_settle_s: 0.15
+    # 推入到位停稳窗口 s：闭爪、拍照与 wrap 检查前的 e-stop 感知等待。
+    # 0.0 = 旧行为：descend 结束立即闭爪。0.15: 长臂过冲（实测终点过冲
+    # +1.9mm、闭爪期间回弹 4.7mm）归零后再采样误差与合拢夹爪，避免推
+    # 着未停稳的轻小物块。bool/越界 -> 启动 ValueError。
+    descend_settle_s: 0.15
+    # --side 非 top 关节空间 PTP 推入段专属柔刹参数（仅当 descend_joint_ptp
+    # 规划成功时生效；若 PTP 回退笛卡尔 move_to_traj，仍用上方 0.068 m/s
+    # 避免 J1 低速粘滑）：
+    # 62 mm 推入行程耗时 max(0.062/0.050, 1.05) = 1.24 s（中点峰值 ~94 mm/s，
+    # 末段减速力矩降 ~55%）。
+    side_descend_lin_vel_m_s: 0.050
+    side_descend_min_duration_s: 1.05
+    side_descend_settle_s: 0.25
+    # 到预抓取位规划线速度 m/s。null = 旧行为：固定 2.0 s nominal。
+    # 正值按当前 TCP → pregrasp6d 实际笛卡尔距离 / 该速度计算 nominal_s，
+    # 照常经 plan_safe_duration 关节限速兜底（只会延长，不会缩短到低于安全值）。
+    # 0.10: 44 mm 距离 → ~0.44 s；J3/J4 大转角仍由 plan_safe_duration 拉长保护。
+    # <=0 / 非数字 → 启动 ValueError。
+    to_pregrasp_lin_vel_m_s: 0.10
+    # --- attitude_select (utils/attitude_candidates.py, SWE task v3) ---------
+    # mode: legacy = 现状逐位不变（不建候选池、不打分）；scored = 候选池
+    # （steepest 枚举 + ik_candidates.templates 示教模板 + param_sweep 参数化
+    # 扫描）经与执行相同的 IK/轨迹链校验后按 weights 打分取最低分。
+    # scored 缺字段/非法值 -> 启动 ValueError。权重来源：
+    # scripts/attitude_feasibility_offline_check.py (S0, 2026-11) 三预设对比；
+    # 缺省 weights = 纯最小倾角 = 在仅有竖直来源时与 legacy 逐位一致（S1 回归）。
+    attitude_select:
+      mode: "legacy"                # legacy | scored
+      side_min_tilt_deg: 55.0       # family 标记边界（top/oblique/side），只用于报告与权重
+                                  # 2026-11-22 --side 任务书 T1：60 -> 55，
+                                  # 与 param_sweep 新下限 t55 对齐
+      ik_margin_deg: 10.0           # 候选 IK 的关节限位余量（度）
+      finger_half_thickness_m: 0.008 # 手指半厚（沿 tool-z），未实测 -> null 时
+                                   # scored 只允许 top 族新来源候选（steepest 现状族除外）
+      servo_non_top: false          # true 才允许非 top 姿态跑视觉伺服/wrap
+      post_grasp_lift: true         # 非 top 抓后先直上抬再回 ready
+      failed_mode: "penalize"       # penalize | exclude：失败 variant_key 惩罚
+      failed_penalty: 5.0
+      sv_ref: 0.15                  # sing_pen 归一参考（沿用 ik_candidates.scoring.sv_ref）
+      top_k_report: 8               # 每次 G 打印/写 info.json 的候选数
+      # --- --side 安全层（GRASP_SIDE_FLAG_SWE） --------------------------
+      side_extra_clearance_m: 0.002  # --side 在 finger/body_clearance_m 上额外
+                                   # 加的离桌余量（米）；null = 用现有阈值并打印提示。
+                                   # 2026-11-19: 0.005->0.002，指尖总阈值 7mm——
+                                   # 0.005 时误杀 8.6-9.3mm 的可行横抓候选
+      side_confirm: true            # 非 top 胜出后、任何运动前人工确认（y/Enter）
+      side_fallback: "top"          # 无可行横向候选时：top=退回竖直(WARN) | reject=本次G不抓
+      # 2026-11-21 --side 任务书 T2-C：开启 60°~80° 参数化横向扫描。
+      # steepest 只覆盖 0~40°、模板在 70~71°，41°~69° 完全空白；param 候选
+      # prior_q=None -> _branch_gate 直接跳过，不受 45° 枷锁。heading 偏移
+      # 只转接近方位角，开合轴仍由 _tilted_rotation 保持水平（与已移除的
+      # 模板 heading 扫描不同——后者投影歪开合轴导致两指不等高）。
+      # 前置：T2-A 的 _poses_for_rotation 半厚修正，否则这些候选被
+      # floor_clearance 误杀。格式沿用 _range_spec 的 [lo, hi, step]。
+      param_sweep:
+        # 2026-11-22 --side 任务书 T1+P2：tilt 60~75 -> 55~65（仰角 25~35°，
+        # 消除 t75 掌壳擦桌，12 把真机日志 193209..194111）；pregrasp_offset_m
+        # 对齐示教模板 45mm 量级缩短侧推行程至 ~0.75s；forward_push_m 复用
+        # 示教 side_long offset_long_m=+12.3mm（pla_left.STL 原点在指尖顶点
+        # 而非腹面中心 -18mm，前推让指肚对中心，194028/194048 横放擦前棱空抓）。
+        # 2026-11-22 --side S6 任务书 T1：pregrasp_offset_m 0.050 -> 0.062。
+        # S6 预抓取点沿退刀方向后退 12mm，腕部相机距物工作距离从 16.2cm
+        # 拉开至 ~17.4cm（远离 Gemini 305 深度盲区边缘，视野面积扩大 ~15%）。
+        tilt_deg: [55.0, 65.0, 5.0]          # 55/60/65°
+        # 2026-11-22 --side S6 任务书 T2：主池锁死 0°（正对短轴推进，消除斜插
+        # 吃掉单侧余量——194533/194619 h±15 实测仍偏 ~±58px）；±15° 仅作兜底，
+        # 当非 top 的 short 轴在 h=0 全无 IK 解时才追加（select_attitude_grasp
+        # heading_fallback_used）。
+        heading_offset_deg: [0.0, 0.0, 15.0]           # 主池锁死 0°
+        fallback_heading_offset_deg: [-15.0, 15.0, 15.0] # short 无解时 ±15° 兜底
+        open_axes: [short, long]
+        try_inward: false
+        pregrasp_offset_m: 0.062
+        forward_push_m: 0.012
+        # 2026-11-23 Phase-3 T4：保守前脸净空自适应退刀（灰度）。null = 固定
+        # pregrasp_offset_m(0.062) 与现行逐位一致；Step 1/2 真机验证后改
+        # 0.010 一键开启。c_front=10mm 锚定 + 硬夹 [offset_min, 0.062]，
+        # 14 把真机日志回放：缩短组最小前脸净空 +10.0mm（>6mm 门禁），
+        # short 长条组保持 0.062 不变（62mm 下净空仅 +1.8~+5.9mm）。
+        pregrasp_front_clear_m: null    # Step 3 灰度开关（null=关闭）
+        pregrasp_offset_min_m: 0.048    # 自适应退刀硬下限 48mm（严禁低于 48mm）
+        pregrasp_high_block_min_m: 0.052 # 高块（高度>0.050m）退刀下限 52mm
+      weights:                      # scored 缺省 = 纯最小倾角（复现 legacy 选择）
+        tilt_pref: 1.0              #   正值偏竖直：tilt_deg/90，越小越好
+        wrist_twist: 0.0            #   J4/J5/J6 相对 seed 的扭转量 /(3π)
+        branch: 0.0                 #   与示教构型 max|q_g-q_prior|/π（无 prior 为 0）
+        path: 0.0                   #   seed→pre→mid→grasp 关节行程 /(6π)
+        margin_pen: 0.0             #   1 - 最小关节限位余量（归一）
+        sing_pen: 0.0               #   1 - min奇异值/sv_ref
+        clear_pen: 0.0              #   1 - 指尖离桌余量/0.02m
+        opening_pen: 0.0            #   所需夹爪开口（闭合轴方块宽度）/max_open
+        radial_align: 0.0           #   进刀方向 tool_x XY 与 底座→目标 径向的点积
+                                    #   [-1,1]（+1=顺径向）；负权 = 顺径向进刀优先
+                                    #   （与 prefer_side 的 tilt_pref:-1.0 同号约定）
+      presets:                      # 便捷权重组合（不是分支）；来源同上 S0 脚本
+        prefer_top:
+          tilt_pref: 1.0
+          wrist_twist: 0.0
+          branch: 0.0
+          path: 0.0
+          margin_pen: 0.0
+          sing_pen: 0.0
+          clear_pen: 0.0
+          opening_pen: 0.0
+          radial_align: 0.0
+        balanced:
+          tilt_pref: 0.6
+          wrist_twist: 0.3
+          branch: 0.2
+          path: 0.2
+          margin_pen: 0.3
+          sing_pen: 0.3
+          clear_pen: 0.2
+          opening_pen: 0.0
+          radial_align: 0.0
+        prefer_side:
+          # 2026-11-22 --side 任务书 T1：-1.0 -> -0.35（旧值锁死 tilt=75°
+          # 仰角仅 15° 致掌壳擦桌，缓到 55~65° 档内再按余量择优）；
+          # opening_pen 0.3 -> 0.90（P2：194048 放着可行窄边 short 去抓
+          # 宽边 long，加大窄边小开口偏好）。
+          tilt_pref: -0.35
+          wrist_twist: 0.2
+          branch: 0.3
+          path: 0.1
+          margin_pen: 0.3
+          sing_pen: 0.2
+          clear_pen: 0.1
+          opening_pen: 0.90         # 同为可行横抓时优先窄边小开口
+                                    #（163221 放着 26mm 抓 61mm 的收口）
+          radial_align: -0.25       # 2026-11-21 任务书 T2-D：顺径向进刀优先
+                                    #（顺径向时推进段 J1 几乎不动，避开粘滑；
+                                    #横切进刀 J1 变化大）。负权按 tilt_pref 同约定
     # Fingertip extension along +tool_x beyond the gripper_end TCP; raises the
     # z floor so the LOWEST fingertip stays above the table while tilted.
     # 这个值由操作员实测后填入，填入之前，规划和检查都假设指尖就在 TCP 上。
-    fingertip_beyond_tcp_m: 0.0
+    fingertip_beyond_tcp_m: 0.005
     # H2 per-frame table-plane correction (default off): RANSAC the table in
     # the depth frame, rotate T_cam2base about the camera optical centre so
     # the plane normal becomes +Z, then shift z so the table sits at
@@ -214,41 +430,107 @@ grasp_pipeline:
     # 后再放宽。0.70 需要把 steepest_max_tilt_deg 提到 60，并先完成任务书
     # 第 4 节第 3 步的实机验证（实测 fingertip_beyond_tcp_m 填入后再放宽）。
     # 这个值是操作员可以改的安全上限，不是测出来的物理极限。
-    max_reach_m: 0.60
+    # 2026-11-21 --side 任务书 T3-A：0.60 -> 0.65。前置条件已满足：
+    # T2-C 的 param_sweep 60~80° 覆盖 0.60~0.65m 深侧区、T3-B 把
+    # steepest_max_tilt_deg 提到 55° 补齐近侧。offline_candidate_check.py
+    # 在 r=0.65 验证 tilt 55~80° 候选链可行。
+    max_reach_m: 0.65
     # steepest 全失败时允许退回 camera_ray（两指不等高的横滚姿态）的距离上限；
     # 目标超出即拒绝，不回退。0 = 不限。保持 0.45：回退姿态只在近处验证过，
     # 远处本应走 steepest；放宽前先实机验证 camera_ray 回退路径。
-    fallback_max_reach_m: 0.45
+    fallback_max_reach_m: 0.42      # 2026-11-21 --side 任务书 T2-E：r<0.40m
+                                    # 侧抓退刀与肩/肘冲突，0.42 留 2cm 余量
     # G2 two-stage observation (default off): move to a pose where the camera
     # optical axis passes through the object at cam_dist_m, re-detect, and
     # re-associate (same class, nearest predicted pixel, < max_reassoc_px).
     reobserve:
       enabled: true
-      cam_dist_m: 0.27
+      cam_dist_m: 0.32
+      # 2026-11-21 --side 斜视 observe：相机从目标径向后上方看（光轴偏竖直
+      # 35°），不再正上方俯视——observe 腕构型落在竖看与横伸 pregrasp 之间，
+      # observe->pregrasp 关节位移 202~263°->40~79°，且修复 r>=0.56m 俯视的
+      # observe_ik_failed（20 次中 8 次）。tilt 离线扫描（RS URDF + 10°余量
+      # 门禁，8 方位角 x 6 距离）：50° 在 r<0.56 全部 IK 无解（相机内收
+      # sin(t)·d 把 TCP 折进基座区），35° 全量覆盖且 obs->pre 位移在
+      # r>=0.60 也不劣于 50°。仅 scored+steepest 生效；tilt=0 或键缺失
+      # = 原 observe_pose_for。side_cam_dist_m 缺省回退 cam_dist_m。
+      side_cam_dist_m: 0.30
+      side_observe_tilt_deg: 35.0
+      # 2026-11-21 --side ready 位预规划：G 按下后机械臂停在 ready 不动，
+      # 先用 q_obs_est 种子跑完全池 select_attitude_grasp（~1.76s）并在原地
+      # 弹 [Side] 确认——拒绝/放弃全程 0 运动；确认后 observe 位只重验
+      # 预选 Top-3 短名单（~30-50ms，免二次确认），短名单全挂回退全池。
+      # false = 一键回退旧时序（先飞 observe 再规划）。
+      side_preplan_enabled: true
+      # 斜视 observe 朝预选进刀水平方位偏转比例：0.0=纯径向（只保留 ready
+      # 预规划），0.5=偏向胜出进刀方位一半，偏转量限幅 ±35°；偏转位姿
+      # 单点 IK 不可达时自动回退纯径向。斜放块（170318 工况进刀偏离径向
+      # 33°）observe->pregrasp 关节总行程 221°->~141°。
+      # 2026-11-22 --side S6 任务书 T1：固定为 0（平移跟物体、方位锁死
+      # ready 预规划值）；>0 会将腕部相机朝向偏离小块导致重观测脱靶。
+      side_observe_azimuth_blend: 0
       max_reassoc_px: 250.0
-    # G3 single visual micro-adjust at the pregrasp pose (default off):
-    # re-detect once on arrival and correct xy only, clipped to max_adjust_m.
-    pregrasp_adjust:
-      enabled: false
-      max_adjust_m: 0.015
-    # 近距视觉伺服（默认关）。启用时替代 pregrasp_adjust。
+    # J1-lead (default off = byte-identical): before the slow pregrasp and
+    # return-ready Cartesian segments, walk J1 alone to the segment's IK J1
+    # angle at >= j1_vel_rad_s so it leaves the stick-slip band, then run the
+    # unchanged move_to_traj/_move_ready with J1 ~stationary. Any failure
+    # (IK/clearance/estop) falls back to the plain segment. j1_vel_rad_s
+    # source: rest_settle.max_vel_rad_s 0.5 — measured Q-return-to-rest does
+    # not stick above ~0.5 rad/s (Log/trace/20261118-140055_normal.npz).
+    # enabled:true with a null value refuses to start (null is not 0).
+    j1_lead:
+      enabled: true         # 开启：reobserve/pregrasp/return_ready 先解耦 J1，压制慢段粘滑
+      min_delta_deg: 3.0    # |q1_goal - q1_now| 低于此角度不做 lead
+      j1_vel_rad_s: 0.65    # 0.85->0.65（~37°/s）：底座预转末端线速 343->262mm/s，
+                          # 转动动能/急刹冲击 -42%；仍 >9 倍 4°/s 粘滑阈值
+                          # （Log/trace/20261120-194440_exit.npz 急刹轻晃）
+    # 近距视觉伺服（默认关）：pregrasp 段的唯一微调机制（旧 G3
+    # pregrasp_adjust 分支已删除，伺服经 pregrasp_adjust_hook 挂载）。
     # offset_source: hand_eye = 基座系偏差（含手眼平移误差）；
     #   pixel_ref = 对比示教像素 ref_px，绕开手眼平移误差，仅支持 xy。
-    # ref_px / finger_gap_px 为未实测占位（null）；null 时 pixel_ref 拒绝启动、wrap check 跳过。
+    # ref_px 为 null 占位（pixel_ref 未启用）；finger_gap_px 为 0.090m 全开
+    # 实测值（2026-11-22 标定复核：与 194* 十帧 iter_0 内沿中点吻合 2.25px
+    # 内）——非 top S6 像素中线基准；null 时 pixel_ref 拒绝启动、wrap check 跳过。
     visual_servo:
       enabled: true
+      mode: oneshot             # 单帧静拍修终点（top 与非 top 共用；非 top 由 main.py eff_vs_cfg 额外开 plane_2d）
+      oneshot_limit_m: 0.018    # 单帧最大修正幅值 18mm
+      oneshot_settle_s: 0.15    # 拍帧前停稳窗口（弥补 hook 挂载跳过的 pregrasp_settle_s）
+      oneshot_non_top: true     # 允许 oblique/side 横抓在 pregrasp 执行 oneshot 静拍修终点
+      oneshot_plane_2d: true    # --side 非 top 单步 2D 自适应（锁死 tool_x=0，仅修 tool_y + base_z + 桌面硬下限）
+      oneshot_side_insertion_m: 0.015  # 非 top 顶面 z 目标下探深度（z_want = z_top_live - 本值）
+      oneshot_z_down_limit_m: 0.012    # Z 向下修幅上限
+      oneshot_z_up_limit_m: 0.018      # Z 向上修幅上限（桌面硬下界 dz_floor 不受此限）
+      oneshot_live_table_clear_m: 0.009  # 实时环域桌面 + 掌壳底角的安全净距
+      # 2026-11-22 --side S6 任务书 T3：非 top 在 pregrasp 显式关节 PTP 对正
+      # 并重拍确认；超 18mm 必须先走一半、确认帧后再补剩余（单步仍 ≤18mm，
+      # 累计上限放宽至 30mm 容纳两步）。--stop 静拍模式 main.py 强制关闭。
+      oneshot_align_move: true    # 非 top 显式 pregrasp 对正 + 确认帧
+      # 2026-11-22-06 Phase 1（--side 微调抗抖，实测 20261122-220414..220639）:
+      oneshot_drain_frames: 2     # 确认帧前丢弃 2 帧驱动缓存旧画面（R2 追旧帧盲补）
+      oneshot_settle_max_s: 0.60  # 实测停稳等待上限（滑窗 80ms 位置极差 <=0.12deg）
+      oneshot_still_deg: 0.12     # 停稳判据：6 轴位置极差阈值（不用 |q_meas-q_cmd|/|v_meas|）
+      oneshot_confirm_threshold_m: 0.005  # 确认帧独立死区 5mm（未折半时；折半步仍 3mm）
+      # 2026-11-23 Phase-3 T2：RGB target_lost 时纯 3D 深度桌面凸起兜底
+      # （顶面贴码/反光致 detect 空但深度 ROI 完好——124502 实测 95.4% 有效
+      # 深度、块顶高出桌面 60.4mm）。detect 命中时完全不触发。
+      oneshot_depth_fallback: true
+      # 急动度下限 = Log/trace/20261122-220639_exit.npz 全部 14 段无振关节
+      # PTP 按 60*|dq|/T^3 统计的 P75 分位数；只作用于 servo-align 微调步
+      # （_pregrasp_ptp max_joint_jerk），常规段不受影响。
+      oneshot_max_jerk_rad_s3: [5.6, 12.1, 7.4, 7.5, 12.2, 9.2]
       convergence_threshold_m: 0.003
       max_iterations: 3
       per_step_limit_m: 0.015
-      cumulative_limit_m: 0.025
+      cumulative_limit_m: 0.030   # 对正两步累计上限（单步仍 ≤ oneshot_limit_m 18mm）
       adjust_axes: xy
       settle_time_s: 0.3
       max_frame_failures: 3
       max_reassoc_px: 250.0
-      move_duration_s: 0.5
+      move_duration_s: 0.35
       offset_source: hand_eye
       ref_px: null            # [u, v]，取自一次 --stop 居中成功的最后一帧 servo/iter_N 物体中心
-      finger_gap_px: [[505, 525], [842, 532]]    # [[u1, v1], [u2, v2]]，夹爪全开时两指内侧尖端像素
+      finger_gap_px: [[505, 525], [842, 532]]    # [[u1, v1], [u2, v2]]，夹爪全开 0.090m 实测两指内侧尖端像素（中线 u_mid=673.5px）
       wrap_margin_px: 4
       tip_level_tol_m: null   # 两指尖高低差容差 (m)，null 时跳过该项检查（可先试 0.005）
       min_overlap_m: null     # 指尖至少低于物体顶面多少 (m)，null 时跳过该项检查（可先试 0.010）
@@ -279,7 +561,9 @@ grasp_pipeline:
       max_finger_raise_m: 0.015   # reject template if the finger floor needs more
       pregrasp_top_clearance_m: 0.008  # vertical pregrasp may shorten, tips stay this far above block top
       finger_len_m: 0.042         # gripper_end -> finger base (URDF)
-      finger_half_thickness_m: 0.010  # UNMEASURED finger half-width along tool-z
+      finger_half_thickness_m: 0.008  # finger half-width along tool-z (measured;
+                                       # was UNMEASURED 0.010 placeholder — now
+                                       # matches attitude_select's measured 0.008)
       collision:
         # Mesh self + scene collision on every generated trajectory
         # (utils/rs_kinematics, coal via pinocchio). Rules per segment:
@@ -372,13 +656,22 @@ grasp_pipeline:
           tool_z_hint: up
           offset_short_m: -0.0111
           offset_long_m: 0.0123
-          tcp_height_m: 0.0173
+          # 2026-11-19: 17.3 -> 24.0mm。17.3mm 使指尖离桌余量 ~6.2mm 低于
+          # --side finger 阈值 7.0mm（fht 8mm + clearance 5mm + extra 2mm
+          # 带内还需留指尖厚度），30-36mm 方块的握持高度带 (~15..30mm) 内
+          # 取中部；参考 side_short 28.8mm 不触顶。
+          tcp_height_m: 0.0240
           q_taught_deg: [17.7, 123.9, 58.1, 5.0, -67.0, -58.0]
           pregrasp_offset_m: 0.045   # 沿用 top_down 模板的值；缩短侧向接近，减少 J1/J4/J6 反拧
-          # ±30 did not reach a block rotated ~47 deg (20261112-145218).
-          # ±60 step 15 makes side_long/side_short feasible there, and the
-          # unrotated logs still pick heading 0.
-          sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          # 2026-11-19: heading_offset 扫描已移除。compose_grasp_pose 里
+          # heading 只转接近方向、开合轴是投影出来的 → 开合轴相对方块面
+          # 歪 ≈ heading·cos²(el)（h±15→13.4°、±30→26.6°、±45→39°），两指
+          # 还不等高；实测 Log/stop/20261119-123217 选中 h+15，tool_y.z=+0.08，
+          # 夹爪明显不正。打分里没有开合轴对正项，h+15 靠 margin/branch 赢了
+          # 对正的 h+0。只保留示教值 heading 0；代价：大角度旋转的块
+          # （原 ±60 是为 20261112-145218 的 ~47° 块加的）横向无解→回退竖直。
+          # 旧值：sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          sweep: {jaw_sign: [-1, 1]}
           source: Log/stop/20261110-191655_orange_rectangular_block
         - name: side_short        # 3) Log/stop/20261110-191802
           label: "side, push along short axis, jaw on end faces"
@@ -389,10 +682,15 @@ grasp_pipeline:
           tool_z_hint: up
           offset_short_m: -0.0017
           offset_long_m: 0.0041
-          tcp_height_m: 0.0288
+          # 2026-11-21 --side 任务书 T2-B：28.8 -> 24.0mm，与 side_long 对齐。
+          # 标准积木高 30mm；28.8mm 叠加推进段 J2 重力滞后 (~2.6mm) 后实际
+          # 高度超出 30mm 擦顶（side_long 已于 2026-11-19 改 24.0，此项漏改）。
+          tcp_height_m: 0.0240
           q_taught_deg: [66.2, 116.2, 38.2, 39.0, 59.2, 33.0]
           pregrasp_offset_m: 0.045   # 沿用 top_down 模板的值；缩短侧向接近，减少 J1/J4/J6 反拧
-          sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          # heading 扫描已移除（理由同 side_long，2026-11-19）。
+          # 旧值：sweep: {jaw_sign: [-1, 1], heading_offset_deg: [-60, 60, 15]}
+          sweep: {jaw_sign: [-1, 1]}
           source: Log/stop/20261110-191802_orange_rectangular_block
 
 graspnet:
@@ -415,8 +713,15 @@ estop:
   gnome_shortcut: auto            # auto = temporary GNOME <Control>space shortcut only if evdev is unavailable
   udp_port: 47811                 # scripts/estop_hotkey.py --send
   window_key: e                   # in the OpenCV window (only while a loop polls it)
-  freeze_decel_rad_s2: 20.0       # stop ramp: ≤ 80 ms, below 0.02 rad/s a plain hold
-  freeze_max_ramp_s: 0.08
+  # 2026-11-22 --side S6 任务书 T1：--side 侧向进刀途中唯一可靠急停是硬件
+  # Ctrl+Space（evdev）——置 true 时 main.py 在上电前校验 /dev/input 键盘
+  # 节点可读，不可读直接拒绝启动（exit 2）；代码缺省 False 保持离线兼容。
+  require_evdev_on_side: true
+  # 2026-11-23 Phase-2 T4: FREEZE 改四次柔刹多项式（首尾 qdd=0 零冲击），
+  # 0.9 rad/s 满速触发斜坡 0.15 s、平均减速度较旧值降 ~70%；ramp 上限对齐
+  # robot.motion_smoothing.stop_decel_s (0.15 s)。
+  freeze_decel_rad_s2: 6.0        # stop ramp: ≤ 150 ms, below 0.02 rad/s a plain hold
+  freeze_max_ramp_s: 0.15
   retrace_vel: 0.25               # rad/s per joint (planning target)
   retrace_acc: 0.5                # rad/s^2
   max_joint_vel: 0.30             # HARD verify limits for the retrace trajectory

@@ -26,27 +26,35 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-TAUGHT_LOG = "Log/stop/20261110-191655_orange_rectangular_block"
 _G: dict = {}
 
 
 def _init(module_path: str, config_path: str) -> None:
-    from utils.camera_utils import load_config
+    from utils.camera_utils import load_config, load_hand_eye
     from drivers.robot.grasp_driver import ensure_rebot_sdk_in_syspath
     cfg = load_config(config_path)
     ensure_rebot_sdk_in_syspath(cfg.get("robot", {}).get("repo_root"))
-    spec = importlib.util.spec_from_file_location("ikc_sweep", module_path)
+    # Dotted name keeps the module inside the `utils` package so the
+    # post-split relative imports (ik_geometry/arm_planner/ik_plan) resolve;
+    # a bare top-level name falls back to flat imports that do not exist.
+    spec = importlib.util.spec_from_file_location("utils.ikc_sweep", module_path)
     ikc = importlib.util.module_from_spec(spec)
-    sys.modules["ikc_sweep"] = ikc
+    sys.modules["utils.ikc_sweep"] = ikc
     spec.loader.exec_module(ikc)
     import utils.ik_session as iks
     iks.ikc = ikc  # build_planner / ready_q_offline use the module under test
     gcfg = cfg.get("grasp_pipeline", {}).get("grasp", {})
     ik_cfg = gcfg.get("ik_candidates") or {}
-    info = json.loads((PROJECT_ROOT / TAUGHT_LOG / "info.json").read_text())
+    # Hand-eye + ready seed used to come from a Log/stop capture (deleted
+    # 2026-11-16); the calibration npz and a zero-seeded ready-pose IK give
+    # the same inputs offline.
+    cam_type = str((cfg.get("camera") or {}).get("type", "")).lower()
+    T_he, _mode = load_hand_eye(PROJECT_ROOT, cam_type)
+    if T_he is None:
+        raise RuntimeError(f"hand_eye calibration missing for camera type {cam_type!r}")
     table_z = float(gcfg.get("table_z_m", 0.0))
-    planner, pp, lim = iks.build_planner(np.asarray(info["T_hand_eye"]), gcfg, ik_cfg, lambda x, y: table_z)
-    q_home = iks.ready_q_offline(planner, cfg.get("robot", {}).get("ready_pose", {}), np.asarray(info["q_cmd_rad"]))
+    planner, pp, lim = iks.build_planner(np.asarray(T_he), gcfg, ik_cfg, lambda x, y: table_z)
+    q_home = iks.ready_q_offline(planner, cfg.get("robot", {}).get("ready_pose", {}), np.zeros(6))
     _G.update(ikc=ikc, planner=planner, pp=pp, templates=ikc.load_templates(ik_cfg), q_home=q_home)
 
 

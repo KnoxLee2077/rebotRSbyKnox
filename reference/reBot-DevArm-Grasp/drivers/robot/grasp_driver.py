@@ -17,6 +17,7 @@ GraspDriver:
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import time
@@ -124,6 +125,7 @@ class GraspDriver:
         trace_config: Optional[dict] = None,
         friction_ff: Optional[dict] = None,
         deep_check_config: Optional[dict] = None,
+        inertia_ff: Optional[dict] = None,
     ) -> None:
         self._arm = arm
         self._controller = controller
@@ -148,6 +150,9 @@ class GraspDriver:
         self._n = self._arm_group.num_joints
         # Before any motor call: a half-filled friction config must not start.
         self._parse_friction(friction_ff)
+        # 2026-11-23 Phase-2 T3: RNEA inertia feed-forward — same discipline:
+        # enabled:true with a null parameter refuses to start.
+        self._parse_inertia(inertia_ff)
 
         selected = selected_arm_config(repo_root)
         defaults = {
@@ -172,6 +177,34 @@ class GraspDriver:
         self._kd_close = 0.5
         self._stall_vel = 0.05
         self._startup_dist = 0.30
+        # Contact detection for CLOSING (utils/gripper_contact.py):
+        #   off    = official firmware-vel stall rule (byte-identical default);
+        #   shadow = old rule decides, estimator logs disagreements
+        #            (Layer-0 measurement mode — collect before trusting);
+        #   on     = fresh-sample horizon-speed + free-baseline drop decides.
+        # An estimator exception prints once and falls back to the old rule —
+        # it can never raise into the control loop (MotionTrace contract).
+        ccfg = dict(gcfg.get("contact") or {})
+        self._contact_mode = str(ccfg.get("mode", "off")).lower()
+        self._contact_est: Any = None
+        if self._contact_mode in ("shadow", "on"):
+            from utils.gripper_contact import GripperContactEstimator
+            self._contact_est = GripperContactEstimator(
+                horizon_s=float(ccfg.get("horizon_s", 0.10)),
+                confirm_s=float(ccfg.get("confirm_s", 0.15)),
+                drop_ratio=float(ccfg.get("drop_ratio", 0.25)),
+                v_floor_rad_s=float(ccfg.get("v_floor_rad_s", 0.02)),
+                arm_vel_rad_s=float(ccfg.get("arm_vel_rad_s", 0.20)),
+                transient_s=float(ccfg.get("transient_s", 0.05)),
+                eps_pos_rad=float(ccfg.get("eps_pos_rad", 0.01)),
+                arm_timeout_s=float(ccfg.get("arm_timeout_s", 0.8)),
+                arm_persist_s=float(ccfg.get("arm_persist_s", 0.25)),
+                arm_disp_rad=float(ccfg.get("arm_disp_rad", 0.01)),
+                close_torque=self._close_torque,
+            )
+        elif self._contact_mode != "off":
+            print(f"[Gripper] unknown contact.mode {self._contact_mode!r}; using 'off'")
+            self._contact_mode = "off"
         # NOTE: angle_open must be the MEASURED jaw travel in a frame zeroed
         # at the closed stop (see default.yaml rs comment). Behavior is
         # otherwise the official state machine.
@@ -184,6 +217,10 @@ class GraspDriver:
         self._position_reached = True
         self._grasp_result: Optional[bool] = None
         self._last_gripper_state: Optional[tuple[float, float, float]] = None
+        # Whether the last _read_gripper_state_cached() call returned a REAL
+        # motor read (vs a cached replay). A hint only — the contact
+        # estimator's own exact-repeat check is the real freshness test.
+        self._gripper_state_fresh = False
         # Gripper frame safety (20261110): every command is an ABSOLUTE motor
         # angle, so an encoder that powers up one turn off (-6.255 = -2pi +
         # 0.028) turned "close to 0" into +6.26 rad of OPENING. Feedback and
@@ -212,6 +249,11 @@ class GraspDriver:
         self._smooth_cfg = {**_SM_DEFAULTS, **(motion_config or {})}
         self._smooth_stats: dict = {}
         self._stream: Any = None
+        # One-shot ease-out arming for the NEXT streamed move only:
+        # _attempt_close arms it before move_to_traj, _smooth_send_loop
+        # consumes + clears it at entry (never leaks into later legs).
+        self._ease_out_lock = threading.Lock()
+        self._next_ease_out_alpha = 0.0
         if bool(self._smooth_cfg.get("enabled", True)):
             self._stream = SetpointStream(self._n)
             controller._smooth_stream = self._stream
@@ -249,18 +291,48 @@ class GraspDriver:
         T[:3, 3] = pos
         return T
 
+    def arm_next_ease_out(self, alpha: float = 0.0) -> None:
+        """Arm a one-shot ease-out time-warp for the next streamed move.
+
+        alpha = 0 (default) just clears a pending value — used to retract
+        the arm flag when move_to_traj fails before its send thread could
+        consume it. Anything outside [0, EASE_OUT_MAX_ALPHA], bool or
+        non-finite is a startup-class config error -> ValueError."""
+        from utils.smooth_motion import EASE_OUT_MAX_ALPHA
+        if isinstance(alpha, (bool, np.bool_)) \
+                or not isinstance(alpha, (int, float, np.integer, np.floating)) \
+                or not math.isfinite(float(alpha)) \
+                or float(alpha) < 0.0 or float(alpha) > EASE_OUT_MAX_ALPHA:
+            raise ValueError(
+                f"ease_out_alpha must be a finite number in "
+                f"[0.0, {EASE_OUT_MAX_ALPHA}] (0 = off), got {alpha!r}")
+        with self._ease_out_lock:
+            self._next_ease_out_alpha = float(alpha)
+
     def _smooth_send_loop(self, duration: float) -> None:
         from utils.smooth_motion import smooth_send_loop
+        with self._ease_out_lock:
+            ease_out_alpha = self._next_ease_out_alpha
+            self._next_ease_out_alpha = 0.0
+        if ease_out_alpha <= 0.0:
+            # a previous move's value must never surface in this mark
+            self._smooth_stats.pop("ease_out_alpha", None)
         tr = self._trace
         if tr is not None and tr.enabled:
-            tr.mark("sdk_move", duration_s=duration)
+            # 2026-11-23 Phase-3 T3: record the alpha actually used by this
+            # sdk_move so trace replay can tell alpha=0 (already un-warped)
+            # segments from legacy ease-out-warped ones.
+            tr.mark("sdk_move", duration_s=duration,
+                    ease_out_alpha=float(ease_out_alpha))
         try:
             smooth_send_loop(self._controller, self._stream, duration, self._smooth_cfg,
-                             fk=self._fk_T, stats=self._smooth_stats)
+                             fk=self._fk_T, stats=self._smooth_stats,
+                             ease_out_alpha=ease_out_alpha)
         finally:
             if tr is not None and tr.enabled:
                 tr.mark("idle", **{k: self._smooth_stats.get(k) for k in
-                                   ("n", "dt", "smoothed", "smooth_dev_mm", "smooth_dev_deg")})
+                                   ("n", "dt", "smoothed", "smooth_dev_mm",
+                                    "smooth_dev_deg", "ease_out_alpha")})
 
     def _stream_drop(self) -> None:
         st = self._stream
@@ -292,10 +364,19 @@ class GraspDriver:
         elif now > self._mon_active_until:
             self._mon_bad_since = None
             return
-        try:
-            qm = np.asarray(self._arm_group.get_positions(request_feedback=False)[: self._n], dtype=np.float64)
-        except Exception:
-            return
+        ag = self._arm_group
+        qm = self._cached_arm_q(poll=True)
+        if qm is None:
+            # 反馈快照缺失红线（AGENTS §4）：缓存结构在但快照丢帧 ->
+            # 立即跳过本 tick，绝不上总线重取/绝不以 0.0 幻影计算限位、
+            # 跟踪误差或重力。仅"最小 stub"（无 _mm/_jcfgs 缓存结构）
+            # 保留旧 get_positions 回退路径。
+            if ag is not None and hasattr(ag, "_mm") and hasattr(ag, "_jcfgs"):
+                return
+            try:
+                qm = np.asarray(ag.get_positions(request_feedback=False)[: self._n], dtype=np.float64)
+            except Exception:
+                return
         if qm.shape[0] != self._n or not np.all(np.isfinite(qm)):
             return
         lo, hi = self._mon_lo, self._mon_hi
@@ -338,6 +419,39 @@ class GraspDriver:
                 finally:
                     self._mon_fired = False
             threading.Thread(target=_fire, name="estop-monitor", daemon=True).start()
+
+    def _cached_arm_q(self, *, poll: bool = False) -> Optional[np.ndarray]:
+        """Measured arm joints from the cached motor snapshots — the same
+        ``_mm[jc.name].get_state()`` pattern _monitor_tick /
+        safe_exit._arm_snaps use.
+
+        ``poll=True`` (control thread only) drains the CAN receive queue
+        once via ``_poll_feedback`` — zero frames are SENT. The main/UI
+        thread must pass ``poll=False``: ``poll_feedback_once`` there would
+        race the 500 Hz loop on the CAN receive queue.
+
+        Returns None unless every joint has a finite cached ``pos`` — a
+        missing snapshot is 'unknown', never a synthesized 0.0 (AGENTS §4).
+        Upstream ``JointGroup.get_positions`` is NOT used here: it ignores
+        ``request_feedback=False`` and always pushes 6 feedback-request
+        frames onto the bus (rebotarm.py #L465-L468)."""
+        ag = self._arm_group
+        n = int(getattr(self, "_n", 0))
+        if ag is None or not (hasattr(ag, "_mm") and hasattr(ag, "_jcfgs")):
+            return None
+        try:
+            if poll and hasattr(ag, "_poll_feedback"):
+                ag._poll_feedback()
+            snaps = [ag._mm[jc.name].get_state() for jc in ag._jcfgs[:n]]
+        except Exception:
+            return None
+        if n <= 0 or len(snaps) != n or any(st is None for st in snaps):
+            return None
+        try:
+            q = np.array([float(st.pos) for st in snaps], dtype=np.float64)
+        except Exception:
+            return None
+        return q if np.all(np.isfinite(q)) else None
 
     def attach_estop(self, estop: Any) -> None:
         """Route the arm command through ``estop`` while it is latched
@@ -382,6 +496,13 @@ class GraspDriver:
         self._fric_fs = 0.0
         self._fric_vs = 1.0
         self._fric_scale = 1.0
+        # 2026-11-22-06 T5: deceleration-half overshoot latch — once the
+        # measured J1 runs AHEAD of the command by overshoot_latch_deg
+        # (prog >= 0.5 only), friction_ff stays off for the rest of THIS
+        # stream.gen so the assist cannot re-kick the underdamped swing.
+        # None = latch disabled (legacy open-loop behaviour).
+        self._fric_overshoot_rad: Optional[float] = None
+        self._fric_latched_gen: int = -1
         if not self._fric_on:
             return
         j1 = dict(cfg.get("j1") or {})
@@ -401,11 +522,141 @@ class GraspDriver:
             raise ValueError("friction_ff.j1.v_s_rad_s must be > 0")
         if self._fric_fs < 0.0:
             raise ValueError("friction_ff.j1.fs_max_nm must be >= 0")
+        ov = j1.get("overshoot_latch_deg")
+        if ov is not None:
+            if isinstance(ov, bool) or not isinstance(ov, (int, float)):
+                raise ValueError(
+                    "friction_ff.j1.overshoot_latch_deg must be a positive "
+                    f"finite number or null, got {ov!r}")
+            ovf = float(ov)
+            if not math.isfinite(ovf) or ovf <= 0.0:
+                raise ValueError(
+                    "friction_ff.j1.overshoot_latch_deg must be > 0 "
+                    f"(null disables the latch), got {ov!r}")
+            self._fric_overshoot_rad = math.radians(ovf)
 
-    def _j1_friction_extra(self) -> None:
+    def _parse_inertia(self, cfg: Optional[dict]) -> None:
+        """RNEA inertia+Coriolis feedforward (2026-11-23 Phase-2 T3).
+
+        Off unless inertia_ff.enabled is true. A null scale/clip with the
+        switch on is a startup error, not a silent 0 — same discipline as
+        _parse_friction. The independent model Data buffer keeps the 500 Hz
+        computation off controller._data (the gravity FF owns that one)."""
+        cfg = dict(cfg or {})
+        self._iner_on = bool(cfg.get("enabled", False))
+        self._iner_data = None
+        self._iner_scale = 1.0
+        self._iner_acc_clip = 4.0
+        self._iner_tau_clip = np.full(self._n, 1.5, dtype=np.float64)
+        if not self._iner_on:
+            return
+        need = ("scale", "acc_clip_rad_s2", "tau_clip_nm")
+        missing = [k for k in need if cfg.get(k) is None]
+        if missing:
+            raise ValueError(
+                "inertia_ff.enabled is true but these values are null: "
+                + ", ".join(missing)
+                + ". Fill all of them; null is not treated as 0.")
+        sv, av = cfg["scale"], cfg["acc_clip_rad_s2"]
+        for name, v in (("scale", sv), ("acc_clip_rad_s2", av)):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(float(v)):
+                raise ValueError(f"inertia_ff.{name} must be a finite number, got {v!r}")
+        if not (0.0 < float(sv) <= 1.0):
+            raise ValueError(f"inertia_ff.scale must be in (0, 1.0], got {sv!r}")
+        if float(av) <= 0.0:
+            raise ValueError(f"inertia_ff.acc_clip_rad_s2 must be > 0, got {av!r}")
+        tv = cfg["tau_clip_nm"]
+        if isinstance(tv, (int, float)) and not isinstance(tv, bool):
+            if not math.isfinite(float(tv)) or float(tv) <= 0.0:
+                raise ValueError(f"inertia_ff.tau_clip_nm must be positive finite, got {tv!r}")
+            self._iner_tau_clip = np.full(self._n, float(tv), dtype=np.float64)
+        else:
+            seq = list(tv)
+            if len(seq) != self._n:
+                raise ValueError(
+                    f"inertia_ff.tau_clip_nm 长度 {len(seq)} 与关节数 {self._n} 不一致")
+            arr = np.empty(self._n, dtype=np.float64)
+            for i, v in enumerate(seq):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or not math.isfinite(float(v)) or float(v) <= 0.0:
+                    raise ValueError(f"inertia_ff.tau_clip_nm[{i}]={v!r} 必须是正的有限数")
+                arr[i] = float(v)
+            self._iner_tau_clip = arr
+        self._iner_scale = float(sv)
+        self._iner_acc_clip = float(av)
+        # Independent pinocchio Data — NEVER controller._data: the gravity
+        # FF reads/writes that same buffer lock-free at 500 Hz. Offline
+        # fake models without createData degrade to _iner_data=None -> the
+        # compute path self-disables (zero extra torque).
+        self._iner_data = (
+            self._model.createData() if hasattr(self._model, "createData") else None)
+
+    def _compute_inertia_extra(
+        self,
+        qd_cmd: Optional[np.ndarray],
+        qdd_cmd: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Inertial+Coriolis torque tau_iner = RNEA(q, qd_cmd, qdd_cmd) - g(q)
+        on the MIT tau channel (2026-11-23 Phase-2 T3).
+
+        Inputs are ONLY the SetpointStream's analytic command derivatives —
+        differentiating measured pos/vel is forbidden (rs-06 firmware
+        velocity quantization noise). Zero vector when the switch/data/
+        accel stream is missing, when max|qdd| < 1e-6 (hold & constant-
+        velocity segments cost nothing and add zero steady-state torque),
+        or when no honest configuration is available — a lost-feedback tick
+        falls back to the last commanded _q_target, NEVER a synthesized 0.0
+        pose (AGENTS §4)."""
+        n = self._n
+        if (not getattr(self, "_iner_on", False)
+                or getattr(self, "_iner_data", None) is None
+                or qdd_cmd is None):
+            return np.zeros(n, dtype=np.float64)
+        a = np.asarray(qdd_cmd, dtype=np.float64)[:n]
+        if a.shape[0] < n or not np.all(np.isfinite(a)) \
+                or float(np.max(np.abs(a))) < 1e-6:
+            return np.zeros(n, dtype=np.float64)
+        c = self._controller
+        q_ref = self._cached_arm_q(poll=False)
+        if q_ref is None:
+            q_ref = np.asarray(c._q_target[:n], dtype=np.float64)
+            if q_ref.shape[0] != n or not np.all(np.isfinite(q_ref)):
+                return np.zeros(n, dtype=np.float64)
+        a_c = np.clip(a, -self._iner_acc_clip, self._iner_acc_clip)
+        if qd_cmd is None:
+            v = np.zeros(n, dtype=np.float64)
+        else:
+            v = np.asarray(qd_cmd, dtype=np.float64)[:n]
+            if v.shape[0] < n or not np.all(np.isfinite(v)):
+                v = np.zeros(n, dtype=np.float64)
+            else:
+                v = np.clip(v, -1.5, 1.5)
+        model = self._model
+        q_pad = self._pad_q_for_model(model, q_ref, n)
+        v_pad = np.zeros(model.nv, dtype=np.float64)
+        v_pad[:n] = v
+        a_pad = np.zeros(model.nv, dtype=np.float64)
+        a_pad[:n] = a_c
+        from reBotArm_control_py.dynamics import (
+            compute_generalized_gravity, compute_inverse_dynamics)
+        tau = (compute_inverse_dynamics(
+                   model, q_pad, v_pad, a_pad, data=self._iner_data)[:n]
+               - compute_generalized_gravity(
+                   model, q_pad, self._iner_data)[:n])
+        return np.clip(self._iner_scale * tau,
+                       -self._iner_tau_clip, self._iner_tau_clip)
+
+    def _j1_friction_extra(self, now: Optional[float] = None) -> None:
         """Fill _tau_ff_extra. Only J1, only while the smooth stream is
         moving that joint. Command speed 0, an idle stream, e-stop and
-        teach never call this. Magnitude is clipped to fs_max."""
+        teach never call this. Magnitude is clipped to fs_max.
+
+        2026-11-22-06 T5 overshoot latch: when enabled, only inside the
+        deceleration half (prog >= 0.5) does a measured J1 ahead of the
+        command by > overshoot_latch_deg latch THIS stream.gen off —
+        one-way (never re-arms within the gen, auto-clears on the next
+        stream.load), so the assist cannot bounce 0 <-> +fs at 500 Hz."""
         self._tau_ff_extra[:] = 0.0
         st = self._stream
         if st is None or not st.active:
@@ -413,6 +664,30 @@ class GraspDriver:
         qd = float(self._controller._qd_target[0])
         if qd == 0.0:
             return
+        if self._fric_overshoot_rad is not None:
+            if self._fric_latched_gen == int(st.gen):
+                return
+            t_eval = time.perf_counter() if now is None else float(now)
+            q_arr = getattr(st, "_Q", None)
+            n_intervals = (
+                max(len(q_arr) - 1, 1) if q_arr is not None else 1
+            )
+            prog = float(st.index(t_eval)) / float(n_intervals)
+            if prog >= 0.5:
+                qm = self._cached_arm_q(poll=False)
+                if qm is None:
+                    pass  # 反馈缺失红线：不锁存、不合成 0.0，继续原前馈
+                else:
+                    try:
+                        lag_rad = (
+                            float(self._controller._q_target[0])
+                            - float(qm[0])
+                        ) * (1.0 if qd > 0.0 else -1.0)
+                    except Exception:
+                        lag_rad = 0.0
+                    if lag_rad < -float(self._fric_overshoot_rad):
+                        self._fric_latched_gen = int(st.gen)
+                        return
         fc = self._fric_fc_pos if qd > 0.0 else self._fric_fc_neg
         raw = self._fric_scale * fc * float(np.tanh(qd / self._fric_vs))
         cap = self._fric_fs
@@ -436,9 +711,21 @@ class GraspDriver:
             tau_ff = np.zeros(c._n)
             if c._use_gravity_ff:
                 from reBotArm_control_py.dynamics import compute_generalized_gravity
-                q_now = self._arm_group.get_positions(request_feedback=False)
-                q_now = self._pad_q_for_model(c._model, q_now, c._n)
-                tau_ff = compute_generalized_gravity(c._model, q_now, c._data)[: c._n]
+                # Cached snapshot + one drain of the CAN receive queue —
+                # get_positions() would SEND 6 feedback-request frames per
+                # 500 Hz tick (it ignores request_feedback=False).
+                q_now = self._cached_arm_q(poll=True)
+                if q_now is None:
+                    # 反馈丢失红线：不回退 0.0、不上总线要反馈——以最后
+                    # 有效指令构型 _q_target[:_n] 保持重力前馈；连指令
+                    # 快照都坏时直接丢掉本 tick 的前馈项（位置/速度保持
+                    # 不受影响），绝不合成零构型重力。
+                    q_last = np.asarray(c._q_target[: c._n], dtype=np.float64)
+                    if q_last.shape[0] == c._n and np.all(np.isfinite(q_last)):
+                        q_now = q_last
+                if q_now is not None:
+                    q_now = self._pad_q_for_model(c._model, q_now, c._n)
+                    tau_ff = compute_generalized_gravity(c._model, q_now, c._data)[: c._n]
             if tau_extra is not None:
                 tau_ff = np.asarray(tau_ff, dtype=np.float64) + np.asarray(tau_extra, dtype=np.float64)
             self._arm_group.send_mit(
@@ -450,10 +737,16 @@ class GraspDriver:
             vlim = c._vlim_override if c._vlim_override is not None else self._arm_group._pv_vlim
             self._arm_group.send_pos_vel(q, vlim=vlim)
 
-    def _send_arm_estop(self, q: np.ndarray, qd: Optional[np.ndarray] = None) -> None:
+    def _send_arm_estop(self, q: np.ndarray, qd: Optional[np.ndarray] = None,
+                        qdd: Optional[np.ndarray] = None) -> None:
         """E-stop target, not controller._q_target (other threads may still
-        be writing that). No friction term."""
-        self._send_arm_frame(q, qd, None)
+        be writing that). No friction term. 2026-11-23 Phase-2 T4: the
+        inertia FF DOES pass through — an active braking torque from the
+        estop's own analytic decel curve (never a motion assist)."""
+        tau_extra = None
+        if getattr(self, "_iner_on", False) and qdd is not None:
+            tau_extra = self._compute_inertia_extra(qd, qdd)
+        self._send_arm_frame(q, qd, tau_extra)
 
     def attach_teach_lock(self, teach_lock: Any) -> None:
         """Attach/detach a TeachLock session (utils.teach_lock).
@@ -583,16 +876,24 @@ class GraspDriver:
                 self._estop_after_teach = False
                 es.forget_velocity()
             q_es = es.control_tick(self._controller._q_target, time.perf_counter())
-            self._send_arm_estop(q_es, getattr(es, "qd_out", None))
+            self._send_arm_estop(q_es, getattr(es, "qd_out", None),
+                                 getattr(es, "qdd_out", None))
         else:
             now = time.perf_counter()
             st = self._stream
             if st is not None:
                 st.tick(self._controller, now, float(self._smooth_cfg["vel_ff_gain"]),
                         float(self._smooth_cfg["vel_ff_max"]))
-            if getattr(self, "_fric_on", False):
-                self._j1_friction_extra()
+            if getattr(self, "_fric_on", False) or getattr(self, "_iner_on", False):
                 c = self._controller
+                self._tau_ff_extra[:] = 0.0
+                if getattr(self, "_fric_on", False):
+                    self._j1_friction_extra(now)
+                if getattr(self, "_iner_on", False) and st is not None:
+                    # Analytic qdd_cmd from the stream ONLY — never a
+                    # measured-velocity derivative (T3 contract).
+                    self._tau_ff_extra += self._compute_inertia_extra(
+                        c._qd_target, getattr(st, "last_qdd", None))
                 self._send_arm_frame(c._q_target, c._qd_target, self._tau_ff_extra)
             else:
                 # Switch off: the SDK callback, unchanged.
@@ -676,9 +977,11 @@ class GraspDriver:
 
     def _read_gripper_state_cached(self) -> Optional[tuple[float, float, float]]:
         if self._gripper_motor is None:
+            self._gripper_state_fresh = False
             return self._last_gripper_state
         st = self._gripper_motor.get_state()
         if st is None:
+            self._gripper_state_fresh = False
             return self._last_gripper_state
         pos = float(st.pos) - self._grip_offset
         if (self._grip_wrap_fix and self._grip_locked is None and self._gripper_primed
@@ -686,6 +989,7 @@ class GraspDriver:
             self._lock_gripper(f"gripper reading jumped to {float(st.pos):+.3f} rad raw "
                                f"({pos:+.3f} logical), outside the calibrated range")
         self._last_gripper_state = (pos, float(st.vel), float(st.torq))
+        self._gripper_state_fresh = True
         return self._last_gripper_state
 
     def _lock_gripper(self, why: str) -> None:
@@ -772,18 +1076,20 @@ class GraspDriver:
                 self._grip_cmd_pos = None
                 command = (0.0, 0.0, 0.0, self._kd_close, self._close_torque)
                 if pos_vel_torq is not None:
-                    pos, vel, _ = pos_vel_torq
+                    pos, vel, torq = pos_vel_torq
                     self._contact_pos = pos
                     moved = abs(pos - self._start_pos) >= self._startup_dist
                     at_hard_stop = self._open_sign * pos < self._open_sign * self._hard_stop_angle
                     if moved and at_hard_stop:
+                        # empty grasp keeps FIRST priority — the contact
+                        # estimator is not consulted on this branch.
                         self._target_pos = 0.0
                         self._state = self._STATE_POSITION
                         self._position_reached = False
                         self._grasp_result = False
                         command = (0.0, 0.0, self._kp_move, self._kd_move, 0.0)
-                    elif moved and abs(vel) < self._stall_vel:
-                        self._target_pos = pos
+                    elif self._closing_contact(pos, vel, torq, float(dt), moved):
+                        self._target_pos = pos   # latest RAW pos, not a filtered value
                         self._state = self._STATE_HOLDING
                         self._grasp_result = True
                         command = (pos, 0.0, self._kp_move, self._kd_move, self._hold_torque)
@@ -797,6 +1103,42 @@ class GraspDriver:
         if command is not None:
             pos, vel, kp, kd, tau = command
             self._send_gripper_mit(pos, vel=vel, kp=kp, kd=kd, tau=tau)
+
+    def _closing_contact(self, pos: float, vel: float, torq: float, dt: float, moved: bool) -> bool:
+        """CLOSING contact verdict by contact.mode:
+
+        off    — official rule only: moved and |firmware vel| < _stall_vel.
+        shadow — old rule decides; the estimator runs beside it and
+                 disagreements / stale episodes are printed for the Layer-0
+                 log (raw (t,pos,torq) series come from motion_trace).
+        on     — GripperContactEstimator decides (fresh-sample horizon
+                 speed vs free-close baseline; stall on dead feedback goes
+                 "unknown", never "contact").
+        An estimator exception prints once and permanently falls back to
+        the old rule — it can never raise into the control loop.
+        """
+        old_hit = bool(moved and abs(vel) < self._stall_vel)
+        est = getattr(self, "_contact_est", None)
+        if est is None:
+            return old_hit
+        new_hit = False
+        try:
+            verdict = est.update(pos, torq, dt, bool(getattr(self, "_gripper_state_fresh", False)))
+            new_hit = verdict == "contact"
+        except Exception as e:   # noqa: BLE001 — degrade, never raise into the loop
+            print(f"[Gripper] contact estimator disabled after error: {e} — using stall-vel rule")
+            self._contact_est = None
+            return old_hit
+        if getattr(self, "_contact_mode", "off") == "on":
+            return new_hit
+        # shadow: old rule governs; log when the new signal disagrees or
+        # reports a bit-frozen episode — that IS the calibration data.
+        if new_hit != old_hit or verdict == "unknown":
+            print(f"[Gripper] contact shadow: verdict={verdict!r} old_hit={old_hit} "
+                  f"t={est.t_accum:.3f}s pos={pos:+.4f} v_h={est.v_rad_s:.4f} "
+                  f"v_free={est.v_free_rad_s:.3f} vel={vel:+.4f} torq_ratio={est.torq_ratio:.3f} "
+                  f"stale={est.stale_s:.3f}s armed={est.armed_via}")
+        return old_hit
 
     def opening_to_angle(self, distance_m: float) -> float:
         """Map requested jaw opening ``distance_m`` linearly to motor target angle (rad)."""
@@ -834,6 +1176,13 @@ class GraspDriver:
             self._state = self._STATE_CLOSING
             self._position_reached = False
             self._grasp_result = None
+            est = getattr(self, "_contact_est", None)
+            if est is not None:
+                try:
+                    est.reset(start_pos, self._open_sign, self._hard_stop_angle)
+                except Exception as e:   # noqa: BLE001 — same degrade rule as the tick path
+                    print(f"[Gripper] contact estimator disabled after reset error: {e} — using stall-vel rule")
+                    self._contact_est = None
 
         if not self._wait_until(self._grasp_done, timeout):
             # e-stop mid-close: keep the force close running (keeps holding)
@@ -867,7 +1216,13 @@ class GraspDriver:
         self._estop_check()
 
     def get_tcp_pose(self) -> np.ndarray:
-        q_arm = self._arm.get_state(request_feedback=False)[0][: self._n]
+        # Main/UI thread path: read the snapshots the 500 Hz loop already
+        # pumps — poll=False so this thread never touches the CAN bus.
+        # Only a cold cache (control loop not running / minimal stub) falls
+        # back to the SDK get_state call.
+        q_arm = self._cached_arm_q(poll=False)
+        if q_arm is None:
+            q_arm = self._arm.get_state(request_feedback=False)[0][: self._n]
         q = self._pad_q_for_model(self._model, q_arm, self._n)
         pos, rot, _ = self._compute_fk(self._model, q)
         T = np.eye(4, dtype=np.float64)
