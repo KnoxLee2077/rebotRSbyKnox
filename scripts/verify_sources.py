@@ -1126,6 +1126,37 @@ ALLOWED_LOCAL_MODS = {
 #   ValueError 拒存、HFOV 78 真机 vs 86 估算盲区点 J1 误差 <5°、
 #   J1 符号/可达域过滤契约、rotate_j1_to_rad 委托与轨迹回归
 #   （复用 tests/test_j1_lead.py FakeController）。
+#
+# 2026-11-24-01 cpp_core 规划选型加速与 500Hz 运动环 C++ 化 task book
+#   (T0..T7；除上游登记的 environment.yml 外全部为本机自写文件):
+#   reBot-DevArm-Grasp/environment.yml — 增 pybind11==3.1.0 钉版
+#   （C++ 扩展编译链依赖；不用 torch 自带 pybind11）。
+#   reBot-DevArm-Grasp/scripts/profile_cpp_candidates.py — T1 基准
+#   回放脚本：Log/stop/20261123-* 61 会话 info.json+mask+depth 重建
+#   select_attitude_grasp 签名（胜出者/可行域/dead_stage 多重集）、
+#   cProfile 归因（solve_ik/plan_safe_duration/geodesic_q_samples/
+#   check_points）、Log/trace/*.npz dt>6ms 卡顿对齐 marks、
+#   libmotor_abi.so 版本探测；--planner-backend python|cpp|both。
+#   docs/profile_cpp_candidates_T1_20261124.json — T1 存档基准
+#   （墙钟/cProfile/签名/trace 卡顿/ABI 探测，后续门禁对比锚点）。
+#   reBot-DevArm-Grasp/utils/attitude_candidates.py — T2
+#   select_attitude_grasp 每次调用作用域内给 ik_check 包
+#   (T.tobytes(), q_seed.tobytes()) 记忆缓存，last_reason 透传、
+#   _cpp_planner 属性转发，调用结束即弃（61 会话签名逐位一致已验）。
+#   reBot-DevArm-Grasp/cpp_core/ — T3 C++ 核：CMakeLists.txt
+#   （find_package(pinocchio CONFIG)，-O3 -std=c++20 -fPIC，RPATH
+#   指向 rebot env lib，pybind11 版本断言 3.1.0）、
+#   include/ik_planner_core.hpp + src/ik_planner_core.cpp
+#   （solve_ik/_damped_step_with_active_limits 逐行移植
+#   inverse_kinematics.py:110-265；geodesic/densify 移植
+#   side_gates.py:86-128；check_points_batch 移植
+#   arm_planner.py:248-266 仅常数/平面 table_z；
+#   solve_ik_all 移植 arm_planner.py:185-246）、src/bindings.cpp
+#   （pybind11，导出 __build_info__：编译器/pybind11/pinocchio/
+#   eigen/motor_abi 目标版本）、__init__.py（is_available/
+#   resolve_backend/build_planner，cpp 请求缺 .so 上电前报错）。
+#   reBot-DevArm-Grasp/utils/cpp_backend.py — 薄 shim 转发
+#   cpp_core.{is_available,resolve_backend,build_planner,build_info}。
 
 
 def main() -> int:

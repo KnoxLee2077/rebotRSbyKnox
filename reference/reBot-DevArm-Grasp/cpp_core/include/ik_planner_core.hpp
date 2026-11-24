@@ -1,0 +1,163 @@
+// rebot cpp_core — IkPlannerCore (task book 20261124-01 T3).
+//
+// Faithful port of the Python planning-side IK chain the --side candidate
+// selection replays at ~300-900 ms per call:
+//   * solve_ik            <- reBotArm_control_py/kinematics/
+//                          inverse_kinematics.py:163-265 (damped CLIK with
+//                          active joint limits, adaptive damping, 8-halving
+//                          backtracking line search)
+//   * solve_ik_checked    <- utils/base_frame_grasp.py:1024-1039
+//                          (solve_ik + joint-margin gate + last_reason)
+//   * geodesic            <- utils/side_gates.py:86-109 (chained SE3
+//                          geodesic IK sampling, same u grid)
+//   * densify             <- utils/side_gates.py:112-128 (2 deg joint densify)
+//   * check_points_batch  <- utils/arm_planner.py:248-266 (table clearance
+//                          of finger/body/camera points; constant or planar
+//                          table_z only — anything else stays in Python)
+//   * solve_ik_all        <- utils/arm_planner.py:185-246 (multi-seed IK
+//                          with deterministic extra seeds, J6 wrap, FK and
+//                          margin gates, sv_min scoring fields, dedup)
+//
+// The pinocchio::Model is built from the SAME URDF file the Python side
+// loads (resolved by the caller), never from a Boost.Python object.
+// NOT thread-safe — one IkPlannerCore per calling thread (the control
+// thread RT core owns its own model instance in rt_loop_core).
+#pragma once
+
+#include <Eigen/Dense>
+#include <pinocchio/multibody/data.hpp>
+#include <pinocchio/multibody/model.hpp>
+#include <pinocchio/spatial/se3.hpp>
+
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace rebot {
+
+struct IkParams {
+  int max_iter = 1000;
+  double tolerance = 1e-4;
+  double step_size = 0.5;
+  double damping = 1e-6;
+};
+
+struct IkSolveResult {
+  Eigen::VectorXd q;      // n_ctrl entries (solve_ik returns q[:n_ctrl])
+  bool success = false;
+  double error = 0.0;
+  int iterations = 0;
+};
+
+struct IkAllSolution {
+  Eigen::VectorXd q;
+  std::string seed;
+  double margin_deg = 0.0;
+  double sv_min = 0.0;
+  bool near_singular = false;
+  double dq_prefer = 0.0;
+  bool dedup = false;
+};
+
+struct IkAllResult {
+  std::vector<IkAllSolution> kept;
+  std::vector<std::string> tried;
+  std::vector<std::string> clamped;
+  int n_solutions = 0;
+};
+
+class IkPlannerCore {
+ public:
+  IkPlannerCore(const std::string& urdf_path, const std::string& ee_frame,
+                int n_ctrl, IkParams params, double margin_rad);
+
+  int nq() const { return model_.nq; }
+  int nv() const { return model_.nv; }
+  int n_ctrl() const { return n_ctrl_; }
+  double margin_rad() const { return margin_rad_; }
+  void set_margin_rad(double m) { margin_rad_ = m; }
+  Eigen::VectorXd lowerLimit() const { return model_.lowerPositionLimit; }
+  Eigen::VectorXd upperLimit() const { return model_.upperPositionLimit; }
+
+  // -- inverse_kinematics.py ports --------------------------------------
+  IkSolveResult solveIk(const pinocchio::SE3& target,
+                        const Eigen::VectorXd& q_init,
+                        bool position_only = false) {
+    return solveIkP(target, q_init, position_only, params_);
+  }
+  // Explicit-params variant — ArmPlanner.ik_all runs its own
+  // IKParams(max_iter=200,...) rather than the controller's.
+  IkSolveResult solveIkP(const pinocchio::SE3& target,
+                         const Eigen::VectorXd& q_init, bool position_only,
+                         const IkParams& params);
+
+  // make_controller_ik_check.check: margin gate + last_reason.
+  std::optional<Eigen::VectorXd> solveIkChecked(
+      const pinocchio::SE3& target, const Eigen::VectorXd& q_seed,
+      std::string& reason_out, double margin_rad = -1.0);
+
+  // -- side_gates.py ports ------------------------------------------------
+  // Chained SE3-geodesic IK samples -> (n_samples, n_ctrl) or nullopt.
+  std::optional<Eigen::MatrixXd> geodesic(
+      const pinocchio::SE3& T0, const pinocchio::SE3& T1,
+      const Eigen::VectorXd& q_seed, int n_samples);
+  Eigen::MatrixXd densify(const Eigen::MatrixXd& qs, double step_rad) const;
+
+  // -- arm_planner.py ports -----------------------------------------------
+  // table_z(x, y) = tz_a * x + tz_b * y + tz_c (constant or planar table —
+  // the Python side probes affinity and keeps arbitrary fns in Python).
+  // Returns (m, 3): [finger, body, camera]; camera is NaN when T_he null.
+  Eigen::MatrixXd checkPointsBatch(
+      const Eigen::MatrixXd& qs, const Eigen::MatrixXd& finger_pts,
+      const Eigen::MatrixXd& housing_pts,
+      const std::vector<std::string>& body_frames,
+      const std::optional<pinocchio::SE3>& T_he,
+      double tz_a, double tz_b, double tz_c);
+
+  IkAllResult solveIkAll(const pinocchio::SE3& target,
+                         const std::vector<std::optional<Eigen::VectorXd>>& seeds,
+                         const Eigen::VectorXd& prefer, double margin_deg,
+                         double dedup_tol_deg, int extra_seeds,
+                         int max_solutions, const IkParams& ik_params);
+
+  const IkParams& params() const { return params_; }
+  void setParams(const IkParams& p) { params_ = p; }
+
+  // -- model helpers (consistency gate + diagnostics) ---------------------
+  Eigen::Matrix4d fk(const Eigen::VectorXd& q);
+  double marginDeg(const Eigen::VectorXd& q) const;
+  double taskSvMin(const Eigen::VectorXd& q);
+  Eigen::VectorXd wrapJ6(const Eigen::VectorXd& q,
+                        const Eigen::VectorXd& ref) const;
+  Eigen::VectorXd gravity(const Eigen::VectorXd& q);
+  Eigen::VectorXd rnea(const Eigen::VectorXd& q, const Eigen::VectorXd& qd,
+                       const Eigen::VectorXd& qdd);
+
+ private:
+  Eigen::VectorXd padQ(const Eigen::VectorXd& q) const;
+  Eigen::VectorXd clampConfig(const Eigen::VectorXd& q) const;
+  double computeError(const pinocchio::SE3& target, const Eigen::VectorXd& q,
+                      bool position_only, Eigen::VectorXd& err_out);
+  Eigen::VectorXd dampedStep(const Eigen::VectorXd& q,
+                             const Eigen::MatrixXd& J,
+                             const Eigen::VectorXd& err, double lam,
+                             double step);
+
+  pinocchio::Model model_;
+  pinocchio::Data data_;
+  pinocchio::FrameIndex fid_;
+  int n_ctrl_;
+  IkParams params_;
+  double margin_rad_;
+  // Preallocated solver scratch (sized in ctor; the hot damped loop does
+  // not allocate on the heap beyond these).
+  Eigen::VectorXd dq_buf_;
+  std::vector<Eigen::Index> free_idx_;
+};
+
+// SE3 geodesic: T0 * exp6(log6(T0^-1 * T1) * u) — same expression
+// smooth_motion._interpolate_se3 uses via pin.exp6/pin.log6.
+pinocchio::SE3 se3_interp(const pinocchio::SE3& T0, const pinocchio::SE3& T1,
+                          double u);
+
+}  // namespace rebot

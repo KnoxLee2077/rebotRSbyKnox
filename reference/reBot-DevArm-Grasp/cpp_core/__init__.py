@@ -1,0 +1,85 @@
+"""cpp_core — C++ planner/RT cores for task book 20261124-01.
+
+Backend selection contract (task book §0 red line 6):
+  * ``planner_backend`` / ``rt_backend`` default to ``"python"``.
+  * ``"cpp"`` explicitly requested but ``_rebot_cpp_core`` cannot be
+    imported -> :func:`resolve_backend` raises BEFORE power-on; never a
+    silent fallback.
+
+The extension itself is imported lazily so ``import cpp_core`` always
+works (scripts, tests and offline checks run fine without the .so).
+"""
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+from typing import Any, Optional
+
+_VALID = ("python", "cpp")
+
+
+def is_available() -> bool:
+    """True when the compiled extension can be imported."""
+    try:
+        importlib.import_module("cpp_core._rebot_cpp_core")
+        return True
+    except Exception:
+        return False
+
+
+def build_info() -> Optional[dict]:
+    """``_rebot_cpp_core.__build_info__`` or None when unavailable."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return dict(getattr(mod, "__build_info__", {}))
+    except Exception:
+        return None
+
+
+def _yaml_backend(cfg: Any, kind: str) -> Optional[str]:
+    return (((cfg or {}).get("robot") or {}).get("motion_smoothing") or {}) \
+        .get(f"{kind}_backend")
+
+
+def resolve_backend(cfg: Any, cli: Optional[str], kind: str) -> str:
+    """Resolve "python"|"cpp" for kind in {"planner", "rt"}.
+
+    CLI wins over ``robot.motion_smoothing.<kind>_backend``; both default
+    to "python". An explicit "cpp" that cannot be satisfied raises —
+    the caller must run this before any motor power-on path."""
+    key = f"{kind}_backend"
+    want = str(cli or _yaml_backend(cfg, kind) or "python").lower()
+    if want not in _VALID:
+        raise ValueError(
+            f"{key} must be 'python' or 'cpp', got {want!r} "
+            f"(cli={cli!r}, yaml={_yaml_backend(cfg, kind)!r})")
+    if want == "cpp" and not is_available():
+        so = Path(__file__).resolve().parent / "_rebot_cpp_core*.so"
+        raise RuntimeError(
+            f"{key}='cpp' requested but cpp_core._rebot_cpp_core is not "
+            f"importable ({so}). Build cpp_core first — NO silent fallback "
+            "to the python backend is allowed (task book 20261124-01 §0.6).")
+    return want
+
+
+def build_planner(controller_ns: Any, margin_rad: float):
+    """IkPlannerCore bound to the same URDF/params as ``controller_ns``.
+
+    ``controller_ns`` only needs ``_n`` (and optionally ``_ik_solver_params``);
+    the C++ side rebuilds pinocchio::Model from the same URDF path the
+    Python loader resolved — Boost.Python objects never cross the boundary.
+    """
+    mod = importlib.import_module("cpp_core._rebot_cpp_core")
+    from reBotArm_control_py.kinematics.robot_model import (
+        _resolve_urdf, get_end_effector_frame)
+
+    urdf_path, _ = _resolve_urdf(getattr(controller_ns, "_model_path", None)
+                                 or None)
+    params = getattr(controller_ns, "_ik_solver_params", None)
+    pd: dict[str, Any] = {}
+    for k in ("max_iter", "tolerance", "step_size", "damping"):
+        if params is not None and hasattr(params, k):
+            pd[k] = getattr(params, k)
+    return mod.IkPlannerCore(
+        str(urdf_path), str(get_end_effector_frame()),
+        int(getattr(controller_ns, "_n", 6)), pd, float(margin_rad))
