@@ -195,6 +195,8 @@ ALLOWED_LOCAL_MODS = {
         # + 20261124-01 T4: robot.motion_smoothing.planner_backend
         #   ("python" 默认；"cpp" 需 _rebot_cpp_core 已构建，
         #   缺失即上电前报错——禁静默回退)。
+        # + 20261124-01 T7: robot.motion_smoothing.rt_backend
+        #   （同规则：cpp 走 RtLoopCore，不可用即上电前报错）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -524,7 +526,12 @@ ALLOWED_LOCAL_MODS = {
         #   ease-out-warped ones (offline_check_side_ptp false-fail fix).
         # + 20261124-01 T5/T7: install_rt_state_proxies BEFORE mode_mit
         #   when _rt_core is attached (cpp rt_backend); python backend
-        #   unchanged.
+        #   unchanged. T7 wiring: __init__ builds RtLoopCore+facade when
+        #   active_rt_backend()=='cpp' (needs motion_smoothing.enabled);
+        #   start() calls _start_rt_loop (AbiMotorSink on vendor ctrl ptrs
+        #   + joint handles, owned-branch cb, RtEventBridge, host thread
+        #   on arm._ctrl_thread so stop_control_loop()/disconnect() join
+        #   it); attach_estop/attach_teach_lock push rt atomics.
         "drivers/robot/grasp_driver.py",
     },
 }
@@ -1207,6 +1214,17 @@ ALLOWED_LOCAL_MODS = {
 #   重力前馈、流 eval/done、E6 丢流、fade、监控越限、丢反馈不回退
 #   0.0、GIL 占有期发送不停（20 ms 窗口 ≥9 帧/3 ms 间隔）、
 #   owned 回调、facade 与 SetpointStream 逐位一致。
+#   reBot-DevArm-Grasp/utils/motion_trace.py — T7 bind_rt()：
+#   rt_backend='cpp' 时把 36 列环形缓冲交给原生 RtMotionTrace，
+#   mark()/dump() 转发（npz 布局不变，调用方零改动），tick() no-op。
+#   reBot-DevArm-Grasp/utils/safe_exit.py — T7 fade：渐松循环里
+#   除 _mit_kp/_mit_kd[:] 代理写（kp/kd 经 SeqLock 通道生效）外，
+#   对 _rt_core 调 set_tau_fade(f) 替代 patched-send 的 tau_scale；
+#   异常回弹与 finally 都复位 1.0。
+#   tests/test_rt_integration.py — T7 端到端离线门禁：真
+#   smooth_send_loop 经 facade → C++ 环 → MockMotorAbi（插值 MIT 帧）、
+#   _stop_send→cut→流收尾、RtEventBridge 排空（es.record 批次、
+#   gripper tick、监控 es.trigger、owns/latched 标志推送）。
 
 
 def main() -> int:

@@ -95,9 +95,14 @@ class RtLoopCoreTests(unittest.TestCase):
         self.assertGreater(mock.poll_count(), 10)
         self.assertEqual(mock.request_count(), 0)
 
-    def test_hold_fade_scales_all_channels(self):
+    def test_tau_fade_scales_tau_only(self):
+        """safe_exit fade: kp/kd flow through the committed channels,
+        tau_scale through set_tau_fade — the C++ send must match."""
         rt, mock = _make()
-        rt.set_hold_fade(0.5)
+        sh = rt.shared
+        sh.commit("mit_kp", np.full(6, 10.0))   # kp0 * 0.5
+        sh.commit("mit_kd", np.full(6, 0.75))   # kd0 * 0.5
+        rt.set_tau_fade(0.5)
         _run(rt, 0.04)
         f = mock.sent_frame(1, mock.sent_count(1) - 1)
         self.assertAlmostEqual(f["kp"], 10.0, places=5)

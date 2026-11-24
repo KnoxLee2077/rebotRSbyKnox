@@ -914,6 +914,11 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
     steps = max(1, int(round(FADE_S / TICK_S)))
     orig_send = getattr(group, "send_mit", None)
     tau_scale = [1.0]
+    # 20261124-01 T7: under rt_backend='cpp' the C++ send path never calls
+    # the patched send_mit — its tau fade rides this atomic instead. The
+    # kp/kd side needs no push: _mit_kp/_mit_kd[:] writes already commit
+    # through the SeqLock proxies.
+    _rt_fade = getattr(grasp_driver, "_rt_core", None)
     patched = False
     if callable(orig_send):
         def _send_scaled(pos: Any, vel: Any = None, kp: Any = None, kd: Any = None,
@@ -934,6 +939,8 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
             group._mit_kp[:] = kp0 * f
             group._mit_kd[:] = kd0 * f
             tau_scale[0] = f
+            if _rt_fade is not None:
+                _rt_fade.set_tau_fade(f)
             time.sleep(TICK_S)
         rb = getattr(controller, "rebotarm", None)
         if rb is not None:
@@ -944,8 +951,12 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
         # gains back before the retrace owns the arm — never leave it faded.
         group._mit_kp[:] = kp0
         group._mit_kd[:] = kd0
+        if _rt_fade is not None:
+            _rt_fade.set_tau_fade(1.0)
         raise
     finally:
+        if _rt_fade is not None:
+            _rt_fade.set_tau_fade(1.0)
         if patched:
             try:
                 delattr(group, "send_mit")   # drop the instance override

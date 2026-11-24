@@ -148,11 +148,11 @@ class RtEventBridge(threading.Thread):
         self._tl = teach_lock
         self._running_getter = running_getter
         self._poll_s = float(poll_s)
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._grip_seq = 0
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
 
     def _fmt_reason(self, e: dict, mon_cfg: dict) -> str:
         v = e["v"]
@@ -168,7 +168,7 @@ class RtEventBridge(threading.Thread):
         running_getter = self._running_getter
         mon_cfg = getattr(drv, "_mon_cfg", {}) or {}
         wants_attr = getattr(tl, "wants_arm", None)
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             # ---- push python-side mode flags (atomic shadows) -------------
             try:
                 owns = bool(es.owns_arm) if es is not None else False
@@ -216,11 +216,20 @@ class RtEventBridge(threading.Thread):
                     drv.gripper_tick(float(dt))
                     gs = getattr(drv, "_last_gripper_state", None)
                     if gs is not None:
+                        st = (_GRIP_CODES.get(getattr(drv, "_state", ""), 9)
+                              if getattr(drv, "_grip_locked", None) is None
+                              else -1)
                         rt.set_grip(float(gs[0]),
                                     float(getattr(drv, "_target_pos", 0.0)),
-                                    _GRIP_CODES.get(getattr(drv, "_state", ""), 9))
+                                    int(st))
             except Exception:
                 pass
+            # ---- exit when the arm's own running flag dropped -----------
+            try:
+                if callable(running_getter) and not running_getter():
+                    break
+            except Exception:
+                break
             time.sleep(self._poll_s)
 
 
@@ -259,5 +268,7 @@ def owned_tick_factory(driver: Any, arm: Any) -> Any:
         wants = bool(getattr(tl, "wants_arm", getattr(tl, "active", False))) \
             if tl is not None else False
         if owns or wants:
-            driver._loop_cb_impl(arm, dt)
+            # _loop_cb (not _loop_cb_impl): keeps the trace-wrapper
+            # semantics — tr.tick is a no-op under bind_rt.
+            driver._loop_cb(arm, dt)
     return owned_tick

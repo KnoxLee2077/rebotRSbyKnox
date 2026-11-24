@@ -126,6 +126,10 @@ class MotionTrace:
         self._mm: list[Any] = []
         self._stream: Any = None
         self._grip: Any = None
+        # 20261124-01 T7: under rt_backend='cpp' the native RtMotionTrace
+        # inside RtLoopCore owns the tick ring — same 36-column layout;
+        # mark()/dump() forward so every caller keeps working unchanged.
+        self._rt: Any = None
         o = 2
         self._s_cmd = slice(o, o + n); o += n
         self._s_qd = slice(o, o + n); o += n
@@ -163,10 +167,21 @@ class MotionTrace:
             return
         self._mm = [mm[jc.name] for jc in jcfgs]
 
+    def bind_rt(self, rt_core: Any) -> None:
+        """rt_backend='cpp': hand the ring to the native recorder.
+
+        After this, tick() is a no-op (the C++ tick owns the buffer),
+        mark() forwards to ``rt.trace_mark`` and dump() pulls
+        ``rt.trace_dump`` — callers see no signature change."""
+        self._rt = rt_core
+        rt_core.trace_enable(len(self._data))
+
     # -- control-thread hot path ----------------------------------------------
     def tick(self, now: float, cb_ms: float) -> None:
         """Record one tick. Runs inside _loop_cb — must stay O(1), alloc-free,
         and never raise (first error disables the recorder)."""
+        if self._rt is not None:
+            return            # native RtMotionTrace owns the ring
         try:
             if not self._mm:
                 self._resolve_motors()
@@ -210,6 +225,12 @@ class MotionTrace:
         Param is seg_name (not label) so callers may pass label= as meta —
         IKSession._mark does (label=policy)."""
         try:
+            if self._rt is not None:
+                meta = {k: _jsonable(v) for k, v in meta.items()}
+                self._rt.trace_mark(str(seg_name),
+                                    json.dumps(meta, ensure_ascii=False),
+                                    time.time())
+                return
             with self._lock:
                 self._marks.append({"tick": self._n, "t_mono": time.monotonic(),
                                     "t_wall": time.time(), "label": str(seg_name),
@@ -231,9 +252,21 @@ class MotionTrace:
         try:
             p = Path(path)
             p.parent.mkdir(parents=True, exist_ok=True)
-            t, d = self._ordered()
-            with self._lock:
-                marks = list(self._marks)
+            if self._rt is not None:
+                res = self._rt.trace_dump()
+                if res is None:
+                    return None
+                t, d, rt_marks = res
+                marks = [
+                    {"tick": int(m[0]), "t_mono": float(m[1]),
+                     "t_wall": float(m[2]), "label": str(m[3]),
+                     "meta": json.loads(m[4]) if m[4] else {}}
+                    for m in rt_marks
+                ]
+            else:
+                t, d = self._ordered()
+                with self._lock:
+                    marks = list(self._marks)
             np.savez_compressed(str(p), t=t, data=d,
                                 cols=np.asarray(self.cols),
                                 marks=np.asarray([json.dumps(marks, ensure_ascii=False)]),

@@ -17,7 +17,8 @@
 //   * missing feedback stays "unknown": has_value==0 or non-finite
 //     positions are never synthesised into 0.0. The gravity FF falls
 //     back to the last commanded configuration (same as _send_arm_frame).
-//   * set_hold_fade scales kp, kd AND tau by the same factor; rated
+//   * set_tau_fade scales tau only (kp/kd arrive pre-faded via the
+//     SeqLock channels); rated
 //     kp0/kd0 are adopted from the shared state (mode_mit writes).
 #pragma once
 
@@ -100,12 +101,14 @@ struct AbiFnTable {
 bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
                        std::string& err);
 
-// Real sink: controller pointer + n_arm handle pointers + a fn table.
-// Pointers come from the live Python motorbridge objects (motor._ptr,
-// controller._ptr). Non-owning.
+// Real sink: per-vendor controller pointers + n_arm handle pointers + a
+// fn table. Pointers come from the live Python motorbridge objects
+// (motor._ptr, controller._ptr). Non-owning. ``controllers`` is the
+// deduplicated vendor set — ``JointGroup._poll_feedback`` polls each
+// vendor's ctrl once per tick.
 class AbiMotorSink : public MotorSink {
  public:
-  AbiMotorSink(const AbiFnTable& table, void* controller,
+  AbiMotorSink(const AbiFnTable& table, std::vector<void*> controllers,
                std::vector<void*> handles);
   void poll_feedback() override;
   void request_feedback() override;
@@ -117,7 +120,7 @@ class AbiMotorSink : public MotorSink {
 
  private:
   AbiFnTable t_;
-  void* ctrl_;
+  std::vector<void*> ctrls_;
   std::vector<void*> h_;
 };
 
@@ -442,8 +445,12 @@ class RtLoopCore {
   void set_estop_latched(bool v) { estop_latched_.store(v); }
   void set_estop_attached(bool v) { estop_attached_.store(v); }
   void set_external_running(bool v) { ext_running_.store(v); }
-  void set_hold_fade(double f) { fade_.store(f); }
-  double hold_fade() const { return fade_.load(); }
+  // safe_exit gain fade: scales TAU only — the kp/kd fade already flows
+  // through the adopted _mit_kp/_mit_kd channels (the python fade writes
+  // group._mit_kp[:]=kp0*f; the patched-send tau_scale is what this
+  // replaces on the C++ send path).
+  void set_tau_fade(double f) { fade_.store(f); }
+  double tau_fade() const { return fade_.load(); }
   // estop.trigger() hook — clears the fade same-tick (task book T7).
   void notify_estop() {
     fade_.store(1.0);

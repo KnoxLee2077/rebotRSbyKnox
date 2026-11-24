@@ -337,23 +337,27 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
 
   py::class_<rebot::AbiMotorSink, rebot::MotorSink,
              std::shared_ptr<rebot::AbiMotorSink>>(m, "AbiMotorSink")
-      // ctrl_ptr/handle_ptrs: raw integer pointers from the live
-      // motorbridge objects (controller._ptr, motor._ptr).
-      .def(py::init([](uintptr_t ctrl_ptr,
+      // ctrl_ptrs/handle_ptrs: raw integer pointers from the live
+      // motorbridge objects (controller._ptr per unique vendor,
+      // motor._ptr per arm joint).
+      .def(py::init([](const std::vector<uintptr_t>& ctrl_ptrs,
                        const std::vector<uintptr_t>& handle_ptrs,
                        const std::string& expect_version) {
              rebot::AbiFnTable t;
              std::string err;
              if (!rebot::load_abi_fn_table(t, expect_version, err))
                throw py::value_error(err);
-             std::vector<void*> h;
+             std::vector<void*> c, h;
+             c.reserve(ctrl_ptrs.size());
              h.reserve(handle_ptrs.size());
+             for (uintptr_t p : ctrl_ptrs)
+               c.push_back(reinterpret_cast<void*>(p));
              for (uintptr_t p : handle_ptrs)
                h.push_back(reinterpret_cast<void*>(p));
-             return std::make_shared<rebot::AbiMotorSink>(
-                 t, reinterpret_cast<void*>(ctrl_ptr), std::move(h));
+             return std::make_shared<rebot::AbiMotorSink>(t, std::move(c),
+                                                        std::move(h));
            }),
-           py::arg("controller_ptr"), py::arg("handle_ptrs"),
+           py::arg("controller_ptrs"), py::arg("handle_ptrs"),
            py::arg("expect_version") = "0.5.6");
 
   py::class_<rebot::MockMotorAbi, std::shared_ptr<rebot::MockMotorAbi>>(
@@ -364,7 +368,8 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
              std::vector<void*> h;
              for (int i = 0; i < 6; ++i) h.push_back(self.handle(i));
              return std::make_shared<rebot::AbiMotorSink>(
-                 self.table(), self.controller(), std::move(h));
+                 self.table(), std::vector<void*>{self.controller()},
+                 std::move(h));
            })
       .def("set_state", &rebot::MockMotorAbi::set_state, py::arg("i"),
            py::arg("pos"), py::arg("vel"), py::arg("torq"),
@@ -472,8 +477,8 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
       .def("set_estop_attached", &rebot::RtLoopCore::set_estop_attached)
       .def("set_external_running",
            &rebot::RtLoopCore::set_external_running)
-      .def("set_hold_fade", &rebot::RtLoopCore::set_hold_fade)
-      .def("hold_fade", &rebot::RtLoopCore::hold_fade)
+      .def("set_tau_fade", &rebot::RtLoopCore::set_tau_fade)
+      .def("tau_fade", &rebot::RtLoopCore::tau_fade)
       .def("notify_estop", &rebot::RtLoopCore::notify_estop)
       .def("run_loop",
            [](rebot::RtLoopCore& self) {

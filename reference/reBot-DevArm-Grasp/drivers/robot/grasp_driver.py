@@ -283,6 +283,74 @@ class GraspDriver:
         self._mon_viol0 = np.zeros(self._n)
         self.monitor_log: list = []
 
+        # 20261124-01 T7: rt_backend == "cpp" — the 500 Hz loop, the
+        # setpoint stream and the monitor move into RtLoopCore; the Python
+        # side keeps the send loops (stream.load API), the owned
+        # estop/teach branch (GIL callback), the gripper and all business
+        # logic. main() resolved+validated the backend before any motor
+        # call; "cpp" here means the extension IS importable.
+        self._rt_core: Any = None
+        self._rt_bridge: Any = None
+        self._rt_host: Any = None
+        try:
+            from utils import cpp_backend as _cppb
+            _rt_want = _cppb.active_rt_backend()
+        except Exception:
+            _rt_want = "python"
+        if _rt_want == "cpp":
+            if self._stream is None:
+                raise ValueError(
+                    "rt_backend='cpp' requires robot.motion_smoothing.enabled "
+                    "(the C++ loop owns the setpoint stream)")
+            from utils.rt_backend import RtStreamFacade, build_rt_loop_core
+            rt_cfg = {
+                "dt": 1.0 / float(getattr(controller, "_ctrl_rate", 500.0)),
+                "mode": str(getattr(controller, "_arm_control_mode", "mit")),
+                "use_gravity_ff": bool(
+                    getattr(controller, "_use_gravity_ff", False)),
+                "vel_ff_gain": float(self._smooth_cfg.get("vel_ff_gain", 1.0)),
+                "vel_ff_max": float(self._smooth_cfg.get("vel_ff_max", 1.5)),
+                "rt_priority": int(
+                    self._smooth_cfg.get("rt_priority", 0) or 0),
+                "n": self._n,
+                "lo": self._mon_lo,
+                "hi": self._mon_hi,
+                "monitor": {
+                    "enabled": bool(self._mon_cfg.get("enabled", True)),
+                    "track_err_rad": math.radians(
+                        float(self._mon_cfg.get("track_err_deg", 12.0))),
+                    "track_hold_s": float(
+                        self._mon_cfg.get("track_hold_s", 0.25)),
+                    "limit_overshoot_rad": math.radians(
+                        float(self._mon_cfg.get("limit_overshoot_deg", 4.0))),
+                    "active_tail_s": float(
+                        self._mon_cfg.get("active_tail_s", 0.6)),
+                },
+                "friction": {
+                    "enabled": bool(self._fric_on),
+                    "fc_pos": float(self._fric_fc_pos),
+                    "fc_neg": float(self._fric_fc_neg),
+                    "fs_max": float(self._fric_fs),
+                    "v_s": float(self._fric_vs),
+                    "scale": float(self._fric_scale),
+                    "overshoot_rad": float(self._fric_overshoot_rad or 0.0),
+                },
+                "inertia": {
+                    "enabled": bool(self._iner_on),
+                    "scale": float(self._iner_scale),
+                    "acc_clip": float(self._iner_acc_clip),
+                    "tau_clip": np.asarray(self._iner_tau_clip,
+                                           dtype=np.float64),
+                },
+            }
+            self._rt_core = build_rt_loop_core(self, controller, self._n,
+                                               rt_cfg)
+            self._stream = RtStreamFacade(self._rt_core, self._n)
+            controller._smooth_stream = self._stream
+            controller._send_loop = self._smooth_send_loop
+            if self._trace is not None:
+                self._trace.bind_rt(self._rt_core)
+
     # -- smooth streaming -----------------------------------------------------
     def _fk_T(self, q: np.ndarray) -> np.ndarray:
         pos, rot, _ = self._compute_fk(self._model, self._pad_q_for_model(self._model, np.asarray(q), self._n))
@@ -459,6 +527,15 @@ class GraspDriver:
         self._estop = estop
         if estop is not None:
             estop.add_trigger_hook(self._estop_freeze_gripper)
+        # 20261124-01 T7: keep the rt atomics in sync when the estop is
+        # attached after start() (the bridge also polls these, this just
+        # removes the lag).
+        rt = getattr(self, "_rt_core", None)
+        if rt is not None:
+            rt.set_estop_attached(estop is not None)
+            if estop is not None:
+                rt.set_estop_active(bool(estop.owns_arm))
+                rt.set_estop_latched(bool(estop.latched))
 
     def _estop_check(self) -> None:
         es = self._estop
@@ -758,6 +835,14 @@ class GraspDriver:
         when the motors support it.
         """
         self._teach_lock = teach_lock
+        # 20261124-01 T7: rt atomic mirrors wants_arm (the bridge polls it
+        # anyway; this removes the lag for attach/detach after start()).
+        rt = getattr(self, "_rt_core", None)
+        if rt is not None:
+            rt.set_teach_active(
+                bool(getattr(teach_lock, "wants_arm",
+                             getattr(teach_lock, "active", False)))
+                if teach_lock is not None else False)
         if teach_lock is None:
             return
         motors = [self._arm_group._mm[jc.name] for jc in self._arm_group._jcfgs]
@@ -816,8 +901,60 @@ class GraspDriver:
                 arm, rt, stats = self._arm, int(self._smooth_cfg.get("rt_priority", 0) or 0), self._smooth_stats
                 # instance attribute: start_control_loop() targets self._control_loop_impl
                 arm._control_loop_impl = lambda: deadline_control_loop(arm, rt, stats)
-        self._arm.start_control_loop(self._loop_cb)
+        if self._rt_core is not None:
+            self._start_rt_loop()
+        else:
+            self._arm.start_control_loop(self._loop_cb)
         self._controller._running = True
+
+    def _start_rt_loop(self) -> None:
+        """rt_backend='cpp': hand the 500 Hz tick to RtLoopCore.
+
+        ``arm._ctrl_thread`` points at the host thread so the upstream
+        ``stop_control_loop()`` (``_running=False`` + join) keeps working
+        — the bridge pushes the flag into the rt atomics and the native
+        loop exits on its next deadline."""
+        from cpp_core import _rebot_cpp_core as C
+        from utils.rt_backend import RtEventBridge, owned_tick_factory
+
+        rt = self._rt_core
+        ag = self._arm_group
+
+        def _ptr(o: Any) -> int:
+            p = getattr(o, "_ptr", None)
+            p = p.value if hasattr(p, "value") else p
+            return int(p or 0)
+
+        ctrls, seen = [], set()
+        for jc in ag._jcfgs[: self._n]:
+            p = _ptr(ag._cm[jc.vendor])
+            if p and p not in seen:
+                seen.add(p)
+                ctrls.append(p)
+        handles = [_ptr(ag._mm[jc.name]) for jc in ag._jcfgs[: self._n]]
+        if not ctrls or any(h == 0 for h in handles):
+            raise RuntimeError(
+                "rt_backend='cpp': arm motor handles are not open yet "
+                "(connect() must run before start())")
+        rt.set_sink(C.AbiMotorSink(ctrls, handles))
+        rt.set_owned_branch_cb(owned_tick_factory(self, self._arm))
+        rt.set_estop_attached(self._estop is not None)
+        if self._estop is not None:
+            rt.set_estop_active(bool(self._estop.owns_arm))
+            rt.set_estop_latched(bool(self._estop.latched))
+        tl = self._teach_lock
+        rt.set_teach_active(
+            bool(getattr(tl, "wants_arm", getattr(tl, "active", False)))
+            if tl is not None else False)
+        self._arm._running = True
+        self._rt_bridge = RtEventBridge(
+            rt, self, self._estop, tl,
+            running_getter=lambda: self._arm._running)
+        self._rt_bridge.start()
+        self._rt_host = threading.Thread(target=rt.run_loop,
+                                         name="rt-loop-core", daemon=True)
+        self._rt_host.start()
+        self._arm._ctrl_thread = self._rt_host
 
     def _loop_cb(self, r: Any, dt: float) -> None:
         tr = self._trace

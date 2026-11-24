@@ -67,6 +67,11 @@ robot:
     # "cpp" requires cpp_core._rebot_cpp_core built; an unavailable cpp is a
     # pre-power-on error, never a silent fallback (task book §0.6).
     planner_backend: "python"
+    # 20261124-01 T7: 500 Hz control-loop backend. "cpp" runs RtLoopCore
+    # (stream eval / MIT frame / monitor / trace natively; python keeps
+    # send loops + owned estop/teach branch + gripper via the event
+    # bridge). Same fail-closed rule as planner_backend.
+    rt_backend: "python"
   # Per-tick recorder for the 500 Hz loop (utils/motion_trace.py, default off;
   # IK -> Log/ik/*/motion_trace.npz, normal G -> Log/trace/*_normal.npz)
   motion_trace:

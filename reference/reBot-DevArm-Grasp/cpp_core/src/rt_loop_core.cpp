@@ -96,12 +96,13 @@ bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
   return true;
 }
 
-AbiMotorSink::AbiMotorSink(const AbiFnTable& table, void* controller,
+AbiMotorSink::AbiMotorSink(const AbiFnTable& table,
+                           std::vector<void*> controllers,
                            std::vector<void*> handles)
-    : t_(table), ctrl_(controller), h_(std::move(handles)) {}
+    : t_(table), ctrls_(std::move(controllers)), h_(std::move(handles)) {}
 
 void AbiMotorSink::poll_feedback() {
-  if (ctrl_) (void)t_.motor_controller_poll_feedback_once(ctrl_);
+  for (void* c : ctrls_) (void)t_.motor_controller_poll_feedback_once(c);
 }
 
 void AbiMotorSink::request_feedback() {
@@ -861,11 +862,14 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
         compute_gravity(qsrc, tau_ff.data());
       }
     }
+    // safe_exit fade: kp/kd arrive already scaled through the adopted
+    // _mit_kp/_mit_kd channels; the python tau_scale lives in a patched
+    // send_mit the C++ send path never calls, so fade_ scales tau ONLY.
     Eigen::VectorXd tau_total =
         (tau_ff + tau_extra).eval() * f;
     for (int i = 0; i < n; ++i) {
       sink_->send_mit(i, float(q_cmd[i]), float(qd_cmd[i]),
-                      float(kp[i] * f), float(kd[i] * f),
+                      float(kp[i]), float(kd[i]),
                       float(tau_total[i]));
     }
   } else {
