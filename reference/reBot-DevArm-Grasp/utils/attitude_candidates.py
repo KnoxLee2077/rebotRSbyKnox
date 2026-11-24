@@ -1404,6 +1404,51 @@ def select_winner(
 # Top-level selection used by scripts/main.py (scored mode only)
 # ---------------------------------------------------------------------------
 
+class _IkCheckMemo:
+    """Per-call memo cache for an ``ik_check`` callable (20261124-01 T2).
+
+    ``select_attitude_grasp`` re-solves the identical chained-IK queries twice
+    for every gated candidate: ``validate_candidate``'s ``path_grasp``
+    (``plan_safe_duration``) and ``check_side_candidate``'s
+    ``pregrasp_to_grasp`` (``geodesic_q_samples``) run the same 20-sample
+    SE3-geodesic chain on the same (T_pre_used -> T_g) leg seeded by the same
+    q_pre — and ``solve_ik`` is a pure function of (T, q_seed), so caching on
+    the exact input bytes is behaviour-neutral. ``last_reason`` is cached and
+    replayed with the result so ``_ik_fail_reason`` still reports the
+    identical cause; every other attribute (``_cpp_planner``, …) delegates to
+    the wrapped callable. The cache lives only for the enclosing
+    select_attitude_grasp call."""
+
+    __slots__ = ("_inner", "_cache", "last_reason", "n_calls", "n_hits")
+
+    def __init__(self, inner: Callable[..., Any]) -> None:
+        self._inner = inner
+        self._cache: dict[tuple[bytes, bytes], tuple[Optional[np.ndarray], str]] = {}
+        self.last_reason = str(getattr(inner, "last_reason", "") or "")
+        self.n_calls = 0
+        self.n_hits = 0
+
+    def __call__(self, T_target: np.ndarray, q_seed: np.ndarray) -> Optional[np.ndarray]:
+        key = (np.ascontiguousarray(np.asarray(T_target, dtype=np.float64)).tobytes(),
+               np.ascontiguousarray(np.asarray(q_seed, dtype=np.float64)).tobytes())
+        self.n_calls += 1
+        ent = self._cache.get(key)
+        if ent is not None:
+            self.n_hits += 1
+            q, reason = ent
+            self.last_reason = reason
+            return None if q is None else q.copy()
+        q = self._inner(T_target, q_seed)
+        reason = str(getattr(self._inner, "last_reason", "") or "")
+        self.last_reason = reason
+        self._cache[key] = (None if q is None
+                            else np.asarray(q, dtype=np.float64).copy(), reason)
+        return q
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+
 def _ctx_from_legacy_info(
     grasp: Any,
     depth_mm: np.ndarray,
@@ -1534,6 +1579,14 @@ def select_attitude_grasp(
     build_base_frame_grasp; info["attitude_select"] carries the selection
     record (family/source/tilt/scores/rejections) for logging and info.json."""
     ik_cfg = dict(ik_cfg if ik_cfg is not None else (grasp_cfg.get("ik_candidates") or {}))
+
+    # 20261124-01 T2: per-call memo on ik_check — solve_ik is deterministic,
+    # so identical (T, q_seed) queries (path_grasp vs the side-gate
+    # pregrasp_to_grasp geodesic chain, template alt-seed retries, steepest
+    # re-queries) are answered from the byte-keyed cache instead of a second
+    # damped-solver run. Selection output is bitwise-identical by
+    # construction; the cache is local and dropped when this call returns.
+    ik_check = _IkCheckMemo(ik_check)
 
     # 1) Legacy steepest pass: measurement + incumbent + bf_info fields the
     #    downstream G flow already reads. steepest_fallback="reject" keeps

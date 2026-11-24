@@ -15,6 +15,10 @@ ALLOWED_LOCAL_MODS = {
     "reBot-DevArm-Grasp": {
         # Gemini 305 cannot hardware-align at 1280x720 -> OBAlignMode.SW_MODE
         "drivers/camera/orbbec_gemini2.py",
+        # 2026-11-24 cpp_core task book (20261124-01): pybind11==3.1.0 pin
+        # for _rebot_cpp_core (released >7 days; torch's bundled copy is
+        # deliberately unused). CMake asserts this exact version.
+        "environment.yml",
         # repo_root, ready_pose with -90 deg J1, prompt classes, table height
         # + grasp_pipeline.grasp.approach_mode/measure_mode switches (far-range accuracy)
         # + phase-2: steepest/plane_correction/max_reach/reobserve
