@@ -42,11 +42,13 @@ endif()
 pybind11_add_module(_rebot_cpp_core
   src/bindings.cpp
   src/ik_planner_core.cpp
+  src/rt_loop_core.cpp
 )
 target_include_directories(_rebot_cpp_core PRIVATE include)
 target_link_libraries(_rebot_cpp_core PRIVATE
   pinocchio::pinocchio
   pinocchio::pinocchio_parsers
+  ${CMAKE_DL_LIBS}
 )
 target_compile_options(_rebot_cpp_core PRIVATE -O3 -Wall)
 

@@ -1,0 +1,1044 @@
+// RtLoopCore implementation (task book 20261124-01 T6).
+// Every normal-branch tick is a line-by-line port of
+// grasp_driver._loop_cb_impl + _send_arm_frame + _j1_friction_extra +
+// _compute_inertia_extra + _monitor_tick + SetpointStream.tick +
+// deadline_control_loop. See rt_loop_core.hpp for the rules.
+#include "rt_loop_core.hpp"
+
+#include <dlfcn.h>
+#include <sched.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <stdexcept>
+#include <unordered_map>
+
+#include <pybind11/eigen.h>
+#include <pybind11/stl.h>
+
+namespace py = pybind11;
+
+namespace rebot {
+
+// CLOCK_MONOTONIC == CPython perf_counter on Linux.
+static inline double mono_s() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+}
+static inline double wall_s() {
+  timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+}
+static inline void sleep_until(double t_abs) {
+  timespec ts{time_t(t_abs), long((t_abs - std::floor(t_abs)) * 1e9)};
+  clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+}
+
+// ===========================================================================
+// AbiMotorSink
+// ===========================================================================
+bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
+                       std::string& err) {
+  // The python motorbridge already loaded the DSO into this process —
+  // RTLD_NOLOAD reuses that handle (no duplicate initialisation).
+  void* so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!so) so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_GLOBAL);
+  if (!so) {
+    err = std::string("dlopen libmotor_abi.so failed: ") + dlerror();
+    return false;
+  }
+  auto sym = [&](const char* n) -> void* {
+    dlerror();
+    void* p = dlsym(so, n);
+    const char* e = dlerror();
+    if (e) {
+      err = std::string("dlsym ") + n + ": " + e;
+      return nullptr;
+    }
+    return p;
+  };
+  out.motor_abi_version =
+      reinterpret_cast<decltype(out.motor_abi_version)>(sym("motor_abi_version"));
+  out.motor_controller_poll_feedback_once = reinterpret_cast<decltype(
+      out.motor_controller_poll_feedback_once)>(
+      sym("motor_controller_poll_feedback_once"));
+  out.motor_handle_request_feedback = reinterpret_cast<decltype(
+      out.motor_handle_request_feedback)>(sym("motor_handle_request_feedback"));
+  out.motor_handle_get_state = reinterpret_cast<decltype(
+      out.motor_handle_get_state)>(sym("motor_handle_get_state"));
+  out.motor_handle_send_mit = reinterpret_cast<decltype(
+      out.motor_handle_send_mit)>(sym("motor_handle_send_mit"));
+  out.motor_handle_send_pos_vel = reinterpret_cast<decltype(
+      out.motor_handle_send_pos_vel)>(sym("motor_handle_send_pos_vel"));
+  out.motor_handle_robstride_get_param_f32 = reinterpret_cast<decltype(
+      out.motor_handle_robstride_get_param_f32)>(
+      sym("motor_handle_robstride_get_param_f32"));
+  if (!out.motor_abi_version || !out.motor_controller_poll_feedback_once ||
+      !out.motor_handle_request_feedback || !out.motor_handle_get_state ||
+      !out.motor_handle_send_mit || !out.motor_handle_send_pos_vel ||
+      !out.motor_handle_robstride_get_param_f32) {
+    if (err.empty()) err = "incomplete motor ABI symbols";
+    return false;
+  }
+  if (!expect_version.empty()) {
+    const char* v = out.motor_abi_version();
+    if (!v || std::string(v) != expect_version) {
+      err = std::string("motor ABI version mismatch: got ") +
+            (v ? v : "?") + ", expected " + expect_version;
+      return false;
+    }
+  }
+  return true;
+}
+
+AbiMotorSink::AbiMotorSink(const AbiFnTable& table, void* controller,
+                           std::vector<void*> handles)
+    : t_(table), ctrl_(controller), h_(std::move(handles)) {}
+
+void AbiMotorSink::poll_feedback() {
+  if (ctrl_) (void)t_.motor_controller_poll_feedback_once(ctrl_);
+}
+
+void AbiMotorSink::request_feedback() {
+  for (void* h : h_) (void)t_.motor_handle_request_feedback(h);
+  poll_feedback();
+}
+
+bool AbiMotorSink::get_state(int i, RtMotorState& out) {
+  AbiMotorState st;
+  if (t_.motor_handle_get_state(h_.at(size_t(i)), &st) != 0 || !st.has_value)
+    return false;
+  out.has_value = true;
+  out.pos = st.pos;
+  out.vel = st.vel;
+  out.torq = st.torq;
+  return true;
+}
+
+bool AbiMotorSink::sdo_pos_f32(int i, float& out) {
+  return t_.motor_handle_robstride_get_param_f32(h_.at(size_t(i)), 0x7019,
+                                                 1000, &out) == 0;
+}
+
+void AbiMotorSink::send_mit(int i, float pos, float vel, float kp, float kd,
+                            float tau) {
+  (void)t_.motor_handle_send_mit(h_.at(size_t(i)), pos, vel, kp, kd, tau);
+}
+
+void AbiMotorSink::send_pos_vel(int i, float pos, float vlim) {
+  (void)t_.motor_handle_send_pos_vel(h_.at(size_t(i)), pos, vlim);
+}
+
+// ===========================================================================
+// MockMotorAbi — same AbiFnTable, offline only
+// ===========================================================================
+struct MockMotorAbi::Impl {
+  std::mutex mu;
+  std::vector<std::vector<MockSentFrame>> frames;
+  std::vector<std::array<double, 3>> plant;  // stiffness, damping, mass
+  uint64_t polls = 0, requests = 0;
+};
+
+namespace {
+std::mutex g_mock_reg_mu;
+std::unordered_map<void*, MockMotorAbi*>* g_mock_reg() {
+  static auto* m = new std::unordered_map<void*, MockMotorAbi*>();
+  return m;
+}
+}  // namespace
+
+MockMotorAbi::MockMotorAbi(int n_arm) : impl_(new Impl) {
+  motors_.resize(size_t(n_arm));
+  impl_->frames.resize(size_t(n_arm));
+  impl_->plant.resize(size_t(n_arm), {9.0, 0.8, 0.05});
+  for (int i = 0; i < n_arm; ++i) {
+    auto& m = motors_[size_t(i)];
+    m.st.has_value = 1;
+    m.st.can_id = uint8_t(i + 1);
+    // Each handle token doubles as a registered key into the mock.
+    {
+      std::lock_guard<std::mutex> g(g_mock_reg_mu);
+      (*g_mock_reg())[&m] = this;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    (*g_mock_reg())[&ctrl_token_] = this;
+  }
+  table_.motor_abi_version = []() -> const char* { return "0.5.6-mock"; };
+  table_.motor_controller_poll_feedback_once = [](void* ctrl) -> int32_t {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(ctrl);
+    if (it == g_mock_reg()->end()) return -1;
+    it->second->impl_->polls++;
+    return 0;
+  };
+  table_.motor_handle_request_feedback = [](void* h) -> int32_t {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(h);
+    if (it == g_mock_reg()->end()) return -1;
+    it->second->impl_->requests++;
+    return 0;
+  };
+  table_.motor_handle_get_state = [](void* h, AbiMotorState* out) -> int32_t {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(h);
+    if (it == g_mock_reg()->end()) return -1;
+    *out = static_cast<MockMotorState*>(h)->st;
+    return 0;
+  };
+  table_.motor_handle_send_mit = [](void* h, float pos, float vel, float kp,
+                                    float kd, float tau) -> int32_t {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(h);
+    if (it == g_mock_reg()->end()) return -1;
+    MockMotorAbi* self = it->second;
+    auto* mot = static_cast<MockMotorState*>(h);
+    const int idx = int(mot - self->motors_.data());
+    self->impl_->frames[size_t(idx)].push_back(
+        {0, pos, vel, kp, kd, tau, 0.0f, mono_s()});
+    // 2nd-order plant input: the MIT torque is stiffness/damping PD + ff.
+    auto& pl = self->impl_->plant[size_t(idx)];
+    const double u = double(kp) * (pos - mot->sim_pos) +
+                     double(kd) * (vel - mot->sim_vel) + double(tau);
+    mot->sim_vel += (u / std::max(pl[2], 1e-6)) * 0.002;  // ~500 Hz step
+    mot->sim_pos += mot->sim_vel * 0.002;
+    mot->st.pos = float(mot->sim_pos);
+    mot->st.vel = float(mot->sim_vel);
+    mot->st.torq = float(u);
+    return 0;
+  };
+  table_.motor_handle_send_pos_vel = [](void* h, float pos,
+                                        float vlim) -> int32_t {
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(h);
+    if (it == g_mock_reg()->end()) return -1;
+    MockMotorAbi* self = it->second;
+    auto* mot = static_cast<MockMotorState*>(h);
+    const int idx = int(mot - self->motors_.data());
+    self->impl_->frames[size_t(idx)].push_back(
+        {1, pos, 0.0f, 0.0f, 0.0f, 0.0f, vlim, mono_s()});
+    return 0;
+  };
+  table_.motor_handle_robstride_get_param_f32 =
+      [](void* h, uint16_t param, uint32_t /*timeout_ms*/,
+         float* out) -> int32_t {
+    if (param != 0x7019) return -1;
+    std::lock_guard<std::mutex> g(g_mock_reg_mu);
+    auto it = g_mock_reg()->find(h);
+    if (it == g_mock_reg()->end()) return -1;
+    *out = static_cast<MockMotorState*>(h)->st.pos;
+    return 0;
+  };
+}
+
+void MockMotorAbi::set_state(int i, double pos, double vel, double torq,
+                             bool has_value) {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  auto& m = motors_.at(size_t(i));
+  m.st.has_value = has_value ? 1 : 0;
+  m.st.pos = float(pos);
+  m.st.vel = float(vel);
+  m.st.torq = float(torq);
+  m.sim_pos = pos;
+  m.sim_vel = vel;
+}
+
+void MockMotorAbi::set_fault(int i, int status_code) {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  motors_.at(size_t(i)).st.status_code = uint8_t(status_code);
+}
+
+void MockMotorAbi::set_plant(int i, double stiffness, double damping,
+                             double mass) {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  impl_->plant.at(size_t(i)) = {stiffness, damping, mass};
+}
+
+void MockMotorAbi::tick_plant(double /*dt*/) { /* integrated in send_mit */ }
+
+int MockMotorAbi::sent_count(int i) const {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  return int(impl_->frames.at(size_t(i)).size());
+}
+
+MockSentFrame MockMotorAbi::sent_at(int i, int k) const {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  return impl_->frames.at(size_t(i)).at(size_t(k));
+}
+
+double MockMotorAbi::sent_time(int i, int k) const {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  return impl_->frames.at(size_t(i)).at(size_t(k)).t;
+}
+
+int MockMotorAbi::poll_count() const {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  return int(impl_->polls);
+}
+
+int MockMotorAbi::request_count() const {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  return int(impl_->requests);
+}
+
+void MockMotorAbi::clear_frames() {
+  std::lock_guard<std::mutex> g(impl_->mu);
+  for (auto& v : impl_->frames) v.clear();
+}
+
+// ===========================================================================
+// PyCallbackMotorSink — legacy python stubs (GIL per call)
+// ===========================================================================
+PyCallbackMotorSink::PyCallbackMotorSink(pybind11::object poll_obj,
+                                         std::vector<pybind11::object> motors)
+    : poll_obj_(std::move(poll_obj)), motors_(std::move(motors)) {}
+
+PyCallbackMotorSink::~PyCallbackMotorSink() {
+  py::gil_scoped_acquire g;
+  poll_obj_ = py::object();
+  motors_.clear();
+}
+
+void PyCallbackMotorSink::poll_feedback() {
+  py::gil_scoped_acquire g;
+  if (!poll_obj_.is_none()) poll_obj_.attr("_poll_feedback")();
+}
+
+void PyCallbackMotorSink::request_feedback() {
+  py::gil_scoped_acquire g;
+  for (auto& m : motors_) m.attr("request_feedback")();
+  if (!poll_obj_.is_none()) poll_obj_.attr("_poll_feedback")();
+}
+
+bool PyCallbackMotorSink::get_state(int i, RtMotorState& out) {
+  py::gil_scoped_acquire g;
+  py::object st = motors_.at(size_t(i)).attr("get_state")();
+  if (st.is_none()) return false;
+  out.has_value = true;
+  out.pos = py::cast<float>(st.attr("pos"));
+  out.vel = py::cast<float>(st.attr("vel"));
+  out.torq = py::cast<float>(st.attr("torq"));
+  return true;
+}
+
+void PyCallbackMotorSink::send_mit(int i, float pos, float vel, float kp,
+                                   float kd, float tau) {
+  py::gil_scoped_acquire g;
+  motors_.at(size_t(i)).attr("send_mit")(pos, vel, kp, kd, tau);
+}
+
+void PyCallbackMotorSink::send_pos_vel(int i, float pos, float vlim) {
+  py::gil_scoped_acquire g;
+  motors_.at(size_t(i)).attr("send_pos_vel")(pos, vlim);
+}
+
+// ===========================================================================
+// RtStream
+// ===========================================================================
+void RtStream::load(const Eigen::MatrixXd& Q, const Eigen::MatrixXd& V,
+                    const Eigen::MatrixXd& A, double dt, double t0) {
+  if (Q.rows() < 2 || Q.rows() > kMaxRows || Q.cols() != 6)
+    throw std::runtime_error("RtStream.load: bad Q shape");
+  wr_lock_.lock();
+  // pick a buffer != the published one
+  int b = wr_ % kBufs;
+  Desc s;
+  if (read_desc(s) && s.buf == b) b = (b + 1) % kBufs;
+  wr_ = b + 1;
+  bufs_[b].Q = Q;
+  bufs_[b].V = V;
+  bufs_[b].A = A;
+  const uint64_t gen = (read_desc(s) ? s.gen : 0) + 1;
+  desc_.publish(b, gen, t0, dt, int(Q.rows()));
+  wr_lock_.unlock();
+  wait_cv_.notify_all();
+}
+
+void RtStream::clear() {
+  wr_lock_.lock();
+  Desc s;
+  const uint64_t gen = (read_desc(s) ? s.gen : 0) + 1;
+  desc_.publish(-1, gen, 0.0, 0.01, 0);
+  last_q_valid_.store(false);
+  double z[6] = {};
+  last_qdd_.write(z, true);
+  wr_lock_.unlock();
+  wait_cv_.notify_all();
+}
+
+bool RtStream::eval(const Desc& s, double now,
+                    Eigen::Ref<Eigen::VectorXd> q,
+                    Eigen::Ref<Eigen::VectorXd> qd, bool& finished,
+                    double* u_out) const {
+  const RtStreamBuf* B = cur(s);
+  if (!B) return false;
+  const int n = s.n_rows;
+  const double u = (now - s.t0) / s.dt;
+  if (u_out) *u_out = u;
+  finished = false;
+  if (u <= 0.0) {
+    q = B->Q.row(0);
+    qd = (u > -1e-9) ? Eigen::VectorXd(B->V.row(0))
+                     : Eigen::VectorXd::Zero(6);
+    return true;
+  }
+  if (u >= n - 1) {
+    q = B->Q.row(n - 1);
+    qd.setZero();
+    finished = true;
+    return true;
+  }
+  const int i = int(u);
+  const double f = u - i, f2 = f * f, f3 = f2 * f, dt = s.dt;
+  const Eigen::RowVectorXd& q0 = B->Q.row(i);
+  const Eigen::RowVectorXd& q1 = B->Q.row(i + 1);
+  const Eigen::RowVectorXd& v0 = B->V.row(i);
+  const Eigen::RowVectorXd& v1 = B->V.row(i + 1);
+  q = ((2 * f3 - 3 * f2 + 1) * q0 + (f3 - 2 * f2 + f) * dt * v0 +
+       (-2 * f3 + 3 * f2) * q1 + (f3 - f2) * dt * v1)
+          .transpose();
+  qd = ((6 * f2 - 6 * f) / dt * q0 + (3 * f2 - 4 * f + 1) * v0 +
+        (-6 * f2 + 6 * f) / dt * q1 + (3 * f2 - 2 * f) * v1)
+           .transpose();
+  return true;
+}
+
+bool RtStream::eval_acc(const Desc& s, double now,
+                        Eigen::Ref<Eigen::VectorXd> a) const {
+  const RtStreamBuf* B = cur(s);
+  if (!B) {
+    a.setZero();
+    return false;
+  }
+  const int n = s.n_rows;
+  const double u = (now - s.t0) / s.dt;
+  if (u <= 0.0 || u >= n - 1) {
+    a.setZero();
+    return true;
+  }
+  const int i = int(u);
+  const double f = u - i;
+  a = ((1.0 - f) * B->A.row(i) + f * B->A.row(i + 1)).transpose();
+  return true;
+}
+
+void RtStream::cut(double now, double stop_s) {
+  Desc s;
+  if (!read_desc(s) || s.buf < 0) return;
+  Eigen::VectorXd q(6), qd(6);
+  bool done = false;
+  if (!eval(s, now, q, qd, done)) return;
+  const int n_rows_req =
+      (done || stop_s <= 0.0) ? 2 : std::max(2, int(std::ceil(stop_s / s.dt)) + 1);
+  Eigen::MatrixXd Q(n_rows_req, 6), V(n_rows_req, 6), A;
+  if (done || stop_s <= 0.0) {
+    Q.row(0) = Q.row(1) = q.transpose();
+    V.setZero();
+  } else {
+    // stop_profile: Q = q + v*T*(s - s^3 + 0.5 s^4); V = v*(1-3s^2+2s^3)
+    const double T = stop_s;
+    for (int k = 0; k < n_rows_req; ++k) {
+      const double x = double(k) / double(n_rows_req - 1);
+      Q.row(k) = (q.transpose() +
+                  qd.transpose() * T * (x - x * x * x + 0.5 * x * x * x * x));
+      V.row(k) = qd.transpose() * (1.0 - 3 * x * x + 2 * x * x * x);
+    }
+  }
+  // load() parity: A = gradient(V, dt); rest_ends=False => only A[-1]=0.
+  A = Eigen::MatrixXd::Zero(n_rows_req, 6);
+  for (int k = 0; k < n_rows_req; ++k) {
+    if (k == 0)
+      A.row(0) = (V.row(1) - V.row(0)) / s.dt;
+    else if (k == n_rows_req - 1)
+      A.row(k) = (V.row(k) - V.row(k - 1)) / s.dt;
+    else
+      A.row(k) = (V.row(k + 1) - V.row(k - 1)) / (2 * s.dt);
+  }
+  A.row(n_rows_req - 1).setZero();
+  load(Q, V, A, s.dt, now);
+}
+
+bool RtStream::wait_gen_end(uint64_t g, double timeout_s) {
+  const double deadline = mono_s() + timeout_s;
+  std::unique_lock<std::mutex> lk(wait_mu_);
+  while (gen() == g) {
+    const double rem = deadline - mono_s();
+    if (rem <= 0.0) return false;
+    wait_cv_.wait_for(lk, std::chrono::duration<double>(rem));
+  }
+  return true;
+}
+
+// ===========================================================================
+// RtMotionTrace
+// ===========================================================================
+void RtMotionTrace::enable(size_t capacity) {
+  const size_t cols = 2 + 5 * 6 + 1 + 3;  // n=6 fixed layout
+  cap_ = std::max<size_t>(64, capacity);
+  t_.assign(cap_, std::nan(""));
+  data_ = Eigen::MatrixXf::Constant(cap_, cols,
+                                    std::numeric_limits<float>::quiet_NaN());
+  idx_ = 0;
+  n_written_ = 0;
+  enabled_ = true;
+}
+
+void RtMotionTrace::tick(double t, int64_t gen, float cb_ms,
+                         const double* q_cmd, const double* qd_cmd,
+                         const bool* st_ok, const float* q_meas,
+                         const float* v_meas, const float* tau_meas,
+                         double tau_ff0, double grip_pos,
+                         double grip_target, int grip_state) {
+  if (!enabled_) return;
+  const size_t i = idx_;
+  t_[i] = t;
+  int c = 0;
+  data_(i, c++) = float(gen);
+  data_(i, c++) = cb_ms;
+  for (int j = 0; j < 6; ++j) data_(i, c++) = float(q_cmd[j]);
+  for (int j = 0; j < 6; ++j) data_(i, c++) = float(qd_cmd[j]);
+  for (int j = 0; j < 6; ++j)
+    data_(i, c++) = st_ok[j] ? q_meas[j] : std::numeric_limits<float>::quiet_NaN();
+  for (int j = 0; j < 6; ++j)
+    data_(i, c++) = st_ok[j] ? v_meas[j] : std::numeric_limits<float>::quiet_NaN();
+  for (int j = 0; j < 6; ++j)
+    data_(i, c++) = st_ok[j] ? tau_meas[j] : std::numeric_limits<float>::quiet_NaN();
+  data_(i, c++) = float(tau_ff0);
+  if (grip_valid_) {
+    data_(i, c++) = float(grip_pos);
+    data_(i, c++) = float(grip_target);
+    data_(i, c++) = float(grip_state);
+  } else {
+    data_(i, c++) = std::numeric_limits<float>::quiet_NaN();
+    data_(i, c++) = std::numeric_limits<float>::quiet_NaN();
+    data_(i, c++) = std::numeric_limits<float>::quiet_NaN();
+  }
+  idx_ = (i + 1) % cap_;
+  ++n_written_;
+}
+
+void RtMotionTrace::mark(std::string label, std::string meta_json,
+                         double t_wall) {
+  std::lock_guard<std::mutex> g(marks_mu_);
+  marks_.emplace_back(n_written_, mono_s(), t_wall, std::move(label),
+                      std::move(meta_json));
+}
+
+bool RtMotionTrace::dump_arrays(std::vector<double>& t_out,
+                                Eigen::MatrixXf& data_out) const {
+  const size_t n = std::min(n_written_, cap_);
+  if (n == 0) return false;
+  t_out.resize(n);
+  data_out.resize(n, data_.cols());
+  if (n_written_ <= cap_) {
+    std::copy(t_.begin(), t_.begin() + n, t_out.begin());
+    data_out = data_.topRows(n);
+  } else {
+    const size_t k = idx_;
+    for (size_t r = 0; r < n; ++r) {
+      const size_t src = (k + r) % cap_;
+      t_out[r] = t_[src];
+      data_out.row(r) = data_.row(src);
+    }
+  }
+  return true;
+}
+
+// ===========================================================================
+// RtLoopCore
+// ===========================================================================
+RtLoopCore::RtLoopCore(const std::string& urdf_path,
+                       const std::string& ee_frame, int n_ctrl,
+                       const RtLoopConfig& cfg)
+    : cfg_(cfg),
+      planner_(urdf_path, ee_frame, n_ctrl, IkParams{}, 0.0) {
+  if (cfg_.lo.size() != cfg_.n || cfg_.hi.size() != cfg_.n)
+    throw std::runtime_error("RtLoopCore: lo/hi limit vectors must be n");
+  if (cfg_.iner_tau_clip.size() != cfg_.n)
+    throw std::runtime_error("RtLoopCore: iner_tau_clip must be n");
+  mon_viol0_ = Eigen::VectorXd::Zero(cfg_.n);
+}
+
+RtLoopCore::~RtLoopCore() {
+  py::gil_scoped_acquire g;
+  owned_cb_ = py::object();
+  gripper_cb_ = py::object();
+}
+
+void RtLoopCore::mon_fire_push(int joint, double viol_deg, double meas_deg,
+                               double err_deg, int kind, double t) {
+  RtEvent e{};
+  e.type = EV_MONITOR_FIRE;
+  e.t = t;
+  e.v[0] = double(joint);
+  e.v[1] = viol_deg;
+  e.v[2] = meas_deg;
+  e.v[3] = err_deg;
+  e.v[4] = double(kind);
+  events_.push(e);
+}
+
+void RtLoopCore::compute_gravity(const double* q_src, double* tau_out) {
+  Eigen::VectorXd q = Eigen::Map<const Eigen::VectorXd>(q_src, cfg_.n);
+  Eigen::VectorXd g = planner_.gravity(q);  // returns head(n_ctrl_)
+  for (int i = 0; i < cfg_.n; ++i) tau_out[i] = g[i];
+}
+
+double RtLoopCore::j1_friction(double now, const RtStream::Desc& sd,
+                               double qd_cmd, double q_cmd0,
+                               const double q_meas[6], bool meas_ok,
+                               bool* latched) {
+  // grasp_driver._j1_friction_extra — J1 only, stream active, qd!=0.
+  *latched = false;
+  if (!cfg_.fric_on || sd.buf < 0 || qd_cmd == 0.0) return 0.0;
+  if (cfg_.fric_overshoot_rad > 0.0) {
+    if (fric_latched_gen_ == int64_t(sd.gen)) {
+      *latched = true;
+      return 0.0;
+    }
+    const double prog = stream_.index(now) /
+                        double(std::max(sd.n_rows - 1, 1));
+    if (prog >= 0.5) {
+      if (!meas_ok) {
+        // feedback lost: no latch, no synthesised pose — keep FF as-is.
+      } else {
+        const double lag_rad =
+            (q_cmd0 - q_meas[0]) * (qd_cmd > 0.0 ? 1.0 : -1.0);
+        if (lag_rad < -cfg_.fric_overshoot_rad) {
+          fric_latched_gen_ = int64_t(sd.gen);
+          *latched = true;
+          return 0.0;
+        }
+      }
+    }
+  }
+  const double fc = qd_cmd > 0.0 ? cfg_.fric_fc_pos : cfg_.fric_fc_neg;
+  double raw = cfg_.fric_scale * fc * std::tanh(qd_cmd / cfg_.fric_vs);
+  raw = std::clamp(raw, -cfg_.fric_fs, cfg_.fric_fs);
+  return raw;
+}
+
+Eigen::VectorXd RtLoopCore::inertia_extra(const Eigen::VectorXd& qd_cmd,
+                                          const Eigen::VectorXd& a_cmd,
+                                          const double q_meas[6],
+                                          bool meas_ok,
+                                          const double q_cmd[6]) {
+  const int n = cfg_.n;
+  Eigen::VectorXd out = Eigen::VectorXd::Zero(n);
+  if (!cfg_.iner_on || a_cmd.size() < n || !a_cmd.allFinite() ||
+      a_cmd.cwiseAbs().maxCoeff() < 1e-6)
+    return out;
+  Eigen::VectorXd q_ref(n);
+  if (meas_ok) {
+    for (int i = 0; i < n; ++i) q_ref[i] = q_meas[i];
+  } else {
+    for (int i = 0; i < n; ++i) q_ref[i] = q_cmd[i];
+    if (!q_ref.allFinite()) return out;
+  }
+  Eigen::VectorXd v = Eigen::VectorXd::Zero(n);
+  if (qd_cmd.size() >= n && qd_cmd.allFinite())
+    v = qd_cmd.head(n).cwiseMax(-1.5).cwiseMin(1.5);
+  Eigen::VectorXd a_c =
+      a_cmd.cwiseMax(-cfg_.iner_acc_clip).cwiseMin(cfg_.iner_acc_clip);
+  Eigen::VectorXd tau = planner_.rnea(q_ref, v, a_c) - planner_.gravity(q_ref);
+  tau *= cfg_.iner_scale;
+  for (int i = 0; i < n; ++i)
+    out[i] = std::clamp(tau[i], -cfg_.iner_tau_clip[i], cfg_.iner_tau_clip[i]);
+  return out;
+}
+
+void RtLoopCore::monitor_tick(double now, const RtStream::Desc& sd,
+                              const double q_meas[6], bool meas_ok) {
+  // grasp_driver._monitor_tick — deliberately tolerant, one shot per gen.
+  if (!estop_attached_.load() || !cfg_.mon_enabled ||
+      estop_latched_.load()) {
+    mon_bad_since_ = -1.0;
+    return;
+  }
+  if (sd.buf >= 0) {
+    mon_active_until_ = now + cfg_.mon_active_tail_s;
+  } else if (now > mon_active_until_) {
+    mon_bad_since_ = -1.0;
+    return;
+  }
+  if (!meas_ok) return;  // missing snapshot = unknown; never compute on 0.0
+
+  Eigen::VectorXd qm = Eigen::Map<const Eigen::VectorXd>(q_meas, cfg_.n);
+  Eigen::VectorXd viol =
+      ((cfg_.lo - qm).cwiseMax(qm - cfg_.hi)).cwiseMax(0.0);
+  if (int64_t(sd.gen) != mon_gen_) {
+    mon_gen_ = int64_t(sd.gen);
+    mon_viol0_ = viol;
+    mon_have_done_ = false;
+    mon_bad_since_ = -1.0;
+  }
+  if ((mon_have_done_ && mon_done_gen_ == mon_gen_) || mon_fired_) return;
+
+  double qc_buf[6];
+  {
+    uint64_t ep, src;
+    bool en;
+    if (!shared_.state[CH_Q_TARGET].read(qc_buf, &ep, &en, &src)) return;
+  }
+  Eigen::VectorXd qc = Eigen::Map<const Eigen::VectorXd>(qc_buf, cfg_.n);
+  Eigen::VectorXd vc =
+      ((cfg_.lo - qc).cwiseMax(qc - cfg_.hi)).cwiseMax(0.0);
+  Eigen::VectorXd err = (qc - qm).cwiseAbs();
+  const double two = 2.0 * M_PI / 180.0;
+  bool any_runaway = false;
+  int j_run = -1;
+  double v_run = -1.0;
+  for (int i = 0; i < cfg_.n; ++i) {
+    if (viol[i] > cfg_.mon_limit_overshoot_rad &&
+        viol[i] > mon_viol0_[i] + two && viol[i] > vc[i] + two &&
+        viol[i] > v_run) {
+      any_runaway = true;
+      j_run = i;
+      v_run = viol[i];
+    }
+  }
+  const double max_err = err.maxCoeff();
+  if (any_runaway) {
+    mon_fired_ = true;
+    mon_done_gen_ = mon_gen_;
+    mon_have_done_ = true;
+    mon_bad_since_ = -1.0;
+    mon_fire_push(j_run, v_run * 180.0 / M_PI, qm[j_run] * 180.0 / M_PI,
+                  0.0, 0, wall_s());
+    mon_fired_ = false;
+  } else if (max_err > cfg_.mon_track_err_rad) {
+    if (mon_bad_since_ < 0.0) {
+      mon_bad_since_ = now;
+    } else if (now - mon_bad_since_ >= cfg_.mon_track_hold_s) {
+      int j_err;
+      err.maxCoeff(&j_err);
+      mon_fired_ = true;
+      mon_done_gen_ = mon_gen_;
+      mon_have_done_ = true;
+      mon_bad_since_ = -1.0;
+      mon_fire_push(j_err, 0.0, 0.0, err[j_err] * 180.0 / M_PI, 1,
+                    wall_s());
+      mon_fired_ = false;
+    }
+  } else {
+    mon_bad_since_ = -1.0;
+  }
+}
+
+void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
+  const int n = cfg_.n;
+  RtStream::Desc sd;
+  if (!stream_.read_desc(sd)) sd.buf = -1;
+
+  // ---- consume python writes + E6 external-write drop --------------------
+  const uint64_t mask = shared_.consume();
+  if (sd.buf >= 0 && (mask & (1ull << CH_Q_TARGET)) &&
+      stream_.last_q_valid_.load()) {
+    double st_q[6], last[6];
+    uint64_t ep, src;
+    bool en;
+    shared_.state[CH_Q_TARGET].read(st_q, &ep, &en, &src);
+    stream_.last_q_.read(last);
+    double mx = 0.0;
+    for (int i = 0; i < n; ++i)
+      mx = std::max(mx, std::abs(st_q[i] - last[i]));
+    if (mx > 1e-9) {
+      stream_.clear();  // drops the stream: gen++, last_q=None
+      double z[6] = {};
+      shared_.publish(CH_QD_TARGET, z);
+      if (!stream_.read_desc(sd)) sd.buf = -1;
+    }
+  }
+
+  // ---- SetpointStream.tick equivalent ------------------------------------
+  Eigen::VectorXd q_cmd(n), qd_cmd(n), a_cmd(n);
+  {
+    double buf[6];
+    uint64_t ep, src;
+    bool en;
+    shared_.state[CH_Q_TARGET].read(buf, &ep, &en, &src);
+    for (int i = 0; i < n; ++i) q_cmd[i] = buf[i];
+    shared_.state[CH_QD_TARGET].read(buf, &ep, &en, &src);
+    for (int i = 0; i < n; ++i) qd_cmd[i] = buf[i];
+  }
+  a_cmd.setZero();
+  bool stream_active = sd.buf >= 0;
+  if (stream_active) {
+    Eigen::VectorXd qs(6), qds(6);
+    bool finished = false;
+    if (stream_.eval(sd, now, qs, qds, finished)) {
+      for (int i = 0; i < n; ++i) q_cmd[i] = qs[i];
+      shared_.publish(CH_Q_TARGET, q_cmd.data());
+      if (finished) {
+        for (int i = 0; i < n; ++i) qd_cmd[i] = 0.0;
+        shared_.publish(CH_QD_TARGET, qd_cmd.data());
+        a_cmd.setZero();
+        stream_.done_gen_.store(int64_t(sd.gen));
+        stream_.clear();
+        stream_active = false;
+      } else {
+        for (int i = 0; i < n; ++i)
+          qd_cmd[i] = std::clamp(cfg_.vel_ff_gain * qds[i],
+                                 -cfg_.vel_ff_max, cfg_.vel_ff_max);
+        shared_.publish(CH_QD_TARGET, qd_cmd.data());
+        stream_.eval_acc(sd, now, a_cmd);
+        double lq[6];
+        for (int i = 0; i < n; ++i) lq[i] = q_cmd[i];
+        {
+          std::lock_guard<RtStream::SpinLock> g(stream_.wr_lock_);
+          stream_.last_q_.write(lq, true);
+          stream_.last_q_valid_.store(true);
+          double a_buf[6];
+          for (int i = 0; i < n; ++i) a_buf[i] = a_cmd[i];
+          stream_.last_qdd_.write(a_buf, true);
+        }
+      }
+    }
+  }
+
+  // ---- feed-forward extras -----------------------------------------------
+  Eigen::VectorXd tau_extra = Eigen::VectorXd::Zero(n);
+  const bool switches_on = cfg_.fric_on || cfg_.iner_on;
+  if (switches_on) {
+    bool latched = false;
+    if (cfg_.fric_on) {
+      tau_extra[0] = j1_friction(now, sd, qd_cmd[0], q_cmd[0], q_meas,
+                                 meas_ok, &latched);
+    }
+    if (cfg_.iner_on)
+      tau_extra += inertia_extra(qd_cmd, a_cmd, q_meas, meas_ok,
+                                 q_cmd.data());
+  }
+  tau_extra0_ = tau_extra[0];
+
+  // ---- frame --------------------------------------------------------------
+  const double f = fade_.load();
+  if (cfg_.mode_mit) {
+    // adopted kp/kd (mode_mit writes went through cmd -> state)
+    double kp[6], kd[6];
+    {
+      double buf[6];
+      uint64_t ep, src;
+      bool en;
+      shared_.state[CH_MIT_KP].read(buf, &ep, &en, &src);
+      std::memcpy(kp, buf, sizeof(kp));
+      shared_.state[CH_MIT_KD].read(buf, &ep, &en, &src);
+      std::memcpy(kd, buf, sizeof(kd));
+    }
+    Eigen::VectorXd tau_ff = Eigen::VectorXd::Zero(n);
+    if (cfg_.use_gravity_ff) {
+      if (switches_on) {
+        // _send_arm_frame path: drain-only poll (done at tick start),
+        // gravity on measured q, last cmd as fallback — never 0.0.
+        double qsrc[6];
+        if (meas_ok)
+          std::memcpy(qsrc, q_meas, sizeof(qsrc));
+        else
+          for (int i = 0; i < n; ++i) qsrc[i] = q_cmd[i];
+        bool ok = true;
+        for (int i = 0; i < n; ++i) ok &= std::isfinite(qsrc[i]);
+        if (ok) compute_gravity(qsrc, tau_ff.data());
+      } else {
+        // upstream _loop_cb path: get_positions(request_feedback=False)
+        // semantics = explicit request frames + pos-or-0.0 (+ rs sdo
+        // fallback); gravity on that vector.
+        double qsrc[6];
+        for (int i = 0; i < n; ++i) {
+          if (meas_ok_[i])
+            qsrc[i] = q_meas[i];
+          else {
+            float p = 0.0f;
+            qsrc[i] =
+                (sink_ && sink_->sdo_pos_f32(i, p)) ? double(p) : 0.0;
+          }
+        }
+        compute_gravity(qsrc, tau_ff.data());
+      }
+    }
+    Eigen::VectorXd tau_total =
+        (tau_ff + tau_extra).eval() * f;
+    for (int i = 0; i < n; ++i) {
+      sink_->send_mit(i, float(q_cmd[i]), float(qd_cmd[i]),
+                      float(kp[i] * f), float(kd[i] * f),
+                      float(tau_total[i]));
+    }
+  } else {
+    // posvel: vlim = override (enabled flag) else pv_vlim adopted.
+    double vlim[6];
+    {
+      double buf[6];
+      uint64_t ep, src;
+      bool en_ov, en_pv;
+      shared_.state[CH_VLIM].read(buf, &ep, &en_ov, &src);
+      if (en_ov) {
+        std::memcpy(vlim, buf, sizeof(vlim));
+      } else {
+        shared_.state[CH_PV_VLIM].read(buf, &ep, &en_pv, &src);
+        std::memcpy(vlim, buf, sizeof(vlim));
+      }
+    }
+    for (int i = 0; i < n; ++i)
+      sink_->send_pos_vel(i, float(q_cmd[i]), float(vlim[i]));
+  }
+  send_count_.fetch_add(n);
+
+  monitor_tick(now, sd, q_meas, meas_ok);
+}
+
+void RtLoopCore::tick(double now) {
+  const int n = cfg_.n;
+  const bool owned = estop_active_.load() || teach_active_.load();
+  double cb_ms = 0.0;
+  tau_extra0_ = 0.0;  // python clears _tau_ff_extra at the top of every tick
+
+  // measured feedback for trace + monitor: read the cached states once.
+  auto read_meas = [&]() {
+    bool all_ok = true;
+    for (int i = 0; i < n; ++i) {
+      RtMotorState st;
+      meas_ok_[i] = sink_ && sink_->get_state(i, st) &&
+                    std::isfinite(st.pos);
+      if (meas_ok_[i]) {
+        q_meas_[i] = double(st.pos);
+        v_meas_[i] = st.vel;
+        tau_meas_[i] = st.torq;
+      } else {
+        all_ok = false;
+      }
+    }
+    return all_ok;
+  };
+
+  if (owned) {
+    // estop/teach own the arm frame: the whole tick is the existing
+    // Python branch — blocking GIL acquire per task book 2a.
+    const double t0 = mono_s();
+    {
+      py::gil_scoped_acquire gil;
+      if (!owned_cb_.is_none()) owned_cb_(now, cfg_.dt);
+    }
+    cb_ms = (mono_s() - t0) * 1e3;
+    (void)read_meas();
+  } else {
+    const double t0 = mono_s();
+    // drain-only poll once per tick (the _send_arm_frame poll=True
+    // equivalent); the SDK path does explicit requests inside the
+    // frame computation.
+    const bool sdk_path = !(cfg_.fric_on || cfg_.iner_on);
+    if (sink_) {
+      if (sdk_path)
+        sink_->request_feedback();
+      else
+        sink_->poll_feedback();
+    }
+    const bool meas_ok = read_meas();
+    tick_normal(now, q_meas_, meas_ok);
+    cb_ms = (mono_s() - t0) * 1e3;
+    // es.record(q_cmd, t) — only when an estop is attached (python:
+    // `if es is not None: es.record(...)`). Batched through the bridge.
+    if (estop_attached_.load()) {
+      double q_buf[6];
+      {
+        uint64_t ep, src;
+        bool en;
+        shared_.state[CH_Q_TARGET].read(q_buf, &ep, &en, &src);
+      }
+      RtEvent e{};
+      e.type = EV_ES_RECORD;
+      e.t = now;
+      for (int i = 0; i < 6; ++i) e.v[i] = q_buf[i];
+      events_.push(e);
+    }
+    // gripper tick: latest-wins signal for the python bridge.
+    RtEvent g{};
+    g.type = EV_GRIPPER_TICK;
+    g.t = now;
+    g.v[0] = cfg_.dt;
+    {
+      const uint64_t s = grip_seq_.load(std::memory_order_relaxed) + 1;
+      grip_slot_ = g;
+      grip_seq_.store(s, std::memory_order_release);
+    }
+  }
+
+  if (trace_.enabled()) {
+    double q_buf[6], qd_buf[6];
+    {
+      uint64_t ep, src;
+      bool en;
+      shared_.state[CH_Q_TARGET].read(q_buf, &ep, &en, &src);
+      shared_.state[CH_QD_TARGET].read(qd_buf, &ep, &en, &src);
+    }
+    float qm[6], vm[6], tm[6];
+    for (int i = 0; i < 6; ++i) {
+      qm[i] = float(q_meas_[i]);
+      vm[i] = v_meas_[i];
+      tm[i] = tau_meas_[i];
+    }
+    // post-tick gen (python reads st_stream.gen at record time)
+    RtStream::Desc sd_now;
+    int64_t gen_now = -1;
+    if (stream_.read_desc(sd_now)) gen_now = int64_t(sd_now.gen);
+    double gpos, gtgt;
+    int gstate;
+    bool gvalid;
+    trace_.grip_snapshot(gpos, gtgt, gstate, gvalid);
+    (void)gvalid;  // grip_valid_ already gates the write in trace_.tick
+    trace_.tick(now, gen_now, float(cb_ms), q_buf, qd_buf, meas_ok_, qm,
+                vm, tm, tau_extra0_, gpos, gtgt, gstate);
+  }
+}
+
+void RtLoopCore::run_loop() {
+  running_.store(true);
+  stop_.store(false);
+  if (cfg_.rt_priority > 0) {
+    sched_param sp{cfg_.rt_priority};
+    (void)sched_setscheduler(0, SCHED_FIFO, &sp);  // best effort
+  }
+  const double dt = cfg_.dt;
+  double t_next = mono_s();
+  while (!stop_.load(std::memory_order_acquire) &&
+         ext_running_.load(std::memory_order_acquire)) {
+    const double t_start = mono_s();
+    try {
+      tick(t_start);
+    } catch (...) {
+      // python loop re-raises when still running — same here: stop only
+      // when a stop was requested; otherwise let it propagate out of the
+      // thread so the python caller sees it.
+      if (!stop_.load()) {
+        running_.store(false);
+        throw;
+      }
+    }
+    ticks_.fetch_add(1);
+    t_next += dt;
+    const double now = mono_s();
+    if (now - t_next > 3.0 * dt) {
+      t_next = now;
+      st_overruns_.fetch_add(1);
+    }
+    const double rem = t_next - now;
+    if (rem > 0.0) sleep_until(t_next);
+  }
+  running_.store(false);
+}
+
+MockMotorAbi::~MockMotorAbi() = default;
+
+void RtLoopCore::stop_and_join() {
+  stop_.store(true);
+  // wait until the loop observes the flag (<= 2 ticks)
+  const double deadline = mono_s() + 4.0 * cfg_.dt + 0.02;
+  while (running_.load() && mono_s() < deadline)
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
+}  // namespace rebot

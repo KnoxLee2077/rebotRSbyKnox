@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "ik_planner_core.hpp"
+#include "rt_loop_core.hpp"
 #include "seqlock_vec.hpp"
 
 namespace py = pybind11;
@@ -327,4 +328,292 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
              self.publish(ch, v.data());
            })
       .def("sync_baseline", &rebot::RtSharedState::sync_baseline);
+
+  // ---------------------------------------------------------------------
+  // T6: RtLoopCore — C++ 500 Hz loop + ABI sink + mock + python sink.
+  // ---------------------------------------------------------------------
+  py::class_<rebot::MotorSink, std::shared_ptr<rebot::MotorSink>>(m,
+                                                                "MotorSink");
+
+  py::class_<rebot::AbiMotorSink, rebot::MotorSink,
+             std::shared_ptr<rebot::AbiMotorSink>>(m, "AbiMotorSink")
+      // ctrl_ptr/handle_ptrs: raw integer pointers from the live
+      // motorbridge objects (controller._ptr, motor._ptr).
+      .def(py::init([](uintptr_t ctrl_ptr,
+                       const std::vector<uintptr_t>& handle_ptrs,
+                       const std::string& expect_version) {
+             rebot::AbiFnTable t;
+             std::string err;
+             if (!rebot::load_abi_fn_table(t, expect_version, err))
+               throw py::value_error(err);
+             std::vector<void*> h;
+             h.reserve(handle_ptrs.size());
+             for (uintptr_t p : handle_ptrs)
+               h.push_back(reinterpret_cast<void*>(p));
+             return std::make_shared<rebot::AbiMotorSink>(
+                 t, reinterpret_cast<void*>(ctrl_ptr), std::move(h));
+           }),
+           py::arg("controller_ptr"), py::arg("handle_ptrs"),
+           py::arg("expect_version") = "0.5.6");
+
+  py::class_<rebot::MockMotorAbi, std::shared_ptr<rebot::MockMotorAbi>>(
+      m, "MockMotorAbi")
+      .def(py::init<int>(), py::arg("n_arm") = 6)
+      .def("make_sink",
+           [](rebot::MockMotorAbi& self) {
+             std::vector<void*> h;
+             for (int i = 0; i < 6; ++i) h.push_back(self.handle(i));
+             return std::make_shared<rebot::AbiMotorSink>(
+                 self.table(), self.controller(), std::move(h));
+           })
+      .def("set_state", &rebot::MockMotorAbi::set_state, py::arg("i"),
+           py::arg("pos"), py::arg("vel"), py::arg("torq"),
+           py::arg("has_value") = true)
+      .def("set_fault", &rebot::MockMotorAbi::set_fault)
+      .def("set_plant", &rebot::MockMotorAbi::set_plant)
+      .def("tick_plant", &rebot::MockMotorAbi::tick_plant)
+      .def("sent_count", &rebot::MockMotorAbi::sent_count)
+      .def("sent_frame",
+           [](rebot::MockMotorAbi& self, int i, int k) {
+             const rebot::MockSentFrame f = self.sent_at(i, k);
+             return py::dict(py::arg("kind") = f.kind, py::arg("pos") = f.pos,
+                             py::arg("vel") = f.vel, py::arg("kp") = f.kp,
+                             py::arg("kd") = f.kd, py::arg("tau") = f.tau,
+                             py::arg("vlim") = f.vlim, py::arg("t") = f.t);
+           })
+      .def("sent_time", &rebot::MockMotorAbi::sent_time)
+      .def("poll_count", &rebot::MockMotorAbi::poll_count)
+      .def("request_count", &rebot::MockMotorAbi::request_count)
+      .def("clear_frames", &rebot::MockMotorAbi::clear_frames);
+
+  py::class_<rebot::PyCallbackMotorSink, rebot::MotorSink,
+             std::shared_ptr<rebot::PyCallbackMotorSink>>(m,
+                                                        "PyCallbackMotorSink")
+      .def(py::init<py::object, std::vector<py::object>>(),
+           py::arg("poll_obj"), py::arg("motors"));
+
+  py::class_<rebot::RtLoopCore, std::shared_ptr<rebot::RtLoopCore>>(
+      m, "RtLoopCore")
+      .def(py::init([](const std::string& urdf_path,
+                       const std::string& ee_frame, int n_ctrl,
+                       const py::dict& d) {
+             rebot::RtLoopConfig c;
+             auto num = [&](const char* k, double& dst) {
+               if (d.contains(k)) dst = py::cast<double>(d[k]);
+             };
+             auto flag = [&](const char* k, bool& dst) {
+               if (d.contains(k)) dst = py::cast<bool>(d[k]);
+             };
+             num("dt", c.dt);
+             if (d.contains("rt_priority"))
+               c.rt_priority = py::cast<int>(d["rt_priority"]);
+             if (d.contains("mode"))
+               c.mode_mit = py::cast<std::string>(d["mode"]) == "mit";
+             flag("use_gravity_ff", c.use_gravity_ff);
+             num("vel_ff_gain", c.vel_ff_gain);
+             num("vel_ff_max", c.vel_ff_max);
+             if (d.contains("n")) c.n = py::cast<int>(d["n"]);
+             if (d.contains("friction")) {
+               const py::dict f = py::cast<py::dict>(d["friction"]);
+               auto fn = [&](const char* k, double& dst) {
+                 if (f.contains(k)) dst = py::cast<double>(f[k]);
+               };
+               if (f.contains("enabled")) c.fric_on = py::cast<bool>(f["enabled"]);
+               fn("fc_pos", c.fric_fc_pos);
+               fn("fc_neg", c.fric_fc_neg);
+               fn("fs_max", c.fric_fs);
+               fn("v_s", c.fric_vs);
+               fn("scale", c.fric_scale);
+               fn("overshoot_rad", c.fric_overshoot_rad);
+             }
+             if (d.contains("inertia")) {
+               const py::dict f = py::cast<py::dict>(d["inertia"]);
+               if (f.contains("enabled")) c.iner_on = py::cast<bool>(f["enabled"]);
+               if (f.contains("scale")) c.iner_scale = py::cast<double>(f["scale"]);
+               if (f.contains("acc_clip"))
+                 c.iner_acc_clip = py::cast<double>(f["acc_clip"]);
+               if (f.contains("tau_clip"))
+                 c.iner_tau_clip = py::cast<Eigen::VectorXd>(f["tau_clip"]);
+             }
+             if (d.contains("monitor")) {
+               const py::dict f = py::cast<py::dict>(d["monitor"]);
+               if (f.contains("enabled")) c.mon_enabled = py::cast<bool>(f["enabled"]);
+               if (f.contains("track_err_rad"))
+                 c.mon_track_err_rad = py::cast<double>(f["track_err_rad"]);
+               if (f.contains("track_hold_s"))
+                 c.mon_track_hold_s = py::cast<double>(f["track_hold_s"]);
+               if (f.contains("limit_overshoot_rad"))
+                 c.mon_limit_overshoot_rad =
+                     py::cast<double>(f["limit_overshoot_rad"]);
+               if (f.contains("active_tail_s"))
+                 c.mon_active_tail_s = py::cast<double>(f["active_tail_s"]);
+             }
+             if (d.contains("lo")) c.lo = py::cast<Eigen::VectorXd>(d["lo"]);
+             if (d.contains("hi")) c.hi = py::cast<Eigen::VectorXd>(d["hi"]);
+             if (c.iner_tau_clip.size() == 0)
+               c.iner_tau_clip = Eigen::VectorXd::Constant(c.n, 1.5);
+             return std::make_shared<rebot::RtLoopCore>(urdf_path, ee_frame,
+                                                      n_ctrl, c);
+           }),
+           py::arg("urdf_path"), py::arg("ee_frame") = "gripper_end",
+           py::arg("n_ctrl") = 6, py::arg("config") = py::dict())
+      .def_property_readonly(
+          "shared",
+          [](rebot::RtLoopCore& self) -> rebot::RtSharedState& {
+            return self.shared();
+          },
+          py::return_value_policy::reference_internal)
+      .def("set_sink", &rebot::RtLoopCore::set_sink)
+      .def("set_owned_branch_cb", &rebot::RtLoopCore::set_owned_branch_cb)
+      .def("set_gripper_cb", &rebot::RtLoopCore::set_gripper_cb)
+      .def("set_estop_active", &rebot::RtLoopCore::set_estop_active)
+      .def("set_teach_active", &rebot::RtLoopCore::set_teach_active)
+      .def("set_estop_latched", &rebot::RtLoopCore::set_estop_latched)
+      .def("set_estop_attached", &rebot::RtLoopCore::set_estop_attached)
+      .def("set_external_running",
+           &rebot::RtLoopCore::set_external_running)
+      .def("set_hold_fade", &rebot::RtLoopCore::set_hold_fade)
+      .def("hold_fade", &rebot::RtLoopCore::hold_fade)
+      .def("notify_estop", &rebot::RtLoopCore::notify_estop)
+      .def("run_loop",
+           [](rebot::RtLoopCore& self) {
+             py::gil_scoped_release g;
+             self.run_loop();
+           })
+      .def("request_stop", &rebot::RtLoopCore::request_stop)
+      .def("stop_and_join",
+           [](rebot::RtLoopCore& self) {
+             py::gil_scoped_release g;
+             self.stop_and_join();
+           })
+      .def_property_readonly("is_running", &rebot::RtLoopCore::is_running)
+      .def("ticks", &rebot::RtLoopCore::ticks)
+      .def_property_readonly(
+          "overruns",
+          [](const rebot::RtLoopCore& self) {
+            return self.stat_overruns().load();
+          })
+      // --- stream facade -------------------------------------------------
+      .def("stream_load",
+           [](rebot::RtLoopCore& self, const Eigen::MatrixXd& Q,
+              const Eigen::MatrixXd& V, const Eigen::MatrixXd& A, double dt,
+              double t0) {
+             self.stream().load(Q, V, A, dt, t0);
+             return self.stream().gen();
+           })
+      .def("stream_clear", [](rebot::RtLoopCore& self) {
+        self.stream().clear();
+      })
+      .def("stream_cut",
+           [](rebot::RtLoopCore& self, double now, double stop_s) {
+             self.stream().cut(now, stop_s);
+           })
+      .def("stream_eval",
+           [](rebot::RtLoopCore& self, double now) {
+             rebot::RtStream::Desc sd;
+             if (!self.stream().read_desc(sd)) return py::object(py::none());
+             Eigen::VectorXd q(6), qd(6);
+             bool fin = false;
+             double u = 0.0;
+             if (!self.stream().eval(sd, now, q, qd, fin, &u))
+               return py::object(py::none());
+             return py::object(py::make_tuple(q, qd, fin, u));
+           })
+      .def("stream_eval_acc",
+           [](rebot::RtLoopCore& self, double now) {
+             rebot::RtStream::Desc sd;
+             Eigen::VectorXd a(6);
+             a.setZero();
+             if (self.stream().read_desc(sd))
+               self.stream().eval_acc(sd, now, a);
+             return a;
+           })
+      .def("stream_index",
+           [](rebot::RtLoopCore& self, double now) {
+             return self.stream().index(now);
+           })
+      .def("stream_end_time",
+           [](rebot::RtLoopCore& self) { return self.stream().end_time(); })
+      .def("stream_gen",
+           [](rebot::RtLoopCore& self) { return self.stream().gen(); })
+      .def("stream_done_gen",
+           [](rebot::RtLoopCore& self) {
+             return self.stream().done_gen_.load();
+           })
+      .def("stream_active",
+           [](rebot::RtLoopCore& self) { return self.stream().active(); })
+      .def("stream_wait_gen_end",
+           [](rebot::RtLoopCore& self, uint64_t gen, double timeout) {
+             py::gil_scoped_release g;
+             return self.stream().wait_gen_end(gen, timeout);
+           })
+      .def("stream_last_q",
+           [](rebot::RtLoopCore& self) {
+             if (!self.stream().last_q_valid_.load())
+               return py::object(py::none());
+             double buf[6];
+             if (!self.stream().last_q_.read(buf))
+               return py::object(py::none());
+             Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(buf, 6);
+             return py::object(py::cast(v));
+           })
+      .def("stream_last_qdd",
+           [](rebot::RtLoopCore& self) {
+             double buf[6] = {};
+             self.stream().last_qdd_.read(buf);
+             return Eigen::Map<Eigen::VectorXd>(buf, 6);
+           })
+      // --- events / grip bridge ------------------------------------------
+      .def("pop_event",
+           [](rebot::RtLoopCore& self) {
+             rebot::RtEvent e;
+             if (!self.pop_event(e)) return py::object(py::none());
+             py::list v;
+             for (double x : e.v) v.append(x);
+             return py::object(py::dict(py::arg("type") = e.type,
+                                        py::arg("t") = e.t,
+                                        py::arg("v") = v));
+           })
+      .def("events_dropped", &rebot::RtLoopCore::events_dropped)
+      .def("grip_poll",
+           [](rebot::RtLoopCore& self, uint64_t last_seen) {
+             rebot::RtEvent e;
+             uint64_t ls = last_seen;
+             if (self.poll_grip(e, ls))
+               return py::object(py::make_tuple(ls, py::cast(e.v[0])));
+             return py::object(py::make_tuple(ls, py::none()));
+           })
+      // --- motion trace ----------------------------------------------------
+      .def("trace_enable",
+           [](rebot::RtLoopCore& self, size_t capacity) {
+             self.trace().enable(capacity);
+           })
+      .def("trace_disable",
+           [](rebot::RtLoopCore& self) { self.trace().disable(); })
+      .def("trace_mark",
+           [](rebot::RtLoopCore& self, const std::string& label,
+              const std::string& meta_json, double t_wall) {
+             self.trace().mark(label, meta_json, t_wall);
+           })
+      .def("set_grip",
+           [](rebot::RtLoopCore& self, double pos, double target,
+              int state) { self.trace().set_grip(pos, target, state); })
+      .def("trace_dump",
+           [](rebot::RtLoopCore& self) {
+             std::vector<double> t;
+             Eigen::MatrixXf d;
+             if (!self.trace().dump_arrays(t, d))
+               return py::object(py::none());
+             py::list marks;
+             for (const auto& mk : self.trace().marks())
+               marks.append(py::make_tuple(
+                   std::get<0>(mk), std::get<1>(mk), std::get<2>(mk),
+                   std::get<3>(mk), std::get<4>(mk)));
+             return py::object(
+                 py::make_tuple(py::cast(t), py::cast(d), marks));
+           })
+      // --- model services (startup gate + tests) ---------------------------
+      .def("gravity", &rebot::RtLoopCore::gravity, py::arg("q"))
+      .def("rnea", &rebot::RtLoopCore::rnea, py::arg("q"), py::arg("qd"),
+           py::arg("qdd"));
 }

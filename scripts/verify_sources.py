@@ -1190,6 +1190,23 @@ ALLOWED_LOCAL_MODS = {
 #   tests/test_rt_state_proxy.py — T5 门禁：E3 五处整体重赋值不脱钩、
 #   1 万次多线程写对读 0 撕裂、NaN/Inf 拒写保旧值、自写自读、
 #   E6 外部写丢流语义一致。
+#   reBot-DevArm-Grasp/cpp_core/include/rt_loop_core.hpp +
+#   src/rt_loop_core.cpp — T6 500 Hz C++ 实时环：AbiFnTable 电机槽位
+#   抽象（motor_abi.h 函数表）+ MockMotorAbi（同表假电机，含二阶
+#   物理模型/丢帧注入）+ PyCallbackMotorSink（对照路径）；
+#   RtLoopCore 逐 tick：RtSharedState.consume() → estop/teach 归属
+#   （GIL owned 回调）→ 流 eval（E6 外部写丢流、done 清流、cut 柔刹）
+#   → MIT/POS_VEL 帧（重力 rnea 前馈、摩擦/惯性补偿、fade 缩放）
+#   → 监控（越限/跟踪误差）→ 36 列运动 trace；热路径零分配。
+#   reBot-DevArm-Grasp/utils/rt_backend.py — T6/T7 Python 侧胶水：
+#   RtStreamFacade（SetpointStream 兼容，load 保留相同 numpy 预处理，
+#   eval 走原生环）+ RtEventBridge（SPSC 事件队列排空：监控触发
+#   es.trigger、es.record 批次、最新胜 gripper tick、模式标志推入
+#   rt 原子量）+ owned_tick_factory（estop/teach 归属回调门控）。
+#   tests/test_rt_loop_core.py — T6 离线门禁：MIT/POS_VEL 帧内容、
+#   重力前馈、流 eval/done、E6 丢流、fade、监控越限、丢反馈不回退
+#   0.0、GIL 占有期发送不停（20 ms 窗口 ≥9 帧/3 ms 间隔）、
+#   owned 回调、facade 与 SetpointStream 逐位一致。
 
 
 def main() -> int:
