@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "ik_planner_core.hpp"
+#include "seqlock_vec.hpp"
 
 namespace py = pybind11;
 using rebot::IkAllSolution;
@@ -206,4 +207,124 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
           return se3_interp(to_se3(T0), to_se3(T1), u)
               .toHomogeneousMatrix();
         });
+
+  // ---------------------------------------------------------------------
+  // T5: single-writer SeqLock shared 6-vectors.
+  // ---------------------------------------------------------------------
+  py::class_<rebot::RtSharedState>(m, "RtSharedState")
+      .def(py::init<>())
+      .def_static("channel_names", [] {
+        py::list out;
+        for (int c = 0; c < rebot::CH_COUNT; ++c)
+          out.append(rebot::rt_channel_name(c));
+        return out;
+      })
+      // Python commit: exactly 6 finite doubles, or None (disable flag —
+      // the proxy layer only uses None for vlim_override). On any
+      // validation failure the previous committed value is kept.
+      .def("commit",
+           [](rebot::RtSharedState& self, const std::string& name,
+              py::object value) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             if (value.is_none()) {
+               double zeros[6] = {};
+               self.cmd[ch].write(zeros, false);
+               return;
+             }
+             Eigen::VectorXd v;
+             try {
+               v = py::cast<Eigen::VectorXd>(value);
+             } catch (const py::cast_error&) {
+               throw py::value_error(
+                   "shared vec6 commit needs a 6-element numeric sequence "
+                   "or None");
+             }
+             if (v.size() != 6)
+               throw py::value_error("shared vec6 must have exactly 6 "
+                                     "elements, got " +
+                                     std::to_string(v.size()));
+             if (!v.allFinite())
+               throw py::value_error("shared vec6 rejected NaN/inf; "
+                                     "previous value kept");
+             self.cmd[ch].write(v.data(), true);
+           })
+      // Raw slot reads -> (values | None, epoch). `read` implements the
+      // Python rule (pending cmd while unadopted, else live state).
+      .def("read_cmd",
+           [](rebot::RtSharedState& self, const std::string& name) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             double buf[6];
+             uint64_t ep;
+             bool en;
+             if (!self.cmd[ch].read(buf, &ep, &en))
+               throw py::value_error("torn cmd slot " + name);
+             Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(buf, 6);
+             return py::make_tuple(en ? py::cast(v) : py::none(), ep);
+           })
+      .def("read_state",
+           [](rebot::RtSharedState& self, const std::string& name) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             double buf[6];
+             uint64_t ep, src;
+             bool en;
+             if (!self.state[ch].read(buf, &ep, &en, &src))
+               throw py::value_error("torn state slot " + name);
+             Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(buf, 6);
+             return py::make_tuple(en ? py::cast(v) : py::none(), ep, src);
+           })
+      .def("read",
+           [](rebot::RtSharedState& self, const std::string& name) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             double cb[6], sb[6];
+             uint64_t cep = 0, sep = 0, ssrc = 0;
+             bool cen = true, sen = true;
+             const bool cok = self.cmd[ch].read(cb, &cep, &cen);
+             const bool sok = self.state[ch].read(sb, &sep, &sen, &ssrc);
+             if (cok && cep != ssrc) {  // pending python commit
+               Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(cb, 6);
+               return py::make_tuple(cen ? py::cast(v) : py::none(), cep);
+             }
+             if (sok) {
+               Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(sb, 6);
+               return py::make_tuple(sen ? py::cast(v) : py::none(), sep);
+             }
+             if (cok) {  // state never written (loop not started)
+               Eigen::VectorXd v = Eigen::Map<Eigen::VectorXd>(cb, 6);
+               return py::make_tuple(cen ? py::cast(v) : py::none(), cep);
+             }
+             throw py::value_error("unreadable channel " + name);
+           })
+      .def("epoch",
+           [](rebot::RtSharedState& self, const std::string& name) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             double buf[6];
+             uint64_t ep = 0;
+             self.cmd[ch].read(buf, &ep);
+             return ep;
+           })
+      // RT side: adopt pending cmd commits -> {channel: True} changed.
+      .def("consume",
+           [](rebot::RtSharedState& self) {
+             const uint64_t mask = self.consume();
+             py::dict out;
+             for (int c = 0; c < rebot::CH_COUNT; ++c)
+               if (mask & (1ull << c))
+                 out[rebot::rt_channel_name(c)] = true;
+             return out;
+           })
+      .def("publish",
+           [](rebot::RtSharedState& self, const std::string& name,
+              const Eigen::VectorXd& v) {
+             const int ch = rebot::rt_channel_index(name);
+             if (ch < 0) throw py::value_error("unknown channel " + name);
+             if (v.size() != 6 || !v.allFinite())
+               throw py::value_error("publish needs 6 finite values");
+             self.publish(ch, v.data());
+           })
+      .def("sync_baseline", &rebot::RtSharedState::sync_baseline);
 }

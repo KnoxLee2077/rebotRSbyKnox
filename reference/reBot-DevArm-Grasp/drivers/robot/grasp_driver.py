@@ -788,6 +788,14 @@ class GraspDriver:
         self._arm.connect()
         self._gripper_motor = self._gripper_group._mm[self._gripper_name]
         if self._arm_group:
+            # 20261124-01 T5: SeqLock proxies must be in place BEFORE
+            # mode_mit so its _mit_kp/_mit_kd re-assignment (E3) commits
+            # through the cmd slots instead of de-aliasing.
+            rt = getattr(self, "_rt_core", None)
+            if rt is not None:
+                from utils.rt_state_proxy import install_rt_state_proxies
+                install_rt_state_proxies(
+                    self._arm, self._arm_group, self._controller, rt)
             if self._controller._arm_control_mode == "mit":
                 self._arm_group.mode_mit(
                     kp=self._arm_group._mit_kp,

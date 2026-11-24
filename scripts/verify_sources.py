@@ -522,6 +522,9 @@ ALLOWED_LOCAL_MODS = {
         #   ease_out_alpha actually consumed by this segment — trace replay
         #   can tell alpha=0 (already un-warped) descend legs from legacy
         #   ease-out-warped ones (offline_check_side_ptp false-fail fix).
+        # + 20261124-01 T5/T7: install_rt_state_proxies BEFORE mode_mit
+        #   when _rt_core is attached (cpp rt_backend); python backend
+        #   unchanged.
         "drivers/robot/grasp_driver.py",
     },
 }
@@ -1163,6 +1166,30 @@ ALLOWED_LOCAL_MODS = {
 #   resolve_backend/build_planner，cpp 请求缺 .so 上电前报错）。
 #   reBot-DevArm-Grasp/utils/cpp_backend.py — 薄 shim 转发
 #   cpp_core.{is_available,resolve_backend,build_planner,build_info}。
+#   reBot-DevArm-Grasp/utils/base_frame_grasp.py —
+#   make_controller_ik_check 增 planner_backend kwarg（cpp 时 check
+#   委托 IkPlannerCore.solve_ik_checked 并挂 _cpp_planner/_py_peer；
+#   last_reason 语义逐位不变）。
+#   reBot-DevArm-Grasp/utils/side_gates.py — geodesic_q_samples/
+#   densify/_check_leg_clearance 检测 _cpp_planner 走 C++；
+#   _cpp_table_form 探针仅常数/平面 table_z 用 check_points_batch。
+#   reBot-DevArm-Grasp/tests/test_cpp_ik_planner_parity.py → 根
+#   tests/test_cpp_ik_planner_parity.py — T3/T4 门禁（dq<1e-6、
+#   g/rnea<1e-9、61 会话逐位一致、Rev.2.1 速度门禁）。
+#   docs/cpp_phase1_nonik_top10.json — Rev.2.1 非 IK 剩余耗时
+#   cProfile 前 10 项 + IK 路径独立计时存档。
+#   reBot-DevArm-Grasp/cpp_core/include/seqlock_vec.hpp — T5 单写者
+#   SeqLock 共享 6 维量：cmd 槽（仅 Python 写，带 epoch）+ state 槽
+#   （仅实时线程写）；consume() 按 epoch 变化做 E6 语义。
+#   reBot-DevArm-Grasp/utils/rt_state_proxy.py — T5 代理：
+#   install_rt_state_proxies 以 __class__ 动态子类安装数据描述符覆盖
+#   controller._q_target/_qd_target/_vlim_override 与
+#   arm_group._mit_kp/_mit_kd/_pv_vlim（isinstance 不变）；
+#   SyncedVec6Proxy 一致快照读/RMW 提交写（Python 侧按通道锁串行）；
+#   GraspDriver.start() 在 mode_mit 之前安装。
+#   tests/test_rt_state_proxy.py — T5 门禁：E3 五处整体重赋值不脱钩、
+#   1 万次多线程写对读 0 撕裂、NaN/Inf 拒写保旧值、自写自读、
+#   E6 外部写丢流语义一致。
 
 
 def main() -> int:
