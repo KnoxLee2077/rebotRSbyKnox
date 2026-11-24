@@ -1,0 +1,130 @@
+{
+ "task": "20261124-01 Rev.2.1 non-IK residual",
+ "backend": "cpp",
+ "n_sessions": 13,
+ "profile_total_s": 0.19984468200000002,
+ "top_cumulative": [
+  {
+   "cum_ms": 199.84468200000003,
+   "self_ms": 120.45934700000001,
+   "calls": 26,
+   "func": "base_frame_grasp.py:66(flying_pixels)",
+   "cum_pct": 100.0
+  },
+  {
+   "cum_ms": 184.24332500000003,
+   "self_ms": 0.6900620000000001,
+   "calls": 13,
+   "func": "attitude_candidates.py:1504(_ctx_from_legacy_info)",
+   "cum_pct": 92.19325886290034
+  },
+  {
+   "cum_ms": 183.305968,
+   "self_ms": 4.187521,
+   "calls": 13,
+   "func": "ik_geometry.py:210(measure_block_frame)",
+   "cum_pct": 91.72421610898807
+  },
+  {
+   "cum_ms": 176.60403100000002,
+   "self_ms": 21.926544000000003,
+   "calls": 13,
+   "func": "ik_geometry.py:180(_top_cloud_base)",
+   "cum_pct": 88.37064325784762
+  },
+  {
+   "cum_ms": 169.48065300000002,
+   "self_ms": 2.054168,
+   "calls": 13,
+   "func": "base_frame_grasp.py:135(measure_top_surface_base)",
+   "cum_pct": 84.80618613609141
+  },
+  {
+   "cum_ms": 164.18458400000003,
+   "self_ms": 20.343919000000003,
+   "calls": 13,
+   "func": "base_frame_grasp.py:96(mask_cloud_base)",
+   "cum_pct": 82.15609360072939
+  },
+  {
+   "cum_ms": 147.146583,
+   "self_ms": 3.671075,
+   "calls": 13,
+   "func": "attitude_candidates.py:886(generate_candidates)",
+   "cum_pct": 73.63047218839678
+  },
+  {
+   "cum_ms": 140.49071700000002,
+   "self_ms": 3.293846,
+   "calls": 805,
+   "func": "base_frame_grasp.py:1107(_iter_steepest_poses)",
+   "cum_pct": 70.29995274029858
+  },
+  {
+   "cum_ms": 109.33767100000001,
+   "self_ms": 1.7693090000000002,
+   "calls": 611,
+   "func": "attitude_candidates.py:537(iter_steepest_candidates)",
+   "cum_pct": 54.71132376692415
+  },
+  {
+   "cum_ms": 96.694788,
+   "self_ms": 3.8473270000000004,
+   "calls": 881,
+   "func": "transforms.py:125(canonicalize_parallel_gripper_tcp_rotation)",
+   "cum_pct": 48.38496928329571
+  },
+  {
+   "cum_ms": 94.85326,
+   "self_ms": 82.321028,
+   "calls": 3164,
+   "func": "base_frame_grasp.py:1069(check)",
+   "cum_pct": 47.463489671443945
+  },
+  {
+   "cum_ms": 93.780138,
+   "self_ms": 3.207752,
+   "calls": 4,
+   "func": "attitude_candidates.py:1483(__call__)",
+   "cum_pct": 46.926511659689794
+  },
+  {
+   "cum_ms": 91.805361,
+   "self_ms": 16.791585,
+   "calls": 2760,
+   "func": "transforms.py:15(_nearest_rotation_matrix)",
+   "cum_pct": 45.93835576770564
+  },
+  {
+   "cum_ms": 66.35703500000001,
+   "self_ms": 7.498456000000001,
+   "calls": 1879,
+   "func": "transforms.py:110(rotation_matrix_to_euler_zyx)",
+   "cum_pct": 33.20430363015614
+  },
+  {
+   "cum_ms": 45.488394,
+   "self_ms": 27.061094,
+   "calls": 3054,
+   "func": "_linalg.py:1666(svd)",
+   "cum_pct": 22.761873643452766
+  }
+ ],
+ "note": "cProfile over cpp-backend replays (every-5th of 61 sessions, probe=False). Cumulative column is nested: top entries sub-total each other. IK path under cpp is ~10us/call; the residual ~30-40ms/session wall is measurement + candidate generation, out of the Rev.2.1 port scope.",
+ "ik_path_gate_Rev2.1": {
+  "solve_ik_checked_us_p50": {
+   "python": 3942,
+   "cpp": 105,
+   "speedup": 37.6
+  },
+  "geodesic20_chain_us_p50": {
+   "python": 6234,
+   "cpp": 166,
+   "speedup": 37.5,
+   "n_calls": 123,
+   "bitwise_match": 123
+  },
+  "gate": ">=20x",
+  "result": "PASS"
+ }
+}

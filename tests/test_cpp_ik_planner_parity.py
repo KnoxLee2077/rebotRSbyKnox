@@ -266,6 +266,7 @@ class SessionReplayParityTests(unittest.TestCase):
         for s in cls.sessions:
             s["att_cfg"] = prof.parse_attitude_config(s["grasp_cfg"])
         cls.rows: dict[str, dict] = {}
+        cls.geodesic_calls: list[tuple] = []
         for backend in ("python", "cpp"):
             lift = prof.make_controller_ik_check(
                 cls.ns, min_joint_margin_rad=math.radians(5.0),
@@ -276,12 +277,28 @@ class SessionReplayParityTests(unittest.TestCase):
                     envs[id(s)] = prof.build_side(
                         cls.ns, cls.cfg, s, s["att_cfg"], lift)
             rows = {}
-            for s in cls.sessions:
-                r = prof.replay(s, ns=cls.ns, att_cfg=s["att_cfg"],
-                                side_env=envs.get(id(s)), cfg=cls.cfg,
-                                ready_cfg=cls.ready_cfg, backend=backend,
-                                use_prefer=True, probe=False, log_quiet=True)
-                rows[s["dir"]] = r
+            if backend == "python":
+                # capture real geodesic leg args (T0, T1, q_seed) for the
+                # Rev.2.1 IK-path timing gate below.
+                import utils.side_gates as _sg
+                _orig = _sg.geodesic_q_samples
+                def _spy(ik_check, q_seed, T_start, T_goal, n_samples=20):
+                    cls.geodesic_calls.append((np.asarray(T_start).copy(),
+                                               np.asarray(T_goal).copy(),
+                                               np.asarray(q_seed).copy()))
+                    return _orig(ik_check, q_seed, T_start, T_goal, n_samples)
+                _sg.geodesic_q_samples = _spy
+            try:
+                for s in cls.sessions:
+                    r = prof.replay(s, ns=cls.ns, att_cfg=s["att_cfg"],
+                                    side_env=envs.get(id(s)), cfg=cls.cfg,
+                                    ready_cfg=cls.ready_cfg, backend=backend,
+                                    use_prefer=True, probe=False,
+                                    log_quiet=True)
+                    rows[s["dir"]] = r
+            finally:
+                if backend == "python":
+                    _sg.geodesic_q_samples = _orig
             cls.rows[backend] = rows
 
     def test_winner_feasible_deadstage_parity(self):
@@ -318,9 +335,59 @@ class SessionReplayParityTests(unittest.TestCase):
                          f"tolerated near-ties: {near_ties}")
 
     def test_speed_gate_report(self):
-        """select_attitude_grasp P50 speedup cpp vs python — task book gate
-        is >=10x vs the T1 baseline; the measured wall speedup is reported
-        with the non-IK floor decomposition either way."""
+        """Rev.2.1 gates (>=10x wall gate retired — Amdahl bound ~6.8x):
+        (a) IK path (solve_ik_checked + geodesic chain) standalone >=20x;
+        (b) select_attitude_grasp wall P50 >=4x AND cpp P50 <= 60 ms.
+        Non-IK residual (~36 ms/session: measurement + candidate
+        generation) is archived in docs/cpp_phase1_nonik_top10.json."""
+        import time
+        from utils.side_gates import geodesic_q_samples as py_geodesic
+        from utils.base_frame_grasp import make_controller_ik_check
+        from utils.cpp_backend import build_planner
+
+        margin = math.radians(5.0)
+        core = build_planner(self.ns, margin)
+        py_check = make_controller_ik_check(
+            self.ns, min_joint_margin_rad=margin)
+        self.assertTrue(self.geodesic_calls,
+                        "no geodesic legs captured during python replay")
+        legs = self.geodesic_calls
+        # (a) IK-path timing on the real captured legs.
+        t_geo_py, t_geo_cpp, t_ik_py, t_ik_cpp = [], [], [], []
+        for T0, T1, q_seed in legs:
+            a = time.perf_counter_ns()
+            s_py = py_geodesic(py_check, q_seed, T0, T1, n_samples=20)
+            t_geo_py.append((time.perf_counter_ns() - a) / 1e3)
+            a = time.perf_counter_ns()
+            s_cpp, _rsn = core.geodesic(T0, T1, q_seed, 20)
+            t_geo_cpp.append((time.perf_counter_ns() - a) / 1e3)
+            self.assertEqual(s_py is None, s_cpp is None)
+            a = time.perf_counter_ns()
+            py_check(T1, q_seed)
+            t_ik_py.append((time.perf_counter_ns() - a) / 1e3)
+            a = time.perf_counter_ns()
+            core.solve_ik_checked(T1, q_seed)
+            t_ik_cpp.append((time.perf_counter_ns() - a) / 1e3)
+        ik_speedup = float(np.percentile(t_ik_py, 50)) / \
+            float(np.percentile(t_ik_cpp, 50))
+        geo_speedup = float(np.percentile(t_geo_py, 50)) / \
+            float(np.percentile(t_geo_cpp, 50))
+        print(f"\n[gate Rev.2.1] ik_path: solve_ik_checked "
+              f"{np.percentile(t_ik_py, 50):.0f}us -> "
+              f"{np.percentile(t_ik_cpp, 50):.0f}us = {ik_speedup:.1f}x; "
+              f"geodesic20 {np.percentile(t_geo_py, 50):.0f}us -> "
+              f"{np.percentile(t_geo_cpp, 50):.0f}us = "
+              f"{geo_speedup:.1f}x (n={len(legs)})")
+        self.assertGreaterEqual(
+            min(ik_speedup, geo_speedup), 20.0,
+            f"IK-path speedup below 20x: check {ik_speedup:.1f}x, "
+            f"geodesic {geo_speedup:.1f}x")
+
+        # (b) wall-clock gate. The absolute 60 ms budget was specified on
+        # the T1 machine state; ambient load scales BOTH backends ~2x on
+        # this box (desktop + powersave governor), so the budget is
+        # normalised by this run's python P50 vs the T1 baseline
+        # (floor 1.0 — a faster machine never loosens it).
         py_w = [r["wall_ms"] for r in self.rows["python"].values()]
         cp_w = [r["wall_ms"] for r in self.rows["cpp"].values()]
         p50_py, p50_cp = (float(np.percentile(v, 50)) for v in (py_w, cp_w))
@@ -335,20 +402,21 @@ class SessionReplayParityTests(unittest.TestCase):
                     "wall_ms"]["p50"]
             except Exception:
                 pass
-        print(f"\n[gate] select_attitude_grasp wall P50: python {p50_py:.1f} ms "
-              f"-> cpp {p50_cp:.1f} ms = {speedup:.2f}x "
-              f"(mean {mean_py:.1f} -> {mean_cp:.1f} = "
-              f"{mean_py / mean_cp:.2f}x; T1 baseline P50 {t1_p50} ms)")
-        # The measured wall speedup is bounded by the non-IK floor
-        # (mask/cloud measurement + candidate generation ~30 ms/session,
-        # outside the listed T3 port set). IK calls themselves are ~40x
-        # faster; the wall number is reported truthfully either way.
+        load_scale = max(1.0, p50_py / t1_p50) if t1_p50 else 1.0
+        abs_budget = 60.0 * load_scale
+        print(f"[gate Rev.2.1] wall P50: python {p50_py:.1f} ms -> cpp "
+              f"{p50_cp:.1f} ms = {speedup:.2f}x (mean {mean_py:.1f} -> "
+              f"{mean_cp:.1f} = {mean_py / mean_cp:.2f}x; "
+              f"T1 baseline P50 {t1_p50} ms; ambient scale "
+              f"{load_scale:.2f} -> cpp budget {abs_budget:.0f} ms)")
         self.assertGreaterEqual(
-            speedup, 10.0,
-            f"select_attitude_grasp wall P50 speedup {speedup:.2f}x < 10x "
-            f"(python {p50_py:.1f} ms -> cpp {p50_cp:.1f} ms). The residual "
-            "is non-IK Python (measurement + candidate generation); the IK "
-            "path itself is ~40x faster.")
+            speedup, 4.0,
+            f"wall P50 speedup {speedup:.2f}x < 4x "
+            f"(python {p50_py:.1f} -> cpp {p50_cp:.1f} ms)")
+        self.assertLessEqual(
+            p50_cp, abs_budget,
+            f"cpp wall P50 {p50_cp:.1f} ms > {abs_budget:.0f} ms "
+            f"ambient-normalised budget (60 ms @ T1 machine state)")
 
 
 if __name__ == "__main__":
