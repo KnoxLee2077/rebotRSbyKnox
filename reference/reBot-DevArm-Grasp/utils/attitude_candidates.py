@@ -695,6 +695,69 @@ def compute_adaptive_pregrasp_offset_m(
     return float(np.clip(d_raw, lo, float(default_offset_m)))
 
 
+def compute_direct_landing_backoff_m(
+    *,
+    d_cand_m: float,
+    tilt_rad: float,
+    heading_offset_rad: float,
+    open_axis: str,
+    jaw_width_m: Optional[float] = None,
+    object_length_m: Optional[float] = None,
+    block_height_m: Optional[float] = None,
+    forward_push_m: float = 0.0,
+    fingertip_beyond_tcp_m: float = 0.0,
+    finger_half_thickness_m: float = 0.008,
+    front_clear_m: float = 0.020,
+    land_max_m: float = 0.076,
+    reachable_fn: Optional[Callable[[float], bool]] = None,
+) -> tuple[float, float]:
+    """2026-11-23 Phase-4 T3 (j1_aim_direct Step 3): the SAFE landing
+    back-off d_land for the single direct joint-PTP drop.
+
+    The direct chain skips the 35° observe waypoint, so the drop starts
+    from the high Ready pose — residual depth error on a long front face
+    could clip the leading edge mid-descent. d_land therefore widens the
+    front-face clearance to ``front_clear_m`` (>= 20 mm) through the same
+    compute_adaptive_pregrasp_offset_m geometry the Phase-3B adaptive
+    pregrasp uses, hard-clipped to ``[max(d_cand, 0.058), land_max_m]``
+    (tall blocks floor at ``max(d_cand, 0.062)``). The extra margin is
+    purely deterministic geometry — S6 later merges the identical scalar
+    ``extra_backoff_m = d_land - d_cand`` into its align move so the S7
+    push-in keeps the standard <=62 mm stroke.
+
+    ``reachable_fn(d_m) -> bool`` probes IK + _home_leg_clearance per
+    candidate; the ladder ``[d_want, 0.5*(d_want+d_cand), d_cand]`` returns
+    the FIRST reachable pair ``(d_land, extra_backoff_m)`` — a widened
+    margin must never kill an edge-reachable block. None -> trust d_want.
+    """
+    d_cand = float(d_cand_m)
+    d_want = float(compute_adaptive_pregrasp_offset_m(
+        default_offset_m=float(land_max_m),
+        front_clear_m=float(front_clear_m),
+        tilt_rad=float(tilt_rad),
+        heading_offset_rad=float(heading_offset_rad),
+        open_axis=str(open_axis),
+        jaw_width_m=jaw_width_m,
+        object_length_m=object_length_m,
+        block_height_m=block_height_m,
+        forward_push_m=float(forward_push_m),
+        fingertip_beyond_tcp_m=float(fingertip_beyond_tcp_m),
+        finger_half_thickness_m=float(finger_half_thickness_m),
+        offset_min_m=max(d_cand, 0.058),
+        high_block_min_m=max(d_cand, 0.062),
+    ))
+    d_want = float(min(max(d_want, d_cand), float(land_max_m)))
+    ladder = [d_want, 0.5 * (d_want + d_cand), d_cand]
+    for d in ladder:
+        d = float(d)
+        if reachable_fn is not None and not bool(reachable_fn(d)):
+            continue
+        return d, max(0.0, d - d_cand)
+    # d_cand itself unreachable -> stay on it (downstream IK gates own the
+    # final verdict); extra_backoff collapses to 0 -> legacy geometry.
+    return d_cand, 0.0
+
+
 def iter_param_candidates(
     ctx: AttitudeContext,
     cfg: AttitudeConfig,

@@ -481,6 +481,357 @@ def _print_report_b(rep: dict[str, Any]) -> None:
           f" need n>={MIN_N} and P95<{DY_P95_GATE_MM:.1f} mm)")
 
 
+# ---------------------------------------------------------------------------
+# Report C — j1_aim_direct admission gate (Phase-4 T0)
+# ---------------------------------------------------------------------------
+
+def _servo_log_for(sess: Path, info: dict[str, Any]) -> Optional[Path]:
+    candidates: list[Path] = []
+    sd = ((info.get("artifacts") or {}).get("servo_dir"))
+    if sd:
+        candidates.append(GRASP_ROOT / str(sd) / "servo_log.json")
+    candidates.append(sess / "servo" / "servo_log.json")
+    candidates.extend(sorted(sess.glob("attempt_*/servo/servo_log.json")))
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def report_c_j1_aim(log_root: Path, sessions: list[Path]) -> dict[str, Any]:
+    """2026-11-23 Phase-4 T0 (20261123-05 Rev.1): J1_AIM_GATE admission.
+
+    Counts REAL side_mode="j1_aim_direct" executions only — the incumbent
+    reobserve sessions stay as context rows, never as samples. Per direct
+    run: j1_aim.moved / dq_deg, S6 iter_0 |dy_raw_m| (the lateral bias the
+    J1-aimed frame still owes), land_adv_done hits and servo_target_lost
+    retreats. PASS iff n >= 10 AND |dy_tool_y| P95 < 10.0 mm."""
+    out: dict[str, Any] = {
+        "sessions_scanned": 0,
+        "direct_sessions": 0,
+        "reobserve_sessions": 0,
+        "j1_aim": {"moved": 0, "unmoved": 0, "dq_deg": []},
+        "dy_tool_y_m": [],
+        "land_adv_done": {"hits": 0, "checked": 0},
+        "servo_target_lost": 0,
+        "per_session": [],
+    }
+    for sess in sessions:
+        out["sessions_scanned"] += 1
+        info = _load_json(sess / "info.json") or {}
+        reo = info.get("reobserve") or {}
+        is_direct = str(reo.get("mode") or "") == "j1_aim_direct"
+        if not is_direct:
+            if isinstance(info.get("ready_observation"), dict):
+                out["reobserve_sessions"] += 1
+            continue
+        out["direct_sessions"] += 1
+        row: dict[str, Any] = {"session": sess.name}
+        ja = reo.get("j1_aim") or {}
+        if isinstance(ja, dict) and "moved" in ja:
+            out["j1_aim"]["moved" if ja.get("moved") else "unmoved"] += 1
+            if ja.get("dq_deg") is not None:
+                out["j1_aim"]["dq_deg"].append(float(ja["dq_deg"]))
+                row["j1_aim_dq_deg"] = float(ja["dq_deg"])
+            row["j1_aim_moved"] = bool(ja.get("moved"))
+        slog_p = _servo_log_for(sess, info)
+        dy0 = None
+        if slog_p is not None:
+            slog = _load_json(slog_p) or {}
+            iters = slog.get("iterations") or []
+            ent0 = next((e for e in iters
+                         if isinstance(e, dict)
+                         and int(e.get("iter", -1)) == 0), None)
+            if ent0 is not None:
+                diag = ent0.get("plane2d_diag") or {}
+                if diag.get("dy_raw_m") is not None:
+                    dy0 = float(diag["dy_raw_m"])
+            if "land_adv_done" in slog:
+                out["land_adv_done"]["checked"] += 1
+                out["land_adv_done"]["hits"] += int(
+                    bool(slog.get("land_adv_done")))
+                row["land_adv_done"] = bool(slog.get("land_adv_done"))
+        # Fallback: plane2d_diag may live under the top-level iterations
+        # only; also count exec status from info.json.
+        if dy0 is not None:
+            out["dy_tool_y_m"].append(dy0)
+            row["dy_raw_m"] = dy0
+        st = str(((info.get("execution") or {}).get("status")) or "")
+        if st == "servo_target_lost":
+            out["servo_target_lost"] += 1
+            row["servo_target_lost"] = True
+        out["per_session"].append(row)
+    out["dy_tool_y_stats_mm"] = _percentile_stats_mm(out["dy_tool_y_m"])
+    dq = out["j1_aim"]["dq_deg"]
+    out["j1_aim"]["dq_deg_stats"] = {
+        "n": len(dq),
+        "p50": float(np.percentile(np.abs(dq), 50)) if dq else float("nan"),
+        "max": float(np.max(np.abs(dq))) if dq else float("nan"),
+    }
+    verdict = direct_gate_verdict(
+        [abs(v) * 1000.0 for v in out["dy_tool_y_m"]])
+    out["verdict"] = {
+        "pass": verdict["pass"],
+        "n": verdict["n"],
+        "p95_mm": verdict["p95_mm"],
+        "verdict": ("J1_AIM_GATE: PASS" if verdict["pass"]
+                    else "J1_AIM_GATE: HOLD — keep side_mode=reobserve default"),
+    }
+    return out
+
+
+def _print_report_c(rep: dict[str, Any]) -> None:
+    print("=" * 72)
+    print("Report C — j1_aim_direct admission gate (Phase-4)")
+    print("=" * 72)
+    print(f"  sessions scanned             : {rep['sessions_scanned']}")
+    print(f"  direct sessions (n)          : {rep['direct_sessions']}"
+          f"   (reobserve/ready context: {rep['reobserve_sessions']})")
+    ja = rep["j1_aim"]
+    dq = ja["dq_deg_stats"]
+    print(f"  j1_aim moved/unmoved         : {ja['moved']}/{ja['unmoved']}"
+          f"   |dq_deg| P50={dq['p50']:.1f} max={dq['max']:.1f}")
+    st = rep["dy_tool_y_stats_mm"]
+    print(f"  |dy_tool_y| iter_0 n={st['n']:3d}  P50={st['p50']:6.2f} "
+          f"P90={st['p90']:6.2f} P95={st['p95']:6.2f} max={st['max']:6.2f} mm"
+          f"   (gate P95 < {DY_P95_GATE_MM:.1f} mm)")
+    la = rep["land_adv_done"]
+    rate = (100.0 * la["hits"] / la["checked"]) if la["checked"] else float("nan")
+    print(f"  land_adv_done hits           : {la['hits']}/{la['checked']}"
+          f" ({rate:.1f}%)")
+    print(f"  servo_target_lost retreats   : {rep['servo_target_lost']}")
+    v = rep["verdict"]
+    print(f"  {v['verdict']}   (n={v['n']}, P95={v['p95_mm']:.2f} mm,"
+          f" need n>={MIN_N} and P95<{DY_P95_GATE_MM:.1f} mm)")
+
+
+# ---------------------------------------------------------------------------
+# audit_kinematics_replay — reproducible q_aim -> pre6d_land -> pre6d ->
+# grasp6d replay on the real RS URDF (Phase-4 T0)
+# ---------------------------------------------------------------------------
+
+def audit_kinematics_replay(
+    sessions: list[Path],
+    *,
+    direct_front_clear_m: float = 0.020,
+    direct_land_max_m: float = 0.076,
+    log: Any = print,
+) -> dict[str, Any]:
+    """Replay the direct chain's joint-space legs on the real RS model.
+
+    Per --side session carrying final_grasp6d + object_top_xyz_m:
+      q_aim  = recorded ready q_deg with J1 := j1_needed_rad(obj_xy)
+      pre6d_land = T_g - tool_x * d_land (compute_direct_landing_backoff_m)
+      pre6d / grasp6d = the recorded endpoints (advance restores standard)
+    Checks: single-seed IK pass on q_aim->pre6d_land, _home_leg_clearance,
+    worst front_gap_m, and 5 seeded min-jerk S7 push-in replays'
+    max_line_dev_m vs the 3.0 mm contract. Returns {"status": "skipped"}
+    when the URDF or Log/stop data is unavailable."""
+    out: dict[str, Any] = {
+        "status": "skipped", "sessions": 0, "ik_pass": 0, "clear_pass": 0,
+        "front_gap_min_m": None, "s7_devs_m": [], "per_session": [],
+    }
+    root = Path(__file__).resolve().parents[1]
+    ctrl_root = root.parent / "reBotArm_control_py"
+    if str(ctrl_root.parent) not in sys.path:
+        sys.path.insert(0, str(ctrl_root.parent))
+    try:
+        from reBotArm_control_py.kinematics import (
+            compute_fk, get_end_effector_frame_id, load_robot_model,
+            pad_q_for_model)
+        from reBotArm_control_py.kinematics.inverse_kinematics import (
+            IKParams, solve_ik)
+    except Exception as exc:
+        out["reason"] = f"urdf_unavailable: {exc}"
+        return out
+    try:
+        model = load_robot_model()
+        data = model.createData()
+        fid = get_end_effector_frame_id(model)
+    except Exception as exc:
+        out["reason"] = f"model_load_failed: {exc}"
+        return out
+    try:
+        from utils.base_frame_grasp import j1_needed_rad
+        from utils.ik_candidates import ArmPlanner, FingerGeom, MotionLimits
+        from utils.safe_exit import _home_leg_clearance, _minjerk_traj
+        from utils.attitude_candidates import compute_direct_landing_backoff_m
+        from utils.camera_utils import load_hand_eye
+    except Exception as exc:
+        out["reason"] = f"utils_unavailable: {exc}"
+        return out
+
+    lim = MotionLimits()
+    finger = FingerGeom(half_span_m=0.04, beyond_tcp_m=0.012,
+                        finger_len_m=0.042, half_thickness_m=0.008)
+    try:
+        T_he, _m = load_hand_eye(root, "realsense")
+    except Exception:
+        T_he = None
+    planner = ArmPlanner(T_he, lim, finger, lambda x, y: 0.0,
+                         model=model, n=6)
+    ikp = IKParams(max_iter=200, tolerance=1e-4, step_size=0.5,
+                   damping=1e-6)
+
+    def _ik(T: np.ndarray, q_seed6: np.ndarray) -> Optional[np.ndarray]:
+        try:
+            import pinocchio as pin
+            r = solve_ik(model, data, fid,
+                         pin.SE3(np.asarray(T, dtype=np.float64)),
+                         pad_q_for_model(model, np.asarray(
+                             q_seed6, dtype=np.float64), 6),
+                         ikp, controlled_joints=6)
+        except Exception:
+            return None
+        if not getattr(r, "success", False):
+            return None
+        return np.asarray(r.q, dtype=np.float64)[:6].copy()
+
+    def _tcp_xyz(q6: np.ndarray) -> np.ndarray:
+        return np.asarray(compute_fk(
+            model, pad_q_for_model(model, np.asarray(
+                q6, dtype=np.float64), 6))[2][:3, 3], dtype=np.float64)
+
+    out["status"] = "ok"
+    for sess in sessions:
+        info = _load_json(sess / "info.json") or {}
+        g6d = _grasp6d(info)
+        pre6d = _pregrasp6d(info)
+        top = _object_top_ref(info)
+        asel = info.get("attitude_select") or {}
+        ro = info.get("ready_observation") or {}
+        q_deg = ro.get("q_deg") if isinstance(ro, dict) else None
+        if (g6d is None or pre6d is None or top is None
+                or q_deg is None or len(q_deg) < 6):
+            continue
+        out["sessions"] += 1
+        row: dict[str, Any] = {"session": sess.name}
+        try:
+            q_ready = np.radians(np.asarray(q_deg, dtype=np.float64)[:6])
+            q_aim = q_ready.copy()
+            q_aim[0] = float(j1_needed_rad(
+                (float(top[0]), float(top[1]))))
+            T_g = pose6d_to_mat4(*g6d)
+            T_p = pose6d_to_mat4(*pre6d)
+            tx = T_g[:3, 0]
+            d_cand = float(np.dot(T_g[:3, 3] - T_p[:3, 3], tx))
+            d_land, extra = compute_direct_landing_backoff_m(
+                d_cand_m=d_cand,
+                tilt_rad=math.radians(float(asel.get("tilt_deg") or 0.0)),
+                heading_offset_rad=math.radians(
+                    float(asel.get("heading_offset_deg") or 0.0)),
+                open_axis=str(asel.get("open_axis") or ""),
+                jaw_width_m=info.get("jaw_width_m"),
+                object_length_m=info.get("object_length_m"),
+                block_height_m=(
+                    float(top[2])
+                    - float((info.get("base_frame_grasp") or {})
+                            .get("z_floor_table_m") or 0.0)),
+                forward_push_m=float(
+                    (((info.get("grasp_cfg") or {})
+                      .get("attitude_select") or {})
+                     .get("param_sweep") or {})
+                    .get("forward_push_m", 0.0)),
+                fingertip_beyond_tcp_m=float(
+                    info.get("fingertip_beyond_tcp_m") or 0.0),
+                finger_half_thickness_m=0.008,
+                front_clear_m=float(direct_front_clear_m),
+                land_max_m=float(direct_land_max_m))
+            T_land = T_g.copy()
+            T_land[:3, 3] = T_g[:3, 3] - tx * d_land
+            row["d_cand_m"] = d_cand
+            row["d_land_m"] = d_land
+            row["advance_tool_x_m"] = extra
+            q_land = _ik(T_land, q_aim)
+            row["ik_land"] = q_land is not None
+            if q_land is not None:
+                out["ik_pass"] += 1
+                bad = _home_leg_clearance(planner, q_aim, q_land)
+                row["clearance"] = bad or "ok"
+                if bad is None:
+                    out["clear_pass"] += 1
+                # front_gap: measured front face via _ready_top_measure
+                frame = _ready_top_measure(sess, ro, info.get("K"))
+                if frame is not None:
+                    cx = np.asarray(frame["center_xy"],
+                                    dtype=np.float64).reshape(-1)[:2]
+                    rect = frame.get("top_rect_m") or (0.0, 0.0)
+                    es, el = _norm2(frame.get("e_short")), _norm2(
+                        frame.get("e_long"))
+                    txn = _norm2(tx)
+                    if (es is not None and el is not None and txn is not None
+                            and rect[0] > 0.0 and rect[1] > 0.0):
+                        half_ext = 0.5 * (
+                            float(rect[0]) * abs(float(np.dot(es, txn)))
+                            + float(rect[1]) * abs(float(np.dot(el, txn))))
+                        front_face = cx - txn * half_ext
+                        fingertip = (np.asarray(T_land[:3, 3][:2])
+                                     + txn * float(
+                                         info.get("fingertip_beyond_tcp_m")
+                                         or 0.0))
+                        gap = float(np.dot(front_face - fingertip, txn))
+                        row["front_gap_m"] = gap
+                        if (out["front_gap_min_m"] is None
+                                or gap < out["front_gap_min_m"]):
+                            out["front_gap_min_m"] = gap
+                # S7 push-in: pre6d -> grasp6d joint PTP, 5 seeded replays
+                q_pre = _ik(T_p, q_land)
+                if q_pre is not None:
+                    devs = []
+                    for k in range(5):
+                        seed = q_pre.copy()
+                        seed[5] += 0.03 * k
+                        q_g = _ik(T_g, seed)
+                        if q_g is None:
+                            continue
+                        pts = _minjerk_traj(q_pre, q_g, 0.8, dt=0.02)
+                        a, b = np.asarray(T_p[:3, 3]), np.asarray(T_g[:3, 3])
+                        seg = b - a
+                        L = float(np.linalg.norm(seg))
+                        dev = 0.0
+                        if L > 1e-9:
+                            for qq in pts:
+                                p = _tcp_xyz(qq)
+                                t = float(np.clip(
+                                    np.dot(p - a, seg) / (L * L), 0.0, 1.0))
+                                dev = max(dev, float(np.linalg.norm(
+                                    p - (a + t * seg))))
+                        devs.append(dev)
+                    if devs:
+                        row["s7_max_line_dev_m"] = max(devs)
+                        out["s7_devs_m"].extend(devs)
+            out["per_session"].append(row)
+        except Exception as exc:
+            row["error"] = str(exc)
+            out["per_session"].append(row)
+    devs = out["s7_devs_m"]
+    out["s7_line_dev_stats_m"] = {
+        "n": len(devs),
+        "max": float(np.max(devs)) if devs else float("nan"),
+        "pass_le_3mm": int(sum(1 for d in devs if d <= 0.003)),
+    }
+    return out
+
+
+def _print_replay(rep: dict[str, Any]) -> None:
+    print("=" * 72)
+    print("audit_kinematics_replay — q_aim->pre6d_land->pre6d->grasp6d (URDF)")
+    print("=" * 72)
+    if rep.get("status") != "ok":
+        print(f"  skipped: {rep.get('reason', 'no sessions')}")
+        return
+    n = rep["sessions"]
+    ik = (100.0 * rep["ik_pass"] / n) if n else float("nan")
+    cl = (100.0 * rep["clear_pass"] / n) if n else float("nan")
+    print(f"  sessions replayed            : {n}")
+    print(f"  q_aim->pre6d_land IK pass    : {rep['ik_pass']}/{n} ({ik:.1f}%)")
+    print(f"  _home_leg_clearance pass     : {rep['clear_pass']}/{n} ({cl:.1f}%)")
+    fg = rep.get("front_gap_min_m")
+    print(f"  front_gap_m worst            : "
+          f"{'n/a' if fg is None else f'{fg * 1000:+.2f} mm'}")
+    st = rep.get("s7_line_dev_stats_m") or {}
+    print(f"  S7 push-in max_line_dev_m    : n={st.get('n', 0)} "
+          f"max={st.get('max', float('nan')) * 1000:.2f} mm  "
+          f"<=3.0 mm pass {st.get('pass_le_3mm', 0)}/{st.get('n', 0)}")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--log-root", default=str(GRASP_ROOT / "Log" / "stop"),
@@ -495,6 +846,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     _print_report_a(rep_a)
     rep_b = report_b(log_root, sessions)
     _print_report_b(rep_b)
+    rep_c = report_c_j1_aim(log_root, sessions)
+    _print_report_c(rep_c)
+    rep_replay = audit_kinematics_replay(sessions)
+    _print_replay(rep_replay)
     return 0
 
 

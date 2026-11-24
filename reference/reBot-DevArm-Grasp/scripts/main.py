@@ -111,6 +111,8 @@ from utils.safe_exit import (  # noqa: E402  — original names stay on this mod
     _move_ready,
     _update_ready_cfg_for_j1,
     _wait_motion,
+    _exit_clearance_planner,
+    _home_leg_clearance,
     safe_exit,
 )
 import utils.safe_exit as _safe_exit_mod
@@ -127,9 +129,11 @@ from utils.grasp_flow import (  # re-export: tests/ scripts patch scripts.main.*
     get_max_joint_vel, get_max_joint_jerk,
     _print_best_grasp, _tracking_report, _to_jsonable,
     _move_ready_g, parse_j1lead_config, set_j1lead_config, _trace_mark,
+    rotate_j1_to_rad, _j1_aim_at_ready, parse_side_reobserve_cfg,
     parse_descend_lin_vel_m_s, parse_to_pregrasp_lin_vel_m_s,
     parse_descend_min_duration_s, parse_descend_ease_out_alpha,
     parse_settle_s, parse_side_descend)
+import utils.global_cam_bridge as gcb  # 2026-11-23-06: global desk cam bridge
 from utils.side_gates import build_side_env, side_confirm_prompt  # --side safety layer
 from utils.teach_flow import (
     _parse_teach_joints, _create_free_j1_teach_lock, _mount_free_j1,
@@ -137,7 +141,8 @@ from utils.teach_flow import (
     _teach_retreat6d, _write_stop_info, _compute_alt_modes, _pick_taught_object,
     _teach_close_grasp, _teach_carry_to_ready, _teach_release, _stop_inspection)
 from utils.attitude_candidates import (  # attitude_select (scored mode)
-    apply_side_preset, kinematics_for, lift_after_grasp, parse_attitude_config,
+    apply_side_preset, compute_direct_landing_backoff_m, kinematics_for,
+    lift_after_grasp, parse_attitude_config,
     select_attitude_grasp, servo_allowed)
 
 
@@ -623,6 +628,16 @@ def parse_args() -> argparse.Namespace:
              "other weights unchanged",
     )
     parser.add_argument(
+        "--side-mode",
+        choices=("reobserve", "j1_aim_direct"),
+        default=None,
+        help="only with --side: override reobserve.side_mode for this run "
+             "(yaml untouched). 'j1_aim_direct' = Phase-4 gray rollout: "
+             "Ready J1-aim resnap -> select(q_aim) -> confirm -> one PTP "
+             "to the landing pregrasp -> S6 calibrate -> S7 push-in. "
+             "Default stays 'reobserve' until Report C gates it in.",
+    )
+    parser.add_argument(
         "--no-estop",
         dest="no_estop",
         action="store_true",
@@ -632,6 +647,21 @@ def parse_args() -> argparse.Namespace:
         "--log",
         action="store_true",
         help="详细记录：500 Hz 轨迹 npz + 拍照/掩码/候选图 -> Log/",
+    )
+    parser.add_argument(
+        "--global-cam",
+        action="store_true",
+        help="enable the portable global desk camera (UVC) as a wrist-blind-spot "
+             "helper: B = 放纸1秒共视借桥标定当前机位; G on a wrist-empty view "
+             "turns J1 toward the global target, then the wrist chain re-snaps "
+             "and owns the grasp (global pixels never feed a descend move)",
+    )
+    parser.add_argument(
+        "--global-device",
+        default=None,
+        metavar="PATH",
+        help="override global_camera.device (default: auto-detect "
+             "/dev/v4l/by-id/*Insta360*video-index0)",
     )
     return parser.parse_args()
 
@@ -699,6 +729,9 @@ def main() -> int:
         return 2
     if args.side_bias is not None and not args.side:
         print("[Error] --side-bias only applies together with --side")
+        return 2
+    if args.side_mode is not None and not args.side:
+        print("[Error] --side-mode only applies together with --side")
         return 2
     if args.side_bias is not None and not (0.0 <= float(args.side_bias) <= 5.0):
         print(f"[Error] --side-bias must be in [0, 5], got {args.side_bias}")
@@ -793,6 +826,18 @@ def main() -> int:
     # _j1_lead's clearance/verify/monitor limits read the ACTIVE config.
     set_j1lead_config(cfg)
 
+    # 2026-11-23 Phase-4 T1 (20261123-05 Rev.1): reobserve.side_mode contract
+    # — default "reobserve"; "j1_aim_direct" only via --side-mode / explicit
+    # yaml. Illegal mode/numeric refuses BEFORE any motor is powered.
+    try:
+        side_reobs_cfg = parse_side_reobserve_cfg(
+            ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+            .get("reobserve"),
+            getattr(args, "side_mode", None))
+    except ValueError as exc:
+        print(f"[Error] {exc}")
+        return 2
+
     robot_cfg = cfg.get("robot", {})
     ensure_rebot_sdk_in_syspath(robot_cfg.get("repo_root"))
     try:
@@ -839,6 +884,11 @@ def main() -> int:
     estop_hotkeys: Any = None
     estop_warn = ""
     need_ready = False
+    # 2026-11-23-06 T4: global desk camera state (None = feature dark).
+    global_cam: Optional[Any] = None
+    gcam_intr: Optional[Any] = None
+    gcam_bridge: Optional[Any] = None
+    gcam_dir: Optional[Path] = None
 
     try:
         cam.open()
@@ -850,6 +900,46 @@ def main() -> int:
         if T_hand_eye is None or hand_eye_mode != "eye_in_hand":
             print("[WARN] Hand-eye calibration unavailable; grasp execution disabled")
             T_hand_eye = None
+
+        # 2026-11-23-06 T4: portable global desk camera — off unless
+        # --global-cam / global_camera.enabled. Latest-frame BGR slot only
+        # (0 GPU, no background inference; a single on-demand model.predict
+        # runs inside B/G). Every failure degrades to global_cam=None so
+        # wrist-only mode stays untouched.
+        gcam_cfg = dict(cfg.get("global_camera") or {})
+        if args.global_cam or bool(gcam_cfg.get("enabled", False)):
+            try:
+                gcam_dir = PROJECT_ROOT / "config" / "calibration" / str(
+                    gcam_cfg.get("calib_name", "insta360"))
+                _gw = int(gcam_cfg.get("width", 1920))
+                _gh = int(gcam_cfg.get("height", 1080))
+                dev = args.global_device or gcam_cfg.get("device") or gcb.find_insta()
+                global_cam = gcb.GlobalCamera(
+                    dev, width=_gw, height=_gh, fps=int(gcam_cfg.get("fps", 30)))
+                global_cam.start()
+                gcam_intr = gcb.load_or_estimate_global_intrinsics(
+                    gcam_dir, width=_gw, height=_gh,
+                    default_hfov_deg=float(gcam_cfg.get("default_hfov_deg", 86.0)))
+                gcam_bridge = gcb.load_bridge_extrinsics(gcam_dir / "bridge_extrinsics.npz")
+                if gcam_bridge is None:
+                    print("[GlobalCam][WARN] 尚未存在外参 bridge_extrinsics.npz —— "
+                          "请将 aruco100x100.pdf 平放于前方桌面后在窗口按 B 键一键标定")
+                else:
+                    _c = gcam_bridge.T_global2base[:3, 3]
+                    print(f"[GlobalCam] 已载入机位外参 xyz="
+                          f"({_c[0]:+.3f},{_c[1]:+.3f},{_c[2]:+.3f}) m —— B 键可随时放纸重标")
+                _aruco_cfg = (cfg.get("calibration") or {}).get("aruco") or {}
+                cam.setup_aruco(
+                    marker_length_m=float(_aruco_cfg.get("marker_length_m", 0.1)),
+                    dict_id=int(_aruco_cfg.get("dict_id", 0)),
+                    target_marker_id=_aruco_cfg.get("target_marker_id", 0))
+            except Exception as exc:
+                print(f"[GlobalCam][WARN] 初始化失败（{exc}）——回退腕部单相机模式")
+                if global_cam is not None:
+                    global_cam.close()
+                global_cam = None
+                gcam_intr = None
+                gcam_bridge = None
 
         yolo_cfg = cfg.get("yolo", {})
         gp_cfg = cfg.get("grasp_pipeline", {})
@@ -1219,6 +1309,72 @@ def main() -> int:
                 last_display = None
                 continue
 
+            if key in (ord("b"), ord("B")):
+                # 2026-11-23-06 T4: 放纸一键共视借桥标定 — UI-level only,
+                # the arm itself never moves (J1 is just stiffened so its
+                # FK pose is exact, then released compliant again).
+                if global_cam is None or gcam_intr is None or gcam_dir is None:
+                    print("[B] 全局相机未启用（--global-cam 或 global_camera.enabled）")
+                    continue
+                if need_ready:
+                    print("[B] 机械臂不在待命位——先按 G 回 ready 再标定")
+                    continue
+                if T_hand_eye is None or grasp_driver is None:
+                    print("[B] 无 hand-eye 标定——无法计算腕部 T_marker2base")
+                    continue
+                try:
+                    if j1_soft_active:
+                        _ovr, _ok = _stiffen_j1_and_update_ready(
+                            j1_teach_session, controller, grasp_driver, cfg, ready_cfg, q_ready_orig)
+                        if _ok:
+                            ready_override_data = _ovr
+                        j1_soft_active = False
+                        j1_teach_session = None
+                    _aruco_cfg = (cfg.get("calibration") or {}).get("aruco") or {}
+                    _ml = float(_aruco_cfg.get("marker_length_m", 0.1))
+                    _did = int(_aruco_cfg.get("dict_id", 0))
+                    _tid = _aruco_cfg.get("target_marker_id", 0)
+                    _need = int(gcam_cfg.get("bridge_frames", 8))
+                    _min = int(gcam_cfg.get("bridge_min_valid", 5))
+                    _samples: list[tuple[np.ndarray, np.ndarray]] = []
+                    _deadline = time.monotonic() + 4.0
+                    while len(_samples) < _need and time.monotonic() < _deadline:
+                        _cbgr, _ = cam.get_frame()
+                        _gbgr, _gts, _gerr = global_cam.latest()
+                        if _cbgr is None or _gbgr is None:
+                            continue
+                        _pose_w = cam.detect_aruco(_cbgr)
+                        _pose_g = gcb.detect_marker_global(_gbgr, gcam_intr, _ml, _did, _tid)
+                        if _pose_w is None or _pose_g is None:
+                            continue
+                        _t_cb = _cam_to_base(T_hand_eye, grasp_driver, cfg)
+                        _samples.append((_t_cb @ _pose_w.T_marker2cam,
+                                         _pose_g.T_marker2cam))
+                    if len(_samples) < _min:
+                        print(f"[GlobalCam] 共视帧不足 {len(_samples)}/{_min} —— "
+                              "请把 aruco100x100.pdf 平放在双相机视野内重试")
+                    else:
+                        try:
+                            _ext = gcb.solve_bridge_extrinsics(_samples)
+                        except ValueError as exc:
+                            print(f"[GlobalCam] 借桥解算拒绝：{exc}")
+                        else:
+                            gcb.save_bridge_extrinsics(
+                                gcam_dir / "bridge_extrinsics.npz", _ext)
+                            gcam_bridge = _ext
+                            _c = _ext.T_global2base[:3, 3]
+                            print(f"[GlobalCam] 借桥标定完成：相机基座 xyz="
+                                  f"({_c[0]:+.3f},{_c[1]:+.3f},{_c[2]:+.3f}) m，"
+                                  f"纸板桌面 Z={_ext.marker_z_base_m:.3f} m，"
+                                  f"帧间抖动={_ext.spread_m * 1000:.1f} mm，"
+                                  f"内参来源={gcam_intr.source} —— 已保存，请收走标定纸")
+                finally:
+                    if not need_ready:
+                        j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                            controller, grasp_driver, grasp_cfg, log=print)
+                        j1_soft_active = True
+                continue
+
             if key in (ord("g"), ord("G")):
                 _enter_motion_ui()   # T3+T4: quiesce the infer worker, then
                 # hook safe_exit's waits — the window stays alive through the
@@ -1301,6 +1457,114 @@ def main() -> int:
                     j1_limits=j1_limits,
                     j1_margin_rad=j1_margin_rad,
                 )
+                if best is None and (global_cam is not None
+                                     and gcam_bridge is not None
+                                     and gcam_intr is not None
+                                     and not need_ready):
+                    # 2026-11-23-06 T4: wrist blind spot — the desk camera
+                    # names a J1 look-at angle, the arm turns at safe ready
+                    # height, the wrist RGB-D re-snaps and (when it now sees
+                    # a target) falls into the unchanged precision chain
+                    # below. Global pixels never feed a descend move.
+                    _gbgr, _gts, _gerr = global_cam.latest()
+                    if _gbgr is None:
+                        print(f"[GlobalCam] 无有效全局帧（{_gerr or 'stale'}）——走原腕部诊断")
+                    else:
+                        _gres = model.predict(
+                            _gbgr, verbose=False,
+                            device=yolo_opts.get("device", "cpu"),
+                            conf=float(yolo_opts.get("conf", 0.25)),
+                            iou=float(yolo_opts.get("iou", 0.45)))
+                        _z_plane = float(
+                            gcam_bridge.marker_z_base_m
+                            if gcam_bridge.marker_z_base_m is not None
+                            else grasp_cfg.get("table_z_m", 0.0)
+                        ) + float(gcam_cfg.get("target_plane_offset_m", 0.015))
+                        _gtgt, _gstats = gcb.select_global_lookat_target(
+                            _gres, gcam_intr, gcam_bridge.T_global2base,
+                            z_plane_m=_z_plane, max_reach_m=max_reach,
+                            j1_limits=j1_limits, j1_margin_rad=j1_margin_rad)
+                        if _gtgt is None:
+                            print(f"[GlobalCam] 全局视野无可达目标 {_gstats} —— 重挂 J1 柔顺")
+                            j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                                controller, grasp_driver, grasp_cfg, log=print)
+                            j1_soft_active = True
+                            continue
+                        print(f"[GlobalCam] 盲区发现 {_gtgt.class_name} (conf={_gtgt.conf:.2f}) "
+                              f"粗坐标=({_gtgt.xy_base_m[0]:.3f}, {_gtgt.xy_base_m[1]:.3f})m "
+                              f"-> 引导 J1 转向 {math.degrees(_gtgt.q1_goal_rad):+.1f}°")
+                        _turned = False
+                        if args.dry_run:
+                            print("[GlobalCam] dry-run —— 不发运动指令")
+                        else:
+                            _estop_ctx("G: global look-at J1")
+                            try:
+                                _turned = rotate_j1_to_rad(
+                                    controller, grasp_driver, _gtgt.q1_goal_rad,
+                                    j1lead_cfg or {"enabled": True,
+                                                   "min_delta_deg": 2.0,
+                                                   "j1_vel_rad_s": 0.65},
+                                    max_joint_jerk=get_max_joint_jerk(cfg),
+                                    label="[global-lookat]")
+                            except EStopAbort:
+                                need_ready = not _estop_recover(
+                                    estop, controller, cam, window_name, display_scale)
+                            finally:
+                                _estop_ctx("idle (live view)")
+                        if need_ready:
+                            continue
+                        if not _turned:
+                            if not args.dry_run:
+                                print("[GlobalCam] J1 转向未执行/未完成")
+                            j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                                controller, grasp_driver, grasp_cfg, log=print)
+                            j1_soft_active = True
+                            continue
+                        try:
+                            _wait_arm_still(grasp_driver, 0.15, max_wait_s=0.60, still_deg=0.12)
+                        except EStopAbort:
+                            need_ready = not _estop_recover(
+                                estop, controller, cam, window_name, display_scale)
+                            continue
+                        try:
+                            _orig = q_ready_orig
+                            if _orig is None:
+                                _orig = _read_arm_joint_positions(controller)
+                            ready_override_data = _update_ready_cfg_for_j1(
+                                _gtgt.q1_goal_rad, _orig, grasp_driver._model,
+                                controller._n, ready_cfg)
+                        except Exception as exc:
+                            print(f"[GlobalCam][WARN] ready_cfg 更新失败（{exc}）")
+                        _es = _estop_get()
+                        _th = getattr(controller, "_send_thread", None)
+                        if _es is not None and not (_th is not None and _th.is_alive()):
+                            _es.mark_rest(controller._q_target)
+                        for _ in range(2):
+                            cam.get_frame()
+                        snap_color, snap_depth = cam.get_frame()
+                        if snap_color is None or snap_depth is None:
+                            print("[GlobalCam] 转向后腕部取帧失败")
+                            continue
+                        snap_results = model.predict(
+                            snap_color, verbose=False,
+                            device=yolo_opts.get("device", "cpu"),
+                            conf=float(yolo_opts.get("conf", 0.25)),
+                            iou=float(yolo_opts.get("iou", 0.45)))
+                        snap_grasps = estimate_grasps(
+                            snap_results, snap_depth, K, depth_quantile=depth_quantile)
+                        T_cam2base = (_cam_to_base(T_hand_eye, grasp_driver, cfg)
+                                      if T_hand_eye is not None else None)
+                        best, best_reach_m, dropped_reach = select_grasp_within_reach(
+                            snap_grasps, T_cam2base, max_reach,
+                            j1_limits=j1_limits, j1_margin_rad=j1_margin_rad)
+                        if best is None:
+                            print("[GlobalCam] 转向后腕部仍无有效抓取 —— 重挂 J1 柔顺")
+                            j1_teach_session, q_ready_orig, j1_soft_start_t = _mount_free_j1(
+                                controller, grasp_driver, grasp_cfg, log=print)
+                            j1_soft_active = True
+                            continue
+                        # best found -> falls into the original chain below.
+
                 if best is None:
                     if snap_grasps and T_cam2base is not None:
                         top = max(snap_grasps, key=lambda g: g.conf)
@@ -1733,7 +1997,250 @@ def main() -> int:
                         if _n not in side_images:
                             side_images.append(_n)
 
-                if side_preplan:
+                if (side_preplan
+                        and side_reobs_cfg["side_mode"] == "j1_aim_direct"):
+                    # ===== Phase-4 (20261123-05 Rev.1) 五步直飞状态机 =====
+                    # Step 1 — 高空 J1 单轴对准（J2..J6 锁死在 Ready）：
+                    # j1_needed_rad = -atan2(y, x)（RS 底座 J1 朝 -Z），限位
+                    # 钳到 [j1_lo+margin, j1_hi-margin]；
+                    # |Δ|<j1_aim_min_delta_deg 零运动免重拍。
+                    obj_est0 = (T_cam2base[:3, :3]
+                                @ np.asarray(best.position, dtype=np.float64)
+                                + T_cam2base[:3, 3])
+                    _ik_margin = math.radians(float(att_cfg.ik_margin_deg))
+                    _q1_lo = float(j1_limits[0]) + float(j1_margin_rad)
+                    _q1_hi = float(j1_limits[1]) - float(j1_margin_rad)
+                    q1_aim = float(np.clip(
+                        j1_needed_rad(
+                            (float(obj_est0[0]), float(obj_est0[1]))),
+                        _q1_lo, _q1_hi))
+                    _estop_ctx("G: j1-aim")
+                    j1_aim_rec: dict[str, Any] = {
+                        "moved": False, "dq_deg": 0.0,
+                        "q1_goal_deg": math.degrees(q1_aim),
+                        "reason": "unrun"}
+                    try:
+                        j1_aim_rec = _j1_aim_at_ready(
+                            controller, grasp_driver, q1_aim, j1lead_cfg,
+                            min_delta_deg=float(
+                                side_reobs_cfg["j1_aim_min_delta_deg"]),
+                            settle_s=float(
+                                side_reobs_cfg["j1_aim_settle_s"]),
+                            max_joint_jerk=get_max_joint_jerk(cfg))
+                    except EStopAbort:
+                        need_ready = not _estop_recover(
+                            estop, controller, cam,
+                            window_name, display_scale)
+                        frozen = False
+                        last_display = None
+                        _estop_ctx("idle (live view)")
+                        continue
+                    _estop_ctx("idle (live view)")
+
+                    # Step 1-b — 硬顺序锁：臂只要转过，第一时间把 ready 基准
+                    # 刷到新 J1（即便随后重拍/选型失败，臂也已站在新构型
+                    # 上），排空 2 帧驱动缓存后再采正视新帧。
+                    if j1_aim_rec.get("moved"):
+                        _new_j1_deg = float(
+                            j1_aim_rec.get("q1_after_deg")
+                            or j1_aim_rec.get("q1_goal_deg") or 0.0)
+                        try:
+                            _orig = q_ready_orig
+                            if _orig is None:
+                                _orig = _read_arm_joint_positions(
+                                    controller)
+                            ready_override_data = _update_ready_cfg_for_j1(
+                                float(controller._q_target[0]),
+                                (_orig if _orig is not None
+                                 else controller._q_target),
+                                grasp_driver._model,
+                                int(getattr(controller, "_n", 6)),
+                                ready_cfg, log=print)
+                            print(f"[Side][J1-Aim] 已在 J1={_new_j1_deg:+.1f}°"
+                                  " 刷新 ready 基准")
+                        except Exception as exc:
+                            print(f"[Side][J1-Aim][WARN] ready_cfg "
+                                  f"更新失败（{exc}）")
+                        # 排空 2 帧驱动缓存（转腰途中的旧画面）再正式重拍
+                        for _ in range(2):
+                            cam.get_frame()
+                        _c_aim, _d_aim = cam.get_frame()
+                        _aim_best = None
+                        _aim_results = None
+                        _aim_grasps = None
+                        _T_aim = None
+                        _aim_reach = None
+                        if _c_aim is not None and _d_aim is not None:
+                            try:
+                                _aim_results = model.predict(
+                                    _c_aim, verbose=False,
+                                    device=yolo_opts.get(
+                                        "device", "cpu"),
+                                    conf=float(
+                                        yolo_opts.get("conf", 0.25)),
+                                    iou=float(
+                                        yolo_opts.get("iou", 0.45)))
+                                _aim_grasps = estimate_grasps(
+                                    _aim_results, _d_aim, K,
+                                    depth_quantile=depth_quantile)
+                                _T_aim = (
+                                    _cam_to_base(
+                                        T_hand_eye, grasp_driver, cfg)
+                                    if T_hand_eye is not None else None)
+                                _aim_best, _aim_reach, _ = \
+                                    select_grasp_within_reach(
+                                        _aim_grasps, _T_aim, max_reach,
+                                        j1_limits=j1_limits,
+                                        j1_margin_rad=j1_margin_rad)
+                            except Exception as exc:
+                                print(f"[Side][J1-Aim][WARN] 重拍重检测"
+                                      f"异常（{exc}）")
+                                _aim_best = None
+                        if _aim_best is None:
+                            print(f"[Side][WARN] J1-Aim 重拍未检出目标，在"
+                                  f"已刷新的新 ready 位 "
+                                  f"(J1={_new_j1_deg:+.1f}°) "
+                                  "原地重挂 Free-J1")
+                            reobserve_record = {
+                                "used": False, "mode": "j1_aim_direct",
+                                "moved_to_observe": False,
+                                "j1_aim": j1_aim_rec,
+                                "reason": "resnap_lost"}
+                            _remount_free_j1()
+                            continue
+                        ready_overwritten = True   # 转腰前原帧自动保留
+                        best = _aim_best
+                        best_reach_m = _aim_reach
+                        snap_color = _c_aim
+                        snap_depth = _d_aim
+                        snap_grasps = _aim_grasps
+                        T_cam2base = _T_aim
+                        last_results = _aim_results
+                        last_grasps = _aim_grasps
+                        _print_best_grasp(best)
+                        snap_display = _render_display(
+                            snap_color, snap_grasps, best, "J1-AIM",
+                            T_cam2base=T_cam2base, j1_limits=j1_limits,
+                            j1_margin_rad=j1_margin_rad)
+                        last_display = snap_display
+                        _show_scaled(snap_display)
+                        if grasp_cfg.get("plane_correction"):
+                            T_cam2base, plane_fit, plane_corr = \
+                                _fit_plane_and_correct(
+                                    snap_depth, K, T_cam2base, snap_grasps,
+                                    table_z_m, grasp_cfg)
+                            table_plane = (
+                                plane_fit
+                                if (plane_fit is not None
+                                    and not plane_corr["applied"])
+                                else None)
+                        print(f"[Side][J1-Aim] J1 转 "
+                              f"{float(j1_aim_rec.get('dq_deg') or 0.0):+.1f}"
+                              "° -> 正对重拍成功")
+
+                    reobserve_record = {
+                        "used": bool(j1_aim_rec.get("moved")),
+                        "mode": "j1_aim_direct",
+                        "moved_to_observe": False,
+                        "j1_aim": j1_aim_rec,
+                    }
+
+                    # Step 2 — 以当前实测 q_aim 作唯一种子跑全池选型（与
+                    # Step 3 真实起点 100% 同源），原地弹人工确认；无解
+                    # /放弃 = 0 下探直接在已刷新的 ready 位重挂 Free-J1。
+                    ik_check, q_seed = _ik_chain_for_plan(
+                        controller, ready_cfg,
+                        min_joint_margin_rad=_ik_margin)
+                    print("[Side][J1-Aim] 全池选型（种子=q_aim 实测构型）…")
+                    grasp6d, pre6d, bf_info = _run_attitude_select(
+                        best, snap_depth, T_cam2base, table_plane,
+                        ik_check, q_seed)
+                    if bf_info:
+                        _rdy_top = bf_info.get("object_top_xyz_m")
+                        if (ready_top_xyz_m is None
+                                and _rdy_top is not None):
+                            ready_top_xyz_m = [float(v) for v in _rdy_top]
+                        _rdy_tz = bf_info.get("z_floor_table_m")
+                        if (ready_table_z_m is None
+                                and _rdy_tz is not None):
+                            ready_table_z_m = float(_rdy_tz)
+                        if ready_variant_key is None:
+                            ready_variant_key = (
+                                bf_info.get("attitude_select") or {}
+                            ).get("variant_key")
+                    if grasp6d is None:
+                        print(f"[G] {bf_info.get('rejected', 'no attitude candidate')}")
+                        _side_write_rejected(
+                            bf_info=bf_info, best=best, cfg=cfg,
+                            grasp_cfg=grasp_cfg, K=K,
+                            T_hand_eye=T_hand_eye,
+                            T_cam2base=T_cam2base,
+                            approach_mode=approach_mode,
+                            measure_mode=measure_mode,
+                            best_reach_m=best_reach_m,
+                            plane_fit=plane_fit,
+                            plane_corr=plane_corr,
+                            reobserve_record=reobserve_record,
+                            snap_color=snap_color, snap_depth=snap_depth,
+                            snap_display=snap_display, args_log=args.log)
+                        _remount_free_j1()
+                        continue
+                    _pre_asel = bf_info.get("attitude_select") or {}
+                    _side_info_pre = (_pre_asel.get("side") or {})
+                    _side_decision = "skipped"
+                    if _side_info_pre.get("confirm_required"):
+                        if bool(getattr(att_cfg, "side_confirm", True)):
+                            _lines = _side_confirm_lines(
+                                _pre_asel, _side_info_pre, grasp6d)
+                            try:
+                                _side_decision = _run_side_prompt(_lines)
+                            except EStopAbort:
+                                _side_begin_record()
+                                side_record = _side_record_from_stop(
+                                    stop_record, bf_info, best, "estop",
+                                    side_images, servo_dir_rel)
+                                side_record["execution"] = _side_exec_dict(
+                                    "estop")
+                                try:
+                                    _write_stop_info(side_record, side_dir)
+                                except Exception as exc:
+                                    print(f"[Side][WARN] info.json "
+                                          f"写入失败: {exc}")
+                                need_ready = not _estop_recover(
+                                    estop, controller, cam,
+                                    window_name, display_scale)
+                                frozen = False
+                                last_display = None
+                                _estop_ctx("idle (live view)")
+                                continue
+                        else:
+                            _side_decision = "yaml-disabled"
+                    if _side_decision == "abort":
+                        _side_begin_record()
+                        side_record = _side_record_from_stop(
+                            stop_record, bf_info, best, "abort",
+                            side_images, servo_dir_rel)
+                        side_record["execution"] = _side_exec_dict("abort")
+                        try:
+                            _write_stop_info(side_record, side_dir)
+                        except Exception as exc:
+                            print(f"[Side][WARN] info.json 写入失败: {exc}")
+                        print("[Side] 操作员在新 ready 位放弃本次横向抓取"
+                              "（0 下探，原地重挂 Free-J1）")
+                        _remount_free_j1()
+                        continue
+                    # 原地已确认（或无确认要求/确认关闭）——免二次确认。
+                    _side_skip_confirm = True
+                    tabletop_rpy = (grasp6d[3], grasp6d[4], grasp6d[5])
+                    _asel = _pre_asel
+                    print(
+                        f"[G] attitude_select: family={_asel.get('family')} "
+                        f"source={_asel.get('source')} "
+                        f"tilt={_asel.get('tilt_deg')} "
+                        f"score={_asel.get('score')}"
+                    )
+                    print(f"[Grasp] base-frame path: approach={approach_mode} measure={bf_info['measure']['source']}")
+                elif side_preplan:
                     # ===== --side ready 位预规划四步状态机 =====
                     # Step 1 — ready 位全池预规划（机械臂全程不动）。以纯径向
                     # observe 位姿估算 q_obs_est 做选型种子（离线回放 6 组真机
@@ -2303,6 +2810,13 @@ def main() -> int:
                 _att_sel = (bf_info or {}).get("attitude_select") or {}
                 att_family = str(_att_sel.get("family") or "top")
                 att_non_top = bool(att_scored and not servo_allowed(att_cfg, att_family))
+                # 2026-11-23 Phase-4 (j1_aim_direct): non-top winners under
+                # the direct chain get the 90 mm full-open jaw (finger_gap
+                # u_mid anchor) + deterministic landing backoff + the
+                # TARGET_LOST retreat. Top/legacy keep every bit.
+                _direct_non_top = bool(
+                    side_preplan and att_non_top
+                    and side_reobs_cfg["side_mode"] == "j1_aim_direct")
                 # S6 oneshot: for non-top families mount ONLY the single-frame
                 # measure hook — the arm stays frozen, the returned offset is
                 # applied to grasp6d. The vertical pixel wrap check and the
@@ -2327,12 +2841,15 @@ def main() -> int:
                         oneshot_plane_2d=bool(vs_cfg.oneshot_plane_2d),
                         oneshot_align_move=bool(
                             vs_cfg.oneshot_align_move and not args.stop),
+                        oneshot_retreat_on_target_lost=bool(
+                            _direct_non_top),
                     )
                     if (att_non_top and vs_cfg.oneshot_non_top)
                     else dataclasses.replace(
                         vs_cfg,
                         oneshot_plane_2d=False,
                         oneshot_align_move=False,
+                        oneshot_retreat_on_target_lost=False,
                     )
                 )
                 # B4 servo_state 提前初始化：即使 run_s6_servo 为 False
@@ -2349,6 +2866,101 @@ def main() -> int:
                     retry_cfg.min_open_m,
                     FULL_OPEN_M,
                 )[0])
+                if _direct_non_top:
+                    # Phase-4 T3: the direct chain forces the 90 mm full-open
+                    # jaw — max single-side clearance and it activates the
+                    # u_mid=673.50 px finger-gap midline anchor.
+                    _planned_jaw_open_m = float(FULL_OPEN_M)
+
+                # 2026-11-23 Phase-4 T3 (j1_aim_direct Step 3): the safe
+                # landing back-off d_land — widened front-face clearance for
+                # the direct high-Ready drop, probed reachably down to
+                # d_cand; extra_backoff_m = d_land - d_cand is the SAME
+                # scalar S6 later merges into its align move (tool_x lock
+                # stays 0 on grasp6d). Zero on every legacy/non-direct run.
+                _direct_land_extra_m = 0.0
+                _direct_d_land_m = 0.0
+                if _direct_non_top:
+                    try:
+                        _rect = (bf_info or {}).get("top_rect_m")
+                        if (_rect and float(_rect[0]) > 0.0
+                                and float(_rect[1]) > 0.0):
+                            _jw_dim = float(min(_rect))
+                            _ol_dim = float(max(_rect))
+                        else:
+                            _jw_dim = float(
+                                getattr(best, "jaw_width_m", 0.0) or 0.0)
+                            _ol_dim = float(
+                                getattr(best, "object_length_m", 0.0) or 0.0)
+                        _blk_h = None
+                        _obj_top = (bf_info or {}).get("object_top_xyz_m")
+                        _tz_fl = (bf_info or {}).get(
+                            "z_floor_table_m", table_z_m)
+                        if _obj_top is not None:
+                            _blk_h = float(_obj_top[2]) - float(_tz_fl)
+                        _d_cand = float(
+                            _att_sel.get("pregrasp_offset_used_m")
+                            or pregrasp_offset_m)
+                        _T_g_dir = pose6d_to_mat4(*grasp6d)
+                        _planner_dir = _exit_clearance_planner(
+                            controller, cfg)
+
+                        def _direct_reachable(d_m: float) -> bool:
+                            if ik_check is None or q_seed is None:
+                                return False
+                            _Tp = _T_g_dir.copy()
+                            _Tp[:3, 3] = (
+                                _T_g_dir[:3, 3]
+                                - _T_g_dir[:3, 0] * float(d_m))
+                            _q_land = ik_check(_Tp, q_seed)
+                            if _q_land is None:
+                                return False
+                            if _planner_dir is not None:
+                                if _home_leg_clearance(
+                                        _planner_dir,
+                                        np.asarray(q_seed,
+                                                   dtype=np.float64),
+                                        np.asarray(_q_land,
+                                                   dtype=np.float64)):
+                                    return False
+                            return True
+
+                        _direct_d_land_m, _direct_land_extra_m = (
+                            compute_direct_landing_backoff_m(
+                                d_cand_m=_d_cand,
+                                tilt_rad=math.radians(
+                                    float(_att_sel.get("tilt_deg") or 0.0)),
+                                heading_offset_rad=math.radians(
+                                    float(_att_sel.get("heading_offset_deg")
+                                          or 0.0)),
+                                open_axis=str(
+                                    _att_sel.get("open_axis") or ""),
+                                jaw_width_m=_jw_dim,
+                                object_length_m=_ol_dim,
+                                block_height_m=_blk_h,
+                                forward_push_m=float(
+                                    (att_cfg.param_sweep or {}).get(
+                                        "forward_push_m", 0.0)),
+                                fingertip_beyond_tcp_m=tip_beyond_m,
+                                finger_half_thickness_m=float(
+                                    (grasp_cfg.get("ik_candidates") or {})
+                                    .get("finger_half_thickness_m", 0.008)),
+                                front_clear_m=float(
+                                    side_reobs_cfg["direct_front_clear_m"]),
+                                land_max_m=float(
+                                    side_reobs_cfg["direct_land_max_m"]),
+                                reachable_fn=_direct_reachable))
+                        if _direct_land_extra_m > 1e-6:
+                            print(
+                                f"[Side][J1-Aim] 安全落点 d_land="
+                                f"{_direct_d_land_m * 1000:.1f}mm "
+                                f"(标准 {_d_cand * 1000:.1f}mm + "
+                                f"垫回 {_direct_land_extra_m * 1000:.1f}mm)")
+                    except Exception as exc:
+                        print(f"[Side][J1-Aim][WARN] 落点计算失败"
+                              f"（{exc}）——按标准 d_cand 落")
+                        _direct_land_extra_m = 0.0
+                        _direct_d_land_m = 0.0
                 if att_non_top:
                     if run_s6_servo:
                         print(
@@ -2644,6 +3256,8 @@ def main() -> int:
                                 logger=servo_logger,
                                 z_lift_m=float(dz_tilt),
                                 object_top_xyz=_obj_top,
+                                advance_tool_x_m=float(
+                                    _direct_land_extra_m),
                             )
                             servo_state["result"] = res
                             stop_record["visual_servo"] = servo_logger.summary_dict(res)
@@ -2651,6 +3265,12 @@ def main() -> int:
                                 Termination.FEEDBACK_LOST,
                                 Termination.ESTOP_INACTIVE,
                             ):
+                                raise ServoAbort(res.reason)
+                            # Phase-4 T4: dual-channel target loss under
+                            # j1_aim_direct aborts the grasp — the caller
+                            # retreats to ready (never a blind push-in).
+                            if (res.reason is Termination.TARGET_LOST
+                                    and eff_vs_cfg.oneshot_retreat_on_target_lost):
                                 raise ServoAbort(res.reason)
                             # applied=False (e.g. plane-2d pure-Z safety
                             # lift whose IK gate failed): the offset is a
@@ -2921,6 +3541,14 @@ def main() -> int:
                         # 未标定时 plan_jaw_opening 回 FULL_OPEN_M（=旧全开）。
                         # 与伺服 jaw_is_full_open 共用 _planned_jaw_open_m。
                         jaw_open_m=_planned_jaw_open_m,
+                        # Phase-4 T3/T4 (j1_aim_direct): single joint-PTP
+                        # lands at pre6d_land; the deterministic advance
+                        # returns it to standard pre6d; dual-channel
+                        # TARGET_LOST retreats to ready instead of
+                        # blind-pushing.
+                        pregrasp_land_extra_m=float(_direct_land_extra_m),
+                        servo_retreat_on_target_lost=bool(
+                            eff_vs_cfg.oneshot_retreat_on_target_lost),
                     )
                     if att_scored and not args.stop and not args.dry_run and not _grasp_ok:
                         _vk = str((_att_sel or {}).get("variant_key") or "")
@@ -3039,6 +3667,11 @@ def main() -> int:
                 break
         if estop_hotkeys is not None:
             estop_hotkeys.stop()
+        try:
+            if global_cam is not None:
+                global_cam.close()
+        except Exception:
+            pass
         try:
             cam.close()
         except Exception:

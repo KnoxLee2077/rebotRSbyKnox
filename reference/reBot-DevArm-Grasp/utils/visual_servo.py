@@ -99,6 +99,11 @@ class ServoConfig:
     # m is None 走 measure_protrusion_top_base 重建 source=
     # "depth_protrusion" 的 FrameMeasure 继续对正。
     oneshot_depth_fallback: bool = False
+    # 2026-11-23 Phase-4 T4 (j1_aim_direct): dual-channel TARGET_LOST (RGB
+    # measure + 3D protrusion fallback both empty) aborts the grasp — the
+    # caller retreats to ready instead of blind-pushing. Default False
+    # keeps the incumbent target_lost->grasp-anyway contract identical.
+    oneshot_retreat_on_target_lost: bool = False
 
 
 def _is_number(val: Any) -> bool:
@@ -377,6 +382,20 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
     else:
         oneshot_depth_fallback = False
 
+    # 2026-11-23 Phase-4 T4: strict bool, default False — only the
+    # j1_aim_direct non-top path turns it on (never via yaml alone unless
+    # an operator explicitly opts in).
+    if "oneshot_retreat_on_target_lost" in cfg \
+            and cfg["oneshot_retreat_on_target_lost"] is not None:
+        if not isinstance(cfg["oneshot_retreat_on_target_lost"], bool):
+            raise ServoConfigError(
+                "oneshot_retreat_on_target_lost: 必须是 bool，"
+                f"当前为 {cfg['oneshot_retreat_on_target_lost']!r}"
+            )
+        oneshot_retreat_on_target_lost = cfg["oneshot_retreat_on_target_lost"]
+    else:
+        oneshot_retreat_on_target_lost = False
+
     return ServoConfig(
         enabled=enabled,
         convergence_threshold_m=conv,
@@ -412,6 +431,7 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
         oneshot_confirm_threshold_m=oneshot_confirm_thr,
         oneshot_max_jerk_rad_s3=oneshot_max_jerk,
         oneshot_depth_fallback=oneshot_depth_fallback,
+        oneshot_retreat_on_target_lost=oneshot_retreat_on_target_lost,
     )
 
 
@@ -1099,6 +1119,11 @@ class ServoResult:
     # Last live annulus table measurement (m, base frame) when the
     # measure_table_z_fn channel produced one — diagnostics only.
     live_table_z_m: Optional[float] = None
+    # 2026-11-23 Phase-4 T4 (j1_aim_direct): the deterministic geometric
+    # land advance (advance_tool_x_m = d_land - d_cand) was physically
+    # executed — the arm now sits at the standard pre6d + offset and the
+    # S7 push-in keeps its <=62 mm stroke. Always False on legacy runs.
+    land_adv_done: bool = False
     # 2026-11-22 --side S6 task book T3: True means offset is the
     # displacement the arm ALREADY executed at the pregrasp pose (explicit
     # align); the caller must shift BOTH pre6d and grasp6d by it so the
@@ -1273,6 +1298,8 @@ class ServoLogger:
             "applied": bool(result.applied),
             "pre_moved": bool(result.pre_moved),
             "live_table_z_m": result.live_table_z_m,
+            # 2026-11-23 Phase-4 T4: deterministic land advance executed.
+            "land_adv_done": bool(getattr(result, "land_adv_done", False)),
         }
         out.update(self._metadata)
         return out
@@ -1300,6 +1327,13 @@ def run_visual_servo(
     dry_run: bool = False,
     z_lift_m: float = 0.0,
     object_top_xyz: Optional[Any] = None,
+    # 2026-11-23 Phase-4 T4 (j1_aim_direct): deterministic geometric land
+    # advance = d_land - d_cand. The single joint-PTP drop landed the arm
+    # at pre6d_land = pre6d - this*tool_x; the same scalar is merged into
+    # the executed align moves so the arm ends at pre6d + correction while
+    # res.offset keeps a strictly-zero tool_x projection. Pure scalar —
+    # never derived from the S6 point-cloud dx_tool_x channel.
+    advance_tool_x_m: float = 0.0,
 ) -> ServoResult:
     """Execute the close-range visual servo loop at the pregrasp pose."""
     logger.set_config(cfg)
@@ -1335,6 +1369,7 @@ def run_visual_servo(
     result_applied = True
     pre_moved = False
     live_table_z: Optional[float] = None
+    land_adv_done = False
     R_g = (
         pose6d_to_mat4(0.0, 0.0, 0.0, rxg, ryg, rzg) if plane2d else None
     )
@@ -1444,6 +1479,7 @@ def run_visual_servo(
             applied=bool(result_applied),
             live_table_z_m=live_table_z,
             pre_moved=bool(pre_moved),
+            land_adv_done=bool(land_adv_done),
         )
 
     def _live_floor_z(depth_img: Any, mask_img: Any, center_xyz: Any) -> Optional[float]:
@@ -2003,6 +2039,16 @@ def run_visual_servo(
                     # — every single move stays <= oneshot_limit_m and the
                     # total stays inside cumulative_limit_m.
                     _show_annotated(vis0, "SERVO: ALIGN")
+                    # 2026-11-23 Phase-4 T4: the deterministic geometric
+                    # land advance — a pure scalar merged into the executed
+                    # move targets ONLY. cum/result.offset keep a strictly
+                    # zero tool_x projection (grasp6d anti-pullout lock);
+                    # the S6 cloud dx_tool_x is never read.
+                    adv_vec = (
+                        float(advance_tool_x_m) * R_g[:3, 0]
+                        if abs(float(advance_tool_x_m)) > 1e-9
+                        else np.zeros(3, dtype=np.float64)
+                    )
                     split_pending = bool(abs(dy_raw) > cfg.oneshot_limit_m)
                     dy_1 = (
                         float(
@@ -2026,6 +2072,7 @@ def run_visual_servo(
                     if (
                         float(np.linalg.norm(step_1))
                         < cfg.convergence_threshold_m
+                        and float(np.linalg.norm(adv_vec)) <= 1e-4
                     ):
                         _show_annotated(vis0, "SERVO: CENTERED")
                         _rec(
@@ -2121,11 +2168,18 @@ def run_visual_servo(
                             reason = Termination.IK_FAILED
                             return _make_result()
                     dur_1 = min(max(float(cfg.move_duration_s), 0.3), 1.0)
+                    # Phase-4 T4: split runs move centre-first at the
+                    # landing backoff (the far clearance keeps the tilted
+                    # body off the front edge); the advance only merges on
+                    # the centred second step. Non-split folds it into the
+                    # single step immediately.
+                    adv_1 = np.zeros(3, dtype=np.float64) if split_pending \
+                        else adv_vec
                     if not ctx.move(
                         (
-                            xp + float(step_1[0]),
-                            yp + float(step_1[1]),
-                            zp + float(step_1[2]),
+                            xp + float(step_1[0]) + float(adv_1[0]),
+                            yp + float(step_1[1]) + float(adv_1[1]),
+                            zp + float(step_1[2]) + float(adv_1[2]),
                             rxp,
                             ryp,
                             rzp,
@@ -2165,6 +2219,8 @@ def run_visual_servo(
                     cum = step_1.copy()
                     cum_norm = float(np.linalg.norm(step_1))
                     pre_moved = True
+                    land_adv_done = bool(
+                        float(np.linalg.norm(adv_1)) > 1e-9)
                     if not ctx.feedback_ok():
                         _rec(
                             it,
@@ -2385,9 +2441,18 @@ def run_visual_servo(
                         ],
                         dtype=np.float64,
                     )
+                    # Phase-4 T4: whatever advance the first step did not
+                    # take (split runs) rides this centred second step; a
+                    # deadband residual still owes the pure advance move.
+                    adv_rem = (
+                        np.zeros(3, dtype=np.float64)
+                        if land_adv_done
+                        else adv_vec
+                    )
                     if (
                         float(np.linalg.norm(step_2))
                         < confirm_thr
+                        and float(np.linalg.norm(adv_rem)) <= 1e-4
                     ):
                         _rec(
                             1,
@@ -2441,9 +2506,12 @@ def run_visual_servo(
                         return _make_result()
                     if not ctx.move(
                         (
-                            xp + float(cum[0]) + float(step_2[0]),
-                            yp + float(cum[1]) + float(step_2[1]),
-                            zp + float(cum[2]) + float(step_2[2]),
+                            xp + float(cum[0]) + float(step_2[0])
+                            + float(adv_rem[0]),
+                            yp + float(cum[1]) + float(step_2[1])
+                            + float(adv_rem[1]),
+                            zp + float(cum[2]) + float(step_2[2])
+                            + float(adv_rem[2]),
                             rxp,
                             ryp,
                             rzp,
@@ -2475,6 +2543,8 @@ def run_visual_servo(
                     dwell2 = _dwell_oneshot(cfg.oneshot_settle_s)
                     cum = cum + step_2
                     cum_norm = float(np.linalg.norm(cum))
+                    land_adv_done = land_adv_done or bool(
+                        float(np.linalg.norm(adv_rem)) > 1e-9)
                     if not ctx.feedback_ok():
                         _rec(
                             1,

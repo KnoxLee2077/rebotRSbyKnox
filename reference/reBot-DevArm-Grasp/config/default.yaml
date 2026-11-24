@@ -5,6 +5,20 @@ camera:
   color_height: 720
   fps: 30
 
+# 2026-11-23-06 T2: portable global desk camera (Insta360/UVC) — off by
+# default; it only feeds a J1 look-at hint for the wrist blind spot.
+global_camera:
+  enabled: false                  # 默认关闭（可通过 CLI --global-cam 开启）
+  calib_name: "insta360"          # 标定目录 config/calibration/insta360/
+  device: null                    # null = 自动查找 /dev/v4l/by-id/*Insta360*video-index0
+  width: 1920
+  height: 1080
+  fps: 30
+  default_hfov_deg: 86.0          # 无 intrinsics.npz 时 Linear 线性档估算水平视场角
+  target_plane_offset_m: 0.015    # 相对桌面高度（纸板实测 Z 或 table_z_m）上抬半块高求交，减小薄块透视偏置
+  bridge_frames: 8                # 放纸一键对齐连采帧数
+  bridge_min_valid: 5             # 最少双机共视有效帧数
+
 calibration:
   aruco:
     marker_length_m: 0.1
@@ -471,6 +485,17 @@ grasp_pipeline:
       # ready 预规划值）；>0 会将腕部相机朝向偏离小块导致重观测脱靶。
       side_observe_azimuth_blend: 0
       max_reassoc_px: 250.0
+      # 2026-11-23 Phase-4 (20261123-05 Rev.1): --side 观测-到位模式
+      #   "reobserve"     = 默认安全稳态（Ready预审 -> 确认 -> 35°斜视observe -> PTP去pregrasp）
+      #   "j1_aim_direct" = 五步直飞灰度（Ready单转J1对准重拍 -> 选型确认 ->
+      #                     一步PTP到安全预抓位 -> S6校准 -> S7直推）
+      #   Report C 未达 n>=10 且 |dy_tool_y| P95<10.0mm 前保持 "reobserve"
+      #   默认，由 --side-mode j1_aim_direct 灰度触发。
+      side_mode: "reobserve"
+      j1_aim_min_delta_deg: 8.0      # |q1_aim - q1_now| < 8° 免转直用当前帧（高空零冗余动作）
+      j1_aim_settle_s: 0.12          # J1 转到位后滑窗停稳下限 s（复用 _wait_arm_still 80ms <=0.12deg）
+      direct_front_clear_m: 0.020    # Step 3 一步落点指尖距进刀前表面最小水平净空 20mm
+      direct_land_max_m: 0.076       # Step 3 安全预抓位 TCP 退刀硬上限 76mm
     # J1-lead (default off = byte-identical): before the slow pregrasp and
     # return-ready Cartesian segments, walk J1 alone to the segment's IK J1
     # angle at >= j1_vel_rad_s so it leaves the stick-slip band, then run the

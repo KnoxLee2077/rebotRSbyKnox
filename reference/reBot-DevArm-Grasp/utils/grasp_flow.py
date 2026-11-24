@@ -472,12 +472,70 @@ def parse_j1lead_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[dict[st
     return jl
 
 
+SIDE_MODES = ("reobserve", "j1_aim_direct")
+
+
+def parse_side_reobserve_cfg(
+    reobs: Optional[dict[str, Any]],
+    cli_override: Optional[str] = None,
+) -> dict[str, Any]:
+    """2026-11-23 Phase-4 T1 (20261123-05 Rev.1): validate
+    ``grasp_pipeline.grasp.reobserve``'s ``side_mode`` contract plus the
+    j1_aim_direct knobs BEFORE any motor is powered.
+
+    ``reobserve.side_mode``:
+      * ``"reobserve"``     — shipped default; the incumbent 4-step
+                              ready-preplan state machine runs byte-for-byte.
+      * ``"j1_aim_direct"`` — gray rollout only (CLI --side-mode or explicit
+                              yaml): Ready J1-aim resnap -> select(q_aim) ->
+                              confirm -> one PTP to pre6d_land -> S6 -> S7.
+    A missing/None side_mode resolves to ``"reobserve"`` so every stored
+    test/config keeps its bits; a non-empty ``cli_override`` beats yaml.
+    Illegal modes / bool / out-of-range numerics raise ValueError."""
+    reobs = dict(reobs or {})
+    mode = cli_override if cli_override not in (None, "") else reobs.get("side_mode")
+    if mode is None:
+        mode = "reobserve"
+    if not isinstance(mode, str) or mode not in SIDE_MODES:
+        raise ValueError(
+            f"reobserve.side_mode: 仅允许 {SIDE_MODES}，当前为 {mode!r}")
+
+    def _num(key: str, default: float, lo: float, *, lo_incl: bool = True) -> float:
+        v = reobs.get(key)
+        if v is None:
+            return float(default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"reobserve.{key}: 必须是数字，当前为 {v!r}")
+        f = float(v)
+        if not math.isfinite(f):
+            raise ValueError(f"reobserve.{key}: 不能为 NaN/Inf")
+        if (lo_incl and f < lo) or (not lo_incl and f <= lo):
+            rel = ">=" if lo_incl else ">"
+            raise ValueError(f"reobserve.{key}: {f} 越界（要求 {rel} {lo}）")
+        return f
+
+    return {
+        "side_mode": mode,
+        "j1_aim_min_delta_deg": _num("j1_aim_min_delta_deg", 8.0, 0.0),
+        "j1_aim_settle_s": _num("j1_aim_settle_s", 0.12, 0.0),
+        "direct_front_clear_m": _num(
+            "direct_front_clear_m", 0.020, 0.0, lo_incl=False),
+        "direct_land_max_m": _num("direct_land_max_m", 0.076, 0.058),
+    }
+
+
 def _j1_lead(controller: Any, grasp_driver: Any, T_goal: np.ndarray,
               cfg_j1lead: Optional[dict[str, Any]],
               max_joint_jerk: Optional[Any] = None) -> bool:
     """Pre-position J1 for a slow Cartesian segment. Returns True when the
     J1-only min-jerk leg ran to completion; False on any skip/failure — the
-    caller then runs the original move_to_traj/_move_ready unchanged."""
+    caller then runs the original move_to_traj/_move_ready unchanged.
+
+    2026-11-23-06 T2: the motion tail (delta gate -> min-jerk -> jerk floor
+    -> verify_traj -> clearance -> watchdog -> _run_path) now lives in
+    rotate_j1_to_rad; this wrapper only resolves the goal J1 from the
+    segment's IK solution and delegates — the trajectories and every guard
+    are bit-identical to the pre-extraction version."""
     jl = dict(cfg_j1lead or {})
     if not jl.get("enabled", False):
         return False
@@ -505,8 +563,49 @@ def _j1_lead(controller: Any, grasp_driver: Any, T_goal: np.ndarray,
         return False
     if q_goal is None:
         return False
-    q1_now = float(qa[0])
     q1_goal = float(np.asarray(q_goal, dtype=np.float64)[0])
+    return rotate_j1_to_rad(controller, grasp_driver, q1_goal, cfg_j1lead,
+                            max_joint_jerk=max_joint_jerk, label="[j1-lead]")
+
+
+def rotate_j1_to_rad(
+    controller: Any,
+    grasp_driver: Any,
+    q1_goal: float,
+    cfg_j1lead: Optional[dict[str, Any]],
+    max_joint_jerk: Optional[Any] = None,
+    *,
+    label: str = "[j1-lead]",
+) -> bool:
+    """Rotate J1 alone to ``q1_goal`` (rad) via a verified single-joint
+    min-jerk leg — the motion tail of _j1_lead lifted out for the
+    global-camera look-at relay (20261123-06 T2). Identical guards:
+    enabled/params gate, _q_target start, min-delta skip, jerk floor,
+    verify_traj, home-leg clearance, shared watchdog. Every failure returns
+    False (caller falls back); EStopAbort still propagates."""
+    ptag = label[:2].upper() + label[2:]
+    skip_hint = "走原 move_to_traj" if label == "[j1-lead]" else "未转动"
+    jl = dict(cfg_j1lead or {})
+    if not jl.get("enabled", False):
+        return False
+    if not (hasattr(controller, "_model") and getattr(controller, "_running", False)):
+        return False
+    try:
+        min_delta_deg = float(jl["min_delta_deg"])
+        v_peak = float(jl["j1_vel_rad_s"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if v_peak <= 0.0 or min_delta_deg < 0.0:
+        return False
+    n = int(getattr(controller, "_n", 6))
+    try:
+        qa = np.asarray(controller._q_target[:n], dtype=np.float64).copy()  # commanded start
+    except Exception:
+        return False
+    if qa.shape[0] < n:
+        return False
+    q1_now = float(qa[0])
+    q1_goal = float(q1_goal)
     dq = q1_goal - q1_now
     if abs(dq) < math.radians(min_delta_deg):
         return False
@@ -548,20 +647,20 @@ def _j1_lead(controller: Any, grasp_driver: Any, T_goal: np.ndarray,
     except Exception as exc:
         ok, why = False, f"verify_traj 异常 {exc}"
     if not ok:
-        print(f"[J1-lead] 轨迹校验未过（{why}）——跳过，走原 move_to_traj")
+        print(f"{ptag} 轨迹校验未过（{why}）——跳过，{skip_hint}")
         return False
 
     try:
         planner = _exit_clearance_planner(controller, cfg)
         if planner is None:
-            print("[J1-lead] 间隙校验器不可用——跳过，走原 move_to_traj")
+            print(f"{ptag} 间隙校验器不可用——跳过，{skip_hint}")
             return False
         clr = _home_leg_clearance(planner, qa, qb)
         if clr is not None:
-            print(f"[J1-lead] 间隙校验未过（{clr}）——跳过，走原 move_to_traj")
+            print(f"{ptag} 间隙校验未过（{clr}）——跳过，{skip_hint}")
             return False
     except Exception as exc:
-        print(f"[J1-lead] 间隙校验异常（{exc}）——跳过，走原 move_to_traj")
+        print(f"{ptag} 间隙校验异常（{exc}）——跳过，{skip_hint}")
         return False
 
     es = _estop_get()
@@ -575,18 +674,89 @@ def _j1_lead(controller: Any, grasp_driver: Any, T_goal: np.ndarray,
                     .get("stop_decel_s", 0.15)))
     try:
         reason = _run_path(controller, grasp_driver,
-                           np.asarray(Q, dtype=np.float64), wd, stop_s, "[j1-lead]")
+                           np.asarray(Q, dtype=np.float64), wd, stop_s, label)
     except EStopAbort:
         raise
     except Exception as exc:
-        print(f"[J1-lead] 执行异常（{exc}）——走原 move_to_traj")
+        print(f"{ptag} 执行异常（{exc}）——{skip_hint}")
         return False
     if reason is not None:
-        print(f"[J1-lead] 中止（{reason}）——走原 move_to_traj")
+        print(f"{ptag} 中止（{reason}）——{skip_hint}")
         return False
-    print(f"[J1-lead] J1 {math.degrees(q1_now):+.1f}→{math.degrees(q1_goal):+.1f}° "
+    print(f"{ptag} J1 {math.degrees(q1_now):+.1f}→{math.degrees(q1_goal):+.1f}° "
           f"({abs(math.degrees(dq)):.1f}° in {T:.2f}s)")
     return True
+
+
+def _j1_aim_at_ready(
+    controller: Any,
+    grasp_driver: Any,
+    q1_goal_rad: float,
+    cfg_j1lead: Optional[dict[str, Any]],
+    *,
+    min_delta_deg: float = 8.0,
+    settle_s: float = 0.12,
+    max_joint_jerk: Optional[Any] = None,
+) -> dict[str, Any]:
+    """2026-11-23 Phase-4 T2 (j1_aim_direct Step 1): single-axis J1 turn at
+    the safe ready height so the wrist camera faces the target head-on.
+
+    J2..J6 stay frozen on the commanded start — the whole motion reuses
+    rotate_j1_to_rad (qb = qa with only [0] rewritten -> min-jerk -> jerk
+    floor -> verify_traj -> _home_leg_clearance -> watchdog -> _run_path)
+    bit-for-bit, then the arm is measured-still through _wait_arm_still and
+    the e-stop rest baseline re-marks on the NEW configuration.
+    ``|dq| < min_delta_deg`` is a zero-motion deadband (no move, no resnap
+    downstream). EStopAbort propagates; every other failure reports
+    ``moved=False`` and lets the caller keep the unchanged chain."""
+    q1_goal = float(q1_goal_rad)
+    rec: dict[str, Any] = {
+        "moved": False,
+        "dq_deg": None,
+        "q1_goal_deg": math.degrees(q1_goal),
+        "reason": "unavailable",
+    }
+    n = int(getattr(controller, "_n", 6))
+    try:
+        qa = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
+    except Exception:
+        return rec
+    if qa.shape[0] < n:
+        return rec
+    dq = q1_goal - float(qa[0])
+    rec["dq_deg"] = float(math.degrees(dq))
+    if abs(dq) < math.radians(float(min_delta_deg)):
+        rec["reason"] = "within_deadband"
+        return rec
+    jl = dict(cfg_j1lead or {})
+    jl["enabled"] = True
+    jl["min_delta_deg"] = float(min_delta_deg)
+    jl["j1_vel_rad_s"] = float(jl.get("j1_vel_rad_s") or 0.65)
+    _trace_mark(grasp_driver, "j1_aim")
+    t0 = time.monotonic()
+    ok = rotate_j1_to_rad(controller, grasp_driver, q1_goal, jl,
+                          max_joint_jerk=max_joint_jerk, label="[j1-aim]")
+    if not ok:
+        rec["reason"] = "rotate_failed"
+        return rec
+    rec["moved"] = True
+    rec["duration_s"] = float(time.monotonic() - t0)
+    _wait_arm_still(grasp_driver, float(settle_s), max_wait_s=0.60)
+    try:
+        q_after = np.asarray(controller._q_target[:n], dtype=np.float64)
+        rec["q1_after_deg"] = float(math.degrees(float(q_after[0])))
+    except Exception:
+        rec["q1_after_deg"] = rec["q1_goal_deg"]
+    # The arm stands on the NEW J1 — re-baseline the e-stop rest pose so a
+    # later freeze returns HERE, never to the pre-turn stale ready config.
+    es = _estop_get()
+    th = getattr(controller, "_send_thread", None)
+    if es is not None and not (th is not None and th.is_alive()):
+        try:
+            es.mark_rest(controller._q_target)
+        except Exception:
+            pass
+    return rec
 
 
 def _apply_jerk_floor(dur: float, qa: np.ndarray, qb: np.ndarray,
@@ -1857,6 +2027,18 @@ def _execute_grasp(
     # callers unchanged) forwarded to _j1_lead / _pregrasp_ptp /
     # _attempt_close / _move_ready_g below.
     max_joint_jerk: Optional[Any] = None,
+    # 2026-11-23 Phase-4 T3 (j1_aim_direct Step 3): deterministic geometric
+    # landing back-off d_land - d_cand. >1e-6 lands the single joint-PTP
+    # leg at pre6d_land = pre6d - extra*tool_x (front-clearance margin for
+    # the direct drop); the S6 servo then merges the SAME scalar into its
+    # align move (advance_tool_x_m) so the arm ends at the standard
+    # pre6d + correction. 0.0 keeps every legacy pose byte-identical.
+    pregrasp_land_extra_m: float = 0.0,
+    # 2026-11-23 Phase-4 T4 (j1_aim_direct): when True AND the servo hook
+    # aborts with Termination.TARGET_LOST (both RGB + 3D bump channels
+    # lost), skip _attempt_close entirely and retreat to ready instead —
+    # a blind push-in on a vanished target is never allowed.
+    servo_retreat_on_target_lost: bool = False,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
@@ -1945,6 +2127,22 @@ def _execute_grasp(
             rep["status"] = "dry_run"
         return False
 
+    # Phase-4 T3: the pregrasp MOVE target is pre6d_land when a landing
+    # back-off was planned — the standard pre6d itself stays untouched so
+    # the S6 advance and the S7 push-in keep their <=62 mm geometry.
+    _land_extra = float(pregrasp_land_extra_m or 0.0)
+    if _land_extra > 1e-6:
+        _Rg_p = pose6d_to_mat4(0.0, 0.0, 0.0, rxp, ryp, rzp)
+        xp_l = xp - float(_Rg_p[0, 0]) * _land_extra
+        yp_l = yp - float(_Rg_p[1, 0]) * _land_extra
+        zp_l = zp - float(_Rg_p[2, 0]) * _land_extra
+        print(f"[Grasp] 直飞安全落点：沿 -tool_x 垫回 "
+              f"{_land_extra * 1000:.1f} mm -> "
+              f"({xp_l:+.3f},{yp_l:+.3f},{zp_l:+.3f})")
+    else:
+        xp_l, yp_l, zp_l = xp, yp, zp
+    pre_move6d = (xp_l, yp_l, zp_l, rxp, ryp, rzp)
+
     print("[Grasp] Open gripper")
     if jaw_open_m is not None:
         # --side T3: actual measured jaw travel (candidate jaw_width_m +
@@ -1979,7 +2177,7 @@ def _execute_grasp(
                 nom = to_pregrasp_nominal_s(
                     tuple(float(v) for v in mat4_to_pose6d(
                         grasp_driver.get_tcp_pose())),
-                    (xp, yp, zp, rxp, ryp, rzp), to_pregrasp_lin_vel_m_s)
+                    (xp_l, yp_l, zp_l, rxp, ryp, rzp), to_pregrasp_lin_vel_m_s)
             except Exception:
                 nom = TO_PREGRASP_NOMINAL_S
         if not (hasattr(controller, "_model") and getattr(controller, "_running", False)):
@@ -1987,8 +2185,8 @@ def _execute_grasp(
         try:
             q_seed = _read_arm_joint_positions(controller)
             ik_check = make_controller_ik_check(controller)
-            T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp)
-            T_goal = pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp)
+            T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp)
+            T_goal = pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp)
             safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nom, max_joint_vel=max_joint_vel)
             if safe_dur is not None and info.get("extended"):
                 print(f"[Motion] 预抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
@@ -2025,7 +2223,7 @@ def _execute_grasp(
             and not pregrasp_joint_ptp:
         try:
             if _j1_lead(controller, grasp_driver,
-                        pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp), j1lead,
+                        pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp), j1lead,
                         max_joint_jerk=max_joint_jerk):
                 dur_re = _pre_dur()
                 if dur_re is None:
@@ -2053,7 +2251,7 @@ def _execute_grasp(
         try:
             _ptp_done = _pregrasp_ptp(
                 controller, grasp_driver,
-                pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp),
+                pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp),
                 nominal_s=nom, max_joint_vel=max_joint_vel,
                 max_joint_jerk=max_joint_jerk,
                 table_z_m=_ptp_table_z())
@@ -2071,7 +2269,7 @@ def _execute_grasp(
             # re-price the residual J1 into dur_pre.
             try:
                 if _j1_lead(controller, grasp_driver,
-                            pose6d_to_mat4(xp, yp, zp, rxp, ryp, rzp), j1lead,
+                            pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp), j1lead,
                             max_joint_jerk=max_joint_jerk):
                     dur_re = _pre_dur()
                     if dur_re is not None:
@@ -2088,7 +2286,8 @@ def _execute_grasp(
         if to_pregrasp_lin_vel_m_s is not None:
             print(f"[Motion] 预抓取段按 {to_pregrasp_lin_vel_m_s * 1000:.0f} mm/s 规划，"
                   f"nominal {nom:.2f} s（plan_safe_duration 兜底）")
-        if not controller.move_to_traj(xp, yp, zp, rxp, ryp, rzp, duration=dur_pre):
+        if not controller.move_to_traj(xp_l, yp_l, zp_l, rxp, ryp, rzp,
+                                     duration=dur_pre):
             print("[Grasp] Pregrasp IK failed")
             if rep is not None:
                 rep["status"] = "pregrasp_ik_failed"
@@ -2110,20 +2309,40 @@ def _execute_grasp(
     if pregrasp_adjust_hook is not None:
         _trace_mark(grasp_driver, "visual_servo")
         try:
+            # cmd_pre_xyz is the servo's move base — hand it the landed
+            # pre6d so advance_tool_x_m ends on the standard pre6d.
             d = pregrasp_adjust_hook(
                 xg,
                 yg,
                 zg=zg,
-                pre6d=(xp, yp, zp, rxp, ryp, rzp),
+                pre6d=(xp_l, yp_l, zp_l, rxp, ryp, rzp),
                 grasp6d=(xg, yg, zg, rxg, ryg, rzg),
                 dz_tilt=dz_tilt,
             )
         except EStopAbort:
             raise
         except ServoAbort as exc:
+            if servo_retreat_on_target_lost \
+                    and getattr(exc, "reason", None) is Termination.TARGET_LOST:
+                # Phase-4 T4: dual-channel target loss — never blind-push,
+                # never close. The arm parked at pre6d_land: _move_ready_g
+                # flies it home through the guarded joint legs.
+                print("[Servo] 目标丢失（双通道）——放弃盲抓，平顺回 Ready")
+                _trace_mark(grasp_driver, "return_ready")
+                _move_ready_g(controller, grasp_driver, ready_cfg, j1lead,
+                              max_joint_jerk=max_joint_jerk)
+                grasp_driver.rest_gripper()
+                if rep is not None:
+                    rep["status"] = "servo_target_lost"
+                return False
             print(f"[Grasp][ERROR] 伺服安全中止 ({exc.reason.value})，保持当前构型，不下降、不闭爪")
             if rep is not None:
                 rep["status"] = "servo_abort"
+            # 2026-11-23 Phase-4 T4 fix: a hardware-deactivation abort left
+            # the arm frozen low mid-air but never flagged held_low — the
+            # tail then remounted Free-J1 onto a hanging arm.
+            if held_out is not None:
+                held_out.append(True)
             return False
         except Exception as exc:
             print(f"[Grasp] pregrasp adjust failed: {exc}")

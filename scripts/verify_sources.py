@@ -175,6 +175,19 @@ ALLOWED_LOCAL_MODS = {
         #   param_sweep 增 pregrasp_front_clear_m:null（灰度开关，null=
         #   固定 0.062 逐位一致）/ pregrasp_offset_min_m:0.048 /
         #   pregrasp_high_block_min_m:0.052（保守自适应退刀夹取界）。
+        # + 2026-11-23-06 全局相机 T2: global_camera {enabled:false,
+        #   calib_name, device, width/height/fps, default_hfov_deg:86.0,
+        #   target_plane_offset_m:0.015, bridge_frames:8,
+        #   bridge_min_valid:5} — enabled:false 默认关闭、零行为变化；
+        #   --global-cam 或 enabled:true 时驱动
+        #   utils/global_cam_bridge.py 的 B 键放纸借桥标定 + G 键盲区
+        #   J1 寻物接力（全局像素永不直下爪）。
+        # + 2026-11-23-05 Phase 4 (j1_aim_direct): reobserve 增
+        #   side_mode:"reobserve"（默认不变，Report C 达标前严禁转正）/
+        #   j1_aim_min_delta_deg:8.0 / j1_aim_settle_s:0.12 /
+        #   direct_front_clear_m:0.020 / direct_land_max_m:0.076 —
+        #   仅 --side-mode j1_aim_direct 或显式改值灰度触发；side_preplan
+        #   四步状态机与 _reobserve 保持逐字。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -370,6 +383,29 @@ ALLOWED_LOCAL_MODS = {
         # + 2026-11-23-02 Phase 3 T1: ServoContext 增传 T_hand_eye=T_hand_eye
         #   ——S6 横向对正改用 3D 顶面反投影 + u_mid 锚定差分视差
         #   （jaw_midline_px_at_depth），None 时旧行为逐位一致。
+        # + 2026-11-23-06 全局相机 T4: --global-cam / --global-device CLI
+        #   （仅 flag 或 global_camera.enabled 时初始化
+        #   utils/global_cam_bridge.GlobalCamera + intrinsics + 已存盘
+        #   bridge_extrinsics.npz，失败降级 global_cam=None 腕部单相机）；
+        #   B 键放纸一键共视借桥标定（先 _stiffen_j1_and_update_ready 锁
+        #   J1 取精确 FK，连采 bridge_frames 对双机 ArUco 样本
+        #   solve_bridge_extrinsics 热更新+落盘，成败均 _mount_free_j1
+        #   恢复柔顺，全程零臂部运动指令）；G 键腕部 best is None 分支
+        #   在 global_cam+外参就绪时按需单帧 model.predict 全局图，
+        #   select_global_lookat_target 过滤可达/J1 余量目标后
+        #   _estop_ctx 下 rotate_j1_to_rad 转向、_wait_arm_still 停稳、
+        #   _update_ready_cfg_for_j1 同步 ready、排空 2 帧重拍第 3 帧
+        #   重跑腕部 select_grasp_within_reach——命中则原封不动落入原
+        #   _print_best_grasp 精抓链，未命中/失败则打印原因并
+        #   _mount_free_j1 后 continue；finally 增 global_cam.close()。
+        # + 2026-11-23-05 Phase 4 (20261123-05 Rev.1): --side-mode
+        #   {reobserve,j1_aim_direct} 灰度开关 + parse_side_reobserve_cfg
+        #   上电前校验；side_mode=="j1_aim_direct" 时在 side_preplan 前
+        #   插入五步直飞链（j1_needed_rad 高空 J1 对准 -> 先刷新
+        #   ready_cfg 再排空 2 帧重拍 -> q_seed=q_aim 全池选型确认 ->
+        #   compute_direct_landing_backoff_m 安全落点一步关节 PTP ->
+        #   S6 advance_tool_x_m 几何垫回 + TARGET_LOST 平顺回 Ready）；
+        #   reobserve 默认路径逐字不动。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -1054,6 +1090,38 @@ ALLOWED_LOCAL_MODS = {
 #   tests/test_oneshot_servo.py — 新增 T1..T4/T6 断言；
 #   reference/reBot-DevArm-Grasp/scripts/friction_ff_offline_check.py —
 #   新增 T5 latch 断言（既有断言零改动）。
+#   2026-11-23-06 全局相机借桥标定 + 盲区 J1 寻物接力：
+#   reBot-DevArm-Grasp/utils/global_cam_bridge.py — 便携 UVC 全局相机桥：
+#   GlobalCamera/find_insta 移植自
+#   backup/pre-purge-20261107:scripts/rs_three_view.py（CAP_V4L2 MJPG
+#   1920x1080@30 BUFFERSIZE=1 最新帧槽，0 GPU）；双模内参
+#   load_or_estimate_global_intrinsics（intrinsics.npz 或 Linear HFOV
+#   估算）；detect_marker_global 只读复用 calibration/aruco_pose.py
+#   ArUcoDetector（fisheye 先 cv2.fisheye.undistortPoints 再进同一
+#   solvePnP）；solve_bridge_extrinsics 多帧共视解
+#   T_marker2base @ inv(T_marker2global)（帧间极差/纸板倾角
+#   ValueError 拒存）；ray_plane_xy_base 单目射线交水平面；
+#   select_global_lookat_target 复用 j1_needed_rad/
+#   j1_reach_margin_rad（J1=-atan2(y,x) 符号契约）做盲区选优——
+#   全局像素只出 J1 转向角，永不直下爪。
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — T2 rotate_j1_to_rad：
+#   _j1_lead 运动尾段（差值门槛→五次曲线→jerk 下限→verify_traj→
+#   home-leg 间隙→watchdog→_run_path）无损抽为公开函数，_j1_lead
+#   仅解 IK 取 q1_goal 后委托——关闭时轨迹逐位一致。
+#   reBot-DevArm-Grasp/scripts/calibrate_global_bridge.py — 放纸一键
+#   标定入口：双窗实时预览（腕部+全局 ArUco 框），[READY TO BRIDGE]
+#   后 Enter/Space/B 连采解算落盘 bridge_extrinsics.npz；支持实机
+#   FK（含 --move-ready）/ --use-ready-pose 免上电理论位姿（可选
+#   --j1-deg 绕基座 Z 旋转），上电退出走 wait_teach_handover+safe_exit。
+#   reBot-DevArm-Grasp/scripts/calibrate_global_intrinsics.py — 可选
+#   棋盘格内参精标（SPACE 采图>=15 张，C 解算 rms 落盘
+#   intrinsics.npz 含 K/D/distortion_model/image_size/rms_px），
+#   pinhole|fisheye；不跑也能开箱即用（Linear HFOV 估算）。
+#   tests/test_global_cam_bridge.py — 合成几何闭环零硬件：pinhole+
+#   fisheye 借桥外参真值还原（<1mm/<0.1°）、倾斜 25°/抖动 12mm
+#   ValueError 拒存、HFOV 78 真机 vs 86 估算盲区点 J1 误差 <5°、
+#   J1 符号/可达域过滤契约、rotate_j1_to_rad 委托与轨迹回归
+#   （复用 tests/test_j1_lead.py FakeController）。
 
 
 def main() -> int:

@@ -58,3 +58,9 @@ $RECYCLE.BIN/
 /reference/lerobot-seeed/tests/artifacts/
 
 /config/logs/
+
+# model weights & C++ build artifacts (2026-11-24)
+/mobileclip2_b.ts
+/reference/reBot-DevArm-Grasp/*.ts
+/reference/reBot-DevArm-Grasp/cpp_core/build/
+/reference/reBot-DevArm-Grasp/cpp_core/*.so

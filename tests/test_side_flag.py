@@ -1094,7 +1094,7 @@ def _side_env_stub():
 def _run_side_main(tmp, *, log=True, confirm="confirm", grasp_ok=True,
                    estop_on_close=False, trace=False, grasp_extra=None,
                    sel_mock=None, prompt_mock=None, reobserve_mock=None,
-                   extra_patches=None, out_mocks=None):
+                   extra_patches=None, out_mocks=None, argv_extra=None):
     """Drive main.main() through one --side G press with every hardware /
     vision / planning seam faked. Returns (rc, info_dict, info_paths, drv).
 
@@ -1117,6 +1117,8 @@ def _run_side_main(tmp, *, log=True, confirm="confirm", grasp_ok=True,
     argv = ["main.py", "--config", str(yaml_path), "--side"]
     if log:
         argv.append("--log")
+    if argv_extra:
+        argv.extend(argv_extra)
     if sel_mock is None:
         sel_mock = mock.Mock(return_value=(_SIDE_GRASP6D, _SIDE_PRE6D,
                                            _side_bf_info()))
@@ -1940,6 +1942,192 @@ class EStopFreezeQuarticTests(unittest.TestCase):
         np.testing.assert_allclose(q, expected, atol=1e-9)
         np.testing.assert_allclose(
             es._q_hold, es._v0 * 0.15 * 0.5, atol=1e-12)
+
+
+class J1AimDirectStateMachineTests(unittest.TestCase):
+    """2026-11-23 Phase-4 (20261123-05 Rev.1) --side-mode j1_aim_direct:
+    the five-step direct chain runs aim -> ready-refresh -> 2-frame drain
+    -> resnap -> select(q_seed=q_aim) -> confirm -> execute, while the
+    incumbent _reobserve never fires."""
+
+    _DIRECT_YAML_EXTRA = {
+        "reobserve": dict(_PREPLAN_REOBS),
+        "visual_servo": {"enabled": True, "mode": "oneshot",
+                         "oneshot_non_top": True,
+                         "oneshot_plane_2d": True},
+    }
+
+    def _direct_info(self):
+        info = _preplan_bf_info()
+        # d_cand 62 mm -> d_land lands at the 76 mm cap, extra = 14 mm
+        info["attitude_select"]["pregrasp_offset_used_m"] = 0.062
+        info["attitude_select"]["open_axis"] = "short"
+        return info
+
+    def _late(self, order, *, moved):
+        # installed lazily: _FakeCtrl is created inside _run_side_main —
+        # the patches below only reference main-module names, so they are
+        # safe to install up front.
+        def _fake_aim(controller, driver, q1_goal, cfg, **kw):
+            order.append("aim")
+            controller._q_target[0] = float(q1_goal)
+            return {"moved": moved, "dq_deg": 18.0,
+                    "q1_goal_deg": math.degrees(q1_goal),
+                    "q1_after_deg": math.degrees(q1_goal),
+                    "duration_s": 0.5}
+
+        def _fake_refresh(j1, orig, model, n, ready_cfg, log=None):
+            order.append("refresh")
+            ready_cfg["j1_rad"] = float(j1)
+            return {"j1_rad": float(j1), "j1_deg": math.degrees(j1),
+                    "ready_cfg": dict(ready_cfg)}
+
+        def _ik_chain(controller, ready_cfg, **kw):
+            order.append("seed")
+            return (lambda T, q: np.zeros(6),
+                    controller._q_target.copy())
+
+        return [
+            mock.patch.object(main, "_j1_aim_at_ready",
+                              side_effect=_fake_aim),
+            mock.patch.object(main, "_update_ready_cfg_for_j1",
+                              side_effect=_fake_refresh),
+            mock.patch.object(main, "_ik_chain_for_plan",
+                              side_effect=_ik_chain),
+            mock.patch.object(main, "_reobserve",
+                              new=mock.Mock(
+                                  side_effect=lambda *a, **k: (
+                                      order.append("reobserve"), {})[1])),
+        ]
+
+    @staticmethod
+    def _exec_side_effect(order):
+        def _run(*_a, **kw):
+            order.append("execute")
+            rep = kw.get("exec_report")
+            if rep is not None:
+                rep.update(ok=True, status="holding")
+            return True
+        return _run
+
+    def test_direct_five_step_order_and_q_seed(self):
+        with tempfile.TemporaryDirectory() as td:
+            order = []
+            sel = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("select"),
+                (_G6_A, _P6, self._direct_info()))[1])
+            prompt = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("prompt"), "confirm")[1])
+            rc, info, infos, drv, ctrl, cam = _run_side_main(
+                Path(td), log=True,
+                grasp_extra=dict(self._DIRECT_YAML_EXTRA),
+                sel_mock=sel, prompt_mock=prompt,
+                argv_extra=["--side-mode", "j1_aim_direct"],
+                extra_patches=(
+                    self._late(order, moved=True)
+                    + [mock.patch.object(
+                        main, "_execute_grasp",
+                        new=mock.Mock(
+                            side_effect=self._exec_side_effect(order)))]))
+            self.assertEqual(rc, 0)
+            # strict five-step order, _reobserve never fires
+            self.assertEqual(
+                order, ["aim", "refresh", "seed", "select", "prompt",
+                        "execute"], order)
+            self.assertNotIn("reobserve", order)
+            # q_seed == q_aim: the selection seed is the same measured
+            # configuration the arm actually stands on (J1 rewritten by
+            # the fake aim before _ik_chain_for_plan sampled _q_target).
+            qs = sel.call_args.kwargs.get("q_seed")
+            self.assertIsNotNone(qs)
+            np.testing.assert_allclose(
+                float(np.asarray(qs)[0]), float(ctrl._q_target[0]))
+            # J1 aim goal honoured the object base azimuth: obj_est0 of
+            # the fake pose lands inside the J1 clamp either way — the
+            # record lives in info.json.
+            reo = info["reobserve"]
+            self.assertEqual(reo["mode"], "j1_aim_direct")
+            self.assertTrue(reo["j1_aim"]["moved"])
+            self.assertEqual(reo["j1_aim"]["dq_deg"], 18.0)
+            self.assertEqual(info["execution"]["status"], "holding")
+
+    def test_direct_deadband_skips_refresh_and_resnap(self):
+        with tempfile.TemporaryDirectory() as td:
+            order = []
+            sel = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("select"),
+                (_G6_A, _P6, self._direct_info()))[1])
+            prompt = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("prompt"), "confirm")[1])
+            rc, info, infos, drv, ctrl, cam = _run_side_main(
+                Path(td), log=True,
+                grasp_extra=dict(self._DIRECT_YAML_EXTRA),
+                sel_mock=sel, prompt_mock=prompt,
+                argv_extra=["--side-mode", "j1_aim_direct"],
+                extra_patches=(
+                    self._late(order, moved=False)
+                    + [mock.patch.object(
+                        main, "_execute_grasp",
+                        new=mock.Mock(
+                            side_effect=lambda *a, **k: (
+                                order.append("execute"), True)[1]))]))
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                order, ["aim", "seed", "select", "prompt", "execute"], order)
+            self.assertNotIn("refresh", order)
+
+    def test_direct_abort_zero_descend_and_remount(self):
+        with tempfile.TemporaryDirectory() as td:
+            order = []
+            exec_m = mock.Mock(return_value=True)
+            sel = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("select"),
+                (_G6_A, _P6, self._direct_info()))[1])
+            prompt = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("prompt"), "abort")[1])
+            rc, info, infos, drv, ctrl, cam = _run_side_main(
+                Path(td), log=True,
+                grasp_extra=dict(self._DIRECT_YAML_EXTRA),
+                sel_mock=sel, prompt_mock=prompt,
+                argv_extra=["--side-mode", "j1_aim_direct"],
+                extra_patches=(
+                    self._late(order, moved=True)
+                    + [mock.patch.object(main, "_execute_grasp",
+                                         new=exec_m)]))
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                order, ["aim", "refresh", "seed", "select", "prompt"], order)
+            exec_m.assert_not_called()
+            self.assertNotIn(("close",), drv.calls)
+            self.assertEqual(info["side_confirm"], "abort")
+            self.assertEqual(info["execution"]["status"], "abort")
+
+    def test_default_mode_still_reobserve(self):
+        """Without --side-mode the incumbent state machine is byte-for-byte:
+        _j1_aim_at_ready never runs and _reobserve still fires."""
+        with tempfile.TemporaryDirectory() as td:
+            order = []
+            aim_m = mock.Mock()
+            sel = mock.Mock(side_effect=lambda *a, **k: (
+                order.append("select"),
+                (_G6_A, _P6, self._direct_info()))[1])
+            rc, info, infos, drv, ctrl, cam = _run_side_main(
+                Path(td), log=True,
+                grasp_extra={"reobserve": dict(_PREPLAN_REOBS)},
+                sel_mock=sel, reobserve_mock=mock.Mock(
+                    side_effect=lambda *a, **k: (
+                        order.append("reobserve"), {
+                            "used": True, "moved_to_observe": True,
+                            "best": _fake_grasp_pose(),
+                            "color": np.full((480, 640, 3), 127, np.uint8),
+                            "depth": np.full((480, 640), 800, np.uint16),
+                            "grasps": [_fake_grasp_pose()],
+                            "results": None, "T_cam2base": np.eye(4)})[1]),
+                extra_patches=[mock.patch.object(
+                    main, "_j1_aim_at_ready", new=aim_m)])
+            self.assertEqual(rc, 0)
+            aim_m.assert_not_called()
+            self.assertIn("reobserve", order)
 
 
 def _run_gate(argv, yd):
