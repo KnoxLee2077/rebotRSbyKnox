@@ -62,6 +62,11 @@ robot:
     switch_interval_s: 0.001    # GIL hand-over 1 ms (default 5 ms starves the control thread)
     gc_freeze: true
     rt_priority: 0              # e.g. 20 = SCHED_FIFO if the user has CAP_SYS_NICE / rtprio limits
+    # 20261124-01 T4: planning backend for IK-heavy selection paths
+    # (make_controller_ik_check + geodesic/densify/clearance batch).
+    # "cpp" requires cpp_core._rebot_cpp_core built; an unavailable cpp is a
+    # pre-power-on error, never a silent fallback (task book §0.6).
+    planner_backend: "python"
   # Per-tick recorder for the 500 Hz loop (utils/motion_trace.py, default off;
   # IK -> Log/ik/*/motion_trace.npz, normal G -> Log/trace/*_normal.npz)
   motion_trace:

@@ -663,6 +663,24 @@ def parse_args() -> argparse.Namespace:
         help="override global_camera.device (default: auto-detect "
              "/dev/v4l/by-id/*Insta360*video-index0)",
     )
+    parser.add_argument(
+        "--planner-backend",
+        choices=("python", "cpp"),
+        default=None,
+        help="IK planning backend for selection paths (20261124-01 T4): "
+             "'cpp' uses cpp_core._rebot_cpp_core — an unavailable build is "
+             "a pre-power-on error, never a silent fallback (default: "
+             "robot.motion_smoothing.planner_backend or 'python')",
+    )
+    parser.add_argument(
+        "--rt-backend",
+        choices=("python", "cpp"),
+        default=None,
+        help="500 Hz control-loop backend (20261124-01 T7): 'cpp' runs "
+             "RtLoopCore in C++; an unavailable build is a pre-power-on "
+             "error, never a silent fallback (default: "
+             "robot.motion_smoothing.rt_backend or 'python')",
+    )
     return parser.parse_args()
 
 
@@ -748,6 +766,26 @@ def main() -> int:
     # recording (500 Hz npz + Log/ image dumps) only happens with the flag.
     mt = cfg.setdefault("robot", {}).setdefault("motion_trace", {})
     mt["enabled"] = bool(args.log)
+
+    # 20261124-01 T4/T7: resolve planner/rt backends BEFORE any hardware is
+    # touched. "cpp" without a buildable _rebot_cpp_core exits here — §0.6
+    # forbids a silent fallback. The resolved values are the process-wide
+    # default make_controller_ik_check/GraspDriver consult.
+    try:
+        from utils import cpp_backend as _cppb
+        _resolved_planner_backend = _cppb.resolve_backend(
+            cfg, args.planner_backend, "planner")
+        _resolved_rt_backend = _cppb.resolve_backend(
+            cfg, args.rt_backend, "rt")
+    except (ValueError, RuntimeError) as exc:
+        print(f"[Error] {exc}")
+        return 2
+    _cppb.set_planner_backend(_resolved_planner_backend)
+    _cppb.set_rt_backend(_resolved_rt_backend)
+    if _resolved_planner_backend == "cpp" or _resolved_rt_backend == "cpp":
+        print(f"[cpp] planner_backend={_resolved_planner_backend} "
+              f"rt_backend={_resolved_rt_backend} "
+              f"build={_cppb.build_info()}")
 
     # --side: scored + presets.prefer_side in memory only (yaml untouched),
     # then the §2 startup gates — every failure prints the reason and exits 2

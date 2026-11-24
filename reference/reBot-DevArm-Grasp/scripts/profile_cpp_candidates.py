@@ -197,14 +197,13 @@ def session_seed(ns, sess: dict, q_ready: np.ndarray) -> np.ndarray:
 
 
 def make_ik_check(ns, att_cfg, backend: str):
-    """make_controller_ik_check(+ optional cpp planner marker via
-    utils.cpp_backend — absent .so -> RuntimeError, never silent)."""
-    check = make_controller_ik_check(
-        ns, min_joint_margin_rad=math.radians(float(att_cfg.ik_margin_deg)))
-    if backend == "cpp":
-        from utils import cpp_backend
-        check._cpp_planner = cpp_backend.build_planner(ns)  # noqa: SLF001
-    return check
+    """make_controller_ik_check with the requested planner backend —
+    'cpp' attaches _cpp_planner/_py_peer and routes the check itself
+    through IkPlannerCore.solve_ik_checked (T4). An unavailable .so
+    raises; never a silent fallback."""
+    return make_controller_ik_check(
+        ns, min_joint_margin_rad=math.radians(float(att_cfg.ik_margin_deg)),
+        planner_backend=backend)
 
 
 def build_side(ns, cfg_full: dict, sess: dict, att_cfg, lift_check):
@@ -496,7 +495,8 @@ def main() -> int:
         rows = []
         us_all: list[float] = []
         lift_check = make_controller_ik_check(
-            ns, min_joint_margin_rad=math.radians(5.0))
+            ns, min_joint_margin_rad=math.radians(5.0),
+            planner_backend=backend)
         side_envs: dict[str, object] = {}
         for s in sessions:
             if s["side_enabled"] and id(s) not in side_envs:
@@ -542,7 +542,7 @@ def main() -> int:
         env_cache: dict[int, object] = {}
         lift_check = make_controller_ik_check(
             ns, min_joint_margin_rad=math.radians(5.0))
-        for s in sessions:
+        for s in sessions:  # cProfile share pass stays python-only (attribution)
             if s["side_enabled"] and id(s) not in env_cache:
                 env_cache[id(s)] = build_side(
                     ns, cfg, s, s["att_cfg"], lift_check)

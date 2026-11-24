@@ -1000,7 +1000,8 @@ def _tilted_rotation(open_xy: np.ndarray, tilt_rad: float, tilt_azimuth: float) 
 # G1: steepest reachable attitude — horizontal open axis, minimal tilt
 # ---------------------------------------------------------------------------
 
-def make_controller_ik_check(controller: Any, *, min_joint_margin_rad: float = math.radians(10.0)):
+def make_controller_ik_check(controller: Any, *, min_joint_margin_rad: float = math.radians(10.0),
+                             planner_backend: Optional[str] = None):
     """IK feasibility check on the SAME chain the real move_to_traj uses:
     solve_ik single-seeded from the given q (the controller seeds with the
     current measured joints, never with random restarts). A pose also fails
@@ -1010,6 +1011,16 @@ def make_controller_ik_check(controller: Any, *, min_joint_margin_rad: float = m
     Returns check(T_target_4x4, q_seed) -> Optional[q]: the joint solution
     (same length as controller._n) or None. Lazy imports so this module never
     hard-requires pinocchio / the control SDK.
+
+    20261124-01 T4: ``planner_backend`` selects the solver implementation.
+    ``None`` (default) reads the process-wide backend resolved once by
+    ``cpp_backend.resolve_backend``/``set_planner_backend`` (main.py,
+    pre-power-on) — "python" keeps the exact legacy body. "cpp" delegates
+    each call to ``cpp_core.IkPlannerCore.solve_ik_checked`` (bitwise port
+    of the same solve_ik + margin gate) and hangs ``_cpp_planner`` on the
+    returned check so downstream batch paths (geodesic_q_samples /
+    densify_joint_samples / _check_leg_clearance) can take the C++ route;
+    ``_py_peer`` keeps the plain-Python check for the winner recheck.
     """
     from reBotArm_control_py.kinematics.inverse_kinematics import pos_rot_to_se3, solve_ik
 
@@ -1021,22 +1032,50 @@ def make_controller_ik_check(controller: Any, *, min_joint_margin_rad: float = m
     lo = model.lowerPositionLimit[:n] + min_joint_margin_rad
     hi = model.upperPositionLimit[:n] - min_joint_margin_rad
 
-    def check(T_target: np.ndarray, q_seed: np.ndarray) -> Optional[np.ndarray]:
+    def _check_py(T_target: np.ndarray, q_seed: np.ndarray) -> Optional[np.ndarray]:
         T = np.asarray(T_target, dtype=np.float64)
         target = pos_rot_to_se3(T[:3, 3].copy(), T[:3, :3].copy())
         r = solve_ik(model, data, fid, target, np.asarray(q_seed, dtype=np.float64), params, controlled_joints=n)
         if not r.success:
-            check.last_reason = "no_ik"
+            _check_py.last_reason = "no_ik"
             return None
         q = np.asarray(r.q[:n], dtype=np.float64)
         bad = np.nonzero((q < lo) | (q > hi))[0]
         if bad.size:
-            check.last_reason = f"limit J{int(bad[0]) + 1}"
+            _check_py.last_reason = f"limit J{int(bad[0]) + 1}"
             return None
-        check.last_reason = ""
+        _check_py.last_reason = ""
+        return q
+
+    _check_py.last_reason = ""
+
+    backend = planner_backend
+    if backend is None:
+        try:
+            from utils import cpp_backend as _cb
+            backend = _cb.active_planner_backend()
+        except Exception:
+            backend = "python"
+    cpp = None
+    if str(backend).lower() == "cpp":
+        # resolve_backend already refused an unavailable cpp pre-power-on;
+        # a build failure here is surfaced, not silently downgraded.
+        from utils import cpp_backend as _cb
+        cpp = _cb.build_planner(controller, float(min_joint_margin_rad))
+
+    if cpp is None:
+        return _check_py
+
+    def check(T_target: np.ndarray, q_seed: np.ndarray) -> Optional[np.ndarray]:
+        q, reason = cpp.solve_ik_checked(
+            np.asarray(T_target, dtype=np.float64),
+            np.asarray(q_seed, dtype=np.float64))
+        check.last_reason = str(reason)
         return q
 
     check.last_reason = ""
+    check._cpp_planner = cpp
+    check._py_peer = _check_py
     return check
 
 

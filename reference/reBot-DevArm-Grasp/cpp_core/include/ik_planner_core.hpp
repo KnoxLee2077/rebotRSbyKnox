@@ -97,10 +97,13 @@ class IkPlannerCore {
       std::string& reason_out, double margin_rad = -1.0);
 
   // -- side_gates.py ports ------------------------------------------------
-  // Chained SE3-geodesic IK samples -> (n_samples, n_ctrl) or nullopt.
+  // Chained SE3-geodesic IK samples -> (n_samples, n_ctrl) or nullopt;
+  // reason_out carries the failing solve_ik_checked last_reason so callers
+  // can mirror geodesic_q_samples' check.last_reason behaviour exactly.
   std::optional<Eigen::MatrixXd> geodesic(
       const pinocchio::SE3& T0, const pinocchio::SE3& T1,
-      const Eigen::VectorXd& q_seed, int n_samples);
+      const Eigen::VectorXd& q_seed, int n_samples,
+      std::string& reason_out);
   Eigen::MatrixXd densify(const Eigen::MatrixXd& qs, double step_rad) const;
 
   // -- arm_planner.py ports -----------------------------------------------

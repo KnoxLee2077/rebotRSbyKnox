@@ -97,14 +97,17 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
           },
           py::arg("T"), py::arg("q_seed"),
           py::arg("margin_rad") = py::none())
-      // geodesic_q_samples -> (n,6) ndarray | None
+      // geodesic_q_samples -> ((n,6) ndarray | None, last_reason)
       .def(
           "geodesic",
           [](IkPlannerCore& self, const Eigen::Matrix4d& T0,
              const Eigen::Matrix4d& T1, const Eigen::VectorXd& q_seed,
              int n_samples) {
-            return none_or_mat(
-                self.geodesic(to_se3(T0), to_se3(T1), q_seed, n_samples));
+            std::string reason;
+            auto out =
+                self.geodesic(to_se3(T0), to_se3(T1), q_seed, n_samples,
+                              reason);
+            return py::make_tuple(none_or_mat(out), reason);
           },
           py::arg("T0"), py::arg("T1"), py::arg("q_seed"),
           py::arg("n_samples") = 20)

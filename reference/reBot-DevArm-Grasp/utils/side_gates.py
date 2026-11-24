@@ -94,10 +94,25 @@ def geodesic_q_samples(
     ``smooth_motion.plan_safe_duration`` runs (same ``_to_se3_mat4`` /
     ``_interpolate_se3`` helpers, same seed chaining, same u grid), except it
     RETURNS the joint sequence instead of only a duration. ``plan_safe_duration``
-    itself is frozen by the task book, so this mirrors it locally."""
+    itself is frozen by the task book, so this mirrors it locally.
+
+    20261124-01 T4: when ``ik_check._cpp_planner`` is present the whole
+    chain runs inside IkPlannerCore.geodesic — a bitwise port of the same
+    solve_ik_checked loop; the failing ``last_reason`` is mirrored back
+    onto ik_check so rejection bookkeeping is unchanged."""
     T0 = _to_se3_mat4(T_start)
     T1 = _to_se3_mat4(T_goal)
     q_curr = np.asarray(q_seed, dtype=np.float64).copy()
+    _cpp = getattr(ik_check, "_cpp_planner", None)
+    if _cpp is not None:
+        out, reason = _cpp.geodesic(T0, T1, q_curr, int(n_samples))
+        try:
+            ik_check.last_reason = str(reason)
+        except Exception:
+            pass
+        if out is None:
+            return None
+        return [np.asarray(row, dtype=np.float64).copy() for row in np.asarray(out)]
     qs: list[np.ndarray] = []
     for i in range(max(2, int(n_samples))):
         u = float(i) / float(n_samples - 1)
@@ -324,24 +339,81 @@ def _leg_block_mode(leg_name: str) -> str:
             "post_grasp_lift": "none"}.get(leg_name, "all")
 
 
+def _cpp_table_form(table_z_fn: Any) -> Optional[tuple]:
+    """Probe a ``table_z_fn(x, y)`` for affinity — the only forms
+    IkPlannerCore.check_points_batch supports (constant / planar, per the
+    task book; anything else falls back to the Python per-sample path).
+    Returns ("plane", n3, d) describing z = -(nx*x + ny*y + d)/nz, or None.
+    Three exact evaluations pin (a, b, c); a fourth random probe must then
+    match to float noise or the function is refused as non-affine."""
+    if table_z_fn is None:
+        return None
+    try:
+        z00 = float(table_z_fn(0.0, 0.0))
+        z10 = float(table_z_fn(1.0, 0.0))
+        z01 = float(table_z_fn(0.0, 1.0))
+        a, b, c = z10 - z00, z01 - z00, z00
+        x, y = 0.371, -0.623
+        if abs(float(table_z_fn(x, y)) - (a * x + b * y + c)) > 1e-9:
+            return None
+        x, y = -0.913, 0.447
+        if abs(float(table_z_fn(x, y)) - (a * x + b * y + c)) > 1e-9:
+            return None
+        return ("plane", np.array([a, b, -1.0], dtype=np.float64), c)
+    except Exception:
+        return None
+
+
 def _check_leg_clearance(
     planner: Any,
     qs_dense: np.ndarray,
     extra_m: float,
+    *,
+    cpp_planner: Any = None,
 ) -> tuple[bool, dict[str, float], str]:
     """Per-sample check_points over one densified leg. Thresholds are the
     planner's MotionLimits (finger_clearance_m / body_clearance_m) plus the
     --side extra margin; the camera point uses the body threshold (same as
-    safe_exit._home_leg_clearance)."""
+    safe_exit._home_leg_clearance).
+
+    20261124-01 T4: with ``cpp_planner`` the whole batch is FK'd inside
+    IkPlannerCore.check_points_batch (bitwise port of ArmPlanner.check_
+    points) — only when the table_z_fn probes affine; any other form
+    keeps the Python per-sample loop."""
     lim = planner.lim
     finger_min = float(lim.finger_clearance_m) + extra_m
     body_min = float(lim.body_clearance_m) + extra_m
     mins = {"finger": float("inf"), "body": float("inf"), "camera": float("inf")}
-    for q in qs_dense:
-        c = planner.check_points(q)
-        for k in mins:
-            if k in c:
-                mins[k] = min(mins[k], float(c[k]))
+    done = False
+    if cpp_planner is not None:
+        table = _cpp_table_form(getattr(planner, "table_z_fn", None))
+        if table is not None:
+            try:
+                body_names = [planner.model.frames[int(f)].name
+                              for f in planner.body_fids]
+                arr = np.asarray(
+                    cpp_planner.check_points_batch(
+                        np.asarray(qs_dense, dtype=np.float64),
+                        np.asarray(planner.finger_local, dtype=np.float64),
+                        np.asarray(planner.housing_local, dtype=np.float64),
+                        body_names,
+                        (None if planner.T_he is None
+                         else np.asarray(planner.T_he, dtype=np.float64)),
+                        table),
+                    dtype=np.float64)
+                mins["finger"] = float(arr[:, 0].min())
+                mins["body"] = float(arr[:, 1].min())
+                if planner.T_he is not None:
+                    mins["camera"] = float(arr[:, 2].min())
+                done = True
+            except Exception:
+                done = False
+    if not done:
+        for q in qs_dense:
+            c = planner.check_points(q)
+            for k in mins:
+                if k in c:
+                    mins[k] = min(mins[k], float(c[k]))
     out = {k: (None if v == float("inf") else v) for k, v in mins.items()}
     if mins["finger"] < finger_min:
         return False, out, (f"finger {mins['finger'] * 1000:.1f} mm < "
@@ -455,13 +527,20 @@ def check_side_candidate(
             return _dead("side_ik",
                          f"{leg_name}: geodesic IK sampling failed "
                          f"(plan_safe_duration-equivalent)", detail)
-        dense = densify_joint_samples(qs)
+        _cpp = getattr(leg_ik, "_cpp_planner", None)
+        if _cpp is not None:
+            dense = np.asarray(
+                _cpp.densify(np.asarray(qs, dtype=np.float64),
+                             SIDE_SAMPLE_STEP_RAD), dtype=np.float64)
+        else:
+            dense = densify_joint_samples(qs)
         for q in dense:
             try:
                 min_margin = min(min_margin, float(planner.margin_deg(q)))
             except Exception:
                 pass
-        ok_c, mins, cerr = _check_leg_clearance(planner, dense, extra)
+        ok_c, mins, cerr = _check_leg_clearance(planner, dense, extra,
+                                                cpp_planner=_cpp)
         detail["legs"][leg_name] = {
             "n_samples": int(len(qs)), "n_dense": int(len(dense)),
             "min_finger_m": mins.get("finger"), "min_body_m": mins.get("body"),

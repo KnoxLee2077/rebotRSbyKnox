@@ -192,6 +192,9 @@ ALLOWED_LOCAL_MODS = {
         #   direct_front_clear_m:0.020 / direct_land_max_m:0.076 —
         #   仅 --side-mode j1_aim_direct 或显式改值灰度触发；side_preplan
         #   四步状态机与 _reobserve 保持逐字。
+        # + 20261124-01 T4: robot.motion_smoothing.planner_backend
+        #   ("python" 默认；"cpp" 需 _rebot_cpp_core 已构建，
+        #   缺失即上电前报错——禁静默回退)。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -410,6 +413,9 @@ ALLOWED_LOCAL_MODS = {
         #   compute_direct_landing_backoff_m 安全落点一步关节 PTP ->
         #   S6 advance_tool_x_m 几何垫回 + TARGET_LOST 平顺回 Ready）；
         #   reobserve 默认路径逐字不动。
+        # + 20261124-01 T4/T7: --planner-backend/--rt-backend {python,cpp}
+        #   + cpp_backend.resolve_backend 上电前校验（"cpp" 无 .so 即
+        #   exit 2，不静默回退）+ set_planner_backend/set_rt_backend。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效

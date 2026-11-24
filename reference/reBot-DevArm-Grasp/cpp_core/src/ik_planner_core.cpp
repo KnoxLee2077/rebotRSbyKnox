@@ -257,17 +257,17 @@ pinocchio::SE3 se3_interp(const pinocchio::SE3& T0, const pinocchio::SE3& T1,
 
 std::optional<Eigen::MatrixXd> IkPlannerCore::geodesic(
     const pinocchio::SE3& T0, const pinocchio::SE3& T1,
-    const Eigen::VectorXd& q_seed, int n_samples) {
+    const Eigen::VectorXd& q_seed, int n_samples,
+    std::string& reason_out) {
   // geodesic_q_samples (side_gates.py:86-109): chained IK over the SE3
   // geodesic; identical u grid (raw n_samples in the divisor, like Python).
   const int ns = std::max(2, n_samples);
   Eigen::VectorXd q_curr = q_seed;
   Eigen::MatrixXd out(ns, n_ctrl_);
-  std::string reason;
   for (int i = 0; i < ns; ++i) {
     const double u = static_cast<double>(i) /
                      static_cast<double>(n_samples - 1);
-    auto q_sol = solveIkChecked(se3_interp(T0, T1, u), q_curr, reason);
+    auto q_sol = solveIkChecked(se3_interp(T0, T1, u), q_curr, reason_out);
     if (!q_sol) return std::nullopt;
     q_curr = *q_sol;
     out.row(i) = q_curr.transpose();

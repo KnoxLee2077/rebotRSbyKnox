@@ -13,8 +13,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from cpp_core import (  # noqa: E402,F401
+    active_planner_backend,
+    active_rt_backend,
     build_info,
     build_planner,
     is_available,
     resolve_backend,
+    set_planner_backend,
+    set_rt_backend,
 )

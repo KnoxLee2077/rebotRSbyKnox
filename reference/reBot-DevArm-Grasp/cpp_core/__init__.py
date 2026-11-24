@@ -17,6 +17,34 @@ from typing import Any, Optional
 
 _VALID = ("python", "cpp")
 
+# Process-wide resolved planner backend. ``make_controller_ik_check``
+# consults this when its ``planner_backend`` kwarg is left at None, so the
+# ~15 existing call sites (main.py / grasp_flow.py / safe_exit.py lift
+# checks) all pick up the one resolution ``main`` performs before
+# power-on. Default stays "python" — the old path everywhere.
+_PLANNER_BACKEND = "python"
+_RT_BACKEND = "python"
+
+
+def set_planner_backend(backend: str) -> None:
+    """Record the resolved planner backend ("python" | "cpp")."""
+    global _PLANNER_BACKEND
+    _PLANNER_BACKEND = str(backend)
+
+
+def active_planner_backend() -> str:
+    return _PLANNER_BACKEND
+
+
+def set_rt_backend(backend: str) -> None:
+    """Record the resolved rt backend (T7)."""
+    global _RT_BACKEND
+    _RT_BACKEND = str(backend)
+
+
+def active_rt_backend() -> str:
+    return _RT_BACKEND
+
 
 def is_available() -> bool:
     """True when the compiled extension can be imported."""

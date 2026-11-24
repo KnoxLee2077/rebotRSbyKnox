@@ -1052,6 +1052,58 @@ def _ik_fail_reason(ik_check: Callable[..., Any]) -> str:
     return str(getattr(ik_check, "last_reason", "") or "ik_failed")
 
 
+def _cpp_winner_poses_ok(
+    winner: Any,
+    kin: Any,
+    py_check: Callable[[np.ndarray, np.ndarray], Optional[np.ndarray]],
+    log: Callable[..., Any],
+) -> bool:
+    """Phase-1 执行前复核 (20261124-01 T4): the cpp-planner winner's
+    q_pre / q_g are cross-verified on the PYTHON chain — Python FK of the
+    cpp joints must land within 0.1 mm / 0.05 deg of the target pose, and
+    the python margin-gated check (seeded by that cpp q) must converge to
+    the same pose. Any miss means the backends diverged for this scene:
+    select_attitude_grasp then reruns the whole selection with
+    planner_backend='python' and prints a warning."""
+    from utils.arm_planner import _rot_err_deg
+
+    cand = winner.cand
+    pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
+    if winner.q_pre is not None and winner.T_pre_used is not None:
+        pairs.append(("q_pre", np.asarray(winner.q_pre, dtype=np.float64),
+                      np.asarray(winner.T_pre_used, dtype=np.float64)))
+    if winner.q_g is not None and cand.T_grasp is not None:
+        pairs.append(("q_g", np.asarray(winner.q_g, dtype=np.float64),
+                      np.asarray(cand.T_grasp, dtype=np.float64)))
+    if not pairs:
+        return False
+    for name, q_cpp, T_tgt in pairs:
+        try:
+            T_fk = np.asarray(kin.fk(q_cpp), dtype=np.float64)
+            pos_mm = float(np.linalg.norm(T_fk[:3, 3] - T_tgt[:3, 3]) * 1000.0)
+            rot_deg = float(_rot_err_deg(T_fk[:3, :3], T_tgt[:3, :3]))
+        except Exception as exc:
+            log(f"[cpp-planner][WARN] winner {name}: python-FK recheck raised {exc}")
+            return False
+        if pos_mm > 0.1 or rot_deg > 0.05:
+            log(f"[cpp-planner][WARN] winner {name}: cpp joints {pos_mm:.3f} mm / "
+                f"{rot_deg:.4f} deg off target on python FK")
+            return False
+        q_py = py_check(T_tgt, q_cpp)
+        if q_py is None:
+            log(f"[cpp-planner][WARN] winner {name}: python ik_check refused "
+                f"({getattr(py_check, 'last_reason', '') or 'ik_failed'})")
+            return False
+        T_py = np.asarray(kin.fk(np.asarray(q_py, dtype=np.float64)), dtype=np.float64)
+        pos_mm = float(np.linalg.norm(T_py[:3, 3] - T_tgt[:3, 3]) * 1000.0)
+        rot_deg = float(_rot_err_deg(T_py[:3, :3], T_tgt[:3, :3]))
+        if pos_mm > 0.1 or rot_deg > 0.05:
+            log(f"[cpp-planner][WARN] winner {name}: python re-solve "
+                f"{pos_mm:.3f} mm / {rot_deg:.4f} deg off target")
+            return False
+    return True
+
+
 def _try_ik(
     ik_check: Callable[[np.ndarray, np.ndarray], Optional[np.ndarray]],
     T: np.ndarray,
@@ -1586,6 +1638,9 @@ def select_attitude_grasp(
     # re-queries) are answered from the byte-keyed cache instead of a second
     # damped-solver run. Selection output is bitwise-identical by
     # construction; the cache is local and dropped when this call returns.
+    # T4: _py_peer/_cpp_planner forward through __getattr__ — the peer is
+    # captured here for the winner recheck fallback below.
+    _winner_py_peer = getattr(ik_check, "_py_peer", None)
     ik_check = _IkCheckMemo(ik_check)
 
     # 1) Legacy steepest pass: measurement + incumbent + bf_info fields the
@@ -1824,6 +1879,10 @@ def select_attitude_grasp(
         n_candidates=len(pool),
         n_feasible=len(feas),
         failed_keys=list(failed_keys),
+        # 20261124-01 T4: which planner backend produced this record —
+        # "cpp" when the wrapped check carries _cpp_planner.
+        planner_backend=("cpp" if getattr(ik_check, "_cpp_planner", None)
+                         is not None else "python"),
         heading_fallback_used=heading_fallback_used,
         candidates=[_result_public(r) for r in results],
         ranking=[_result_public(r) for r in feas[: max(1, att_cfg.top_k_report * 4)]],
@@ -1849,6 +1908,39 @@ def select_attitude_grasp(
     if winner is None:
         info["rejected"] = "no attitude candidate feasible"
         return None, None, info
+
+    # 20261124-01 T4 执行前复核: a winner found through the cpp planner is
+    # cross-verified once on the python chain (FK pose + python re-solve);
+    # a divergence reruns the whole selection on the python backend.
+    if (getattr(ik_check, "_cpp_planner", None) is not None
+            and _winner_py_peer is not None and kin is not None
+            and not _cpp_winner_poses_ok(winner, kin, _winner_py_peer, log)):
+        log("[cpp-planner][WARN] winner pose recheck failed — rerunning "
+            "selection with planner_backend='python'")
+        g6, p6, inf = select_attitude_grasp(
+            grasp, depth_mm, K, T_cam2base,
+            table_z_fn=table_z_fn, ik_check=_winner_py_peer, q_seed=q_seed,
+            kin=kin, att_cfg=att_cfg, grasp_cfg=grasp_cfg, ik_cfg=ik_cfg,
+            failed_keys=failed_keys, max_joint_vel=max_joint_vel, log=log,
+            measure_mode=measure_mode, ready_pitch_rad=ready_pitch_rad,
+            fixed_pitch_rad=fixed_pitch_rad,
+            pregrasp_offset_m=pregrasp_offset_m,
+            insertion_depth_m=insertion_depth_m, table_z_m=table_z_m,
+            min_base_z_m=min_base_z_m,
+            fingertip_clearance_m=fingertip_clearance_m,
+            top_band_m=top_band_m, erode_px=erode_px,
+            min_cloud_points=min_cloud_points,
+            steepest_max_tilt_deg=steepest_max_tilt_deg,
+            steepest_step_deg=steepest_step_deg,
+            steepest_square_ratio=steepest_square_ratio,
+            steepest_max_open_m=steepest_max_open_m,
+            fingertip_beyond_tcp_m=fingertip_beyond_tcp_m,
+            table_plane=table_plane, max_reach_m=max_reach_m,
+            side=side, prefer_variant_keys=prefer_variant_keys)
+        if isinstance(inf, dict):
+            (inf.setdefault("attitude_select", {})
+             ["cpp_recheck"]) = "failed->python_rerun"
+        return g6, p6, inf
 
     # 4) Return shape identical to build_base_frame_grasp for the winner.
     cand = winner.cand
