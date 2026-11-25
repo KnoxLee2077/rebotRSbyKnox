@@ -95,14 +95,12 @@ class RtLoopCoreTests(unittest.TestCase):
         self.assertGreater(mock.poll_count(), 10)
         self.assertEqual(mock.request_count(), 0)
 
-    def test_tau_fade_scales_tau_only(self):
-        """safe_exit fade: kp/kd flow through the committed channels,
-        tau_scale through set_tau_fade — the C++ send must match."""
+    def test_hold_fade_scales_kp_kd_tau_and_estop_resets(self):
+        """20261124-02 T4: set_hold_fade scales kp, kd, tau simultaneously
+        while rated kp0/kd0 stay intact in shared channels; notify_estop
+        snaps fade back to 1.0 immediately."""
         rt, mock = _make()
-        sh = rt.shared
-        sh.commit("mit_kp", np.full(6, 10.0))   # kp0 * 0.5
-        sh.commit("mit_kd", np.full(6, 0.75))   # kd0 * 0.5
-        rt.set_tau_fade(0.5)
+        rt.set_hold_fade(0.5)
         _run(rt, 0.04)
         f = mock.sent_frame(1, mock.sent_count(1) - 1)
         self.assertAlmostEqual(f["kp"], 10.0, places=5)
@@ -110,6 +108,8 @@ class RtLoopCoreTests(unittest.TestCase):
         g = compute_generalized_gravity(
             _MODEL, robot_model.pad_q_for_model(_MODEL, _Q0, 6))[:6]
         self.assertAlmostEqual(f["tau"], 0.5 * g[1], delta=0.4)
+        rt.notify_estop()
+        self.assertAlmostEqual(rt.hold_fade(), 1.0, places=9)
 
     def test_stream_eval_and_done(self):
         rt, mock = _make()
@@ -158,14 +158,37 @@ class RtLoopCoreTests(unittest.TestCase):
         t.join(timeout=1.0)
 
     def test_missing_feedback_no_zero_synth(self):
-        """has_value=0 must never produce a 0.0 command or 0.0-based
-        gravity: the arm holds the last valid command + gravity on it."""
-        rt, mock = _make()
-        for i in range(6):
-            mock.set_state(i, 0.0, 0.0, 0.0, has_value=False)
-        _run(rt, 0.04)
-        f = mock.sent_frame(0, mock.sent_count(0) - 1)
-        self.assertAlmostEqual(f["pos"], 0.1, places=5)  # cmd held, not 0.0
+        """has_value=0 must never block on SDO or synthesize 0.0 for pos or
+        gravity (both switches_on=False and switches_on=True): hold last
+        valid command + gravity computed on that command."""
+        g_q0 = compute_generalized_gravity(
+            _MODEL, robot_model.pad_q_for_model(_MODEL, _Q0, 6))[:6]
+        g_zero = compute_generalized_gravity(
+            _MODEL, robot_model.pad_q_for_model(_MODEL, np.zeros(6), 6))[:6]
+        self.assertGreater(abs(g_q0[1] - g_zero[1]), 0.5)
+
+        for cfg in (
+            _cfg(),
+            _cfg(friction=dict(enabled=True, fc_pos=0.0, fc_neg=0.0,
+                               fs_max=1.0, v_s=0.5, scale=1.0)),
+        ):
+            rt, mock = _make(cfg)
+            for i in range(6):
+                mock.set_state(i, 0.0, 0.0, 0.0, has_value=False)
+            _run(rt, 0.04)
+            f0 = mock.sent_frame(0, mock.sent_count(0) - 1)
+            f1 = mock.sent_frame(1, mock.sent_count(1) - 1)
+            self.assertAlmostEqual(f0["pos"], _Q0[0], places=5)
+            self.assertAlmostEqual(f1["tau"], g_q0[1], delta=1e-4)
+
+    def test_real_motor_abi_probe_offline(self):
+        """20261124-02 T1: real libmotor_abi.so resolves from motorbridge
+        without LD_LIBRARY_PATH and passes version == '0.5.6'."""
+        so_path, ver = C.probe_motor_abi("0.5.6")
+        self.assertTrue(so_path.endswith("libmotor_abi.so"))
+        self.assertEqual(ver, "0.5.6")
+        sink = C.AbiMotorSink([1], [1], "0.5.6")
+        self.assertIsNotNone(sink)
 
     def test_monitor_fires_on_runaway(self):
         rt, mock = _make()
@@ -302,6 +325,205 @@ class RtLoopCoreTests(unittest.TestCase):
             self.assertEqual(da, db)
             np.testing.assert_array_equal(
                 py_st.eval_acc(t0 + u), cpp_st.eval_acc(t0 + u))
+
+
+class RtAxisFrictionTests(unittest.TestCase):
+    """20261124-04 T2: six-axis friction interface + tail-window fade.
+
+    * axes[1:] default enabled:false / 0.0 -> their tau_extra is identically 0;
+    * the legacy flat J1 dict maps to axes[0] — same output as the old
+      single-axis law;
+    * all-6-axis enabled: C++ frame tau (gravity FF off) matches the Python
+      GraspDriver._j1_friction_extra mirror to < 1e-12;
+    * latch_min_prog/latch_fade_s: linear fade-out window, gen-locked.
+    """
+
+    @staticmethod
+    def _axes(fric_j1=None, **extra):
+        """Six per-axis dicts for rt_cfg["friction"]["axes"]."""
+        ax = [dict(enabled=False, fc_pos=0.0, fc_neg=0.0, fs_max=0.0,
+                   v_s=0.05, scale=0.0, overshoot_rad=None,
+                   latch_min_prog=0.5, latch_fade_s=0.0) for _ in range(6)]
+        base = dict(enabled=True, fc_pos=0.35, fc_neg=0.27, fs_max=0.75,
+                    v_s=0.03, scale=1.0, overshoot_rad=None,
+                    latch_min_prog=0.5, latch_fade_s=0.0)
+        base.update(fric_j1 or {})
+        ax[0].update(base)
+        for j, kw in extra.items():
+            ax[j].update(kw)
+        return ax
+
+    def _gd_stub(self, friction_cfg, qd_cmd, q_cmd, q_meas, stream):
+        """Bare GraspDriver mirroring _j1_friction_extra's dependencies."""
+        import types
+        from drivers.robot.grasp_driver import GraspDriver
+        gd = object.__new__(GraspDriver)
+        gd._n = 6
+        gd._parse_friction(friction_cfg)
+        gd._stream = stream
+        gd._controller = types.SimpleNamespace(
+            _qd_target=np.asarray(qd_cmd, dtype=np.float64),
+            _q_target=np.asarray(q_cmd, dtype=np.float64))
+        gd._cached_arm_q = lambda poll=False: np.asarray(
+            q_meas, dtype=np.float64)
+        return gd
+
+    def test_j2_j6_disabled_zero_output(self):
+        """Default merge contract: friction.enabled with j1 only — a J2
+        sweep sees gravity-free tau == 0 (axis disabled), J1 sees the
+        Coulomb law."""
+        cfg = _cfg(use_gravity_ff=False,
+                   friction=dict(enabled=True, fc_pos=0.35, fc_neg=-0.27,
+                                 fs_max=0.75, v_s=0.03, scale=1.0))
+        rt, mock = _make(cfg)
+        # constant-velocity ramp on J2 only -> qd_cmd[1] nonzero, qd[0]==0
+        T = 2.0
+        ts = np.arange(0, T + 0.01, 0.01)
+        Q = np.tile(_Q0, (len(ts), 1))
+        Q[:, 1] += 0.3 * ts / T
+        V = np.zeros_like(Q); V[:, 1] = 0.3 / T
+        A = np.zeros_like(Q)
+        rt.stream_load(Q, V, A, 0.01, time.perf_counter())
+        _run(rt, 0.05)
+        n1 = mock.sent_count(1)
+        f1 = mock.sent_frame(1, n1 - 1)
+        want = 1.0 * 0.35 * math.tanh((0.3 / T) / 0.03)
+        # gravity off -> frame tau IS tau_extra: J2 axis disabled -> 0
+        self.assertAlmostEqual(f1["tau"], 0.0, places=7)
+        # same ramp on J1 -> positive Coulomb
+        Q2 = np.tile(_Q0, (len(ts), 1))
+        Q2[:, 0] += 0.3 * ts / T
+        V2 = np.zeros_like(Q2); V2[:, 0] = 0.3 / T
+        rt2, mock2 = _make(cfg)
+        rt2.stream_load(Q2, V2, A, 0.01, time.perf_counter())
+        _run(rt2, 0.05)
+        f0 = mock2.sent_frame(0, mock2.sent_count(0) - 1)
+        # ABI frames carry f32 tau — allow the 32-bit cast rounding.
+        self.assertAlmostEqual(f0["tau"], want, delta=1e-6)
+
+    def test_axes_list_cpp_python_parity(self):
+        """All six axes enabled with distinct constants: C++ frame tau
+        equals the analytic law, and the Python mirror agrees < 1e-12."""
+        ax = self._axes(dict(
+            enabled=True, fc_pos=0.35, fc_neg=-0.27, fs_max=0.75,
+            v_s=0.03, scale=1.0, overshoot_rad=None,
+            latch_min_prog=0.5, latch_fade_s=0.0))
+        for j in range(1, 6):
+            ax[j].update(enabled=True, fc_pos=0.10 + 0.02 * j,
+                         fc_neg=-(0.08 + 0.02 * j), fs_max=0.5,
+                         v_s=0.05, scale=0.9)
+        cfg = _cfg(use_gravity_ff=False,
+                   friction=dict(enabled=True, axes=ax))
+        rt, mock = _make(cfg)
+        T = 2.0
+        ts = np.arange(0, T + 0.01, 0.01)
+        qd_const = np.array([0.10, 0.12, -0.08, 0.15, -0.05, 0.07])
+        Q = _Q0[None, :] + ts[:, None] * qd_const[None, :]
+        V = np.tile(qd_const, (len(ts), 1))
+        A = np.zeros_like(Q)
+        t0 = time.perf_counter()
+        rt.stream_load(Q, V, A, 0.01, t0)
+        _run(rt, 0.05)
+        # Python mirror via a bare GraspDriver on the same stream
+        from utils.smooth_motion import SetpointStream
+        st = SetpointStream(6)
+        st.load(Q, 0.01, t0=t0, V=V, A=A)
+        gd = self._gd_stub(
+            dict(enabled=True,
+             j1=dict(fc_pos_nm=0.35, fc_neg_nm=-0.27, fs_max_nm=0.75,
+                     v_s_rad_s=0.03, scale=1.0),
+             **{f"j{j + 1}": dict(
+                 enabled=True, fc_pos_nm=0.10 + 0.02 * j,
+                 fc_neg_nm=-(0.08 + 0.02 * j), fs_max_nm=0.5,
+                 v_s_rad_s=0.05, scale=0.9) for j in range(1, 6)}),
+            qd_const, Q[-1], _Q0, st)
+        gd._j1_friction_extra()
+        for j in range(6):
+            f = mock.sent_frame(j, mock.sent_count(j) - 1)
+            fc = ax[j]["fc_pos"] if qd_const[j] > 0 else ax[j]["fc_neg"]
+            want = ax[j]["scale"] * fc * math.tanh(qd_const[j] / ax[j]["v_s"])
+            self.assertAlmostEqual(f["tau"], want, delta=1e-6,
+                                   msg=f"axis {j} law mismatch")
+            self.assertAlmostEqual(gd._tau_ff_extra[j], want, delta=1e-12,
+                                   msg=f"python mirror axis {j} mismatch")
+            self.assertAlmostEqual(f["tau"], gd._tau_ff_extra[j],
+                                   delta=1e-6, msg=f"cpp/py axis {j}")
+
+    def test_tail_window_fade_python_exact(self):
+        """latch_min_prog=0.78 / latch_fade_s=0.060: no latch at prog 0.55,
+        fires at 0.82 with w=1.0, linearly reaches w≈0.5 at +30 ms and 0 at
+        +60 ms; a new gen re-arms. Deterministic via stubbed time."""
+        st = __import__("utils.smooth_motion", fromlist=["SetpointStream"]) \
+            .SetpointStream(6)
+        fric = dict(enabled=True, j1=dict(
+            fc_pos_nm=0.35, fc_neg_nm=-0.27, fs_max_nm=0.75,
+            v_s_rad_s=0.03, scale=1.0, overshoot_latch_deg=0.10,
+            latch_min_prog=0.78, latch_fade_s=0.060))
+        T = 1.0
+        ts = np.arange(0, T + 0.01, 0.01)
+        Q = np.tile(_Q0, (len(ts), 1))
+        Q[:, 0] += 0.1 * ts / T
+        t0 = time.perf_counter()
+        st.load(Q, 0.01, t0=t0)
+        q_meas = _Q0.copy(); q_meas[0] += 0.10  # ahead of command
+        q_cmd = _Q0.copy(); q_cmd[0] += 0.082   # prog-0.82 command point
+        gd = self._gd_stub(
+            fric, np.array([0.1, 0, 0, 0, 0, 0]), q_cmd, q_meas, st)
+        base = 1.0 * 0.35 * math.tanh(0.1 / 0.03)
+        # prog 0.55 < 0.78 -> no latch
+        gd._j1_friction_extra(now=t0 + 0.55)
+        self.assertAlmostEqual(gd._tau_ff_extra[0], base, delta=1e-12)
+        self.assertNotEqual(gd._fric_latched_gen, int(st.gen))
+        # prog 0.82 -> latch fires, fade starts at full weight this tick
+        gd._j1_friction_extra(now=t0 + 0.82)
+        self.assertEqual(gd._fric_latched_gen, int(st.gen))
+        self.assertAlmostEqual(gd._tau_ff_extra[0], base, delta=1e-12)
+        # +30 ms -> w = 0.5
+        gd._j1_friction_extra(now=t0 + 0.82 + 0.030)
+        self.assertAlmostEqual(gd._tau_ff_extra[0], 0.5 * base, delta=1e-3)
+        # +60 ms -> w = 0
+        gd._j1_friction_extra(now=t0 + 0.82 + 0.061)
+        self.assertAlmostEqual(gd._tau_ff_extra[0], 0.0, places=12)
+        # new gen re-arms
+        st.load(Q, 0.01, t0=time.perf_counter())
+        gd._j1_friction_extra(now=time.perf_counter())
+        self.assertAlmostEqual(gd._tau_ff_extra[0], base, delta=1e-9)
+
+    def test_enabled_axis_null_raises(self):
+        """An enabled axis containing a null value refuses to start —
+        null is never treated as 0 (Neon guard #1)."""
+        import types
+        from drivers.robot.grasp_driver import GraspDriver
+        gd = object.__new__(GraspDriver)
+        gd._n = 6
+        with self.assertRaises(ValueError):
+            gd._parse_friction(dict(
+                enabled=True,
+                j3=dict(enabled=True, fc_pos_nm=None, fc_neg_nm=0.2,
+                        fs_max_nm=0.5, v_s_rad_s=0.05, scale=1.0)))
+        with self.assertRaises(ValueError):
+            gd._parse_friction(dict(
+                enabled=True,
+                j1=dict(fc_pos_nm=0.3, fc_neg_nm=-0.2, fs_max_nm=0.5,
+                        v_s_rad_s=0.05, scale=1.0, latch_min_prog=1.5)))
+        with self.assertRaises(ValueError):
+            gd._parse_friction(dict(
+                enabled=True,
+                j1=dict(fc_pos_nm=0.3, fc_neg_nm=-0.2, fs_max_nm=0.5,
+                        v_s_rad_s=0.05, scale=1.0, latch_fade_s=-0.01)))
+        with self.assertRaises(ValueError):
+            gd._parse_friction(dict(
+                enabled=True,
+                j1=dict(fc_pos_nm=0.3, fc_neg_nm=-0.2, fs_max_nm=0.5,
+                        v_s_rad_s=0.05, scale=1.0, latch_fade_s=True)))
+        # j2..j6 default: parsed, disabled, zero — no raise
+        gd._parse_friction(dict(
+            enabled=True,
+            j1=dict(fc_pos_nm=0.35, fc_neg_nm=-0.27, fs_max_nm=0.75,
+                    v_s_rad_s=0.03, scale=1.0)))
+        for j in range(1, 6):
+            self.assertFalse(gd._fric_axes[j]["enabled"])
+            self.assertEqual(gd._fric_axes[j]["fc_pos"], 0.0)
 
 
 if __name__ == "__main__":

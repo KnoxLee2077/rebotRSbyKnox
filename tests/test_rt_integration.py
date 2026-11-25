@@ -226,6 +226,120 @@ class RtIntegrationTests(unittest.TestCase):
         self.assertIn("J1", es.triggers[0])
         self.assertTrue(drv.monitor_log)
 
+    def test_post_start_attach_estop_and_teach_lock(self):
+        """20261124-02 T2: main.py calls start() BEFORE attach_estop() and
+        attach_teach_lock(). Bridge must dynamically read drv._estop and
+        drv._teach_lock, and EStop.trigger() must snap hold_fade to 1.0."""
+        from utils.estop import EStop
+        rt, mock = _make_rt()
+        drv = _FakeDriver()  # _estop=None, _teach_lock=None at start!
+        running = {"v": True}
+        owned_calls = []
+        rt.set_owned_branch_cb(lambda now, dt: owned_calls.append(now))
+        br = RtEventBridge(rt, drv, None, None,
+                           running_getter=lambda: running["v"],
+                           poll_s=0.0005)
+
+        es = EStop(cfg={"backends": []}, log=lambda _m: None)
+        es._rt_core = rt
+        tl = types.SimpleNamespace(wants_arm=True, active=True)
+
+        def body():
+            br.start()
+            time.sleep(0.015)
+            # Post-start attach (same order as main.py)
+            drv._estop = es
+            time.sleep(0.03)
+            self.assertGreater(len(es._ring), 5)
+            self.assertGreaterEqual(es.path_len(), 1)
+
+            # Simulate mid-fade e-stop trigger -> instant 1.0 fade snap
+            rt.set_hold_fade(0.3)
+            es.trigger("test_post_start")
+            self.assertAlmostEqual(rt.hold_fade(), 1.0, places=9)
+            time.sleep(0.025)
+            self.assertGreater(len(owned_calls), 3)
+
+            # Force finish + release estop, then post-start teach lock
+            es.force_finish("test")
+            c_rel = types.SimpleNamespace(
+                _q_target=_Q0.copy(), _qd_target=np.zeros(6))
+            es.release(c_rel)
+            owned_before = len(owned_calls)
+            drv._teach_lock = tl
+            time.sleep(0.025)
+            self.assertGreater(len(owned_calls), owned_before + 3)
+            running["v"] = False
+            br.join(timeout=2.0)
+
+        self._run_loop(rt, 0, body)
+
+    def test_stop_rt_strict_and_fade_no_kp_mutation(self):
+        """20261124-02 T4/T5: fade uses set_hold_fade without mutating
+        _mit_kp/_mit_kd or patching send_mit; stop_rt_strict refuses
+        disconnect if RT thread stays alive."""
+        from drivers.robot.grasp_driver import GraspDriver
+        from utils import safe_exit
+
+        rt, mock = _make_rt()
+        arm = types.SimpleNamespace(_running=True)
+        drv = GraspDriver.__new__(GraspDriver)
+        drv._rt_core = rt
+        drv._arm = arm
+        drv._n = 6
+
+        kp0 = np.full(6, 50.0)
+        kd0 = np.full(6, 3.0)
+        orig_send = lambda *a, **kw: None
+        group = types.SimpleNamespace(
+            _mit_kp=kp0.copy(), _mit_kd=kd0.copy(), send_mit=orig_send,
+            _mm={f"j{i}": types.SimpleNamespace(
+                get_state=lambda i=i: types.SimpleNamespace(pos=0.0))
+                 for i in range(6)},
+            _jcfgs=[types.SimpleNamespace(name=f"j{i}") for i in range(6)],
+        )
+        drv._arm_group = group
+
+        disconnected = []
+        arm.disconnect = lambda: disconnected.append(True)
+        ctrl = types.SimpleNamespace(rebotarm=arm, _running=True)
+
+        running = {"v": True}
+        br = RtEventBridge(rt, drv, None, None,
+                           running_getter=lambda: running["v"],
+                           poll_s=0.001)
+        host = threading.Thread(target=rt.run_loop, daemon=True)
+        drv._rt_host = host
+        drv._rt_bridge = br
+        br.start()
+        host.start()
+        time.sleep(0.02)
+
+        safe_exit._fade_and_disable(ctrl, drv, check_folded=False, es=None)
+        np.testing.assert_array_equal(group._mit_kp, kp0)
+        np.testing.assert_array_equal(group._mit_kd, kd0)
+        self.assertIs(group.send_mit, orig_send)
+        self.assertEqual(disconnected, [True])
+        self.assertFalse(host.is_alive())
+        self.assertFalse(br.is_alive())
+        self.assertAlmostEqual(rt.hold_fade(), 1.0, places=9)
+
+        # Alive-refusal UAF guard
+        fake_rt = types.SimpleNamespace(
+            stop_and_join=lambda: False,
+            is_running=True,
+            set_hold_fade=lambda f: fades.append(f),
+        )
+        fades = []
+        drv2 = GraspDriver.__new__(GraspDriver)
+        drv2._rt_core = fake_rt
+        drv2._arm = types.SimpleNamespace(_running=True)
+        drv2._rt_host = None
+        drv2._rt_bridge = None
+        with self.assertRaises(RuntimeError):
+            drv2.stop_rt_strict()
+        self.assertEqual(fades, [1.0])
+
 
 if __name__ == "__main__":
     unittest.main()

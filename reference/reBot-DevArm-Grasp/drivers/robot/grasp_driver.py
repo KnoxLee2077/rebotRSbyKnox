@@ -292,6 +292,7 @@ class GraspDriver:
         self._rt_core: Any = None
         self._rt_bridge: Any = None
         self._rt_host: Any = None
+        self._abi_so_path: str = ""
         try:
             from utils import cpp_backend as _cppb
             _rt_want = _cppb.active_rt_backend()
@@ -302,6 +303,18 @@ class GraspDriver:
                 raise ValueError(
                     "rt_backend='cpp' requires robot.motion_smoothing.enabled "
                     "(the C++ loop owns the setpoint stream)")
+            if str(getattr(controller, "_arm_control_mode", "mit")) != "mit":
+                raise ValueError(
+                    "rt_backend='cpp' only supports arm_control_mode='mit'")
+            if getattr(self, "_contact_mode", "off") != "off":
+                raise ValueError(
+                    "rt_backend='cpp' requires gripper contact.mode='off', "
+                    f"got {self._contact_mode!r}")
+            if (self._deep_check_cfg.get("timeout_ms") is not None
+                    or self._deep_check_cfg.get("period_ticks") is not None):
+                raise ValueError(
+                    "rt_backend='cpp' does not support robot.deep_check "
+                    "(non-null timeout_ms/period_ticks)")
             from utils.rt_backend import RtStreamFacade, build_rt_loop_core
             rt_cfg = {
                 "dt": 1.0 / float(getattr(controller, "_ctrl_rate", 500.0)),
@@ -328,6 +341,26 @@ class GraspDriver:
                 },
                 "friction": {
                     "enabled": bool(self._fric_on),
+                    # 20261124-04 T2: full 6-axis table (j2..j6 default
+                    # enabled:false/0.0 — structural only). The C++ core
+                    # reads this list; flat fields below remain for tools
+                    # that introspect the legacy J1 dict.
+                    "axes": [
+                        {
+                            "enabled": bool(ax["enabled"]),
+                            "fc_pos": float(ax["fc_pos"]),
+                            "fc_neg": float(ax["fc_neg"]),
+                            "fs_max": float(ax["fs"]),
+                            "v_s": float(ax["vs"]),
+                            "scale": float(ax["scale"]),
+                            "overshoot_rad": (
+                                None if ax["overshoot_rad"] is None
+                                else float(ax["overshoot_rad"])),
+                            "latch_min_prog": float(ax["latch_min_prog"]),
+                            "latch_fade_s": float(ax["latch_fade_s"]),
+                        }
+                        for ax in self._fric_axes
+                    ],
                     "fc_pos": float(self._fric_fc_pos),
                     "fc_neg": float(self._fric_fc_neg),
                     "fs_max": float(self._fric_fs),
@@ -345,6 +378,37 @@ class GraspDriver:
             }
             self._rt_core = build_rt_loop_core(self, controller, self._n,
                                                rt_cfg)
+            if (hasattr(self._model, "createData")
+                    and int(getattr(self._model, "nq", 0)) >= self._n):
+                if int(self._rt_core.n()) != int(self._n):
+                    raise RuntimeError(
+                        f"rt_backend='cpp' model joint mismatch: "
+                        f"rt={self._rt_core.n()} != {self._n}")
+                from reBotArm_control_py.dynamics import (
+                    compute_generalized_gravity, compute_inverse_dynamics)
+                _q_chk = np.linspace(0.05, -0.25, self._n, dtype=np.float64)
+                _qd_chk = np.linspace(-0.2, 0.3, self._n, dtype=np.float64)
+                _qdd_chk = np.linspace(0.4, -0.5, self._n, dtype=np.float64)
+                _qp = self._pad_q_for_model(self._model, _q_chk, self._n)
+                _vp = np.zeros(self._model.nv, dtype=np.float64)
+                _vp[: self._n] = _qd_chk
+                _ap = np.zeros(self._model.nv, dtype=np.float64)
+                _ap[: self._n] = _qdd_chk
+                _d_chk = self._model.createData()
+                _g_py = compute_generalized_gravity(
+                    self._model, _qp, _d_chk)[: self._n]
+                _r_py = compute_inverse_dynamics(
+                    self._model, _qp, _vp, _ap, data=_d_chk)[: self._n]
+                _g_err = float(np.max(np.abs(
+                    np.asarray(self._rt_core.gravity(_q_chk)) - _g_py)))
+                _r_err = float(np.max(np.abs(
+                    np.asarray(self._rt_core.rnea(_q_chk, _qd_chk, _qdd_chk))
+                    - _r_py)))
+                if not (math.isfinite(_g_err) and math.isfinite(_r_err)
+                        and _g_err < 1e-9 and _r_err < 1e-9):
+                    raise RuntimeError(
+                        f"rt_backend='cpp' Pinocchio model mismatch: "
+                        f"g_err={_g_err:.2e}, rnea_err={_r_err:.2e}")
             self._stream = RtStreamFacade(self._rt_core, self._n)
             controller._smooth_stream = self._stream
             controller._send_loop = self._smooth_send_loop
@@ -524,18 +588,65 @@ class GraspDriver:
     def attach_estop(self, estop: Any) -> None:
         """Route the arm command through ``estop`` while it is latched
         (freeze → slow retrace) and feed it the commanded path otherwise."""
+        prev_es = getattr(self, "_estop", None)
+        if prev_es is not None and prev_es is not estop:
+            try:
+                prev_es._rt_core = None
+            except Exception:
+                pass
         self._estop = estop
         if estop is not None:
             estop.add_trigger_hook(self._estop_freeze_gripper)
-        # 20261124-01 T7: keep the rt atomics in sync when the estop is
-        # attached after start() (the bridge also polls these, this just
-        # removes the lag).
+        # 20261124-01 T7 / 20261124-02 T2: keep the rt atomics & EStop._rt_core
+        # link in sync even when attach_estop runs after start().
         rt = getattr(self, "_rt_core", None)
         if rt is not None:
+            if estop is not None:
+                try:
+                    estop._rt_core = rt
+                except Exception:
+                    pass
             rt.set_estop_attached(estop is not None)
             if estop is not None:
                 rt.set_estop_active(bool(estop.owns_arm))
                 rt.set_estop_latched(bool(estop.latched))
+
+    def set_hold_fade(self, f: float) -> None:
+        """Scale MIT kp/kd/tau in C++ when rt_backend='cpp'."""
+        rt = getattr(self, "_rt_core", None)
+        if rt is not None:
+            rt.set_hold_fade(float(f))
+
+    def stop_rt_strict(self, timeout: float = 0.5) -> None:
+        """Stop and join RtLoopCore + host thread + RtEventBridge before
+        disconnect() tears down motor/controller handles (UAF guard)."""
+        rt = getattr(self, "_rt_core", None)
+        if rt is None:
+            return
+        if getattr(self, "_arm", None) is not None:
+            self._arm._running = False
+        ok_rt = bool(rt.stop_and_join())
+        host = getattr(self, "_rt_host", None)
+        if host is not None and host.is_alive():
+            host.join(timeout=timeout)
+        br = getattr(self, "_rt_bridge", None)
+        if br is not None:
+            br.stop()
+            if br.is_alive():
+                br.join(timeout=timeout)
+        still_alive = (
+            (not ok_rt)
+            or bool(rt.is_running)
+            or bool(host is not None and host.is_alive())
+            or bool(br is not None and br.is_alive())
+        )
+        if still_alive:
+            rt.set_hold_fade(1.0)
+            if getattr(self, "_arm", None) is not None:
+                self._arm._running = True
+            raise RuntimeError(
+                "rt_backend='cpp': RT/bridge thread failed to stop; "
+                "refusing disconnect to prevent UAF and arm drop")
 
     def _estop_check(self) -> None:
         es = self._estop
@@ -563,54 +674,123 @@ class GraspDriver:
             pass
 
     def _parse_friction(self, cfg: Optional[dict]) -> None:
-        """J1 Coulomb feedforward. Off unless friction_ff.enabled is true.
-        A null gain with the switch on is a startup error, not a silent 0."""
+        """Per-axis Coulomb feedforward (20261124-04 T2, 6-axis structure).
+
+        Off unless friction_ff.enabled is true. ``j1`` omits ``enabled``
+        -> defaults on (legacy 5-key contract); ``j2..j6`` omit or set
+        ``enabled: false`` -> structurally present, numerically 0.0 — the
+        identified constants get filled by constant-velocity sweeps in a
+        later task (Neon guard #1: never guessed). A null value inside an
+        ENABLED axis is a startup error, not a silent 0.
+
+        2026-11-22-06 T5 overshoot latch -> 20261124-04 T2 tail window:
+        once measured q_j runs AHEAD of the command past
+        overshoot_latch_deg (only past ``latch_min_prog`` of the stream),
+        the assist fades LINEARLY to 0 over ``latch_fade_s`` seconds for
+        the rest of THIS stream.gen; latch_fade_s == 0.0 reproduces the
+        original single-tick hard cut bit-for-bit."""
         cfg = dict(cfg or {})
         self._fric_on = bool(cfg.get("enabled", False))
         self._tau_ff_extra = np.zeros(self._n, dtype=np.float64)
+        self._fric_axes: list[dict[str, Any]] = [
+            {"enabled": False, "fc_pos": 0.0, "fc_neg": 0.0, "fs": 0.0,
+             "vs": 1.0, "scale": 1.0, "overshoot_rad": None,
+             "latch_min_prog": 0.5, "latch_fade_s": 0.0,
+             "latched_gen": -1, "latch_t0": 0.0}
+            for _ in range(self._n)]
+        # Legacy J1 scalars kept as aliases of axes[0] — rt_cfg's flat
+        # dict and the trace/report paths read them unchanged.
         self._fric_fc_pos = 0.0
         self._fric_fc_neg = 0.0
         self._fric_fs = 0.0
         self._fric_vs = 1.0
         self._fric_scale = 1.0
-        # 2026-11-22-06 T5: deceleration-half overshoot latch — once the
-        # measured J1 runs AHEAD of the command by overshoot_latch_deg
-        # (prog >= 0.5 only), friction_ff stays off for the rest of THIS
-        # stream.gen so the assist cannot re-kick the underdamped swing.
-        # None = latch disabled (legacy open-loop behaviour).
         self._fric_overshoot_rad: Optional[float] = None
         self._fric_latched_gen: int = -1
+        # 20261124-04 T2: J1 tail-window defaults — 0.50/0.0 reproduces
+        # the legacy prog>=0.5 single-tick hard cut bit-for-bit.
+        self._fric_j1_latch_min_prog = 0.5
+        self._fric_j1_latch_fade_s = 0.0
+        self._fric_j1_latch_t0 = 0.0
         if not self._fric_on:
             return
-        j1 = dict(cfg.get("j1") or {})
-        need = ("fc_pos_nm", "fc_neg_nm", "fs_max_nm", "v_s_rad_s", "scale")
-        missing = [k for k in need if j1.get(k) is None]
-        if missing:
-            raise ValueError(
-                "friction_ff.enabled is true but these j1 values are null: "
-                + ", ".join(missing)
-                + ". Fill them from j1_friction.json; null is not treated as 0.")
-        self._fric_fc_pos = float(j1["fc_pos_nm"])
-        self._fric_fc_neg = float(j1["fc_neg_nm"])
-        self._fric_fs = float(j1["fs_max_nm"])
-        self._fric_vs = float(j1["v_s_rad_s"])
-        self._fric_scale = float(j1["scale"])
-        if not (self._fric_vs > 0.0):
-            raise ValueError("friction_ff.j1.v_s_rad_s must be > 0")
-        if self._fric_fs < 0.0:
-            raise ValueError("friction_ff.j1.fs_max_nm must be >= 0")
-        ov = j1.get("overshoot_latch_deg")
-        if ov is not None:
-            if isinstance(ov, bool) or not isinstance(ov, (int, float)):
+        for j in range(self._n):
+            spec = cfg.get(f"j{j + 1}")
+            if spec is None:
+                continue
+            spec = dict(spec)
+            if not bool(spec.get("enabled", j == 0)):
+                continue
+            need = ("fc_pos_nm", "fc_neg_nm", "fs_max_nm", "v_s_rad_s", "scale")
+            missing = [k for k in need if spec.get(k) is None]
+            if missing:
                 raise ValueError(
-                    "friction_ff.j1.overshoot_latch_deg must be a positive "
-                    f"finite number or null, got {ov!r}")
-            ovf = float(ov)
-            if not math.isfinite(ovf) or ovf <= 0.0:
+                    f"friction_ff.j{j + 1} is enabled but these values are "
+                    "null: " + ", ".join(missing)
+                    + ". Fill them from measured identification; null is "
+                      "not treated as 0.")
+            ax = self._fric_axes[j]
+            try:
+                fc_pos = float(spec["fc_pos_nm"])
+                fc_neg = float(spec["fc_neg_nm"])
+                fs = float(spec["fs_max_nm"])
+                vs = float(spec["v_s_rad_s"])
+                sc = float(spec["scale"])
+            except (TypeError, ValueError) as exc:
                 raise ValueError(
-                    "friction_ff.j1.overshoot_latch_deg must be > 0 "
-                    f"(null disables the latch), got {ov!r}")
-            self._fric_overshoot_rad = math.radians(ovf)
+                    f"friction_ff.j{j + 1}: non-numeric value — {exc}")
+            for k, v in (("fc_pos_nm", fc_pos), ("fc_neg_nm", fc_neg),
+                         ("fs_max_nm", fs), ("v_s_rad_s", vs),
+                         ("scale", sc)):
+                if not math.isfinite(v):
+                    raise ValueError(
+                        f"friction_ff.j{j + 1}.{k} must be finite, got {v}")
+            if not (vs > 0.0):
+                raise ValueError(f"friction_ff.j{j + 1}.v_s_rad_s must be > 0")
+            if fs < 0.0:
+                raise ValueError(f"friction_ff.j{j + 1}.fs_max_nm must be >= 0")
+            ax.update(enabled=True, fc_pos=fc_pos, fc_neg=fc_neg,
+                      fs=fs, vs=vs, scale=sc)
+            ov = spec.get("overshoot_latch_deg")
+            if ov is not None:
+                if isinstance(ov, bool) or not isinstance(ov, (int, float)):
+                    raise ValueError(
+                        f"friction_ff.j{j + 1}.overshoot_latch_deg must be "
+                        f"a positive finite number or null, got {ov!r}")
+                ovf = float(ov)
+                if not math.isfinite(ovf) or ovf <= 0.0:
+                    raise ValueError(
+                        f"friction_ff.j{j + 1}.overshoot_latch_deg must be "
+                        f"> 0 (null disables the latch), got {ov!r}")
+                ax["overshoot_rad"] = math.radians(ovf)
+            mp = spec.get("latch_min_prog", 0.50)
+            if isinstance(mp, bool) or not isinstance(mp, (int, float)) \
+                    or not math.isfinite(float(mp)) \
+                    or not (0.0 < float(mp) <= 1.0):
+                raise ValueError(
+                    f"friction_ff.j{j + 1}.latch_min_prog must be in "
+                    f"(0.0, 1.0], got {mp!r}")
+            ax["latch_min_prog"] = float(mp)
+            fd = spec.get("latch_fade_s", 0.0)
+            if isinstance(fd, bool) or not isinstance(fd, (int, float)) \
+                    or not math.isfinite(float(fd)) \
+                    or not (0.0 <= float(fd) <= 0.5):
+                raise ValueError(
+                    f"friction_ff.j{j + 1}.latch_fade_s must be in "
+                    f"[0.0, 0.5], got {fd!r}")
+            ax["latch_fade_s"] = float(fd)
+        a0 = self._fric_axes[0]
+        self._fric_fc_pos = a0["fc_pos"]
+        self._fric_fc_neg = a0["fc_neg"]
+        self._fric_fs = a0["fs"]
+        self._fric_vs = a0["vs"]
+        self._fric_scale = a0["scale"]
+        self._fric_overshoot_rad = a0["overshoot_rad"]
+        # 20261124-04 T2 tail-window scalars for the J1 path (defaults
+        # reproduce the pre-T2 hardcoded 0.5 / single-tick cut exactly).
+        self._fric_j1_latch_min_prog = a0["latch_min_prog"]
+        self._fric_j1_latch_fade_s = a0["latch_fade_s"]
+        self._fric_j1_latch_t0 = 0.0
 
     def _parse_inertia(self, cfg: Optional[dict]) -> None:
         """RNEA inertia+Coriolis feedforward (2026-11-23 Phase-2 T3).
@@ -738,41 +918,99 @@ class GraspDriver:
         st = self._stream
         if st is None or not st.active:
             return
+        t_eval = time.perf_counter() if now is None else float(now)
+        q_arr = getattr(st, "_Q", None)
+        n_intervals = (
+            max(len(q_arr) - 1, 1) if q_arr is not None else 1
+        )
+        prog = float(st.index(t_eval)) / float(n_intervals)
+        qm = None
+        qm_read = False
+        # J1 keeps the legacy scalar path (friction_ff_offline_check sets
+        # _fric_fc_pos/_fric_vs/... directly) — 20261124-04 T2 adds only
+        # the tail-window latch_min_prog/latch_fade_s, whose defaults
+        # (0.50/0.0) are bit-identical to the old hardcoded behaviour.
         qd = float(self._controller._qd_target[0])
-        if qd == 0.0:
-            return
-        if self._fric_overshoot_rad is not None:
-            if self._fric_latched_gen == int(st.gen):
-                return
-            t_eval = time.perf_counter() if now is None else float(now)
-            q_arr = getattr(st, "_Q", None)
-            n_intervals = (
-                max(len(q_arr) - 1, 1) if q_arr is not None else 1
-            )
-            prog = float(st.index(t_eval)) / float(n_intervals)
-            if prog >= 0.5:
-                qm = self._cached_arm_q(poll=False)
-                if qm is None:
-                    pass  # 反馈缺失红线：不锁存、不合成 0.0，继续原前馈
-                else:
-                    try:
-                        lag_rad = (
-                            float(self._controller._q_target[0])
-                            - float(qm[0])
-                        ) * (1.0 if qd > 0.0 else -1.0)
-                    except Exception:
-                        lag_rad = 0.0
-                    if lag_rad < -float(self._fric_overshoot_rad):
-                        self._fric_latched_gen = int(st.gen)
-                        return
-        fc = self._fric_fc_pos if qd > 0.0 else self._fric_fc_neg
-        raw = self._fric_scale * fc * float(np.tanh(qd / self._fric_vs))
-        cap = self._fric_fs
-        if raw > cap:
-            raw = cap
-        elif raw < -cap:
-            raw = -cap
-        self._tau_ff_extra[0] = raw
+        if qd != 0.0:
+            w = 1.0
+            if self._fric_overshoot_rad is not None:
+                fade = float(getattr(self, "_fric_j1_latch_fade_s", 0.0))
+                if self._fric_latched_gen == int(st.gen):
+                    w = (0.0 if fade <= 0.0 else
+                         min(1.0, max(0.0,
+                                      1.0 - (t_eval - self._fric_j1_latch_t0) / fade)))
+                elif prog >= float(getattr(self, "_fric_j1_latch_min_prog", 0.5)):
+                    if not qm_read:
+                        qm = self._cached_arm_q(poll=False)
+                        qm_read = True
+                    if qm is None:
+                        pass  # 反馈缺失红线：不锁存、不合成 0.0，继续原前馈
+                    else:
+                        try:
+                            lag_rad = (
+                                float(self._controller._q_target[0])
+                                - float(qm[0])
+                            ) * (1.0 if qd > 0.0 else -1.0)
+                        except Exception:
+                            lag_rad = 0.0
+                        if lag_rad < -float(self._fric_overshoot_rad):
+                            self._fric_latched_gen = int(st.gen)
+                            self._fric_j1_latch_t0 = float(t_eval)
+                            w = 0.0 if fade <= 0.0 else 1.0
+            fc = self._fric_fc_pos if qd > 0.0 else self._fric_fc_neg
+            raw = self._fric_scale * fc * float(np.tanh(qd / self._fric_vs))
+            cap = self._fric_fs
+            if raw > cap:
+                raw = cap
+            elif raw < -cap:
+                raw = -cap
+            self._tau_ff_extra[0] = raw * w
+        # 20261124-04 T2: J2..J6 structural axes (all disabled at merge —
+        # identified constants land in a later task). Mirrors
+        # RtLoopCore::axis_friction bit-for-bit.
+        axes = getattr(self, "_fric_axes", None) or []
+        for j in range(1, min(self._n, len(axes))):
+            ax = axes[j]
+            if not ax["enabled"]:
+                continue
+            qd = float(self._controller._qd_target[j])
+            if qd == 0.0:
+                continue
+            w = 1.0
+            if ax["overshoot_rad"] is not None:
+                if ax["latched_gen"] == int(st.gen):
+                    fade = float(ax["latch_fade_s"])
+                    w = (0.0 if fade <= 0.0 else
+                         min(1.0, max(0.0,
+                                      1.0 - (t_eval - ax["latch_t0"]) / fade)))
+                elif prog >= float(ax["latch_min_prog"]):
+                    if not qm_read:
+                        qm = self._cached_arm_q(poll=False)
+                        qm_read = True
+                    if qm is None:
+                        pass  # 反馈缺失红线：不锁存、不合成 0.0，继续原前馈
+                    else:
+                        try:
+                            lag_rad = (
+                                float(self._controller._q_target[j])
+                                - float(qm[j])
+                            ) * (1.0 if qd > 0.0 else -1.0)
+                        except Exception:
+                            lag_rad = 0.0
+                        if lag_rad < -float(ax["overshoot_rad"]):
+                            ax["latched_gen"] = int(st.gen)
+                            ax["latch_t0"] = float(t_eval)
+                            w = 0.0 if float(ax["latch_fade_s"]) <= 0.0 else 1.0
+            if w <= 0.0:
+                continue
+            fc = ax["fc_pos"] if qd > 0.0 else ax["fc_neg"]
+            raw = ax["scale"] * fc * float(np.tanh(qd / ax["vs"]))
+            cap = ax["fs"]
+            if raw > cap:
+                raw = cap
+            elif raw < -cap:
+                raw = -cap
+            self._tau_ff_extra[j] = raw * w
 
     def _send_arm_frame(self, q: np.ndarray, qd: Optional[np.ndarray] = None,
                         tau_extra: Optional[np.ndarray] = None) -> None:
@@ -869,6 +1107,12 @@ class GraspDriver:
         if getattr(self._controller, "_running", False):
             return
 
+        # Pre-power-on ABI probe: verify libmotor_abi.so + version BEFORE
+        # arm.connect() or any enable() can power the motors.
+        if self._rt_core is not None:
+            from cpp_core import _rebot_cpp_core as C
+            self._abi_so_path, _ = C.probe_motor_abi("0.5.6")
+
         self._controller._has_gripper = False
         self._arm.connect()
         self._gripper_motor = self._gripper_group._mm[self._gripper_name]
@@ -936,16 +1180,32 @@ class GraspDriver:
             raise RuntimeError(
                 "rt_backend='cpp': arm motor handles are not open yet "
                 "(connect() must run before start())")
-        rt.set_sink(C.AbiMotorSink(ctrls, handles))
+        rt.set_sink(C.AbiMotorSink(
+            ctrls, handles, "0.5.6", getattr(self, "_abi_so_path", "")))
         rt.set_owned_branch_cb(owned_tick_factory(self, self._arm))
         rt.set_estop_attached(self._estop is not None)
         if self._estop is not None:
+            try:
+                self._estop._rt_core = rt
+            except Exception:
+                pass
             rt.set_estop_active(bool(self._estop.owns_arm))
             rt.set_estop_latched(bool(self._estop.latched))
         tl = self._teach_lock
         rt.set_teach_active(
             bool(getattr(tl, "wants_arm", getattr(tl, "active", False)))
             if tl is not None else False)
+        if not hasattr(self._arm, "_rt_orig_disconnect"):
+            orig_disc = getattr(self._arm, "disconnect", None)
+            if callable(orig_disc):
+                self._arm._rt_orig_disconnect = orig_disc
+
+                def _guarded_disconnect(*a: Any, _drv: Any = self,
+                                        _orig: Any = orig_disc, **kw: Any) -> Any:
+                    _drv.stop_rt_strict()
+                    return _orig(*a, **kw)
+
+                self._arm.disconnect = _guarded_disconnect
         self._arm._running = True
         self._rt_bridge = RtEventBridge(
             rt, self, self._estop, tl,

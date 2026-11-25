@@ -3294,8 +3294,15 @@ def main() -> int:
                                 logger=servo_logger,
                                 z_lift_m=float(dz_tilt),
                                 object_top_xyz=_obj_top,
-                                advance_tool_x_m=float(
-                                    _direct_land_extra_m),
+                                # 20261124-04 T5: direct_s6_advance=false
+                                # (merge default) keeps S6 a pure 2D
+                                # centre — S7 pushes the full pre6d_land
+                                # distance; true = incumbent +tool_x mix.
+                                advance_tool_x_m=(float(
+                                    _direct_land_extra_m)
+                                    if side_reobs_cfg.get(
+                                        "direct_s6_advance", False)
+                                    else 0.0),
                             )
                             servo_state["result"] = res
                             stop_record["visual_servo"] = servo_logger.summary_dict(res)
@@ -3587,6 +3594,23 @@ def main() -> int:
                         pregrasp_land_extra_m=float(_direct_land_extra_m),
                         servo_retreat_on_target_lost=bool(
                             eff_vs_cfg.oneshot_retreat_on_target_lost),
+                        # 20261124-04 T5: three gray switches (all False at
+                        # merge — reobserve 主链逐位不变) + land-advance
+                        # probe so S7 sizes its push from the arm's real
+                        # parked pose (pre6d vs pre6d_land).
+                        direct_outbound_phase_sync=bool(
+                            side_reobs_cfg.get(
+                                "direct_outbound_phase_sync", False)),
+                        direct_return_blended_arc=bool(
+                            side_reobs_cfg.get(
+                                "direct_return_blended_arc", False)),
+                        direct_descend_line_dev_m=side_reobs_cfg.get(
+                            "direct_descend_line_dev_m"),
+                        pregrasp_land_advanced_fn=lambda: bool(
+                            servo_state["result"] is not None
+                            and getattr(
+                                servo_state["result"],
+                                "land_adv_done", False)),
                     )
                     if att_scored and not args.stop and not args.dry_run and not _grasp_ok:
                         _vk = str((_att_sel or {}).get("variant_key") or "")

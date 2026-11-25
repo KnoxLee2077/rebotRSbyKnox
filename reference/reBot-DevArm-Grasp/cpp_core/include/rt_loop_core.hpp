@@ -17,9 +17,11 @@
 //   * missing feedback stays "unknown": has_value==0 or non-finite
 //     positions are never synthesised into 0.0. The gravity FF falls
 //     back to the last commanded configuration (same as _send_arm_frame).
-//   * set_tau_fade scales tau only (kp/kd arrive pre-faded via the
-//     SeqLock channels); rated
-//     kp0/kd0 are adopted from the shared state (mode_mit writes).
+//   * set_hold_fade scales kp, kd, and tau simultaneously at the send site
+//     (safe_exit does not touch _mit_kp/_mit_kd in cpp mode; rated kp0/kd0
+//     stay in the shared channels so notify_estop/monitor restore 1.0
+//     instantaneously); rated kp0/kd0 are adopted from the shared state
+//     (mode_mit writes).
 #pragma once
 
 #include <array>
@@ -95,11 +97,10 @@ struct AbiFnTable {
                                                   float* out_value);
 };
 
-// dlopen("libmotor_abi.so", RTLD_NOLOAD) + dlsym. The python motorbridge
-// package already loaded the lib into this process. Asserts the ABI
-// version matches `expect_version` when non-empty.
+// dlopen(so_path or "libmotor_abi.so", RTLD_NOW | RTLD_NOLOAD -> RTLD_LOCAL)
+// + dlsym. Asserts the ABI version matches `expect_version` when non-empty.
 bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
-                       std::string& err);
+                       std::string& err, const std::string& so_path = "");
 
 // Real sink: per-vendor controller pointers + n_arm handle pointers + a
 // fn table. Pointers come from the live Python motorbridge objects
@@ -413,9 +414,18 @@ struct RtLoopConfig {
   // python path switch: fric/iner off => the upstream SDK _loop_cb
   // behaviour (explicit request frames + pos-or-0.0 gravity base).
   bool fric_on = false;
-  double fric_fc_pos = 0, fric_fc_neg = 0, fric_fs = 0, fric_vs = 1,
-         fric_scale = 1;
-  double fric_overshoot_rad = -1;  // <0: latch disabled
+  // 20261124-04 T2: per-axis Coulomb feedforward. J2..J6 default to
+  // enabled:false / all-zero (never engage); the legacy flat J1 dict maps
+  // to fric_axes[0] unchanged. latch_min_prog/latch_fade_s keep the J1
+  // baseline (0.50 / 0.0 = the original single-tick hard latch).
+  struct RtAxisFriction {
+    bool enabled = false;
+    double fc_pos = 0.0, fc_neg = 0.0, fs = 0.0, vs = 1.0, scale = 1.0;
+    double overshoot_rad = -1.0;   // <0: overshoot latch disabled
+    double latch_min_prog = 0.5;   // latch evaluation window start
+    double latch_fade_s = 0.0;     // 0 => original one-tick hard cut
+  };
+  std::array<RtAxisFriction, 6> fric_axes{};
   bool iner_on = false;
   double iner_scale = 1, iner_acc_clip = 4;
   Eigen::VectorXd iner_tau_clip;   // n
@@ -445,13 +455,12 @@ class RtLoopCore {
   void set_estop_latched(bool v) { estop_latched_.store(v); }
   void set_estop_attached(bool v) { estop_attached_.store(v); }
   void set_external_running(bool v) { ext_running_.store(v); }
-  // safe_exit gain fade: scales TAU only — the kp/kd fade already flows
-  // through the adopted _mit_kp/_mit_kd channels (the python fade writes
-  // group._mit_kp[:]=kp0*f; the patched-send tau_scale is what this
-  // replaces on the C++ send path).
-  void set_tau_fade(double f) { fade_.store(f); }
-  double tau_fade() const { return fade_.load(); }
-  // estop.trigger() hook — clears the fade same-tick (task book T7).
+  // safe_exit hold fade: scales kp, kd, and tau simultaneously in C++
+  // so rated kp0/kd0 stay intact in _mit_kp/_mit_kd and notify_estop /
+  // monitor_tick can snap fade back to 1.0 on the exact same tick.
+  void set_hold_fade(double f) { fade_.store(f); }
+  double hold_fade() const { return fade_.load(); }
+  // estop.trigger() hook — clears the fade same-tick (task book T7 / Hotfix).
   void notify_estop() {
     fade_.store(1.0);
     estop_active_.store(true);
@@ -468,7 +477,7 @@ class RtLoopCore {
   // Runs the absolute-deadline loop on the calling thread; the pybind
   // wrapper releases the GIL for the whole run.
   void run_loop();
-  void stop_and_join();
+  bool stop_and_join();
   bool is_running() const { return running_.load(); }
   void request_stop() { stop_.store(true); }
 
@@ -510,9 +519,10 @@ class RtLoopCore {
   void monitor_tick(double now, const RtStream::Desc& sd,
                     const double q_meas[6], bool meas_ok);
   void compute_gravity(const double* q_src, double* tau_out);
-  double j1_friction(double now, const RtStream::Desc& sd, double qd_cmd,
-                     double q_cmd0, const double q_meas[6], bool meas_ok,
-                     bool* latched);
+  double axis_friction(int j, double now, const RtStream::Desc& sd,
+                       double qd_cmd, double q_cmd_j,
+                       const double q_meas[6], bool meas_ok,
+                       bool* latched);
   Eigen::VectorXd inertia_extra(const Eigen::VectorXd& qd_cmd,
                                 const Eigen::VectorXd& a_cmd,
                                 const double q_meas[6], bool meas_ok,
@@ -548,8 +558,10 @@ class RtLoopCore {
   double mon_active_until_ = 0.0;
   bool mon_fired_ = false;
 
-  // J1 friction latch
-  int64_t fric_latched_gen_ = -1;
+  // per-axis friction overshoot latch (gen + latch time for the linear
+  // tail-window fade; -1 = not latched)
+  std::array<int64_t, 6> fric_latched_gen_{-1, -1, -1, -1, -1, -1};
+  std::array<double, 6> fric_latch_t0_{};
 
   // measured cache + the per-tick J1 feedforward (trace column
   // tau_ff_extra_0)

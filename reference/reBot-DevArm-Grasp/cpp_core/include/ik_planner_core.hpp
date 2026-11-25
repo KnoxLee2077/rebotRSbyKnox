@@ -35,6 +35,11 @@
 
 namespace rebot {
 
+struct LiftReturnConfig;
+struct LiftReturnResult;
+struct PtpPlanConfig;
+struct PtpPlanResult;
+
 struct IkParams {
   int max_iter = 1000;
   double tolerance = 1e-4;
@@ -135,6 +140,19 @@ class IkPlannerCore {
   Eigen::VectorXd gravity(const Eigen::VectorXd& q);
   Eigen::VectorXd rnea(const Eigen::VectorXd& q, const Eigen::VectorXd& qd,
                        const Eigen::VectorXd& qdd);
+
+  // -- smooth_traj (task book 20261124-04 T1) ----------------------------
+  // Closed-form quintic (Q,V,A) planners with the full-path native gates
+  // (limits/step/vel/acc, FK line deviation, densify + checkPointsBatch).
+  // Implemented in src/smooth_traj_core.cpp.
+  PtpPlanResult planPhaseSyncPtp(const pinocchio::SE3& T_goal,
+                                 const Eigen::VectorXd& qa,
+                                 const Eigen::VectorXd& q_seed_fallback,
+                                 const PtpPlanConfig& cfg);
+  LiftReturnResult planBlendedLiftReturn(const pinocchio::SE3& T_ready,
+                                         const Eigen::VectorXd& qa,
+                                         const Eigen::VectorXd& q_seed_fallback,
+                                         const LiftReturnConfig& cfg);
 
  private:
   Eigen::VectorXd padQ(const Eigen::VectorXd& q) const;

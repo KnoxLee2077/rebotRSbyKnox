@@ -102,6 +102,45 @@ class SideModeConfigTests(unittest.TestCase):
         self.assertEqual(vs["cumulative_limit_m"], 0.030)
         self.assertEqual(reobs["side_observe_azimuth_blend"], 0)
 
+    def test_direct_switches_default_off(self):
+        """20261124-04 T5 (Muse #2/#3): the three gray switches and the
+        line-dev override are ALL False/None at merge — missing keys,
+        shipped yaml, and reobserve mode all resolve identically."""
+        for reobs in (None, {}, {"side_mode": "j1_aim_direct"}):
+            out = grasp_flow.parse_side_reobserve_cfg(reobs)
+            self.assertIs(out["direct_s6_advance"], False)
+            self.assertIs(out["direct_outbound_phase_sync"], False)
+            self.assertIs(out["direct_return_blended_arc"], False)
+            self.assertIsNone(out["direct_descend_line_dev_m"])
+        cfg = yaml.safe_load(
+            (GRASP_ROOT / "config" / "default.yaml").read_text(
+                encoding="utf-8"))
+        out = grasp_flow.parse_side_reobserve_cfg(
+            cfg["grasp_pipeline"]["grasp"]["reobserve"])
+        self.assertIs(out["direct_s6_advance"], False)
+        self.assertIs(out["direct_outbound_phase_sync"], False)
+        self.assertIs(out["direct_return_blended_arc"], False)
+        self.assertIsNone(out["direct_descend_line_dev_m"])
+
+    def test_direct_switches_validation(self):
+        """Non-bool switches and out-of-range / non-null-able line-dev
+        values refuse to parse (a yaml '1' must never silently arm the
+        C++ paths)."""
+        for key in ("direct_s6_advance", "direct_outbound_phase_sync",
+                    "direct_return_blended_arc"):
+            out = grasp_flow.parse_side_reobserve_cfg({key: True})
+            self.assertIs(out[key], True)
+            for bad in (1, "yes", 0.5, [True]):
+                with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
+                    grasp_flow.parse_side_reobserve_cfg({key: bad})
+        for bad in (0.0, 0.001, 0.006, True, float("nan"), "0.004"):
+            with self.assertRaises(ValueError, msg=f"line_dev={bad!r}"):
+                grasp_flow.parse_side_reobserve_cfg(
+                    {"direct_descend_line_dev_m": bad})
+        out = grasp_flow.parse_side_reobserve_cfg(
+            {"direct_descend_line_dev_m": 0.004})
+        self.assertAlmostEqual(out["direct_descend_line_dev_m"], 0.004)
+
 
 # ---------------------------------------------------------------------------
 # T2 — _j1_aim_at_ready
@@ -471,6 +510,40 @@ class ServoAdvanceToolXTests(unittest.TestCase):
         self.assertFalse(res.land_adv_done)
         np.testing.assert_allclose(
             np.asarray(res.offset), np.array([0.0, 0.010, 0.0]), atol=1e-9)
+
+    def test_step2_non_split_keeps_full_adv_vec(self):
+        """20261124-04 R1 regression: step_1 (non-split) already landed
+        +adv_vec with land_adv_done=True — the step_2 target must STILL
+        carry the full advance. The old code sent xp+cum+step_2+0 and the
+        arm physically reversed back to pre6d_land."""
+        target0 = _side_target0()
+        zg = SIDE_GRASP6D[2]
+        obj0 = target0 + np.array([0.0, 0.010, zg + 0.015 - target0[2]])
+        world = _World(obj0, np.array(SIDE_PRE6D[:3]))
+        fm = _FakeMove()
+        orig_move = fm.move
+
+        def move_shift(pose6d, dur):
+            out = orig_move(pose6d, dur)
+            if len(fm.calls) == 1:
+                # target drifts +8 mm laterally after step_1 -> the
+                # confirm frame sees an 8 mm residual (> 5 mm confirm
+                # deadband, < 18 mm split limit) -> step_2 fires.
+                world.obj = obj0 + np.array([0.0, 0.008, 0.0])
+            return out
+
+        fm.move = move_shift
+        res, _ = _run_side_servo(world, _side_cfg(), advance=0.014, fm=fm)
+        self.assertTrue(res.land_adv_done)
+        self.assertGreaterEqual(len(fm.calls), 2, fm.calls)
+        pre = np.array(SIDE_PRE6D[:3])
+        # EVERY move target's tool_x (base_x here) keeps the full advance —
+        # a target < pre+adv_x means the arm drove BACK under the land plane.
+        for i, (pose6d, _d) in enumerate(fm.calls):
+            self.assertGreaterEqual(
+                float(pose6d[0]), pre[0] + 0.014 - 1e-9,
+                f"move {i} target x={pose6d[0]:.4f} regressed below "
+                f"pre6d_land+adv ({pre[0] + 0.014:.4f})")
 
     def test_parse_retreat_flag(self):
         vs = parse_servo_config({"oneshot_retreat_on_target_lost": True})

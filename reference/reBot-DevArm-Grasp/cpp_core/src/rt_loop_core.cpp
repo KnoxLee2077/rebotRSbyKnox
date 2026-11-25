@@ -43,13 +43,23 @@ static inline void sleep_until(double t_abs) {
 // AbiMotorSink
 // ===========================================================================
 bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
-                       std::string& err) {
+                       std::string& err, const std::string& so_path) {
   // The python motorbridge already loaded the DSO into this process —
   // RTLD_NOLOAD reuses that handle (no duplicate initialisation).
-  void* so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_NOLOAD);
-  if (!so) so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_GLOBAL);
+  void* so = nullptr;
+  if (!so_path.empty()) {
+    so = dlopen(so_path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (!so) so = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  }
   if (!so) {
-    err = std::string("dlopen libmotor_abi.so failed: ") + dlerror();
+    so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!so) so = dlopen("libmotor_abi.so", RTLD_NOW | RTLD_LOCAL);
+  }
+  if (!so) {
+    const char* dlerr = dlerror();
+    err = std::string("dlopen libmotor_abi.so") +
+          (so_path.empty() ? "" : (" (" + so_path + ")")) +
+          " failed: " + (dlerr ? dlerr : "unknown");
     return false;
   }
   auto sym = [&](const char* n) -> void* {
@@ -574,6 +584,8 @@ RtLoopCore::~RtLoopCore() {
 
 void RtLoopCore::mon_fire_push(int joint, double viol_deg, double meas_deg,
                                double err_deg, int kind, double t) {
+  // Restore rated kp/kd/tau immediately on monitor-triggered e-stop.
+  fade_.store(1.0);
   RtEvent e{};
   e.type = EV_MONITOR_FIRE;
   e.t = t;
@@ -591,38 +603,58 @@ void RtLoopCore::compute_gravity(const double* q_src, double* tau_out) {
   for (int i = 0; i < cfg_.n; ++i) tau_out[i] = g[i];
 }
 
-double RtLoopCore::j1_friction(double now, const RtStream::Desc& sd,
-                               double qd_cmd, double q_cmd0,
-                               const double q_meas[6], bool meas_ok,
-                               bool* latched) {
-  // grasp_driver._j1_friction_extra — J1 only, stream active, qd!=0.
+double RtLoopCore::axis_friction(int j, double now,
+                                 const RtStream::Desc& sd, double qd_cmd,
+                                 double q_cmd_j, const double q_meas[6],
+                                 bool meas_ok, bool* latched) {
+  // grasp_driver._j1_friction_extra generalised per axis (20261124-04 T2):
+  // same stream-active/qd!=0 gates, same measured-ahead-of-command latch,
+  // plus the tail-window linear fade. latch_fade_s == 0.0 with
+  // latch_min_prog == 0.5 reproduces the original single-tick hard cut.
   *latched = false;
-  if (!cfg_.fric_on || sd.buf < 0 || qd_cmd == 0.0) return 0.0;
-  if (cfg_.fric_overshoot_rad > 0.0) {
-    if (fric_latched_gen_ == int64_t(sd.gen)) {
-      *latched = true;
-      return 0.0;
-    }
-    const double prog = stream_.index(now) /
-                        double(std::max(sd.n_rows - 1, 1));
-    if (prog >= 0.5) {
-      if (!meas_ok) {
-        // feedback lost: no latch, no synthesised pose — keep FF as-is.
-      } else {
-        const double lag_rad =
-            (q_cmd0 - q_meas[0]) * (qd_cmd > 0.0 ? 1.0 : -1.0);
-        if (lag_rad < -cfg_.fric_overshoot_rad) {
-          fric_latched_gen_ = int64_t(sd.gen);
-          *latched = true;
-          return 0.0;
+  const RtLoopConfig::RtAxisFriction& ax = cfg_.fric_axes[j];
+  if (!cfg_.fric_on || !ax.enabled || sd.buf < 0 || qd_cmd == 0.0)
+    return 0.0;
+  double w = 1.0;
+  if (ax.overshoot_rad > 0.0) {
+    if (fric_latched_gen_[j] == int64_t(sd.gen)) {
+      // latched earlier this gen: hard cut (fade<=0) or linear fade-out
+      // that started at full weight when the latch fired.
+      w = ax.latch_fade_s <= 0.0
+              ? 0.0
+              : std::clamp(1.0 - (now - fric_latch_t0_[j]) /
+                                   ax.latch_fade_s,
+                           0.0, 1.0);
+      if (w <= 0.0) {
+        *latched = true;
+        return 0.0;
+      }
+    } else {
+      const double prog = stream_.index(now) /
+                          double(std::max(sd.n_rows - 1, 1));
+      if (prog >= ax.latch_min_prog) {
+        if (!meas_ok) {
+          // feedback lost: no latch, no synthesised pose — keep FF as-is.
+        } else {
+          const double lag_rad =
+              (q_cmd_j - q_meas[j]) * (qd_cmd > 0.0 ? 1.0 : -1.0);
+          if (lag_rad < -ax.overshoot_rad) {
+            fric_latched_gen_[j] = int64_t(sd.gen);
+            fric_latch_t0_[j] = now;
+            w = ax.latch_fade_s <= 0.0 ? 0.0 : 1.0;
+            if (w <= 0.0) {
+              *latched = true;
+              return 0.0;
+            }
+          }
         }
       }
     }
   }
-  const double fc = qd_cmd > 0.0 ? cfg_.fric_fc_pos : cfg_.fric_fc_neg;
-  double raw = cfg_.fric_scale * fc * std::tanh(qd_cmd / cfg_.fric_vs);
-  raw = std::clamp(raw, -cfg_.fric_fs, cfg_.fric_fs);
-  return raw;
+  const double fc = qd_cmd > 0.0 ? ax.fc_pos : ax.fc_neg;
+  double raw = ax.scale * fc * std::tanh(qd_cmd / ax.vs);
+  raw = std::clamp(raw, -ax.fs, ax.fs);
+  return raw * w;
 }
 
 Eigen::VectorXd RtLoopCore::inertia_extra(const Eigen::VectorXd& qd_cmd,
@@ -809,8 +841,9 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
   if (switches_on) {
     bool latched = false;
     if (cfg_.fric_on) {
-      tau_extra[0] = j1_friction(now, sd, qd_cmd[0], q_cmd[0], q_meas,
-                                 meas_ok, &latched);
+      for (int j = 0; j < n; ++j)
+        tau_extra[j] = axis_friction(j, now, sd, qd_cmd[j], q_cmd[j],
+                                     q_meas, meas_ok, &latched);
     }
     if (cfg_.iner_on)
       tau_extra += inertia_extra(qd_cmd, a_cmd, q_meas, meas_ok,
@@ -834,42 +867,26 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
     }
     Eigen::VectorXd tau_ff = Eigen::VectorXd::Zero(n);
     if (cfg_.use_gravity_ff) {
-      if (switches_on) {
-        // _send_arm_frame path: drain-only poll (done at tick start),
-        // gravity on measured q, last cmd as fallback — never 0.0.
-        double qsrc[6];
-        if (meas_ok)
-          std::memcpy(qsrc, q_meas, sizeof(qsrc));
-        else
-          for (int i = 0; i < n; ++i) qsrc[i] = q_cmd[i];
-        bool ok = true;
-        for (int i = 0; i < n; ++i) ok &= std::isfinite(qsrc[i]);
-        if (ok) compute_gravity(qsrc, tau_ff.data());
-      } else {
-        // upstream _loop_cb path: get_positions(request_feedback=False)
-        // semantics = explicit request frames + pos-or-0.0 (+ rs sdo
-        // fallback); gravity on that vector.
-        double qsrc[6];
-        for (int i = 0; i < n; ++i) {
-          if (meas_ok_[i])
-            qsrc[i] = q_meas[i];
-          else {
-            float p = 0.0f;
-            qsrc[i] =
-                (sink_ && sink_->sdo_pos_f32(i, p)) ? double(p) : 0.0;
-          }
-        }
-        compute_gravity(qsrc, tau_ff.data());
-      }
+      // Missing-feedback red line (AGENTS §4): NEVER block the 500 Hz loop on
+      // a 1000 ms SDO call and NEVER fall back to 0.0 to compute gravity —
+      // use measured q when valid, else last valid commanded q_cmd.
+      double qsrc[6];
+      if (meas_ok)
+        std::memcpy(qsrc, q_meas, sizeof(qsrc));
+      else
+        for (int i = 0; i < n; ++i) qsrc[i] = q_cmd[i];
+      bool ok = true;
+      for (int i = 0; i < n; ++i) ok &= std::isfinite(qsrc[i]);
+      if (ok) compute_gravity(qsrc, tau_ff.data());
     }
-    // safe_exit fade: kp/kd arrive already scaled through the adopted
-    // _mit_kp/_mit_kd channels; the python tau_scale lives in a patched
-    // send_mit the C++ send path never calls, so fade_ scales tau ONLY.
-    Eigen::VectorXd tau_total =
+    // safe_exit hold fade: scales kp, kd, and tau simultaneously at send
+    // so rated kp0/kd0 remain intact in the shared channels and can be
+    // snapped back to 1.0 on e-stop without waiting for Python.
+    const Eigen::VectorXd tau_total =
         (tau_ff + tau_extra).eval() * f;
     for (int i = 0; i < n; ++i) {
       sink_->send_mit(i, float(q_cmd[i]), float(qd_cmd[i]),
-                      float(kp[i]), float(kd[i]),
+                      float(kp[i] * f), float(kd[i] * f),
                       float(tau_total[i]));
     }
   } else {
@@ -1037,12 +1054,13 @@ void RtLoopCore::run_loop() {
 
 MockMotorAbi::~MockMotorAbi() = default;
 
-void RtLoopCore::stop_and_join() {
+bool RtLoopCore::stop_and_join() {
   stop_.store(true);
-  // wait until the loop observes the flag (<= 2 ticks)
-  const double deadline = mono_s() + 4.0 * cfg_.dt + 0.02;
+  // wait until the loop observes the flag (<= 10 ticks / 50 ms min)
+  const double deadline = mono_s() + std::max(10.0 * cfg_.dt, 0.05);
   while (running_.load() && mono_s() < deadline)
     std::this_thread::sleep_for(std::chrono::microseconds(200));
+  return !running_.load();
 }
 
 }  // namespace rebot

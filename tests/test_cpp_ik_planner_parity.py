@@ -419,5 +419,217 @@ class SessionReplayParityTests(unittest.TestCase):
             f"ambient-normalised budget (60 ms @ T1 machine state)")
 
 
+@unittest.skipUnless(_have_cpp(), "cpp_core._rebot_cpp_core not built")
+class IkPlannerCoreSmoothTrajTests(unittest.TestCase):
+    """20261124-04 T1: the two native smooth-trajectory engines.
+
+    plan_phase_sync_ptp — outbound phase-synced PTP:
+      * |dJ1| >= 5 deg compresses J1's sub-window (early finish) while the
+        other axes ride the full T_sync and ALL axes start at t=0;
+      * max|dq| < 5 deg forbids compression (equal T_axes, dur >= 0.45 s);
+      * a mid-path clearance/line-dev failure makes the C++ core reject
+        the synced plan and auto-fall back to equal-time
+        (used_phase_sync == False, ok == True);
+      * closed-form V/A agree with high-order finite differences < 1e-4.
+
+    plan_blended_lift_return — lift-then-blend return:
+      * early-lift FK horizontal drift <= 6.0 mm and no mid-path stop;
+      * unreachable ready / lift < 50 mm -> ok == False.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import cpp_core
+        import pinocchio as pin
+        from reBotArm_control_py.kinematics.robot_model import (
+            get_end_effector_frame, load_robot_model)
+        from reBotArm_control_py.kinematics.inverse_kinematics import IKParams
+
+        cls.cpp_core = cpp_core
+        cls.pin = pin
+        cls.model = load_robot_model()
+        cls.data = cls.model.createData()
+        cls.fid = cls.model.getFrameId(get_end_effector_frame())
+        cls.n = 6
+        import types
+        cls.ns = types.SimpleNamespace(
+            _model=cls.model, _data=cls.data, _end_frame_id=cls.fid,
+            _ik_solver_params=IKParams(max_iter=200, tolerance=1e-4,
+                                       step_size=0.5, damping=1e-6),
+            _n=cls.n, _model_path=None)
+        cls.core = cpp_core.build_planner(cls.ns, math.radians(10.0))
+        cls.lo = cls.model.lowerPositionLimit[: cls.n]
+        cls.hi = cls.model.upperPositionLimit[: cls.n]
+
+    def _fk_T(self, q):
+        qq = np.zeros(self.model.nq)
+        qq[: self.n] = np.asarray(q, dtype=np.float64)
+        self.pin.forwardKinematics(self.model, self.data, qq)
+        self.pin.updateFramePlacements(self.model, self.data)
+        return self.data.oMf[self.fid].homogeneous.copy()
+
+    @staticmethod
+    def _ptp_cfg(**kw):
+        c = dict(nominal_s=3.0, dt=0.01,
+                 max_vel=np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5]),
+                 max_acc=4.0, max_step_rad=math.radians(1.0),
+                 phase_sync=True,
+                 v_escape=np.array([0.42, 0, 0, 0, 0, 0]),
+                 check_clearance=False, max_line_dev_m=-1.0)
+        c.update(kw)
+        return c
+
+    @staticmethod
+    def _lift_cfg(**kw):
+        c = dict(dt=0.01, max_vel=np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5]),
+                 max_acc=4.0, max_step_rad=math.radians(1.0),
+                 pregrasp_offset_m=0.062, check_clearance=False)
+        c.update(kw)
+        return c
+
+    @staticmethod
+    def _fd_err(Q, V, A, dt, skip=()):
+        """5-point FD of Q vs closed-form V/A, skipping boundary rows
+        (jerk discontinuities at phase transitions are mathematically
+        exact per sample but straddle a stencil)."""
+        err_v = err_a = 0.0
+        for i in range(2, len(Q) - 2):
+            if any(abs(i - s) <= 2 for s in skip):
+                continue
+            v_fd = (-Q[i + 2] + 8 * Q[i + 1] - 8 * Q[i - 1] + Q[i - 2]) / (12 * dt)
+            a_fd = (-Q[i + 2] + 16 * Q[i + 1] - 30 * Q[i]
+                    + 16 * Q[i - 1] - Q[i - 2]) / (12 * dt * dt)
+            err_v = max(err_v, float(np.abs(v_fd - V[i]).max()))
+            err_a = max(err_a, float(np.abs(a_fd - A[i]).max()))
+        return err_v, err_a
+
+    def test_phase_sync_j1_early_finish(self):
+        """|dJ1| = 28.6 deg >= 5 deg with nominal 3.0 s: J1's quintic
+        compresses (peak 0.31 rad/s < v_escape 0.42), finishes ~0.77 s
+        early; every other axis rides the full T_sync — and ALL start
+        together at t=0."""
+        qa = np.array([0.3, 0.9, 1.2, 0.4, 1.0, 0.4])
+        qb_t = qa.copy(); qb_t[0] += 0.5
+        T = self._fk_T(qb_t)
+        r = self.core.plan_phase_sync_ptp(T, qa, qa, self._ptp_cfg())
+        self.assertTrue(r["ok"], r["reason"])
+        self.assertTrue(r["used_phase_sync"], r["reason"])
+        T_axes = np.asarray(r["T_axes"])
+        self.assertAlmostEqual(r["duration_s"], 3.0, places=6)
+        self.assertLess(T_axes[0], 3.0 - 0.3)          # J1 early finish
+        np.testing.assert_allclose(T_axes[1:], 3.0)     # rest ride T_sync
+        Q, V = np.asarray(r["Q"]), np.asarray(r["V"])
+        np.testing.assert_allclose(Q[0], qa, atol=1e-9)
+        np.testing.assert_allclose(V[0], 0.0, atol=1e-12)
+        np.testing.assert_allclose(V[-1], 0.0, atol=1e-12)
+        # after T_axes[0] J1 stays at its goal (early-hold tail)
+        i_end = int(round(float(T_axes[0]) / 0.01))
+        np.testing.assert_allclose(
+            Q[i_end:, 0], Q[i_end, 0], atol=1e-9)
+        # closed-form V/A vs 5-pt FD < 1e-4 (skip J1's transition row)
+        ev, ea = self._fd_err(Q, np.asarray(V), np.asarray(r["A"]),
+                              0.01, skip=(i_end,))
+        self.assertLess(ev, 1e-4, f"V FD err {ev}")
+        self.assertLess(ea, 0.05, f"A FD err {ea}")
+
+    def test_phase_sync_micro_tweak_no_compress(self):
+        """max|dq| = 2 deg < 5 deg: phase_sync MUST NOT compress — all
+        axes equal T_sync, duration >= 0.45 s (Neon guard #4)."""
+        qa = np.array([0.3, 0.9, 1.2, 0.4, 1.0, 0.4])
+        qb_t = qa.copy(); qb_t[0] += math.radians(2.0)
+        T = self._fk_T(qb_t)
+        r = self.core.plan_phase_sync_ptp(
+            T, qa, qa, self._ptp_cfg(nominal_s=3.0))
+        self.assertTrue(r["ok"], r["reason"])
+        T_axes = np.asarray(r["T_axes"])
+        np.testing.assert_allclose(T_axes, T_axes[0])
+        self.assertGreaterEqual(r["duration_s"], 0.45)
+        # tiny nominal still floors at short_min_dur_s
+        r2 = self.core.plan_phase_sync_ptp(
+            T, qa, qa, self._ptp_cfg(nominal_s=0.20))
+        self.assertTrue(r2["ok"], r2["reason"])
+        self.assertGreaterEqual(r2["duration_s"], 0.45)
+
+    def test_phase_sync_gate_fallback_equal_time(self):
+        """A line-dev limit that only the phase-synced path violates:
+        C++ must reject the synced plan and auto-fall back to equal-time
+        (used_phase_sync == False) instead of failing the leg."""
+        qa = np.array([0.189, 0.804, 1.148, 0.468, 0.604, 0.246])
+        qb_t = qa + np.array([-0.52, 0.599, 0.517, -0.469, 0.678, -0.795])
+        T = self._fk_T(qb_t)
+        cfg = self._ptp_cfg(nominal_s=4.0, max_line_dev_m=0.037)
+        r = self.core.plan_phase_sync_ptp(T, qa, qa, cfg)
+        self.assertTrue(r["ok"], r["reason"])
+        self.assertFalse(r["used_phase_sync"])
+        self.assertIn("equal-time", r["reason"])
+        np.testing.assert_allclose(np.asarray(r["T_axes"]),
+                                   r["duration_s"], atol=1e-9)
+        # same limit on the unsynced planner -> identical trajectory
+        r_eq = self.core.plan_phase_sync_ptp(
+            T, qa, qa, self._ptp_cfg(nominal_s=4.0, phase_sync=False,
+                                     max_line_dev_m=0.037))
+        self.assertTrue(r_eq["ok"], r_eq["reason"])
+        np.testing.assert_allclose(np.asarray(r["Q"]),
+                                   np.asarray(r_eq["Q"]), atol=1e-12)
+        # impossible clearance -> both plans reject -> ok False
+        r_bad = self.core.plan_phase_sync_ptp(
+            T, qa, qa, self._ptp_cfg(
+                nominal_s=4.0, check_clearance=True,
+                tz=(0.0, 0.0, 0.8),
+                finger_pts=np.zeros((3, 3)),
+                housing_pts=np.zeros((4, 3)),
+                body_frames=["link5", "link6"], T_he=np.eye(4),
+                finger_clearance_m=0.005, body_clearance_m=0.02))
+        self.assertFalse(r_bad["ok"])
+        self.assertIn("phase_sync rejected", r_bad["reason"])
+
+    def test_blended_lift_return_gates(self):
+        """Lift >= 50 mm with J1 pinned at qa[0] while the early FK path
+        stays within 6.0 mm horizontally; transitions never stop (interior
+        |qd| > 0); unreachable ready -> ok False with reason."""
+        qa = np.array([0.655, 2.111, 1.168, 0.58, 0.483, 0.175])
+        q_ready = np.array([0.3, 0.6, 1.2, 0.5, 1.0, 0.5])
+        T_rdy = self._fk_T(q_ready)
+        r = self.core.plan_blended_lift_return(
+            T_rdy, qa, qa, self._lift_cfg())
+        self.assertTrue(r["ok"], r["reason"])
+        self.assertGreaterEqual(r["dz_lift_m"], 0.05 - 1e-9)
+        Q = np.asarray(r["Q"]); V = np.asarray(r["V"])
+        A = np.asarray(r["A"])
+        np.testing.assert_allclose(Q[0], qa, atol=1e-9)
+        np.testing.assert_allclose(V[0], 0.0, atol=1e-12)
+        np.testing.assert_allclose(V[-1], 0.0, atol=1e-12)
+        # early-lift FK drift gate: while z-z0 < min(0.050, 0.78*dz)
+        p0 = self._fk_T(qa)[:3, 3]
+        dz_lift = float(r["dz_lift_m"])
+        drift_thr = min(0.050, 0.78 * dz_lift)
+        drift = 0.0
+        for row in Q:
+            p = self._fk_T(row)[:3, 3]
+            if p[2] - p0[2] >= drift_thr:
+                break
+            drift = max(drift, float(np.hypot(*(p[:2] - p0[:2]))))
+            self.assertGreaterEqual(p[2], p0[2] - 0.0005)
+        self.assertLessEqual(drift, 0.006,
+                             f"early drift {drift * 1000:.2f} mm")
+        # zero-dwell chain: every interior sample moves
+        spd = np.abs(V).max(axis=1)
+        self.assertGreater(spd[2:-2].min(), 1e-6,
+                           "mid-path stop detected")
+        # J1 strictly fixed during the pure-lift phase
+        i_lift = int(round(float(r["t_lift"]) / 0.01))
+        np.testing.assert_allclose(Q[:i_lift, 0], qa[0], atol=1e-9)
+        ev, ea = self._fd_err(Q, V, A, 0.01)
+        self.assertLess(ev, 1e-4, f"V FD err {ev}")
+        self.assertLess(ea, 0.05, f"A FD err {ea}")
+        # unreachable ready -> ok False
+        T_far = np.array([[1., 0, 0, 9], [0, 1, 0, 9],
+                          [0, 0, 1, 9], [0, 0, 0, 1.]])
+        r_bad = self.core.plan_blended_lift_return(
+            T_far, qa, qa, self._lift_cfg())
+        self.assertFalse(r_bad["ok"])
+        self.assertTrue(r_bad["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

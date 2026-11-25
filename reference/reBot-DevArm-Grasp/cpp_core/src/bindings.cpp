@@ -9,6 +9,7 @@
 #include "ik_planner_core.hpp"
 #include "rt_loop_core.hpp"
 #include "seqlock_vec.hpp"
+#include "smooth_traj_core.hpp"
 
 namespace py = pybind11;
 using rebot::IkAllSolution;
@@ -31,6 +32,21 @@ py::object none_or_mat(const std::optional<Eigen::MatrixXd>& m_out) {
 py::object none_or_vec(const std::optional<Eigen::VectorXd>& v) {
   if (!v) return py::none();
   return py::cast(*v);
+}
+
+std::string resolve_motorbridge_so_path(const std::string& explicit_path) {
+  if (!explicit_path.empty()) return explicit_path;
+  try {
+    py::object abi_cls = py::module_::import("motorbridge.abi").attr("Abi");
+    py::object abi_inst = abi_cls();
+    py::object lib_obj = abi_inst.attr("lib");
+    if (py::hasattr(lib_obj, "_name")) {
+      py::object name_obj = lib_obj.attr("_name");
+      if (!name_obj.is_none()) return py::cast<std::string>(name_obj);
+    }
+  } catch (const std::exception&) {
+  }
+  return "";
 }
 
 }  // namespace
@@ -201,7 +217,134 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
       .def("wrap_j6", &IkPlannerCore::wrapJ6, py::arg("q"), py::arg("ref"))
       .def("gravity", &IkPlannerCore::gravity, py::arg("q"))
       .def("rnea", &IkPlannerCore::rnea, py::arg("q"), py::arg("qd"),
-           py::arg("qdd"));
+           py::arg("qdd"))
+      // 20261124-04 T1 — native closed-form (Q,V,A) planners. cfg is a
+      // dict; see utils/grasp_flow._cpp_traj_cfg for the keys.
+      .def(
+          "plan_phase_sync_ptp",
+          [](IkPlannerCore& self, const Eigen::Matrix4d& T,
+             const Eigen::VectorXd& qa, const Eigen::VectorXd& q_seed,
+             const py::dict& d) {
+            rebot::PtpPlanConfig c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k)) dst = py::cast<double>(d[k]);
+            };
+            auto vec = [&](const char* k, Eigen::VectorXd& dst) {
+              if (d.contains(k) && !d[k].is_none())
+                dst = py::cast<Eigen::VectorXd>(d[k]);
+            };
+            num("nominal_s", c.nominal_s);
+            num("dt", c.dt);
+            vec("max_vel", c.max_vel);
+            num("max_acc", c.max_acc);
+            num("max_step_rad", c.max_step_rad);
+            if (d.contains("has_jerk_cap"))
+              c.has_jerk_cap = py::cast<bool>(d["has_jerk_cap"]);
+            vec("jerk_cap", c.jerk_cap);
+            if (d.contains("phase_sync"))
+              c.phase_sync = py::cast<bool>(d["phase_sync"]);
+            vec("v_escape", c.v_escape);
+            num("min_phase_deg", c.min_phase_deg);
+            num("min_phase_dur_s", c.min_phase_dur_s);
+            num("phase_acc_cap", c.phase_acc_cap);
+            num("short_min_dur_s", c.short_min_dur_s);
+            num("max_line_dev_m", c.max_line_dev_m);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                d.contains("tz") ? py::cast<Eigen::Vector3d>(d["tz"])
+                                 : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts"))
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts"))
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames"))
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != qa.size())
+              throw py::value_error("max_vel must be n_ctrl");
+            if (c.v_escape.size() != qa.size())
+              c.v_escape = Eigen::VectorXd::Zero(qa.size());
+            auto r = self.planPhaseSyncPtp(to_se3(T), qa, q_seed, c);
+            return py::dict(
+                py::arg("ok") = r.ok,
+                py::arg("used_phase_sync") = r.used_phase_sync,
+                py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("T_axes") = r.T_axes, py::arg("Q") = r.Q,
+                py::arg("V") = r.V, py::arg("A") = r.A);
+          },
+          py::arg("T_goal"), py::arg("qa"), py::arg("q_seed"),
+          py::arg("cfg") = py::dict())
+      .def(
+          "plan_blended_lift_return",
+          [](IkPlannerCore& self, const Eigen::Matrix4d& T,
+             const Eigen::VectorXd& qa, const Eigen::VectorXd& q_seed,
+             const py::dict& d) {
+            rebot::LiftReturnConfig c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k)) dst = py::cast<double>(d[k]);
+            };
+            num("dt", c.dt);
+            if (d.contains("max_vel"))
+              c.max_vel = py::cast<Eigen::VectorXd>(d["max_vel"]);
+            num("max_acc", c.max_acc);
+            num("max_step_rad", c.max_step_rad);
+            num("pregrasp_offset_m", c.pregrasp_offset_m);
+            num("min_lift_m", c.min_lift_m);
+            num("t_lift_min_s", c.t_lift_min_s);
+            num("fold_start_frac", c.fold_start_frac);
+            num("j1_v_escape", c.j1_v_escape);
+            num("j1_min_dur_s", c.j1_min_dur_s);
+            num("j1_min_phase_deg", c.j1_min_phase_deg);
+            num("j1_phase_acc_cap", c.j1_phase_acc_cap);
+            num("j1_short_min_dur_s", c.j1_short_min_dur_s);
+            num("drift_xy_m", c.drift_xy_m);
+            num("dip_z_m", c.dip_z_m);
+            num("drift_frac", c.drift_frac);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                d.contains("tz") ? py::cast<Eigen::Vector3d>(d["tz"])
+                                 : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts"))
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts"))
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames"))
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != qa.size())
+              throw py::value_error("max_vel must be n_ctrl");
+            auto r = self.planBlendedLiftReturn(to_se3(T), qa, q_seed, c);
+            return py::dict(
+                py::arg("ok") = r.ok, py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("dz_lift_m") = r.dz_lift_m,
+                py::arg("t_lift") = r.t_lift, py::arg("t_arm0") = r.t_arm0,
+                py::arg("t_fold") = r.t_fold, py::arg("t_j10") = r.t_j10,
+                py::arg("t_j1") = r.t_j1, py::arg("q_lift") = r.q_lift,
+                py::arg("q_ready") = r.q_ready, py::arg("Q") = r.Q,
+                py::arg("V") = r.V, py::arg("A") = r.A);
+          },
+          py::arg("T_ready"), py::arg("qa"), py::arg("q_seed"),
+          py::arg("cfg") = py::dict());
 
   m.def("se3_interp",
         [](const Eigen::Matrix4d& T0, const Eigen::Matrix4d& T1, double u) {
@@ -332,6 +475,19 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
   // ---------------------------------------------------------------------
   // T6: RtLoopCore — C++ 500 Hz loop + ABI sink + mock + python sink.
   // ---------------------------------------------------------------------
+  m.def(
+      "probe_motor_abi",
+      [](const std::string& expect_version, const std::string& so_path) {
+        const std::string resolved = resolve_motorbridge_so_path(so_path);
+        rebot::AbiFnTable t;
+        std::string err;
+        if (!rebot::load_abi_fn_table(t, expect_version, err, resolved))
+          throw py::value_error(err);
+        const char* v = t.motor_abi_version ? t.motor_abi_version() : "";
+        return py::make_tuple(resolved, std::string(v ? v : ""));
+      },
+      py::arg("expect_version") = "0.5.6", py::arg("so_path") = "");
+
   py::class_<rebot::MotorSink, std::shared_ptr<rebot::MotorSink>>(m,
                                                                 "MotorSink");
 
@@ -342,10 +498,12 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
       // motor._ptr per arm joint).
       .def(py::init([](const std::vector<uintptr_t>& ctrl_ptrs,
                        const std::vector<uintptr_t>& handle_ptrs,
-                       const std::string& expect_version) {
+                       const std::string& expect_version,
+                       const std::string& so_path) {
+             const std::string resolved = resolve_motorbridge_so_path(so_path);
              rebot::AbiFnTable t;
              std::string err;
-             if (!rebot::load_abi_fn_table(t, expect_version, err))
+             if (!rebot::load_abi_fn_table(t, expect_version, err, resolved))
                throw py::value_error(err);
              std::vector<void*> c, h;
              c.reserve(ctrl_ptrs.size());
@@ -358,7 +516,7 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
                                                         std::move(h));
            }),
            py::arg("controller_ptrs"), py::arg("handle_ptrs"),
-           py::arg("expect_version") = "0.5.6");
+           py::arg("expect_version") = "0.5.6", py::arg("so_path") = "");
 
   py::class_<rebot::MockMotorAbi, std::shared_ptr<rebot::MockMotorAbi>>(
       m, "MockMotorAbi")
@@ -420,16 +578,41 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
              if (d.contains("n")) c.n = py::cast<int>(d["n"]);
              if (d.contains("friction")) {
                const py::dict f = py::cast<py::dict>(d["friction"]);
-               auto fn = [&](const char* k, double& dst) {
-                 if (f.contains(k)) dst = py::cast<double>(f[k]);
+               auto parse_ax = [](const py::dict& a,
+                                  rebot::RtLoopConfig::RtAxisFriction& ax) {
+                 if (a.contains("enabled"))
+                   ax.enabled = py::cast<bool>(a["enabled"]);
+                 if (a.contains("fc_pos"))
+                   ax.fc_pos = py::cast<double>(a["fc_pos"]);
+                 if (a.contains("fc_neg"))
+                   ax.fc_neg = py::cast<double>(a["fc_neg"]);
+                 if (a.contains("fs_max"))
+                   ax.fs = py::cast<double>(a["fs_max"]);
+                 if (a.contains("v_s"))
+                   ax.vs = py::cast<double>(a["v_s"]);
+                 if (a.contains("scale"))
+                   ax.scale = py::cast<double>(a["scale"]);
+                 if (a.contains("overshoot_rad") &&
+                     !a["overshoot_rad"].is_none())
+                   ax.overshoot_rad = py::cast<double>(a["overshoot_rad"]);
+                 if (a.contains("latch_min_prog"))
+                   ax.latch_min_prog =
+                       py::cast<double>(a["latch_min_prog"]);
+                 if (a.contains("latch_fade_s"))
+                   ax.latch_fade_s = py::cast<double>(a["latch_fade_s"]);
                };
-               if (f.contains("enabled")) c.fric_on = py::cast<bool>(f["enabled"]);
-               fn("fc_pos", c.fric_fc_pos);
-               fn("fc_neg", c.fric_fc_neg);
-               fn("fs_max", c.fric_fs);
-               fn("v_s", c.fric_vs);
-               fn("scale", c.fric_scale);
-               fn("overshoot_rad", c.fric_overshoot_rad);
+               if (f.contains("enabled"))
+                 c.fric_on = py::cast<bool>(f["enabled"]);
+               if (f.contains("axes")) {
+                 // 20261124-04 T2: 6-axis list — per-axis dicts.
+                 const py::list axs = py::cast<py::list>(f["axes"]);
+                 for (size_t i = 0;
+                      i < axs.size() && i < c.fric_axes.size(); ++i)
+                   parse_ax(py::cast<py::dict>(axs[i]), c.fric_axes[i]);
+               } else {
+                 // legacy flat J1 dict maps to fric_axes[0] unchanged.
+                 parse_ax(f, c.fric_axes[0]);
+               }
              }
              if (d.contains("inertia")) {
                const py::dict f = py::cast<py::dict>(d["inertia"]);
@@ -477,8 +660,8 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
       .def("set_estop_attached", &rebot::RtLoopCore::set_estop_attached)
       .def("set_external_running",
            &rebot::RtLoopCore::set_external_running)
-      .def("set_tau_fade", &rebot::RtLoopCore::set_tau_fade)
-      .def("tau_fade", &rebot::RtLoopCore::tau_fade)
+      .def("set_hold_fade", &rebot::RtLoopCore::set_hold_fade)
+      .def("hold_fade", &rebot::RtLoopCore::hold_fade)
       .def("notify_estop", &rebot::RtLoopCore::notify_estop)
       .def("run_loop",
            [](rebot::RtLoopCore& self) {
@@ -489,7 +672,7 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
       .def("stop_and_join",
            [](rebot::RtLoopCore& self) {
              py::gil_scoped_release g;
-             self.stop_and_join();
+             return self.stop_and_join();
            })
       .def_property_readonly("is_running", &rebot::RtLoopCore::is_running)
       .def("ticks", &rebot::RtLoopCore::ticks)
@@ -618,6 +801,7 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
                  py::make_tuple(py::cast(t), py::cast(d), marks));
            })
       // --- model services (startup gate + tests) ---------------------------
+      .def("n", &rebot::RtLoopCore::n)
       .def("gravity", &rebot::RtLoopCore::gravity, py::arg("q"))
       .def("rnea", &rebot::RtLoopCore::rnea, py::arg("q"), py::arg("qd"),
            py::arg("qdd"));

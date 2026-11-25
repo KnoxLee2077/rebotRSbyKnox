@@ -700,11 +700,17 @@ def _stream_path(
     wd: Callable[[], Optional[str]],
     stop_s: float,
     label: str,
+    V: Optional[np.ndarray] = None,
+    A: Optional[np.ndarray] = None,
 ) -> Optional[str]:
     """Precomputed trajectory streamed through SetpointStream — the control
-    thread writes _q_target; we only wait + watch. Failure → cut → reason."""
+    thread writes _q_target; we only wait + watch. Failure → cut → reason.
+    ``V``/``A`` carry the C++ planner's closed-form derivatives straight
+    into stream.load (20261124-04 T3 — no np.gradient on native paths)."""
     dur_s = (len(Q) - 1) * 0.01
-    gen = stream.load(np.asarray(Q, dtype=np.float64), 0.01, t0=time.perf_counter() + 0.002)
+    gen = stream.load(np.asarray(Q, dtype=np.float64), 0.01, t0=time.perf_counter() + 0.002,
+                      V=None if V is None else np.asarray(V, dtype=np.float64),
+                      A=None if A is None else np.asarray(A, dtype=np.float64))
     deadline = time.monotonic() + float(dur_s) + max(3.0, 0.5 * float(dur_s))
     while True:
         _pump_ui()
@@ -787,10 +793,12 @@ def _run_path(
     wd: Callable[[], Optional[str]],
     stop_s: float,
     label: str,
+    V: Optional[np.ndarray] = None,
+    A: Optional[np.ndarray] = None,
 ) -> Optional[str]:
     stream = getattr(controller, "_smooth_stream", None)
     if stream is not None:
-        return _stream_path(stream, Q, wd, stop_s, label)
+        return _stream_path(stream, Q, wd, stop_s, label, V=V, A=A)
     return _direct_path(controller, Q, wd, label)
 
 
@@ -914,13 +922,13 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
     steps = max(1, int(round(FADE_S / TICK_S)))
     orig_send = getattr(group, "send_mit", None)
     tau_scale = [1.0]
-    # 20261124-01 T7: under rt_backend='cpp' the C++ send path never calls
-    # the patched send_mit — its tau fade rides this atomic instead. The
-    # kp/kd side needs no push: _mit_kp/_mit_kd[:] writes already commit
-    # through the SeqLock proxies.
+    # 20261124-02 T4: under rt_backend='cpp', NEVER touch group._mit_kp/_mit_kd
+    # or patch group.send_mit; route all kp/kd/tau fade exclusively through
+    # set_hold_fade(f) so notify_estop()/monitor can snap all three back to 1.0
+    # in a single C++ tick. python mode stays byte-for-byte identical.
     _rt_fade = getattr(grasp_driver, "_rt_core", None)
     patched = False
-    if callable(orig_send):
+    if _rt_fade is None and callable(orig_send):
         def _send_scaled(pos: Any, vel: Any = None, kp: Any = None, kd: Any = None,
                          tau: Any = None, _o: Any = orig_send) -> Any:
             if tau is not None:
@@ -936,12 +944,18 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
             if es is not None and (getattr(es, "latched", False) or getattr(es, "owns_arm", False)):
                 raise EStopAbort("e-stop latched during gain fade")
             f = 1.0 - smooth(k / steps)
-            group._mit_kp[:] = kp0 * f
-            group._mit_kd[:] = kd0 * f
-            tau_scale[0] = f
             if _rt_fade is not None:
-                _rt_fade.set_tau_fade(f)
+                if hasattr(grasp_driver, "set_hold_fade"):
+                    grasp_driver.set_hold_fade(f)
+                else:
+                    _rt_fade.set_hold_fade(f)
+            else:
+                group._mit_kp[:] = kp0 * f
+                group._mit_kd[:] = kd0 * f
+                tau_scale[0] = f
             time.sleep(TICK_S)
+        if _rt_fade is not None and hasattr(grasp_driver, "stop_rt_strict"):
+            grasp_driver.stop_rt_strict()
         rb = getattr(controller, "rebotarm", None)
         if rb is not None:
             rb.disconnect()
@@ -949,14 +963,21 @@ def _fade_and_disable(controller: Any, grasp_driver: Any, check_folded: bool = T
     except BaseException:
         # BaseException on purpose: EStopAbort mid-fade must also snap the
         # gains back before the retrace owns the arm — never leave it faded.
-        group._mit_kp[:] = kp0
-        group._mit_kd[:] = kd0
         if _rt_fade is not None:
-            _rt_fade.set_tau_fade(1.0)
+            if hasattr(grasp_driver, "set_hold_fade"):
+                grasp_driver.set_hold_fade(1.0)
+            else:
+                _rt_fade.set_hold_fade(1.0)
+        else:
+            group._mit_kp[:] = kp0
+            group._mit_kd[:] = kd0
         raise
     finally:
         if _rt_fade is not None:
-            _rt_fade.set_tau_fade(1.0)
+            if hasattr(grasp_driver, "set_hold_fade"):
+                grasp_driver.set_hold_fade(1.0)
+            else:
+                _rt_fade.set_hold_fade(1.0)
         if patched:
             try:
                 delattr(group, "send_mit")   # drop the instance override

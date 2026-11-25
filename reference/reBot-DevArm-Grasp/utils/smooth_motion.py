@@ -223,7 +223,7 @@ class SetpointStream:
         return self._Q is not None
 
     def load(self, Q: np.ndarray, dt: float, t0: Optional[float] = None, V: Optional[np.ndarray] = None,
-             rest_ends: bool = True) -> int:
+             rest_ends: bool = True, A: Optional[np.ndarray] = None) -> int:
         Q = np.array(Q, dtype=np.float64)[:, : self.n]
         if len(Q) == 1:
             Q = np.vstack([Q, Q])
@@ -235,12 +235,15 @@ class SetpointStream:
         # 2026-11-23 Phase-2 T3: sampling-grid second derivative for the
         # inertia feed-forward — piecewise-linear by eval_acc (strictly C0
         # across the 10 ms nodes, exactly 0 at both boundaries).
-        A = np.gradient(V, dt, axis=0)
-        if rest_ends:
-            A[0] = 0.0
-            A[-1] = 0.0
-        else:
-            A[-1] = 0.0
+        # 20261124-04 T3: when the C++ planner hands down its closed-form
+        # V AND A, use both verbatim — no np.gradient on the native path.
+        if A is None:
+            A = np.gradient(V, dt, axis=0)
+            if rest_ends:
+                A[0] = 0.0
+                A[-1] = 0.0
+            else:
+                A[-1] = 0.0
         with self._lock:
             self._Q, self._V = Q, np.array(V, dtype=np.float64)[:, : self.n]
             self._A = np.array(A, dtype=np.float64)[:, : self.n]

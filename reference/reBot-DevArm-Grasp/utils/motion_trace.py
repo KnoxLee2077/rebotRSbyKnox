@@ -267,10 +267,18 @@ class MotionTrace:
                 t, d = self._ordered()
                 with self._lock:
                     marks = list(self._marks)
-            np.savez_compressed(str(p), t=t, data=d,
-                                cols=np.asarray(self.cols),
-                                marks=np.asarray([json.dumps(marks, ensure_ascii=False)]),
-                                rate_hz=np.asarray([self.RATE_HZ]))
+            save_kw: dict[str, Any] = {
+                "t": t,
+                "data": d,
+                "cols": np.asarray(self.cols),
+                "marks": np.asarray([json.dumps(marks, ensure_ascii=False)]),
+                "rate_hz": np.asarray([self.RATE_HZ]),
+            }
+            if self._rt is not None:
+                save_kw["rt_backend"] = np.asarray(["cpp"])
+                save_kw["cb_ms_note"] = np.asarray(
+                    ["cpp: normal=no-GIL C++ tick ms; owned=GIL Python branch ms"])
+            np.savez_compressed(str(p), **save_kw)
             return p
         except Exception as e:   # noqa: BLE001
             print(f"[MotionTrace] dump failed: {e}")

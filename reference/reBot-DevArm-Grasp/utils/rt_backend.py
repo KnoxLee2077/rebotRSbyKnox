@@ -64,9 +64,12 @@ class RtStreamFacade:
 
     # -- writer side (send thread) ------------------------------------------
     def load(self, Q: np.ndarray, dt: float, t0: Optional[float] = None,
-             V: Optional[np.ndarray] = None, rest_ends: bool = True) -> int:
+             V: Optional[np.ndarray] = None, rest_ends: bool = True,
+             A: Optional[np.ndarray] = None) -> int:
         """Same preprocessing as ``SetpointStream.load`` — identical V/A so
-        the native eval is bitwise the same."""
+        the native eval is bitwise the same. With the C++ planner's
+        closed-form V AND A both given, stream them verbatim (20261124-04
+        T3 — no np.gradient on the native path)."""
         Q = np.array(Q, dtype=np.float64)[:, : self.n]
         if len(Q) == 1:
             Q = np.vstack([Q, Q])
@@ -75,12 +78,13 @@ class RtStreamFacade:
             if rest_ends:
                 V[0] = 0.0
                 V[-1] = 0.0
-        A = np.gradient(V, dt, axis=0)
-        if rest_ends:
-            A[0] = 0.0
-            A[-1] = 0.0
-        else:
-            A[-1] = 0.0
+        if A is None:
+            A = np.gradient(V, dt, axis=0)
+            if rest_ends:
+                A[0] = 0.0
+                A[-1] = 0.0
+            else:
+                A[-1] = 0.0
         self._Q = Q
         t0v = time.perf_counter() if t0 is None else float(t0)
         return int(self._rt.stream_load(
@@ -164,16 +168,22 @@ class RtEventBridge(threading.Thread):
                 f"{mon_cfg.get('track_err_deg')}deg")
 
     def run(self) -> None:
-        rt, drv, es, tl = self._rt, self._driver, self._es, self._tl
+        rt, drv = self._rt, self._driver
         running_getter = self._running_getter
         mon_cfg = getattr(drv, "_mon_cfg", {}) or {}
-        wants_attr = getattr(tl, "wants_arm", None)
         while not self._stop_evt.is_set():
+            # Dynamic lookup every cycle: main.py calls attach_estop() and
+            # attach_teach_lock() AFTER grasp_driver.start() — never cache
+            # startup None values in locals.
+            es = drv._estop if hasattr(drv, "_estop") else self._es
+            tl = drv._teach_lock if hasattr(drv, "_teach_lock") else self._tl
             # ---- push python-side mode flags (atomic shadows) -------------
             try:
+                rt.set_estop_attached(es is not None)
                 owns = bool(es.owns_arm) if es is not None else False
                 rt.set_estop_active(owns)
                 rt.set_estop_latched(bool(es.latched) if es is not None else False)
+                wants_attr = getattr(tl, "wants_arm", None) if tl is not None else None
                 wants = (bool(wants_attr() if callable(wants_attr) else
                               wants_attr) if wants_attr is not None else
                          bool(getattr(tl, "active", False))

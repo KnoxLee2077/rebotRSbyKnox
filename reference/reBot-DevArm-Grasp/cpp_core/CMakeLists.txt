@@ -43,6 +43,7 @@ pybind11_add_module(_rebot_cpp_core
   src/bindings.cpp
   src/ik_planner_core.cpp
   src/rt_loop_core.cpp
+  src/smooth_traj_core.cpp
 )
 target_include_directories(_rebot_cpp_core PRIVATE include)
 target_link_libraries(_rebot_cpp_core PRIVATE

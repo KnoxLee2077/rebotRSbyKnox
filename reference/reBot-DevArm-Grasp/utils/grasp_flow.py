@@ -514,6 +514,33 @@ def parse_side_reobserve_cfg(
             raise ValueError(f"reobserve.{key}: {f} 越界（要求 {rel} {lo}）")
         return f
 
+    def _bool(key: str) -> bool:
+        # 20261124-04 T5: the three gray switches must be literal bools —
+        # a yaml `1`/`"yes"` silently flipping the C++ path on would
+        # violate the zero-delta merge gate; missing/None -> False.
+        v = reobs.get(key)
+        if v is None:
+            return False
+        if not isinstance(v, bool):
+            raise ValueError(
+                f"reobserve.{key}: 必须是 true/false，当前为 {v!r}")
+        return bool(v)
+
+    def _line_dev() -> Optional[float]:
+        # 20261124-04 T5 (Muse #3): null keeps the strict 0.003 m guard;
+        # a configured value is only legal inside (0.002, 0.005] and only
+        # applies to >65 mm pushes — see _attempt_close.
+        v = reobs.get("direct_descend_line_dev_m")
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(float(v)) \
+                or not (0.002 <= float(v) <= 0.005):
+            raise ValueError(
+                "reobserve.direct_descend_line_dev_m: 必须为 null 或 "
+                f"(0.002, 0.005] 内的数字，当前为 {v!r}")
+        return float(v)
+
     return {
         "side_mode": mode,
         "j1_aim_min_delta_deg": _num("j1_aim_min_delta_deg", 8.0, 0.0),
@@ -521,6 +548,12 @@ def parse_side_reobserve_cfg(
         "direct_front_clear_m": _num(
             "direct_front_clear_m", 0.020, 0.0, lo_incl=False),
         "direct_land_max_m": _num("direct_land_max_m", 0.076, 0.058),
+        # 20261124-04 T5: three independent gray switches, ALL default
+        # False at merge — the reobserve main chain stays byte-identical.
+        "direct_s6_advance": _bool("direct_s6_advance"),
+        "direct_outbound_phase_sync": _bool("direct_outbound_phase_sync"),
+        "direct_return_blended_arc": _bool("direct_return_blended_arc"),
+        "direct_descend_line_dev_m": _line_dev(),
     }
 
 
@@ -791,6 +824,121 @@ def _apply_jerk_floor(dur: float, qa: np.ndarray, qb: np.ndarray,
     return float(dur)
 
 
+def _controller_cpp_planner_bundle(
+    controller: Any,
+    cfg: dict[str, Any],
+    table_z_m: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """20261124-04 T5: lazily build + cache ONE ``IkPlannerCore`` and the
+    table/finger geometry dict the native planners need, on the
+    controller. Returns ``None`` when the C++ extension is unavailable,
+    the clearance planner can't be built, or the table function is not
+    affine (native ``checkPointsBatch`` takes a planar ``z=a*x+b*y+c``) —
+    every caller then falls back to the incumbent Python path.
+
+    ``table_z_m`` overrides the configured affine plane with a live
+    measured height (the S6 annulus value), same rule as _pregrasp_ptp.
+    """
+    try:
+        bun = getattr(controller, "_cpp_traj_bundle", None)
+    except Exception:
+        bun = None
+    if bun is not None:
+        return bun
+    try:
+        from utils import cpp_backend
+        if not cpp_backend.is_available():
+            return None
+        planner = _exit_clearance_planner(controller, cfg)
+        if planner is None:
+            return None
+        tz_fn = getattr(planner, "table_z_fn", None)
+        if table_z_m is not None and math.isfinite(float(table_z_m)):
+            tz = (0.0, 0.0, float(table_z_m))
+        elif tz_fn is None:
+            tz = (0.0, 0.0, 0.0)
+        else:
+            c0 = float(tz_fn(0.0, 0.0))
+            a = float(tz_fn(1.0, 0.0)) - c0
+            b_ = float(tz_fn(0.0, 1.0)) - c0
+            for x, y in ((0.3, -0.2), (-0.25, 0.4), (0.6, 0.6)):
+                if abs(float(tz_fn(x, y)) - (a * x + b_ * y + c0)) > 1e-6:
+                    return None   # nonlinear table -> keep the Python chain
+            tz = (a, b_, c0)
+        core = cpp_backend.build_planner(controller, math.radians(10.0))
+        model = controller._model
+        bun = {
+            "core": core,
+            "tz": tz,
+            "finger_pts": np.asarray(planner.finger_local, dtype=np.float64),
+            "housing_pts": np.asarray(planner.housing_local, dtype=np.float64),
+            "body_frames": [nm for nm in ("link5", "link6")
+                            if model.existFrame(nm)],
+            "T_he": (None if getattr(planner, "T_he", None) is None
+                     else np.asarray(planner.T_he, dtype=np.float64)),
+            "finger_clearance_m": float(planner.lim.finger_clearance_m),
+            "body_clearance_m": float(planner.lim.body_clearance_m),
+        }
+    except Exception:
+        return None
+    try:
+        controller._cpp_traj_bundle = bun
+    except Exception:
+        pass
+    return bun
+
+
+def _cpp_traj_cfg(
+    bundle: dict[str, Any],
+    *,
+    nominal_s: Optional[float] = None,
+    pregrasp_offset_m: Optional[float] = None,
+    max_vel: Any = 0.9,
+    max_acc: float = 4.0,
+    max_step_rad: float = 0.0174533,
+    has_jerk_cap: bool = False,
+    jerk_cap: Any = None,
+    phase_sync: bool = False,
+    max_line_dev_m: float = -1.0,
+) -> dict[str, Any]:
+    """Config dict for ``IkPlannerCore.plan_phase_sync_ptp`` /
+    ``plan_blended_lift_return`` — thresholds mirror mcfg defaults so the
+    native and Python planners gate on identical bounds (20261124-04 T5)."""
+    n = 6
+    caps = (np.asarray(max_vel, dtype=np.float64)[:n]
+            if isinstance(max_vel, (list, tuple, np.ndarray))
+            else np.full(n, float(max_vel)))
+    cfg: dict[str, Any] = {
+        "dt": 0.01,
+        "max_vel": caps,
+        "max_acc": float(max_acc),
+        "max_step_rad": float(max_step_rad),
+        "has_jerk_cap": bool(has_jerk_cap),
+        "jerk_cap": (np.zeros(n) if jerk_cap is None
+                     else np.asarray(jerk_cap, dtype=np.float64)[:n]),
+        "phase_sync": bool(phase_sync),
+        "v_escape": np.array([0.42, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        "min_phase_deg": 5.0,
+        "min_phase_dur_s": 0.55,
+        "phase_acc_cap": 2.2,
+        "short_min_dur_s": 0.45,
+        "max_line_dev_m": float(max_line_dev_m),
+        "check_clearance": True,
+        "tz": bundle["tz"],
+        "finger_pts": bundle["finger_pts"],
+        "housing_pts": bundle["housing_pts"],
+        "body_frames": bundle["body_frames"],
+        "T_he": bundle["T_he"],
+        "finger_clearance_m": bundle["finger_clearance_m"],
+        "body_clearance_m": bundle["body_clearance_m"],
+    }
+    if nominal_s is not None:
+        cfg["nominal_s"] = float(nominal_s)
+    if pregrasp_offset_m is not None:
+        cfg["pregrasp_offset_m"] = float(pregrasp_offset_m)
+    return cfg
+
+
 def _pregrasp_ptp(
     controller: Any,
     grasp_driver: Any,
@@ -802,6 +950,7 @@ def _pregrasp_ptp(
     max_line_dev_m: Optional[float] = None,
     table_z_m: Optional[float] = None,
     max_joint_jerk: Optional[Any] = None,
+    phase_sync: bool = False,
 ) -> bool:
     """observe -> pregrasp joint-space PTP leg (T1-C, --side lateral grasps).
 
@@ -868,36 +1017,82 @@ def _pregrasp_ptp(
     max_acc = float(mcfg.get("max_joint_acc", 4.0))
     max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
 
-    try:
-        dur, dur_info = plan_safe_duration_joint(
-            qa, qb, nominal_s=float(nominal_s),
-            max_joint_vel=max_joint_vel, max_acc=max_acc)
-    except Exception as exc:
-        print(f"[PTP] 时长估算异常（{exc}）——跳过，走原 move_to_traj")
-        return False
+    pts = None
+    Vc = Ac = None
+    dur = dur_info = None
+    if phase_sync:
+        # 20261124-04 T5/T1-A: ONE native call does IK + phase-synced
+        # quintics + FK line-dev + densify/checkPointsBatch + auto-fallback
+        # — its (Q,V,A) streams straight into _run_path, no np.gradient.
+        # The C++ core re-solves IK from the same qa/q_seed pair.
+        try:
+            bun = _controller_cpp_planner_bundle(controller, cfg, table_z_m)
+        except Exception:
+            bun = None
+        if bun is not None:
+            try:
+                res = bun["core"].plan_phase_sync_ptp(
+                    np.asarray(T_goal, dtype=np.float64), qa,
+                    np.asarray(q_seed, dtype=np.float64)[:n],
+                    _cpp_traj_cfg(
+                        bun, nominal_s=nominal_s, max_vel=max_joint_vel,
+                        max_acc=max_acc, max_step_rad=max_step,
+                        has_jerk_cap=max_joint_jerk is not None,
+                        jerk_cap=max_joint_jerk, phase_sync=True,
+                        max_line_dev_m=(float(max_line_dev_m)
+                                        if max_line_dev_m is not None
+                                        else -1.0)))
+            except Exception as exc:
+                res = {"ok": False, "reason": f"C++ 规划异常 {exc}"}
+            if res.get("ok"):
+                pts = np.asarray(res["Q"], dtype=np.float64)
+                Vc = np.asarray(res["V"], dtype=np.float64)
+                Ac = np.asarray(res["A"], dtype=np.float64)
+                dur = float(res["duration_s"])
+                print(f"[PTP] {label} C++ 原生规划 "
+                      f"{'相移命中' if res.get('used_phase_sync') else '回退等时同步'}"
+                      f"（{res.get('reason') or 'gate-ok'}）")
+            else:
+                print(f"[PTP] {label} C++ 原生规划失败（{res.get('reason')}）"
+                      "——走原 Python 链")
 
-    if max_joint_jerk is not None:
-        # 2026-11-22-06 T6 -> 2026-11-23 Phase-2 T2: jerk floor extracted
-        # into the shared _apply_jerk_floor (lengthen-only, same quintic
-        # boundary-jerk formula — None keeps dur byte-identical).
-        dur = _apply_jerk_floor(dur, qa, qb, max_joint_jerk, label)
-
-    try:
-        planner = _exit_clearance_planner(controller, cfg)
-        if planner is None:
-            print("[PTP] 间隙校验器不可用——跳过，走原 move_to_traj")
+    if pts is None:
+        try:
+            dur, dur_info = plan_safe_duration_joint(
+                qa, qb, nominal_s=float(nominal_s),
+                max_joint_vel=max_joint_vel, max_acc=max_acc)
+        except Exception as exc:
+            print(f"[PTP] 时长估算异常（{exc}）——跳过，走原 move_to_traj")
             return False
-        if table_z_m is not None and math.isfinite(float(table_z_m)):
-            _tz = float(table_z_m)
-            planner.table_z_fn = lambda _x, _y, _z=_tz: _z
-        pts = planner.joint_segment(qa, qb, planner.lim.exec_joint_vel,
-                                    planner.lim.exec_joint_acc, T_s=dur)
-    except Exception as exc:
-        print(f"[PTP] 轨迹生成异常（{exc}）——跳过，走原 move_to_traj")
-        return False
+
+        if max_joint_jerk is not None:
+            # 2026-11-22-06 T6 -> 2026-11-23 Phase-2 T2: jerk floor extracted
+            # into the shared _apply_jerk_floor (lengthen-only, same quintic
+            # boundary-jerk formula — None keeps dur byte-identical).
+            dur = _apply_jerk_floor(dur, qa, qb, max_joint_jerk, label)
+
+        try:
+            planner = _exit_clearance_planner(controller, cfg)
+            if planner is None:
+                print("[PTP] 间隙校验器不可用——跳过，走原 move_to_traj")
+                return False
+            if table_z_m is not None and math.isfinite(float(table_z_m)):
+                _tz = float(table_z_m)
+                planner.table_z_fn = lambda _x, _y, _z=_tz: _z
+            pts = planner.joint_segment(qa, qb, planner.lim.exec_joint_vel,
+                                        planner.lim.exec_joint_acc, T_s=dur)
+        except Exception as exc:
+            print(f"[PTP] 轨迹生成异常（{exc}）——跳过，走原 move_to_traj")
+            return False
     pts = np.asarray(pts, dtype=np.float64)
 
-    if max_line_dev_m is not None:
+    if Vc is not None:
+        # Native path: line-dev / per-joint peaks / limits / densify +
+        # checkPointsBatch all ran inside plan_phase_sync_ptp already.
+        caps = (_as_joint_vel_limits(max_joint_vel, n)
+                if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
+                else np.full(n, float(max_joint_vel)))
+    elif max_line_dev_m is not None:
         # 2026-11-22 --side task book T3: on the pregrasp->grasp push-in the
         # TCP must track the straight FK(qa)->FK(qb) line — a joint min-jerk
         # that bows sideways sweeps the block off the table. Uniformly
@@ -945,45 +1140,46 @@ def _pregrasp_ptp(
 
     # Per-joint peak check against the real caps (scalar verify below uses
     # their max): duration was sized so no joint exceeds its own cap.
-    try:
-        caps = (_as_joint_vel_limits(max_joint_vel, n)
-                if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
-                else np.full(n, float(max_joint_vel)))
-        peaks = (np.max(np.abs(np.diff(pts, axis=0)) / 0.01, axis=0)
-                 if len(pts) > 1 else np.zeros(n))
-        over = peaks - caps
-        if float(np.max(over)) > 1e-6:
-            j = int(np.argmax(over))
-            print(f"[PTP] J{j + 1} 峰速 {peaks[j]:.2f} rad/s 超上限 "
-                  f"{caps[j]:.2f}——走原 move_to_traj")
+    if Vc is None:
+        try:
+            caps = (_as_joint_vel_limits(max_joint_vel, n)
+                    if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
+                    else np.full(n, float(max_joint_vel)))
+            peaks = (np.max(np.abs(np.diff(pts, axis=0)) / 0.01, axis=0)
+                     if len(pts) > 1 else np.zeros(n))
+            over = peaks - caps
+            if float(np.max(over)) > 1e-6:
+                j = int(np.argmax(over))
+                print(f"[PTP] J{j + 1} 峰速 {peaks[j]:.2f} rad/s 超上限 "
+                      f"{caps[j]:.2f}——走原 move_to_traj")
+                return False
+        except Exception as exc:
+            print(f"[PTP] 峰速检查异常（{exc}）——跳过，走原 move_to_traj")
             return False
-    except Exception as exc:
-        print(f"[PTP] 峰速检查异常（{exc}）——跳过，走原 move_to_traj")
-        return False
 
-    try:
-        from utils.estop import verify_traj
-        model = controller._model
-        lo = np.asarray(model.lowerPositionLimit[:n], dtype=np.float64)
-        hi = np.asarray(model.upperPositionLimit[:n], dtype=np.float64)
-        ok, why, _st = verify_traj(
-            pts, qa,
-            max_step_rad=max_step, max_vel=float(np.max(caps)),
-            max_acc=max_acc, lo=lo, hi=hi)
-    except Exception as exc:
-        ok, why = False, f"verify_traj 异常 {exc}"
-    if not ok:
-        print(f"[PTP] 轨迹校验未过（{why}）——跳过，走原 move_to_traj")
-        return False
-
-    try:
-        clr = _home_leg_clearance(planner, qa, qb)
-        if clr is not None:
-            print(f"[PTP] 间隙校验未过（{clr}）——跳过，走原 move_to_traj")
+        try:
+            from utils.estop import verify_traj
+            model = controller._model
+            lo = np.asarray(model.lowerPositionLimit[:n], dtype=np.float64)
+            hi = np.asarray(model.upperPositionLimit[:n], dtype=np.float64)
+            ok, why, _st = verify_traj(
+                pts, qa,
+                max_step_rad=max_step, max_vel=float(np.max(caps)),
+                max_acc=max_acc, lo=lo, hi=hi)
+        except Exception as exc:
+            ok, why = False, f"verify_traj 异常 {exc}"
+        if not ok:
+            print(f"[PTP] 轨迹校验未过（{why}）——跳过，走原 move_to_traj")
             return False
-    except Exception as exc:
-        print(f"[PTP] 间隙校验异常（{exc}）——跳过，走原 move_to_traj")
-        return False
+
+        try:
+            clr = _home_leg_clearance(planner, qa, qb)
+            if clr is not None:
+                print(f"[PTP] 间隙校验未过（{clr}）——跳过，走原 move_to_traj")
+                return False
+        except Exception as exc:
+            print(f"[PTP] 间隙校验异常（{exc}）——跳过，走原 move_to_traj")
+            return False
 
     es = _estop_get()
     mon = ((cfg.get("estop") or {}).get("monitor") or {})
@@ -996,7 +1192,7 @@ def _pregrasp_ptp(
                     .get("stop_decel_s", 0.15)))
     try:
         reason = _run_path(controller, grasp_driver, pts, wd, stop_s,
-                           f"[PTP] {label}")
+                           f"[PTP] {label}", V=Vc, A=Ac)
     except EStopAbort:
         raise
     except Exception as exc:
@@ -1010,6 +1206,96 @@ def _pregrasp_ptp(
              f"{dur_info.get('max_joint_vel_final', 0.0):.2f} rad/s）"
              if dur_info else ""))
     return True
+
+
+def _move_ready_blended(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    *,
+    max_joint_vel: Any = 0.9,
+    table_z_m: Optional[float] = None,
+) -> Optional[float]:
+    """20261124-04 T5/T1-B: one native ``plan_blended_lift_return`` call —
+    pure vertical lift >=50 mm (J1 locked at qa[0], commanded-start FK) then
+    a zero-dwell fold+J1 blended arc to ready — streamed as closed-form
+    (Q,V,A) under the standard watchdog. Returns the actual lift dz on
+    success, ``None`` on ANY failure (missing .so / non-affine table /
+    IK unsolved / gate reject / abort); the caller then runs the
+    incumbent post_grasp_lift + _move_ready_g."""
+    if not (hasattr(controller, "_model") and getattr(controller, "_running", False)):
+        return None
+    n = int(getattr(controller, "_n", 6))
+    cfg = _j1lead_full_cfg()
+    try:
+        bun = _controller_cpp_planner_bundle(controller, cfg, table_z_m)
+    except Exception:
+        bun = None
+    if bun is None:
+        return None
+    try:
+        qa = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
+        q_seed = np.asarray(_read_arm_joint_positions(controller),
+                            dtype=np.float64)[:n]
+        if q_seed.shape[0] < n:
+            q_seed = qa
+        from utils.transforms import pose6d_to_mat4
+        T_ready = pose6d_to_mat4(
+            float(ready_cfg.get("x", 0.25)), float(ready_cfg.get("y", 0.0)),
+            float(ready_cfg.get("z", 0.35)), float(ready_cfg.get("roll", 0.0)),
+            float(ready_cfg.get("pitch", 1.2)), float(ready_cfg.get("yaw", 0.0)))
+        gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+        mcfg = ((gcfg.get("ik_candidates") or {}).get("motion") or {})
+        res = bun["core"].plan_blended_lift_return(
+            T_ready, qa, q_seed,
+            _cpp_traj_cfg(
+                bun,
+                pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.062)),
+                max_vel=max_joint_vel,
+                max_acc=float(mcfg.get("max_joint_acc", 4.0)),
+                max_step_rad=math.radians(
+                    float(mcfg.get("max_joint_step_deg", 1.0)))))
+    except Exception as exc:
+        print(f"[Blended] C++ 规划异常（{exc}）——回退原链")
+        return None
+    if not res.get("ok"):
+        print(f"[Blended] C++ 规划失败（{res.get('reason')}）——回退原链")
+        return None
+    es = _estop_get()
+    mon = ((cfg.get("estop") or {}).get("monitor") or {})
+    track_err_rad = math.radians(float(mon.get("track_err_deg", 12.0)))
+    track_hold_s = float(mon.get("track_hold_s", 0.25))
+    stream = getattr(controller, "_smooth_stream", None)
+    wd = _make_watchdog(controller, grasp_driver, es, track_err_rad,
+                        track_hold_s, stream)
+    stop_s = float((((cfg.get("robot") or {}).get("motion_smoothing") or {})
+                    .get("stop_decel_s", 0.15)))
+    _trace_mark(grasp_driver, "return_blended_arc")
+    try:
+        reason = _run_path(
+            controller, grasp_driver,
+            np.asarray(res["Q"], dtype=np.float64), wd, stop_s,
+            "[Blended] 回程三合一",
+            V=np.asarray(res["V"], dtype=np.float64),
+            A=np.asarray(res["A"], dtype=np.float64))
+    except EStopAbort:
+        raise
+    except Exception as exc:
+        print(f"[Blended] 执行异常（{exc}）——回退原链")
+        return None
+    if reason is not None:
+        print(f"[Blended] 中止（{reason}）——回退原链")
+        return None
+    if es is not None:
+        try:
+            es.mark_rest(np.asarray(controller._q_target[:n],
+                                    dtype=np.float64))
+        except Exception:
+            pass
+    _dz = float(res.get("dz_lift_m", 0.0))
+    print(f"[Blended] 垂直起拔 {_dz * 1000.0:.0f} mm "
+          f"+ 融合回位 {float(res.get('duration_s', 0.0)):.2f} s 完成")
+    return _dz
 
 
 def _move_ready_g(controller: Any, grasp_driver: Any, ready_cfg: dict[str, Any],
@@ -1340,6 +1626,10 @@ def _attempt_close(
     # 2026-11-23 Phase-2 T2: global P75 jerk floor forwarded into the
     # push-in _pregrasp_ptp (None = off — legacy callers unchanged).
     max_joint_jerk: Optional[Any] = None,
+    # 20261124-04 T5 (Muse #3): optional line-dev override for the joint-PTP
+    # push-in. None keeps the strict 0.003 m guard byte-identical; a
+    # configured value only applies when push_dist_m > 0.065.
+    direct_descend_line_dev_m: Optional[float] = None,
 ) -> dict[str, Any]:
     """Descend to ``grasp6d``, run ``pre_close_check``, and close the gripper (no ready return)."""
     print("[Grasp] Move to grasp")
@@ -1396,11 +1686,24 @@ def _attempt_close(
                     else descend_min_duration_s)
         ptp_dur = max(float(dur_grasp), float(descend_nominal_s(
             pre6d, grasp6d, _ptp_vel, _ptp_min)))
+        # 20261124-04 T5 (Muse #3): strict 0.003 m guard unless an explicit
+        # configured value AND a >65 mm push-in — the >65 mm straight push
+        # is where the wider envelope was gray-verified offline.
+        _line_dev = 0.003
+        if direct_descend_line_dev_m is not None:
+            try:
+                _push_dist = float(np.linalg.norm(
+                    np.asarray(grasp6d[:3], dtype=np.float64)
+                    - np.asarray(pre6d[:3], dtype=np.float64)))
+                if _push_dist > 0.065:
+                    _line_dev = float(direct_descend_line_dev_m)
+            except Exception:
+                pass
         try:
             _ptp_done = _pregrasp_ptp(
                 controller, grasp_driver, pose6d_to_mat4(*grasp6d),
                 nominal_s=ptp_dur, max_joint_vel=max_joint_vel,
-                max_line_dev_m=0.003, table_z_m=table_z_m,
+                max_line_dev_m=_line_dev, table_z_m=table_z_m,
                 max_joint_jerk=max_joint_jerk,
                 label="pregrasp→grasp")
         except EStopAbort:
@@ -2039,6 +2342,21 @@ def _execute_grasp(
     # lost), skip _attempt_close entirely and retreat to ready instead —
     # a blind push-in on a vanished target is never allowed.
     servo_retreat_on_target_lost: bool = False,
+    # 20261124-04 T5: three independent gray switches — ALL default False
+    # at merge (yaml reobserve.*, Muse #2). When True AND the C++ .so is
+    # present: phase_sync -> the observe->pregrasp PTP runs
+    # plan_phase_sync_ptp natively; blended_arc -> the post-grasp return
+    # runs plan_blended_lift_return. Either degrades seamlessly to the
+    # incumbent Python chain on any failure. The descend line-dev
+    # override forwards to _attempt_close (None = strict 0.003 m).
+    # pregrasp_land_advanced_fn reports whether the S6 servo PHYSICALLY
+    # landed the +tool_x advance (ServoResult.land_adv_done) — with
+    # direct_s6_advance=false it stays False and the push-in nominal is
+    # sized from pre6d_land so S7 covers the full straight distance.
+    direct_outbound_phase_sync: bool = False,
+    direct_return_blended_arc: bool = False,
+    direct_descend_line_dev_m: Optional[float] = None,
+    pregrasp_land_advanced_fn: Optional[Callable[[], bool]] = None,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
@@ -2254,7 +2572,8 @@ def _execute_grasp(
                 pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp),
                 nominal_s=nom, max_joint_vel=max_joint_vel,
                 max_joint_jerk=max_joint_jerk,
-                table_z_m=_ptp_table_z())
+                table_z_m=_ptp_table_z(),
+                phase_sync=direct_outbound_phase_sync)
         except EStopAbort:
             raise
         except Exception as exc:
@@ -2376,11 +2695,22 @@ def _execute_grasp(
             print(f"[Grasp] pregrasp adjust applied: dx={d[0]*1000:+.1f}mm dy={d[1]*1000:+.1f}mm{dz_msg}")
 
     held = held_out if held_out is not None else []
+    # 20261124-04 T5: the push-in nominal is sized from where the arm
+    # ACTUALLY sits — with direct_s6_advance=false the S6 servo did a
+    # pure 2D align (land_adv_done=False) and the arm still rests at
+    # pre6d_land, so S7's straight push covers the full land_extra too.
+    _push_pre6d = (xp, yp, zp, rxp, ryp, rzp)
+    if pregrasp_land_advanced_fn is not None:
+        try:
+            if not bool(pregrasp_land_advanced_fn()):
+                _push_pre6d = (xp_l, yp_l, zp_l, rxp, ryp, rzp)
+        except Exception:
+            pass
     attempt_res = _attempt_close(
         controller,
         grasp_driver,
         (xg, yg, zg, rxg, ryg, rzg),
-        pre6d=(xp, yp, zp, rxp, ryp, rzp),
+        pre6d=_push_pre6d,
         ready_cfg=ready_cfg,
         pregrasp_offset_m=pregrasp_offset_m,
         stop_hook=stop_hook,
@@ -2402,6 +2732,7 @@ def _execute_grasp(
         side_descend_min_duration_s=side_descend_min_duration_s,
         side_descend_settle_s=side_descend_settle_s,
         max_joint_jerk=max_joint_jerk,
+        direct_descend_line_dev_m=direct_descend_line_dev_m,
     )
     status = str(attempt_res["status"])
     if rep is not None:
@@ -2447,6 +2778,26 @@ def _execute_grasp(
         if rep is not None:
             rep["held_low"] = bool(held)
         return False
+
+    if post_grasp_lift and direct_return_blended_arc and bool(attempt_res["ok"]):
+        # 20261124-04 T5/T1-B: one native call replaces the 3-stop
+        # lift -> halt -> fold -> halt -> J1 chain. Any failure returns
+        # None and the incumbent block below runs byte-identical.
+        _blended_dz: Optional[float] = None
+        try:
+            _blended_dz = _move_ready_blended(
+                controller, grasp_driver, ready_cfg,
+                max_joint_vel=max_joint_vel, table_z_m=_ptp_table_z())
+        except EStopAbort:
+            raise
+        except Exception as exc:
+            print(f"[Blended] 异常（{exc}）——回退原链")
+            _blended_dz = None
+        if _blended_dz is not None:
+            if rep is not None:
+                rep["post_grasp_lift_dz_m"] = float(_blended_dz)
+                rep["held_low"] = bool(held)
+            return bool(attempt_res["ok"])
 
     if post_grasp_lift:
         # Non-top attitude (attitude_select family side/oblique): the held

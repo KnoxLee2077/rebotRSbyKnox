@@ -197,6 +197,11 @@ ALLOWED_LOCAL_MODS = {
         #   缺失即上电前报错——禁静默回退)。
         # + 20261124-01 T7: robot.motion_smoothing.rt_backend
         #   （同规则：cpp 走 RtLoopCore，不可用即上电前报错）。
+        # + 20261124-04 T2/T5 (Muse #2/#3/#4): friction_ff.j1 新增
+        #   latch_min_prog:0.50/latch_fade_s:0.0（与旧 prog>=0.5 单拍硬
+        #   关断逐位等价）+ j2..j6 结构占位全部 enabled:false/0.0；
+        #   reobserve 新增 direct_s6_advance/direct_outbound_phase_sync/
+        #   direct_return_blended_arc:false + direct_descend_line_dev_m:null。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -418,6 +423,11 @@ ALLOWED_LOCAL_MODS = {
         # + 20261124-01 T4/T7: --planner-backend/--rt-backend {python,cpp}
         #   + cpp_backend.resolve_backend 上电前校验（"cpp" 无 .so 即
         #   exit 2，不静默回退）+ set_planner_backend/set_rt_backend。
+        # + 20261124-04 T5: _execute_grasp 绑定 direct_outbound_phase_sync/
+        #   direct_return_blended_arc/direct_descend_line_dev_m 与
+        #   pregrasp_land_advanced_fn（servo_state result.land_adv_done）；
+        #   pregrasp_adjust_hook 的 advance_tool_x_m 按
+        #   direct_s6_advance 门控（false=纯 2D 居中，S7 一杆直推）。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -448,6 +458,9 @@ ALLOWED_LOCAL_MODS = {
         #   so half_thickness silently fell back to 0.010 m vs the configured
         #   0.008 m, 1.82 mm phantom clearance in _home_leg_clearance; the 7
         #   descend-PTP fallback legs of 124608_exit.npz all died there).
+        # + 20261124-02 T4/T5: cpp rt_backend fade exclusively calls
+        #   set_hold_fade(f) without touching _mit_kp/_mit_kd or patching
+        #   send_mit, and calls stop_rt_strict() before rb.disconnect().
         "utils/safe_exit.py",
         # GraspPose.mask exposes the instance mask so utils/base_frame_grasp.py
         # can measure the top surface in the base frame (T2)
@@ -532,6 +545,15 @@ ALLOWED_LOCAL_MODS = {
         #   + joint handles, owned-branch cb, RtEventBridge, host thread
         #   on arm._ctrl_thread so stop_control_loop()/disconnect() join
         #   it); attach_estop/attach_teach_lock push rt atomics.
+        # + 20261124-02 T1-T5: startup config/model gate, pre-enable
+        #   probe_motor_abi("0.5.6"), EStop._rt_core link in attach_estop,
+        #   set_hold_fade(), stop_rt_strict() + guarded arm.disconnect().
+        # + 20261124-04 T2: _parse_friction 升级 6 轴表（j1 省略 enabled
+        #   默认 True，j2..j6 省略/False 恒 0.0，enabled 轴含 null 抛
+        #   ValueError；latch_min_prog∈(0,1]/latch_fade_s∈[0,0.5] 校验）；
+        #   _j1_friction_extra 保名遍历 6 轴——J1 仍读旧标量（
+        #   friction_ff_offline_check 零改动），j2..j6 走 _fric_axes；
+        #   rt_cfg["friction"]["axes"] 6 轴字典下发 RtLoopCore。
         "drivers/robot/grasp_driver.py",
     },
 }
@@ -1205,26 +1227,62 @@ ALLOWED_LOCAL_MODS = {
 #   （GIL owned 回调）→ 流 eval（E6 外部写丢流、done 清流、cut 柔刹）
 #   → MIT/POS_VEL 帧（重力 rnea 前馈、摩擦/惯性补偿、fade 缩放）
 #   → 监控（越限/跟踪误差）→ 36 列运动 trace；热路径零分配。
-#   reBot-DevArm-Grasp/utils/rt_backend.py — T6/T7 Python 侧胶水：
+#   reBot-DevArm-Grasp/utils/rt_backend.py — T6/T7 + 20261124-02 hotfix：
 #   RtStreamFacade（SetpointStream 兼容，load 保留相同 numpy 预处理，
-#   eval 走原生环）+ RtEventBridge（SPSC 事件队列排空：监控触发
-#   es.trigger、es.record 批次、最新胜 gripper tick、模式标志推入
-#   rt 原子量）+ owned_tick_factory（estop/teach 归属回调门控）。
-#   tests/test_rt_loop_core.py — T6 离线门禁：MIT/POS_VEL 帧内容、
-#   重力前馈、流 eval/done、E6 丢流、fade、监控越限、丢反馈不回退
-#   0.0、GIL 占有期发送不停（20 ms 窗口 ≥9 帧/3 ms 间隔）、
-#   owned 回调、facade 与 SetpointStream 逐位一致。
+#   eval 走原生环）+ RtEventBridge（每轮动态读 _estop/_teach_lock 解决
+#   post-start 挂载顺序；SPSC 事件队列排空）+ owned_tick_factory。
+#   tests/test_rt_loop_core.py — T6 + 20261124-02 离线门禁：MIT/POS_VEL 帧、
+#   重力前馈、流 eval/done、E6 丢流、set_hold_fade 同缩 kp/kd/tau 与急停复位、
+#   监控越限、丢反馈全分支不走 SDO/0.0（断言 tau!=g(0)）、probe_motor_abi
+#   真库加载、GIL 占有期发送不停（20 ms 窗口 ≥9 帧/3 ms 间隔）、owned 回调。
 #   reBot-DevArm-Grasp/utils/motion_trace.py — T7 bind_rt()：
 #   rt_backend='cpp' 时把 36 列环形缓冲交给原生 RtMotionTrace，
-#   mark()/dump() 转发（npz 布局不变，调用方零改动），tick() no-op。
-#   reBot-DevArm-Grasp/utils/safe_exit.py — T7 fade：渐松循环里
-#   除 _mit_kp/_mit_kd[:] 代理写（kp/kd 经 SeqLock 通道生效）外，
-#   对 _rt_core 调 set_tau_fade(f) 替代 patched-send 的 tau_scale；
-#   异常回弹与 finally 都复位 1.0。
+#   mark()/dump() 转发并写入 rt_backend/cb_ms_note 元数据。
+#   reBot-DevArm-Grasp/utils/safe_exit.py — T7 + 20261124-02 fade/exit：
+#   cpp 模式下只调 set_hold_fade(f)（不动 _mit_kp/_mit_kd 与 send_mit），
+#   断电前走 stop_rt_strict() 防 UAF；异常回弹与 finally 都复位 1.0。
+#   reBot-DevArm-Grasp/utils/estop.py — 20261124-02：EStop.trigger()/release()
+#   直接同步 rt_core.notify_estop() / 清标志，防止异步桥接漏拍。
 #   tests/test_rt_integration.py — T7 端到端离线门禁：真
 #   smooth_send_loop 经 facade → C++ 环 → MockMotorAbi（插值 MIT 帧）、
 #   _stop_send→cut→流收尾、RtEventBridge 排空（es.record 批次、
 #   gripper tick、监控 es.trigger、owns/latched 标志推送）。
+#   20261124-04 Rev.2（C++ 原生轨迹重构 + Muse 交叉核验）：
+#   cpp_core/include/smooth_traj_core.hpp + src/smooth_traj_core.cpp —
+#   T1 双引擎 planPhaseSyncPtp（分轴五次、>=5deg 相移、<5deg 极短微调
+#   保护、jerk floor、FK 线偏 + densify/checkPointsBatch + 自动回退等时）
+#   与 planBlendedLiftReturn（链式播种垂直脱桌 >=50mm + t_arm0/t_j10
+#   叠加三合一弧线 + 6mm 漂移/净空门禁）。ik_planner_core.hpp 挂两方法，
+#   CMakeLists.txt 收编译，bindings.cpp 导出 + RtLoopConfig friction
+#   兼容 axes 6 轴字典与旧扁平 J1 字典。rt_loop_core.hpp/cpp —
+#   T2 RtAxisFriction x6 + fric_latched_gen_/fric_latch_t0_ 数组化，
+#   axis_friction(j) 尾窗 latch_min_prog/latch_fade_s 线性淡出
+#   （fade=0 与旧单拍硬关断逐位等价），断反馈不锁存不合成 0.0。
+#   reBot-DevArm-Grasp/utils/smooth_motion.py — T3 SetpointStream.load
+#   新增可选 A=（与 V 同给时跳过 np.gradient 直灌）。
+#   reBot-DevArm-Grasp/utils/rt_backend.py — T3 RtStreamFacade.load 同上。
+#   reBot-DevArm-Grasp/utils/safe_exit.py — T3 _stream_path/_run_path
+#   增 V=/A= 透传 stream.load（缺省 None 兼容全部既有调用）。
+#   reBot-DevArm-Grasp/utils/visual_servo.py — T4/R1：非折半 step_1 已
+#   垫入 adv_vec 后 step_2 ctx.move 恢复始终 +adv_vec（旧 +adv_rem=0
+#   物理倒退回 pre6d_land）；adv_rem 仅留死区门控与 land_adv_done 更新。
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — T5 parse_side_reobserve_cfg
+#   增三开关 _bool 校验 + direct_descend_line_dev_m (0.002,0.005]/null；
+#   _controller_cpp_planner_bundle 惰性缓存 IkPlannerCore + 桌面/夹爪
+#   几何；_cpp_traj_cfg 组装原生配置；_pregrasp_ptp(phase_sync=) 单次
+#   plan_phase_sync_ptp 直灌 (Q,V,A)；_move_ready_blended 单次
+#   plan_blended_lift_return 回 dz；_execute_grasp 绑定三开关与
+#   pregrasp_land_advanced_fn 的 _push_pre6d 选取；_attempt_close 增
+#   direct_descend_line_dev_m 的 >65mm 门槛。
+#   reBot-DevArm-Grasp/scripts/smooth_traj_cpp_offline_check.py — T6
+#   落盘回放 20261124-162344_exit.npz：5 段 to_pregrasp_ptp 相移规划
+#   与 6 段 return_ready 融合回位的逐段时长/粘滑/漂移/净空报告。
+#   tests/test_cpp_ik_planner_parity.py +IkPlannerCoreSmoothTrajTests
+#   （相移早收/微调防猛抽/线偏自动回退/FD<1e-4/脱桌漂移/不可达 reason）；
+#   tests/test_rt_loop_core.py +RtAxisFrictionTests（j2..j6 恒零/扁平
+#   J1 字典等价/全 6 轴 C++-Python 对拍<1e-12/尾窗线性淡出/null 抛错）；
+#   tests/test_phase4_j1_aim_direct.py +开关默认全关校验 +step_2 非折半
+#   adv_vec 不倒退回归。
 
 
 def main() -> int:

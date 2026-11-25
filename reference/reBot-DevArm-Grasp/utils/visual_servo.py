@@ -2504,14 +2504,21 @@ def run_visual_servo(
                         converged = True
                         reason = Termination.CONVERGED
                         return _make_result()
+                    # 20261124-04 T4 (R1 fix): the step-2 target ALWAYS
+                    # carries the full adv_vec — step_1 already landed it
+                    # on the non-split path, and on split runs step_2 is
+                    # the leg that lands it. adv_rem stays only for the
+                    # deadband gate above and the land_adv_done update
+                    # below; sending +adv_rem=0 here made the arm reverse
+                    # back to pre6d_land (physical rollback bug).
                     if not ctx.move(
                         (
                             xp + float(cum[0]) + float(step_2[0])
-                            + float(adv_rem[0]),
+                            + float(adv_vec[0]),
                             yp + float(cum[1]) + float(step_2[1])
-                            + float(adv_rem[1]),
+                            + float(adv_vec[1]),
                             zp + float(cum[2]) + float(step_2[2])
-                            + float(adv_rem[2]),
+                            + float(adv_vec[2]),
                             rxp,
                             ryp,
                             rzp,

@@ -386,6 +386,7 @@ class EStop:
         self._hooks: list[Callable[[str], None]] = []
         self._worker: Optional[threading.Thread] = None
         self.backend_status: dict[str, str] = {}
+        self._rt_core: Any = None
 
     # ---- status -----------------------------------------------------------
     @property
@@ -455,6 +456,12 @@ class EStop:
                 self._plan_ready = False
                 self._paused = False
                 self._state = PENDING
+                rt = self._rt_core
+                if rt is not None:
+                    try:
+                        rt.notify_estop()
+                    except Exception:
+                        pass
                 self._event("trigger", source=source, context=self.context)
                 action = "estop"
             elif st == RETRACE:
@@ -701,6 +708,13 @@ class EStop:
             self._event("released")
             self.report["events"] = list(self.events)
             self._state = IDLE
+            rt = self._rt_core
+            if rt is not None:
+                try:
+                    rt.set_estop_active(False)
+                    rt.set_estop_latched(False)
+                except Exception:
+                    pass
             self._last_trigger_t = time.monotonic()   # a held key won't re-trigger
         self._write_log()
         return self.report
