@@ -14,8 +14,9 @@ grasp_flow、teach_flow、ik_candidates、ik_geometry、arm_planner、
 ik_plan、ik_session、motion_trace、smooth_motion、teach_lock、
 visual_servo、grasp_retry、gripper_contact、handeye_verify、
 base_frame_grasp、attitude_candidates、side_gates、lift_path、
-touch_test、rs_kinematics/ 等），离线校验/标定/示教脚本
-在 `scripts/`（`*_offline_check.py` 系列），离线测试在根 `tests/`。
+touch_test、rs_kinematics/ 等），离线校验在 `scripts/checks/`、
+标定在 `scripts/calib/`、分析在 `scripts/analysis/`
+（`*_offline_check.py` 系列），离线测试在根 `tests/`。
 对镜像内官方文件的本机改动全部登记在 `scripts/verify_sources.py`
 的 `ALLOWED_LOCAL_MODS`，新增改动必须同步登记。
 

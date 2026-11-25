@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - flat import when run from utils/
 # ---------------------------------------------------------------------------
 
 # Defaults derived offline from the three taught logs (see
-# scripts/ik_offline_check.py --derive). config/default.yaml
+# scripts/checks/ik_offline_check.py --derive). config/default.yaml
 # grasp_pipeline.ik_candidates.templates overrides these.
 DEFAULT_TEMPLATES: list[dict[str, Any]] = [
     {

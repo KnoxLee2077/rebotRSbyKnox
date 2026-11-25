@@ -327,7 +327,7 @@ class GravityCompController:
 # Main flow.
 # ==========================================
 def main() -> int:
-    from scripts.verify_handeye import (
+    from scripts.calib.verify_handeye import (
         _measured_q,
         _print_estop_udp,
         _shutdown,

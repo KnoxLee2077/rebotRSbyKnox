@@ -64,3 +64,4 @@ $RECYCLE.BIN/
 /reference/reBot-DevArm-Grasp/*.ts
 /reference/reBot-DevArm-Grasp/cpp_core/build/
 /reference/reBot-DevArm-Grasp/cpp_core/*.so
+/reference/reBot-DevArm-Grasp/scripts/attitude_feasibility_report*.json

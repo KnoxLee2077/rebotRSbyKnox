@@ -42,7 +42,7 @@ ALLOWED_LOCAL_MODS = {
         #   {mode: "off"} only — the 10 estimator params stay at the
         #   identical hardcoded defaults in GraspDriver.__init__ until the
         #   Layer-0 calibration replay fills them
-        #   (scripts/gripper_contact_offline_check.py)
+        #   (scripts/checks/gripper_contact_offline_check.py)
         # + 2026-11-14 reach safety: max_reach_m: 0.45; robot.motion_limits.max_joint_vel_rad_s: null
         # + 2026-11-14 J1 workspace: robot.workspace.table_span_j1_deg: null & ready_center_tol_deg: 30
         # + 2026-11-14 physical rest joints: superseded — rest_joints_deg removed;
@@ -206,6 +206,9 @@ ALLOWED_LOCAL_MODS = {
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
         #   hand-eye re-calibration (phase-2 H1; legacy set kept as default)
+        # + 20261125-01: main() lazy import now
+        #   scripts.calib.verify_handeye (scripts/ three-way reorg;
+        #   verify_handeye.py moved to scripts/calib/)
         "scripts/collect_handeye_eih.py",
         # tabletop Z protection fix + 0.5x preview window scaling
         # + --stop: hold open gripper at grasp pose, log FK error (far-range miss diagnosis)
@@ -428,6 +431,9 @@ ALLOWED_LOCAL_MODS = {
         #   pregrasp_land_advanced_fn（servo_state result.land_adv_done）；
         #   pregrasp_adjust_hook 的 advance_tool_x_m 按
         #   direct_s6_advance 门控（false=纯 2D 居中，S7 一杆直推）。
+        # + 20261125-01: header comment now points at
+        #   scripts/calib/estop_hotkey.py (scripts/ three-way reorg;
+        #   estop_hotkey.py moved to scripts/calib/)
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -554,6 +560,9 @@ ALLOWED_LOCAL_MODS = {
         #   _j1_friction_extra 保名遍历 6 轴——J1 仍读旧标量（
         #   friction_ff_offline_check 零改动），j2..j6 走 _fric_axes；
         #   rt_cfg["friction"]["axes"] 6 轴字典下发 RtLoopCore。
+        # + 20261125-01: gripper re-zero hint now names
+        #   scripts/calib/measure_gripper_limit.py (scripts/ three-way
+        #   reorg; measure_gripper_limit.py moved to scripts/calib/)
         "drivers/robot/grasp_driver.py",
     },
 }
@@ -587,40 +596,40 @@ ALLOWED_LOCAL_MODS = {
 #   smoothed_velocity + stick_slip_events from q_meas (not firmware v_meas);
 #   attach() waits until connect() fills the motor map.
 #   reBot-DevArm-Grasp/utils/estop.py — Ctrl+Space e-stop latch + safe_home.
-#   reBot-DevArm-Grasp/scripts/smooth_offline_check.py — before/after MIT
+#   reBot-DevArm-Grasp/scripts/checks/smooth_offline_check.py — before/after MIT
 #   replay: A (move_to_traj CLIK) vs B (IK runner) + B_join/B_cam_<ms>
 #   GIL-hold scenarios, err-band tremor via utils.motion_trace.band_tremor.
 #   + 2026-11-21 fixture resolution: Log dir resolves to the historical
 #   20261110 capture when present, else the newest Log/stop/*/info.json
 #   with T_hand_eye + final_pregrasp6d (old fixture was purged 11-16);
 #   q_cmd_rad seed falls back to zeros (newer captures omit it).
-#   reBot-DevArm-Grasp/scripts/smooth_timing_offline_check.py — PyDLL usleep
+#   reBot-DevArm-Grasp/scripts/checks/smooth_timing_offline_check.py — PyDLL usleep
 #   GIL-hold injection into deadline_control_loop tick-gap buckets (0/3/10 ms).
-#   reBot-DevArm-Grasp/scripts/motion_trace_offline_check.py — real _loop_cb
+#   reBot-DevArm-Grasp/scripts/checks/motion_trace_offline_check.py — real _loop_cb
 #   under patched clock: trace off vs on byte-identical commands, NaN on
 #   missing feedback, npz round-trip, wait_gen_end wake.
-#   reBot-DevArm-Grasp/scripts/motion_view_offline_check.py — live/throttled/
+#   reBot-DevArm-Grasp/scripts/checks/motion_view_offline_check.py — live/throttled/
 #   static get_frame counting + Esc->aborted smooth decel + stall-gap A/B.
-#   reBot-DevArm-Grasp/scripts/cam_gil_probe.py — camera-only GIL probe:
+#   reBot-DevArm-Grasp/scripts/calib/cam_gil_probe.py — camera-only GIL probe:
 #   real deadline_control_loop + real cam.get_frame/imshow loads + --fake-cam
 #   self-check + --cb-ms synthetic callback cost.
-#   reBot-DevArm-Grasp/scripts/motion_trace_report.py — npz -> per-segment
+#   reBot-DevArm-Grasp/scripts/analysis/motion_trace_report.py — npz -> per-segment
 #   verdict table (gap buckets, err-band tremor, TCP mm via official
 #   compute_fk, stall overlap) + per-joint TCP tremor attribution via the
 #   official LOCAL_WORLD_ALIGNED frame Jacobian (same call as task_sv_min)
 #   + --selftest synthetic check (J1/J5 injection attribution >90%).
 #   + joint segments also report signed mean tracking error (meas-cmd)
 #   and stick_slip_events counts; same-tick marks are covered in --selftest.
-#   reBot-DevArm-Grasp/scripts/j1_friction_identify.py — offline J1 Fc/Fs/v_s
+#   reBot-DevArm-Grasp/scripts/analysis/j1_friction_identify.py — offline J1 Fc/Fs/v_s
 #   from /j1 segments of a motion_trace.npz (yaml kp/kd, smoothed q_meas,
 #   official compute_generalized_gravity). Writes j1_friction.json beside
 #   the npz. Does not edit default.yaml.
-#   reBot-DevArm-Grasp/scripts/j1_friction_offline_check.py — synthetic
+#   reBot-DevArm-Grasp/scripts/checks/j1_friction_offline_check.py — synthetic
 #   stick-slip (known Fc/Fs within 15%) and a hard error when no /j1 segment.
-#   reBot-DevArm-Grasp/scripts/friction_ff_offline_check.py — friction_ff off
+#   reBot-DevArm-Grasp/scripts/checks/friction_ff_offline_check.py — friction_ff off
 #   matches RebotArmEndPose._loop_cb for 400 frames; on follows the tanh law
 #   on J1 only, clips to fs_max; e-stop and teach add none; null gains raise.
-#   reBot-DevArm-Grasp/scripts/ik_staging_offline_check.py — joint_staging
+#   reBot-DevArm-Grasp/scripts/checks/ik_staging_offline_check.py — joint_staging
 #   replay on Log/ik/20261112-102100: none-mode trajectories identical to
 #   joint_segment (1e-12 rad), j1_first stage invariants + junction rest +
 #   verify, real _run_sequence sub-seg marks + mid-stage Esc -> retreat
@@ -633,7 +642,7 @@ ALLOWED_LOCAL_MODS = {
 #   official solve_ik chain, G2 observe pose + association, G4 reach filter.
 #   reBot-DevArm-Grasp/utils/handeye_verify.py — H1 tools: all-method AX=XB
 #   solve + marker-in-base residuals + tangent-space reprojection refinement.
-#   reBot-DevArm-Grasp/scripts/verify_handeye.py — H1 hardware validation:
+#   reBot-DevArm-Grasp/scripts/calib/verify_handeye.py — H1 hardware validation:
 #   fixed-marker position scatter + per-frame table tilt/reach-z report.
 #   Exit is wait_teach_handover + safe_exit (lift → ready → measured fold
 #   path → verified fade → single disconnect, or rigid operator hold);
@@ -642,7 +651,7 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/utils/touch_test.py — TCP four-point LS solve +
 #   10 mm -tool-x hover poses; make_teach_lock is the same TeachLock
 #   construction as main.py --stop --teach. Measurement only.
-#   reBot-DevArm-Grasp/scripts/tcp_touch_calib.py — layer-2 TCP touch
+#   reBot-DevArm-Grasp/scripts/calib/tcp_touch_calib.py — layer-2 TCP touch
 #   (no camera in the solve); --selftest synthetic t + degenerate poses.
 #   Q/Esc/Ctrl-C/e-stop exit goes through wait_teach_handover + safe_exit
 #   (measured fold path + verified fade, or rigid hold). motion_trace wired like main.py.
@@ -650,7 +659,7 @@ ALLOWED_LOCAL_MODS = {
 #   (ik_candidates.motion.max_joint_step_deg), leave-one-out z jump vs
 #   RESID_WARN_MM, attitude tilt/radial print. Solve/TeachLock/safe_exit
 #   unchanged.
-#   reBot-DevArm-Grasp/scripts/tcp_touch_marker.py — layer-3 ArUco hover
+#   reBot-DevArm-Grasp/scripts/calib/tcp_touch_marker.py — layer-3 ArUco hover
 #   and layer-4 ordinary-G hover; reuses verify_handeye._marker_base,
 #   make_controller_ik_check, move_to_traj. No insertion_depth_m. Same
 #   safe_exit / motion_trace path as tcp_touch_calib.
@@ -663,7 +672,7 @@ ALLOWED_LOCAL_MODS = {
 #   _estop_check per piece; rem -= max(step, monotonic dt) so a
 #   mocked-no-op time.sleep still terminates); _watched_wait_motion /
 #   _stream_path pump at loop head + per 20 ms poll tail.
-#   reBot-DevArm-Grasp/scripts/touch_exit_offline_check.py — fake-arm
+#   reBot-DevArm-Grasp/scripts/checks/touch_exit_offline_check.py — fake-arm
 #   coverage of the 9 exit cases (order, teach detach step, handover
 #   timeout, missing feedback, lift IK fail, e-stop latch, already-ready,
 #   serial estop/fault + both --selftest, last scatter pose → ready → safe_exit).
@@ -672,12 +681,12 @@ ALLOWED_LOCAL_MODS = {
 #   (SOFTEN/ACTIVE[FOLLOW·LOCKED]/STIFFEN) + §2 guardrails; no motor I/O.
 #   missing_feedback_reason is the st is None gate of _validate, reused
 #   by safe_exit.
-#   reBot-DevArm-Grasp/scripts/teach_report.py — Log/stop teach CSV summary.
+#   reBot-DevArm-Grasp/scripts/analysis/teach_report.py — Log/stop teach CSV summary.
 #   reBot-DevArm-Grasp/utils/rs_kinematics/ — restored subset of
 #   backup/pre-purge-20261107:scripts/rs_kinematics (mapping/solve/collision
 #   verbatim; model.py only resolve_urdf() re-pointed at the sibling
 #   reBotArm_control_py URDF). Multi-seed IK + coal collision for --IK.
-#   reBot-DevArm-Grasp/scripts/rs_kin_offline_check.py — restored-package
+#   reBot-DevArm-Grasp/scripts/checks/rs_kin_offline_check.py — restored-package
 #   check: same URDF/limits/FK as ArmPlanner, taught-config recovery via
 #   solve_ik_candidates, collision pairs + MISSING_GEOMETRY audit.
 #   reBot-DevArm-Grasp/utils/ik_candidates.py — ArmPlanner for --IK:
@@ -714,16 +723,16 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/utils/ik_plan.py — PlanParams/ScorePolicy scoring,
 #   candidate sources, plan_candidate/plan_group/plan_all (from
 #   ik_candidates.py planning section).
-#   reBot-DevArm-Grasp/scripts/ik_orient_offline_check.py — sweep replay of
+#   reBot-DevArm-Grasp/scripts/checks/ik_orient_offline_check.py — sweep replay of
 #   20261112-145218 / 144139 / 140755: feasible counts, chosen variant,
 #   branch_tol-only rejects.
-#   reBot-DevArm-Grasp/scripts/ik_approach_offline_check.py — cartesian
+#   reBot-DevArm-Grasp/scripts/checks/ik_approach_offline_check.py — cartesian
 #   byte-identity plus joint_if_straight line_tol/verify on
 #   Log/ik/20261112-140755 and 20261112-123635.
-#   reBot-DevArm-Grasp/scripts/ik_multi_offline_check.py — ik_all replay on
+#   reBot-DevArm-Grasp/scripts/checks/ik_multi_offline_check.py — ik_all replay on
 #   all Log/ik block_frames: ik() solution always present, dedup spacing,
 #   out-of-limit seed clamped+recorded, demo parity.
-#   reBot-DevArm-Grasp/scripts/ik_collision_offline_check.py — synthetic
+#   reBot-DevArm-Grasp/scripts/checks/ik_collision_offline_check.py — synthetic
 #   table/block/finger-wrap cases + full Log/ik replay: executed candidates
 #   stay feasible, flips only via 'collision:' reasons, per-segment stats.
 #   reBot-DevArm-Grasp/utils/ik_session.py — also: ranked UI (top-9 list,
@@ -738,27 +747,27 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/scripts/main.py — --IK retry loop: contact=False →
 #   new snapshot/detect/plane correction via the same G-path helpers,
 #   failed_variants + retry_of threaded, max_retries cap, e-stop clears.
-#   reBot-DevArm-Grasp/scripts/ik_sweep_offline_check.py — CandidateSource
+#   reBot-DevArm-Grasp/scripts/checks/ik_sweep_offline_check.py — CandidateSource
 #   baseline vs stored info.json candidates, sweep expansion counts,
 #   variant_key uniqueness + reproduction.
-#   reBot-DevArm-Grasp/scripts/ik_score_offline_check.py — hand-verified
+#   reBot-DevArm-Grasp/scripts/checks/ik_score_offline_check.py — hand-verified
 #   five-term score (tag GraspPolicy weights), determinism, timing,
 #   failed_variants penalize/exclude.
-#   reBot-DevArm-Grasp/scripts/ik_session_rank_offline_check.py — fake
+#   reBot-DevArm-Grasp/scripts/checks/ik_session_rank_offline_check.py — fake
 #   cam/ctrl/gripper + InstantRunner: Enter/digit rank selection, _execute
 #   reproduction <=2deg, corrupted-branch refusal, Esc, demo_top_n,
 #   empty-grasp retry contract (penalised rank-1 switch, retry_of link).
-#   reBot-DevArm-Grasp/scripts/ik_dataset_export.py — Log/ik -> per-candidate
+#   reBot-DevArm-Grasp/scripts/analysis/ik_dataset_export.py — Log/ik -> per-candidate
 #   jsonl (legacy schema=null compatible) + per-template summary.
-#   reBot-DevArm-Grasp/scripts/ik_dataset_offline_check.py — export on the
+#   reBot-DevArm-Grasp/scripts/checks/ik_dataset_offline_check.py — export on the
 #   14 legacy logs plus a real fake-session v1 record.
-#   reBot-DevArm-Grasp/scripts/ik_offline_check.py — load_log also reads
+#   reBot-DevArm-Grasp/scripts/checks/ik_offline_check.py — load_log also reads
 #   Log/ik (optional tcp_rotation_cam); --center-source; --derive prints
 #   yaml-vs-measured offsets; --replay-derived applies them in memory.
-#   reBot-DevArm-Grasp/scripts/ik_center_compare.py — Log/ik + taught
+#   reBot-DevArm-Grasp/scripts/analysis/ik_center_compare.py — Log/ik + taught
 #   Log/stop: top-surface vs ordinary-G centres, executed TCP split into
 #   centre-diff / template-offset / heading. Writes Log/ik/center_compare.json.
-#   reBot-DevArm-Grasp/scripts/ik_center_source_offline_check.py — default
+#   reBot-DevArm-Grasp/scripts/checks/ik_center_source_offline_check.py — default
 #   plan_all identity, ordinary centre 1e-9, None-position fallback,
 #   bogus config rejected.
 #   reBot-DevArm-Grasp/utils/ik_session.py — build_planner reads
@@ -767,30 +776,30 @@ ALLOWED_LOCAL_MODS = {
 #   + --log gates the Log/ik image dumps (snapshot/depth_mm/mask.png,
 #   candidates.jpg) on gd._trace.enabled; info.json + motion_trace.npz
 #   gating unchanged.
-#   reBot-DevArm-Grasp/scripts/z_track_stats.py — reads non-teach Log/stop
+#   reBot-DevArm-Grasp/scripts/analysis/z_track_stats.py — reads non-teach Log/stop
 #   logs, calculates median/P90/min tracking.err_xyz_mm[2] for z_track_tol_m.
-#   reBot-DevArm-Grasp/scripts/free_j1_offline_check.py — mock-motor verification
+#   reBot-DevArm-Grasp/scripts/checks/free_j1_offline_check.py — mock-motor verification
 #   for --free-j1: J2-J6 rigid gains, zero enable/disable, G wait, timeout,
 #   FK ready parity, near-limit rejection.
-#   reBot-DevArm-Grasp/scripts/reach_safety_offline_check.py — offline verification
+#   reBot-DevArm-Grasp/scripts/checks/reach_safety_offline_check.py — offline verification
 #   for reach safety: J1 needed sign, J1 limits filtering, 0.45m max reach limit,
 #   plan_safe_duration velocity bounding, and legacy select_grasp_within_reach compatibility.
 #   + 2026-11-14 far reach: split-cap cases (0.70 selection / 0.45 fallback),
 #   0.68m fallback-denied reject at the 40deg cap vs solvable at 60deg, and
 #   max_reach_m=0 unlimited; + test_reach_limit_resolution covering the
 #   config-reading layer (resolve_reach_limits, R1).
-#   reBot-DevArm-Grasp/scripts/reach_tilt_sweep.py — pure-offline reach x
+#   reBot-DevArm-Grasp/scripts/analysis/reach_tilt_sweep.py — pure-offline reach x
 #   azimuth x tilt-cap feasibility table for steepest (single-seed execution
 #   chain, fallback='reject'); regenerates the numbers quoted in
 #   config/default.yaml's max_reach_m comment. No hardware/camera/UDP.
 #   + --seed reobserve uses the per-object observe_pose_for IK as the seed
 #   (runtime truth: the chain seeds on measured joints at the reobserve
 #   pose); adds the 0.62/0.64/0.66 margin-probe rows (R2).
-#   reBot-DevArm-Grasp/scripts/table_span_measure.py — tabletop J1 L/R boundary
+#   reBot-DevArm-Grasp/scripts/calib/table_span_measure.py — tabletop J1 L/R boundary
 #   measurement reusing --free-j1 TeachLock(always_follow=True) + Log/table_span/*.json output.
-#   reBot-DevArm-Grasp/scripts/table_span_offline_check.py — mock-motor verification
+#   reBot-DevArm-Grasp/scripts/checks/table_span_offline_check.py — mock-motor verification
 #   for tabletop span measurement, startup table_span/ready_pose warnings, and --IK template J1 check.
-#   reBot-DevArm-Grasp/scripts/j1_flip_offline_check.py — Pinocchio URDF verification
+#   reBot-DevArm-Grasp/scripts/checks/j1_flip_offline_check.py — Pinocchio URDF verification
 #   for J1 +-160.4 deg deadzone, backward ("反手") infeasibility (J4/J5 +-90 deg), and front 25/25 reachability.
 #   reBot-DevArm-Grasp/utils/base_frame_grasp.py (extended) — get_ik_motion_cfg,
 #   get_end_margin_deg, get_branch_tol_deg, evaluate_table_span_j1, check_workspace_startup, check_ik_templates_j1.
@@ -822,10 +831,10 @@ ALLOWED_LOCAL_MODS = {
 #   _scurve_eval — jerk-limited S-curve with cruise (7-phase, rest→rest);
 #   _arc_dev_deg arc-length-param deviation metric; plan_fold_descent
 #   returns (trajectory, max_dev_deg) and takes profile/jerk kwargs.
-#   reBot-DevArm-Grasp/scripts/sdo_latency_probe.py — read-only operator
+#   reBot-DevArm-Grasp/scripts/calib/sdo_latency_probe.py — read-only operator
 #   probe: per-joint SDO 0x7019 round-trip p50/p99/max + SDO-vs-MIT pos
 #   delta; never enables motors or sends MIT frames.
-#   reBot-DevArm-Grasp/scripts/safe_rest_offline_check.py — fake-arm 29
+#   reBot-DevArm-Grasp/scripts/checks/safe_rest_offline_check.py — fake-arm 29
 #   scenarios covering every failure mode (missing snapshot, stream
 #   replaced, tracking error, teach owns arm, mid-move e-stop, single
 #   Ctrl-C, still_deg null, >30 deg blind reject, status_code, deep-check
@@ -896,7 +905,7 @@ ALLOWED_LOCAL_MODS = {
 #   _ui_pump_hook inside its 30 ms e-stop poll.
 #   reBot-DevArm-Grasp/utils/teach_flow.py — teach/J1-free/--stop helpers
 #   moved verbatim from scripts/main.py; imports 5 names from grasp_flow.
-#   reBot-DevArm-Grasp/scripts/j1_lead_replay_offline_check.py — npz replay
+#   reBot-DevArm-Grasp/scripts/checks/j1_lead_replay_offline_check.py — npz replay
 #   of gen5/gen9/gen11: original vs J1-lead J1 avg/peak speed, residual J1
 #   excursion inside the following move_to_traj (real IK+CLIK), added time.
 #   tests/test_j1_lead.py — fake-controller + real-RS-URDF suite: disabled
@@ -926,7 +935,7 @@ ALLOWED_LOCAL_MODS = {
 #   fires, pregrasp lead skipped, staged return still runs) vs the
 #   ready->pregrasp default (lead + recompute + staged return), plus the
 #   observe-IK-failure negative (no flag -> lead stays).
-#   reBot-DevArm-Grasp/scripts/j1_stick_replay_offline_check.py — replay
+#   reBot-DevArm-Grasp/scripts/checks/j1_stick_replay_offline_check.py — replay
 #   J1 stick-slip on the 20261119-124910 trace: mark-indexed segments
 #   (seg0=fast, seg4/6/10 slow), Stribeck + kd-lag lumped model, fs_phys/I
 #   inputs + --fit, baseline reproduction gate, "ff off" vs "current fc"
@@ -957,7 +966,7 @@ ALLOWED_LOCAL_MODS = {
 #   "unknown" (once per bit-frozen episode, AGENTS §4 dead feedback can
 #   never fake a stall), None. torq is recorded-only until real data shows
 #   it separates (torq_ratio diagnostic). Reuses teach_lock FROZEN_S.
-#   reBot-DevArm-Grasp/scripts/gripper_contact_offline_check.py — old-rule
+#   reBot-DevArm-Grasp/scripts/checks/gripper_contact_offline_check.py — old-rule
 #   replica vs estimator confusion table on 13 synthetic scenarios (code
 #   correctness only), Layer-0 measurement (repeat ratio / quant step /
 #   update rate / free-speed baseline), --npz motion_trace replay, --csv
@@ -986,7 +995,7 @@ ALLOWED_LOCAL_MODS = {
 #   np.ndarray — the old float() cast would TypeError a 6-vector, so the
 #   value now passes through (ndarray copied) into plan_safe_duration's
 #   20-pt leg sampling.
-#   reBot-DevArm-Grasp/scripts/attitude_feasibility_offline_check.py — NEW:
+#   reBot-DevArm-Grasp/scripts/checks/attitude_feasibility_offline_check.py — NEW:
 #   S0 study, reach x azimuth x block-orientation grid, per-source
 #   feasibility + dead-stage histogram + preset winner-family distribution
 #   (--seed ready|reobserve, --jobs, JSON report beside the script).
@@ -1051,13 +1060,13 @@ ALLOWED_LOCAL_MODS = {
 #   near-vertical approach -> 0). utils/ik_plan.py —
 #   ScorePolicy.w_radial_align default 0 + score_total .get term (--IK
 #   scoring bit-identical).
-#   scripts/offline_candidate_check.py — NEW: single-cell / --random-N
+#   scripts/analysis/offline_candidate_check.py — NEW: single-cell / --random-N
 #   candidate check on the runtime chain (yaml param_sweep, validate_pool,
 #   optional --side gates); --tilt asserts each listed tilt keeps >=1
 #   feasible --source candidate; exit code is the assertion.
-#   scripts/attitude_feasibility_offline_check.py — PRESETS dicts carry
+#   scripts/checks/attitude_feasibility_offline_check.py — PRESETS dicts carry
 #   radial_align (prefer_side -0.25).
-#   scripts/estop_offline_check.py — w_side gains radial_align -0.25.
+#   scripts/checks/estop_offline_check.py — w_side gains radial_align -0.25.
 #   tests/test_poses_for_rotation.py — T2-A numeric floor (tilt70
 #   ~9.2mm vs old ~1.7mm; tilt0 unchanged) + propagation.
 #   tests/test_radial_scoring.py — T2-D: dot extremes, prefer_side
@@ -1130,7 +1139,7 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/scripts/main.py — wait_still 挂载 +
 #   max_joint_jerk 透传（见上方登记注释）。
 #   tests/test_oneshot_servo.py — 新增 T1..T4/T6 断言；
-#   reference/reBot-DevArm-Grasp/scripts/friction_ff_offline_check.py —
+#   reference/reBot-DevArm-Grasp/scripts/checks/friction_ff_offline_check.py —
 #   新增 T5 latch 断言（既有断言零改动）。
 #   2026-11-23-06 全局相机借桥标定 + 盲区 J1 寻物接力：
 #   reBot-DevArm-Grasp/utils/global_cam_bridge.py — 便携 UVC 全局相机桥：
@@ -1150,12 +1159,12 @@ ALLOWED_LOCAL_MODS = {
 #   _j1_lead 运动尾段（差值门槛→五次曲线→jerk 下限→verify_traj→
 #   home-leg 间隙→watchdog→_run_path）无损抽为公开函数，_j1_lead
 #   仅解 IK 取 q1_goal 后委托——关闭时轨迹逐位一致。
-#   reBot-DevArm-Grasp/scripts/calibrate_global_bridge.py — 放纸一键
+#   reBot-DevArm-Grasp/scripts/calib/calibrate_global_bridge.py — 放纸一键
 #   标定入口：双窗实时预览（腕部+全局 ArUco 框），[READY TO BRIDGE]
 #   后 Enter/Space/B 连采解算落盘 bridge_extrinsics.npz；支持实机
 #   FK（含 --move-ready）/ --use-ready-pose 免上电理论位姿（可选
 #   --j1-deg 绕基座 Z 旋转），上电退出走 wait_teach_handover+safe_exit。
-#   reBot-DevArm-Grasp/scripts/calibrate_global_intrinsics.py — 可选
+#   reBot-DevArm-Grasp/scripts/calib/calibrate_global_intrinsics.py — 可选
 #   棋盘格内参精标（SPACE 采图>=15 张，C 解算 rms 落盘
 #   intrinsics.npz 含 K/D/distortion_model/image_size/rms_px），
 #   pinhole|fisheye；不跑也能开箱即用（Linear HFOV 估算）。
@@ -1169,7 +1178,7 @@ ALLOWED_LOCAL_MODS = {
 #   (T0..T7；除上游登记的 environment.yml 外全部为本机自写文件):
 #   reBot-DevArm-Grasp/environment.yml — 增 pybind11==3.1.0 钉版
 #   （C++ 扩展编译链依赖；不用 torch 自带 pybind11）。
-#   reBot-DevArm-Grasp/scripts/profile_cpp_candidates.py — T1 基准
+#   reBot-DevArm-Grasp/scripts/analysis/profile_cpp_candidates.py — T1 基准
 #   回放脚本：Log/stop/20261123-* 61 会话 info.json+mask+depth 重建
 #   select_attitude_grasp 签名（胜出者/可行域/dead_stage 多重集）、
 #   cProfile 归因（solve_ik/plan_safe_duration/geodesic_q_samples/
@@ -1274,7 +1283,7 @@ ALLOWED_LOCAL_MODS = {
 #   plan_blended_lift_return 回 dz；_execute_grasp 绑定三开关与
 #   pregrasp_land_advanced_fn 的 _push_pre6d 选取；_attempt_close 增
 #   direct_descend_line_dev_m 的 >65mm 门槛。
-#   reBot-DevArm-Grasp/scripts/smooth_traj_cpp_offline_check.py — T6
+#   reBot-DevArm-Grasp/scripts/checks/smooth_traj_cpp_offline_check.py — T6
 #   落盘回放 20261124-162344_exit.npz：5 段 to_pregrasp_ptp 相移规划
 #   与 6 段 return_ready 融合回位的逐段时长/粘滑/漂移/净空报告。
 #   tests/test_cpp_ik_planner_parity.py +IkPlannerCoreSmoothTrajTests
@@ -1283,6 +1292,28 @@ ALLOWED_LOCAL_MODS = {
 #   J1 字典等价/全 6 轴 C++-Python 对拍<1e-12/尾窗线性淡出/null 抛错）；
 #   tests/test_phase4_j1_aim_direct.py +开关默认全关校验 +step_2 非折半
 #   adv_vec 不倒退回归。
+#
+#   20261125-01（scripts/ 三类目录整理，refactor-only）：
+#   reBot-DevArm-Grasp/scripts/ 下 58 个自写脚本 git mv 归类——
+#   calib/（10：verify_handeye calibrate_global_bridge
+#   calibrate_global_intrinsics tcp_touch_calib tcp_touch_marker
+#   table_span_measure measure_gripper_limit estop_hotkey cam_gil_probe
+#   sdo_latency_probe）、analysis/（12：motion_trace_report teach_report
+#   teach_bias_analysis z_track_stats ik_dataset_export ik_center_compare
+#   profile_cpp_candidates j1_friction_identify phase4_direct_gate_audit
+#   offline_candidate_check ik_reach_sweep reach_tilt_sweep）、
+#   checks/（36：全部 *_offline_check.py）；7 个上游锁定文件原位不动
+#   （main collect_handeye_eih grasp graspnet_camera_demo
+#   object_detection ordinary_grasp_pipeline set）。迁移文件内
+#   __file__ 相对根全部加深一层（parents[1]/parent.parent->parents[2]、
+#   dirname 三层、q_release parents[3]->[4]）；互引统一
+#   scripts.<cat>.<name>。本登记涉及 ALLOWED_LOCAL_MODS 改动 3 处：
+#   scripts/collect_handeye_eih.py（main() 内
+#   from scripts.calib.verify_handeye import）、scripts/main.py（L21
+#   注释 estop_hotkey 新路径）、drivers/robot/grasp_driver.py（L1404
+#   measure_gripper_limit 提示文案新路径）。tests/ 6 文件 8 处、
+#   scripts/README.md 索引与 tests/test_scripts_layout.py 守护单测
+#   同步落地。
 
 
 def main() -> int:

@@ -28,7 +28,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 DEVARM = REPO / "reference" / "reBot-DevArm-Grasp"
-for _p in (str(DEVARM), str(DEVARM / "scripts"),
+for _p in (str(DEVARM), str(DEVARM / "scripts" / "analysis"),
            str(DEVARM.parent / "reBotArm_control_py")):
     if _p not in sys.path:
         sys.path.insert(0, _p)

@@ -55,7 +55,7 @@ import json  # noqa: E402
 from contextlib import ExitStack  # noqa: E402
 
 _mtr_spec = importlib.util.spec_from_file_location(
-    "motion_trace_report_side", GRASP_ROOT / "scripts" / "motion_trace_report.py")
+    "motion_trace_report_side", GRASP_ROOT / "scripts" / "analysis" / "motion_trace_report.py")
 _mtr = importlib.util.module_from_spec(_mtr_spec)
 _mtr_spec.loader.exec_module(_mtr)
 
@@ -823,7 +823,7 @@ def _setup():
 
 
 def _make_block_detection(*a, **kw):
-    from scripts.ik_steepest_offline_check import _make_block_detection as fn
+    from scripts.checks.ik_steepest_offline_check import _make_block_detection as fn
     return fn(*a, **kw)
 
 

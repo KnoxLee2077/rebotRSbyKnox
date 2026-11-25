@@ -1,7 +1,7 @@
 """Touch-test math: TCP four-point solve and hover poses.
 
 Measurement only — nothing here writes calibration, YAML, or the URDF.
-Used by scripts/tcp_touch_calib.py and scripts/tcp_touch_marker.py.
+Used by scripts/calib/tcp_touch_calib.py and scripts/calib/tcp_touch_marker.py.
 """
 from __future__ import annotations
 

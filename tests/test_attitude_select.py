@@ -1,8 +1,8 @@
 """Offline tests for attitude_select (utils/attitude_candidates.py) — SWE v3.
 
 Real RS URDF + the execution-equivalent IK chain (same as
-scripts/reach_tilt_sweep.py): synthetic block detections from
-scripts/ik_steepest_offline_check.py::_make_block_detection, ready-pose IK
+scripts/analysis/reach_tilt_sweep.py): synthetic block detections from
+scripts/checks/ik_steepest_offline_check.py::_make_block_detection, ready-pose IK
 seed via utils.grasp_flow._ik_chain_for_plan, standalone pinocchio kinematics
 via attitude_candidates.kinematics_for.
 
@@ -93,12 +93,12 @@ def _short_dir(az_deg: float, orient_deg: float) -> np.ndarray:
 
 
 def _make_block_detection(*a, **kw):
-    """Lazy import: scripts.ik_steepest_offline_check pulls in scripts.main,
-    which must stay un-imported until test_steepest_grasp's own lazy
-    `import scripts.main` (its _wait_motion patch target) — importing it at
+    """Lazy import: scripts.checks.ik_steepest_offline_check pulls in
+    scripts.main, which must stay un-imported until test_steepest_grasp's own
+    lazy `import scripts.main` (its _wait_motion patch target) — importing it at
     collection time would rebind safe_exit._wait_motion_impl to a different
     main.py instance and break that suite's call-order assertions."""
-    from scripts.ik_steepest_offline_check import _make_block_detection as fn
+    from scripts.checks.ik_steepest_offline_check import _make_block_detection as fn
     return fn(*a, **kw)
 
 

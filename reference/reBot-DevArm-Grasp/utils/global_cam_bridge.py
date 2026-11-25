@@ -195,7 +195,7 @@ def load_or_estimate_global_intrinsics(
                   [0.0, 0.0, 1.0]], dtype=np.float64)
     log(f"[GlobalCam] 无 intrinsics.npz —— 按 Linear 线性视角估算 HFOV="
         f"{float(default_hfov_deg):.1f}°(fx≈{fx:.0f}px)；请确认相机为 "
-        "Linear 档，或运行 scripts/calibrate_global_intrinsics.py")
+        "Linear 档，或运行 scripts/calib/calibrate_global_intrinsics.py")
     return GlobalIntrinsics(
         K=K, D=np.zeros((1, 5), dtype=np.float64), model="pinhole",
         width=int(width), height=int(height), source="estimated_linear_hfov")

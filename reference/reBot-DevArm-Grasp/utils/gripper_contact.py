@@ -56,7 +56,7 @@ exact-repeat check is the real freshness test.
 Known honest limitation: a perfectly bit-frozen encoder during a REAL
 stall is indistinguishable from dead feedback — it goes "unknown", not
 "contact". Whether the stalled gripper actually bit-freezes is a Layer-0
-measurement question (see scripts/gripper_contact_offline_check.py).
+measurement question (see scripts/checks/gripper_contact_offline_check.py).
 
 ALL numeric defaults are UNCALIBRATED initial values pending the Layer-0
 measurement pass (real grasp traces -> update-rate / repeat-rate /

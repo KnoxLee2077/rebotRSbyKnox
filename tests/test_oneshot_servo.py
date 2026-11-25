@@ -1035,7 +1035,7 @@ class OneshotExplicitAlignAndFingerGapTests(unittest.TestCase):
 
 # -- 2026-11-22-06 Phase 1: z_top contract / frame drain / stillness gate /
 #    confirm deadband / jerk floor (T1-T4, T6; T5 lives in
-#    scripts/friction_ff_offline_check.py) ---------------------------------
+#    scripts/checks/friction_ff_offline_check.py) ---------------------------------
 
 
 class SceneWorld(FakeWorld):

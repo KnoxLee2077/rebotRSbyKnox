@@ -18,7 +18,7 @@ Usage:
 E-STOP (every mode): Ctrl+Space anywhere = freeze the arm, then retrace the
 path slowly back to the ready pose and end the motion (utils/estop.py).
 Ctrl+Space again during the retrace = pause / resume. Fallback: E in the
-camera window, or `python scripts/estop_hotkey.py --send`.
+camera window, or `python scripts/calib/estop_hotkey.py --send`.
 """
 
 from __future__ import annotations

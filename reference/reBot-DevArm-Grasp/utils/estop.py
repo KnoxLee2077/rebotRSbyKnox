@@ -36,10 +36,10 @@ Capture: one listener thread per backend, all feeding EStop.trigger():
             /dev/input (``sudo usermod -aG input $USER`` + log out/in).
   * gnome — fallback when evdev is unavailable: a temporary GNOME custom
             shortcut <Control>space → bash sends a UDP datagram to 127.0.0.1
-            (removed again on exit; ``scripts/estop_hotkey.py --uninstall``
+            (removed again on exit; ``scripts/calib/estop_hotkey.py --uninstall``
             cleans a stale one after a crash). While installed Ctrl+Space
             does not toggle fcitx5.
-  * udp   — always on: ``scripts/estop_hotkey.py --send`` triggers from any
+  * udp   — always on: ``scripts/calib/estop_hotkey.py --send`` triggers from any
             terminal.
   * window key E in the OpenCV window (main.py patches cv2.waitKey) — only
             while a loop polls the window.
@@ -1067,7 +1067,7 @@ class HotkeyService:
             try:
                 gnome_shortcut_uninstall()
             except Exception as exc:
-                print(f"[E-STOP] could not remove the GNOME shortcut: {exc} — run scripts/estop_hotkey.py --uninstall")
+                print(f"[E-STOP] could not remove the GNOME shortcut: {exc} — run scripts/calib/estop_hotkey.py --uninstall")
             self.gnome = False
 
     def banner(self) -> str:
@@ -1079,7 +1079,7 @@ class HotkeyService:
             lines += [
                 " !!! GLOBAL Ctrl+Space IS NOT ACTIVE !!!",
                 " !!! fix once:  sudo usermod -aG input $USER   then log out and back in",
-                " !!! until then: E in the camera window, or  python scripts/estop_hotkey.py --send",
+                " !!! until then: E in the camera window, or  python scripts/calib/estop_hotkey.py --send",
             ]
         lines.append("=" * 72)
         return "\n".join(lines)

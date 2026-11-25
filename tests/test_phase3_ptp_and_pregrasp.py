@@ -516,7 +516,7 @@ def _audit():
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "phase4_direct_gate_audit",
-        GRASP_ROOT / "scripts" / "phase4_direct_gate_audit.py")
+        GRASP_ROOT / "scripts" / "analysis" / "phase4_direct_gate_audit.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

@@ -41,7 +41,7 @@ from utils.visual_servo import (  # noqa: E402
 
 _aud_spec = importlib.util.spec_from_file_location(
     "phase4_audit",
-    GRASP_ROOT / "scripts" / "phase4_direct_gate_audit.py")
+    GRASP_ROOT / "scripts" / "analysis" / "phase4_direct_gate_audit.py")
 audit = importlib.util.module_from_spec(_aud_spec)
 _aud_spec.loader.exec_module(audit)
 

@@ -1401,7 +1401,7 @@ class GraspDriver:
         if self._grip_locked is None:
             self._grip_locked = why
             print(f"[Gripper] !!! LOCKED — {why}. The gripper will NOT move (passive). "
-                  "Re-zero it at the closed stop with scripts/measure_gripper_limit.py (z), then restart.")
+                  "Re-zero it at the closed stop with scripts/calib/measure_gripper_limit.py (z), then restart.")
         with self._state_lock:
             self._state = self._STATE_IDLE
             self._position_reached = True

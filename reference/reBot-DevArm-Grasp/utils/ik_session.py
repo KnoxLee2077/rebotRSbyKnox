@@ -43,7 +43,7 @@ def _estop_ctx(text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Setup helpers (also used by scripts/ik_offline_check.py)
+# Setup helpers (also used by scripts/checks/ik_offline_check.py)
 # ---------------------------------------------------------------------------
 
 def build_planner(T_hand_eye, grasp_cfg: dict[str, Any], ik_cfg: dict[str, Any],

@@ -153,7 +153,7 @@ class AttitudeChainTests(unittest.TestCase):
     def test_select_attitude_grasp_accepts_vector(self):
         from utils.attitude_candidates import (
             AttitudeConfig, select_attitude_grasp)
-        from scripts.ik_steepest_offline_check import _make_block_detection
+        from scripts.checks.ik_steepest_offline_check import _make_block_detection
 
         def _short_dir(az_deg, orient_deg):
             az = math.radians(az_deg)
