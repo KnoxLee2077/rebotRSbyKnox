@@ -126,6 +126,7 @@ class GraspDriver:
         friction_ff: Optional[dict] = None,
         deep_check_config: Optional[dict] = None,
         inertia_ff: Optional[dict] = None,
+        payload: Optional[dict] = None,
     ) -> None:
         self._arm = arm
         self._controller = controller
@@ -148,6 +149,9 @@ class GraspDriver:
         self._pad_q_for_model = pad_q_for_model
         self._model = load_robot_model()
         self._n = self._arm_group.num_joints
+        # 20261125-03: inject unmodeled wrist payload (e.g. camera + bracket)
+        # onto link6 inertia before inertia_ff / teach / rt parity checks.
+        self._apply_payload(payload, controller)
         # Before any motor call: a half-filled friction config must not start.
         self._parse_friction(friction_ff)
         # 2026-11-23 Phase-2 T3: RNEA inertia feed-forward — same discipline:
@@ -848,6 +852,27 @@ class GraspDriver:
         # compute path self-disables (zero extra torque).
         self._iner_data = (
             self._model.createData() if hasattr(self._model, "createData") else None)
+
+    def _apply_payload(self, payload_cfg: Optional[dict], controller: Any) -> None:
+        """20261125-03: inject wrist payload onto self._model and controller._model."""
+        from utils.payload import apply_payload, parse_payload
+
+        spec = parse_payload(payload_cfg)
+        self._payload_spec = spec
+        if spec is None:
+            self._payload_info = {"applied": False}
+            return
+        info = apply_payload(self._model, spec)
+        cm = getattr(controller, "_model", None)
+        if cm is not None and cm is not self._model and hasattr(cm, "inertias"):
+            apply_payload(cm, spec)
+        self._payload_info = info
+        com_mm = [v * 1000.0 for v in info["com_link6_m"]]
+        print(
+            f"[payload] {info['parent_joint']} +{spec.mass_kg * 1000.0:.0f} g "
+            f"@ ({com_mm[0]:.0f},{com_mm[1]:.0f},{com_mm[2]:.0f}) mm "
+            f"scale {info['scale']:.2f}"
+        )
 
     def _compute_inertia_extra(
         self,

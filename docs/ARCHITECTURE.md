@@ -1,0 +1,106 @@
+# rebotRS / DevArm-Grasp 架构分层与目录规范
+
+适用范围：`reference/reBot-DevArm-Grasp/` 主开发线、根 `tests/`、`scripts/`。
+本文件只做**分层登记、依赖方向门禁与索引规则**；不搬移、不重命名任何既有
+`utils/*.py`、`cpp_core/src/*.cpp`、`cpp_core/include/*.hpp` 或 `docs/*` 文件。
+门禁实现：`tests/test_layering.py`（纯 AST，不 import 被测模块）。
+
+## 1. 六层模型
+
+依赖方向：只允许高层 import 低层，同层互引允许，即每条边必须满足
+`layer(dst) <= layer(src)`。函数内的局部 import 也算依赖。
+
+```mermaid
+flowchart TB
+  L5[L5 离线工具<br/>analysis/checks/calib/tests/tools]
+  L4[L4 流程编排<br/>grasp/teach 状态机与入口脚本]
+  L3[L3 规划与感知<br/>IK/姿态/门禁/伺服/相机桥]
+  L2[L2 实时控制与安全<br/>500Hz 环/急停/示教锁/退出]
+  L1[L1 数值内核<br/>cpp_core/纯计算/模型注入]
+  L0[L0 上游与硬件适配<br/>锁定上游/相机/标定/基础工具]
+  L5 --> L4 --> L3 --> L2 --> L1 --> L0
+```
+
+| 层 | 职责 | 登记成员 |
+|---|---|---|
+| L0 上游与硬件适配 | 只读真源或已登记本机改动；硬件/相机/标定/上游基础工具 | `reference/reBotArm_control_py/**`、`drivers/camera/**`、`calibration/**`、`utils/{__init__,camera_utils,common_utils,graspnet_utils,ordinary_grasp,transforms,yolo_utils}.py` |
+| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体）、`utils/payload.py`、`utils/ik_geometry.py` |
+| L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact}.py` |
+| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、视觉伺服、相机桥、手眼核验 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,visual_servo,global_cam_bridge,handeye_verify}.py` |
+| L4 流程编排 | 抓取/示教状态机、重试、触碰测试、上游入口脚本 | `utils/{grasp_flow,teach_flow,grasp_retry,touch_test}.py`、`scripts/*.py` 根目录 7 个锁定脚本 |
+| L5 离线工具 | 只读分析、标定、检查、测试、工具；禁止被运行时代码反向依赖 | `scripts/{analysis,calib,checks}/`、`tests/`、`tools/` |
+
+### 当前冻结例外
+
+`tests/test_layering.py::FROZEN_EXCEPTIONS` 记录现存反向边。例外只代表
+**历史事实被冻结**，不代表方向正确；删除反向 import 时必须同步删除例外，
+清单只能缩小不能变陈旧。当前例外：
+
+- `estop -> lift_path`：急停恢复复用折叠位几何，搬迁是独立高风险重构；
+- `ik_geometry -> base_frame_grasp`：共享 erosion/flying-pixel/MAD 点云前缀，
+  复制会造成 C++/Python 对拍分叉；
+- `safe_exit -> base_frame_grasp/ik_candidates/lift_path`：安全退出仍复用
+  规划层几何与 IK 检查，变更需实机分级验证。
+
+## 2. 新代码放哪里
+
+| 新增/修改类型 | 落点规则 | 必须同步登记/测试 |
+|---|---|---|
+| 新 C++ 数值/实时模块 | `cpp_core/include/<name>_core.hpp`、`cpp_core/src/<name>_core.cpp`、`cpp_core/src/bindings_<name>.cpp`；`bindings.cpp` 只加 `register_<name>`；Python 门面在 `cpp_core/__init__.py` | `cpp_core/README.md` 模块表；`tests/test_cpp_<name>_parity.py`；默认关闭/fail-closed |
+| 新纯 Python 数值模块 | 先确认能否改在既有 L1 模块内；确需新增时放 `utils/`，在本文和 `tests/test_layering.py` 登记层级 | 对拍/离线测试；不得 import L2+ |
+| 新实时/安全逻辑 | 优先改 `utils/rt_backend.py`、`smooth_motion.py`、`safe_exit.py`、`estop.py` 等既有 L2 模块 | 500 Hz 环内禁阻塞 SDO；断反馈不得合成 0.0；假电机/离线集成测试 |
+| 新规划/感知逻辑 | L3 既有模块优先；新增模块必须登记 | 不得直接 import L4；视觉热点优先考虑 C++ 准入六条 |
+| 新流程编排 | L4 既有状态机优先；入口脚本不承载数值内核 | 不得被 L0~L3 反向 import |
+| 新离线脚本 | `scripts/analysis/`（只读分析）、`scripts/checks/`（离线校验）、`scripts/calib/`（标定） | `scripts/README.md` 与 `tests/test_scripts_layout.py` 同步登记 |
+| 改上游锁定文件 | 原则上禁止；确属本机适配才允许最小改动 | `scripts/verify_sources.py::ALLOWED_LOCAL_MODS` 注释块必须说明原因、版本与护栏 |
+| 新 `utils/*.py` | 禁止未登记加入 | `test_layering` 会因未登记直接失败 |
+
+## 3. C++ 准入六条
+
+一个热点只有同时满足以下六条，才允许进入 `cpp_core`：
+
+1. **实测热点**：单把耗时 ≥10 ms，或位于 500 Hz 控制环内；用 profile/
+   trace 数据归档，不凭感觉改写。
+2. **接口稳定**：目标 Python 接口两周内无行为性改动；仍在联调的编排层
+   不做 C++。
+3. **保留 Python 基准**：原 Python 实现保留为逐位或 `<1e-9/1e-12` 对拍
+   基准，禁止删除后只剩 C++ 真源。
+4. **默认关闭、fail-closed**：新路径默认不启用；显式启用但 `.so`、ABI
+   或能力不足时，在上电前抛错，禁止静默回退。
+5. **有对拍测试**：固定种子、边界/空输入/非法输入/性能门禁齐备；涉及
+   硬件语义时必须有 Mock/回放测试。
+6. **灰度后才改默认值**：先在 CLI 显式开关下有支撑灰度；默认值是否切换
+   由用户审阅录波后另行决定，SWE 不擅自改默认。
+
+## 4. 后端与开关矩阵
+
+| 开关 | 默认 | 备选/状态 | 责任任务书与门禁 |
+|---|---|---|---|
+| `robot.motion_smoothing.planner_backend` / CLI `--planner-backend` | `python` | `cpp` 已实现，61/61 会话逐位一致；等待有支撑灰度后由用户决定是否改默认 | 20261124-01；20261125-04 T3 |
+| `robot.motion_smoothing.rt_backend` / CLI `--rt-backend` | `python` | `cpp` 已实现并离线修复；payload 自 20261125-04 T2 起同步注入；等待 `RT_CPP切换-实机流程.md` 分级验证 | 20261124-01/02；20261125-04 T2/T5 |
+| `direct_outbound_phase_sync` | `false` | C++ 原生相移 PTP 已实现；切换归 20261124-04 | 20261124-04 |
+| `direct_return_blended_arc` | `false` | C++ 融合回位已实现；切换归 20261124-04 | 20261124-04 |
+| `base_frame_grasp._USE_CPP_VISION` | `false` | vision cloud core 已实现；显式启用时缺失/过旧即 fail-closed，暂不接入 yaml 默认值 | 20261125-02；20261125-04 T4 |
+| `payload.enabled` | 配置化 | Python/C++ 模型必须在上电前 `g/rnea <1e-9` 对拍，不一致即拒绝上电 | 20261125-03；20261125-04 T2 |
+
+## 5. 变更登记三件套
+
+任何跨层、上游适配或目录性变更至少检查以下三处：
+
+1. `scripts/verify_sources.py::ALLOWED_LOCAL_MODS`：上游锁定文件本机改动
+   的合法性登记；注释必须写清行为与护栏。
+2. `docs/taskbooks/README.md`：任务书/交接台账状态、证据、实机战报。
+3. `tests/test_scripts_layout.py` / `scripts/README.md`：脚本目录归属与
+   入口索引。
+
+新增 `utils/` 模块还必须更新本文成员表和 `tests/test_layering.py` 的
+`LAYER_MODULES`；新增 C++ 模块还必须更新 `cpp_core/README.md` 模块表。
+
+## 6. 目录边界（不搬文件）
+
+- `cpp_core/` 只放数值/实时内核、绑定和门面，不放业务流程。
+- `utils/` 保持平铺；通过登记和 AST 门禁治理依赖方向，不做物理搬迁。
+- `scripts/analysis|checks|calib/` 是 L5，不得被运行时 L0~L4 import。
+- `docs/` 是索引与流程/报告归档，历史绝对链接有效，禁止重命名。
+- `reference/reBotArm_control_py/**` 是上游锁定真源；除已登记
+  `config/rebotarm_rs.yaml` 外零字节改动。

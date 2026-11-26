@@ -21,4 +21,5 @@ from cpp_core import (  # noqa: E402,F401
     resolve_backend,
     set_planner_backend,
     set_rt_backend,
+    vision_available,
 )

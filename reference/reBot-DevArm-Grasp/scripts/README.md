@@ -35,7 +35,7 @@
 | `cam_gil_probe.py` | **[真机]** 相机 GIL 占用探针（排查 `main.py --IK` 抖动；`--fake-cam` 可无相机自检）。 |
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
 
-## `analysis/`（12 个，离线分析/导出，不触硬件）
+## `analysis/`（14 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -47,12 +47,14 @@
 | `ik_center_compare.py` | `--IK` 上表面中心 vs ordinary-G 中心离线对比。 |
 | `profile_cpp_candidates.py` | cpp_core planner-backend 的 T1 基准 profiler（20261124-01）。 |
 | `j1_friction_identify.py` | 从 motion_trace.npz 辨识 J1 摩擦（Fc/Fs/v_s）。 |
+| `friction_identify.py` | payload 感知的 J1~J6 多轴摩擦辨识，基于 tau_meas − RNEA，不写 default.yaml。 |
+| `payload_gravity_fit.py` | 腕部负载重力偏置评估与质量拟合（只读 trace，20261125-03）。 |
 | `phase4_direct_gate_audit.py` | Phase-3B T4 直飞门禁离线审计（只读）。 |
 | `offline_candidate_check.py` | 单格 / `--random N` 姿态候选聚焦校验（`--side` 任务书）。 |
 | `ik_reach_sweep.py` | `--IK` 候选的离线可达域扫描（无臂无相机）。 |
 | `reach_tilt_sweep.py` | `approach_mode='steepest'` 的可达×倾角离线扫描（G1）。 |
 
-## `checks/`（36 个，纯离线校验）
+## `checks/`（37 个，纯离线校验）
 
 全部 `*_offline_check.py`，假臂/假相机或纯数据回放，不触硬件。
 常规运行：`python scripts/checks/<name>.py`（cwd 建议为
@@ -65,6 +67,7 @@
 | `fault_offline_check.py` | 20261110 22:00 真机故障回归（仅 fakes）。 |
 | `free_j1_offline_check.py` | Ready 位仅放 J1（`--free-j1`）的 mock-motor 验证。 |
 | `friction_ff_offline_check.py` | J1 摩擦前馈离线检查。 |
+| `friction_identify_offline_check.py` | `friction_identify` 多轴辨识合成数据离线检查。 |
 | `grasp_retry_offline_check.py` | 抓取重试逻辑 property-based + 集成检查。 |
 | `gripper_contact_offline_check.py` | 夹爪接触估计器 + Layer-0 测量校验。 |
 | `handeye_offline_check.py` | 手眼标定采集/验证脚本的离线检查（含双向导入序）。 |

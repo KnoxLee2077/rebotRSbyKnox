@@ -64,6 +64,21 @@ def build_info() -> Optional[dict]:
         return None
 
 
+_VISION_EXPORTS = (
+    "flying_pixels", "mask_cloud_base", "measure_local_table_z",
+    "canonicalize_parallel_gripper_tcp_rotation",
+    "rotation_matrix_to_euler_zyx", "mat4_to_pose6d")
+
+
+def vision_available() -> bool:
+    """True when the compiled extension exposes the complete T4 vision API."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return all(hasattr(mod, name) for name in _VISION_EXPORTS)
+    except Exception:
+        return False
+
+
 def _yaml_backend(cfg: Any, kind: str) -> Optional[str]:
     return (((cfg or {}).get("robot") or {}).get("motion_smoothing") or {}) \
         .get(f"{kind}_backend")

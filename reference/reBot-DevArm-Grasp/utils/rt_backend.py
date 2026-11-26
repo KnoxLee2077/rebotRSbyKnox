@@ -263,8 +263,19 @@ def build_rt_loop_core(driver: Any, controller: Any, n: int,
     cfg.setdefault("hi", np.asarray(model.upperPositionLimit[:n],
                                   dtype=np.float64))
     cfg["n"] = n
-    return C.RtLoopCore(str(urdf_path), str(get_end_effector_frame()), n,
+    core = C.RtLoopCore(str(urdf_path), str(get_end_effector_frame()), n,
                         cfg)
+    spec = getattr(driver, "_payload_spec", None)
+    if spec is not None:
+        if not hasattr(core, "add_payload"):
+            raise RuntimeError(
+                "rt_backend='cpp': _rebot_cpp_core 过旧，不支持 add_payload；"
+                "请重编 cpp_core")
+        core.add_payload(str(spec.parent_joint),
+                         float(spec.mass_kg * spec.scale),
+                         np.asarray(spec.com, dtype=np.float64),
+                         np.asarray(spec.box_m, dtype=np.float64))
+    return core
 
 
 def owned_tick_factory(driver: Any, arm: Any) -> Any:

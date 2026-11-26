@@ -504,6 +504,9 @@ class RtLoopCore {
   }
 
   // Model services for the startup model check + tests.
+  void add_payload(const std::string& parent_joint, double mass_kg,
+                   const Eigen::Vector3d& com, const Eigen::Vector3d& box_m);
+  bool payload_applied() const { return planner_.payloadApplied(); }
   Eigen::VectorXd gravity(const Eigen::VectorXd& q) {
     return planner_.gravity(q);
   }

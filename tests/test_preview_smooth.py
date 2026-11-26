@@ -452,7 +452,7 @@ class TestUIKeepaliveHooks(unittest.TestCase):
         pumps = []
         se._ui_pump_hook = lambda: pumps.append(1)
         stream = SimpleNamespace(gen=0, done_gen=None)
-        stream.load = lambda Q, dt, t0: setattr(stream, "gen", stream.gen + 1) or stream.gen
+        stream.load = lambda Q, dt, t0, V=None, A=None: setattr(stream, "gen", stream.gen + 1) or stream.gen
         waits = []
 
         def wait_gen_end(gen, t):

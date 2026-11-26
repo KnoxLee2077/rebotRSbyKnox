@@ -62,6 +62,7 @@ touch_test、rs_kinematics/ 等），离线校验在 `scripts/checks/`、
 | 视觉抓取管线 | `reference/reBot-DevArm-Grasp/`（YOLOE `object_detection.py`、`ordinary_grasp_pipeline.py`、手眼标定） |
 | 上游完整性校验 | `scripts/verify_sources.py` + `provenance/upstream-lock.json`（`ALLOWED_LOCAL_MODS` 登记本机适配） |
 | SWE 任务书与交接总台账 | `docs/taskbooks/README.md`（按 `YYYYMMDD-NN` 统一归档所有任务书与交接记录） |
+| 架构分层与目录规范 | `docs/ARCHITECTURE.md`（L0~L5 分层、C++ 准入六条、后端开关矩阵；`tests/test_layering.py` 门禁） |
 | 总线/挂载 | `scripts/can_up_linux.sh`、`tools/rebot-automount/`、`tools/check_env.py` |
 | 已知隐患 | 官方 `JointGroup.get_positions()` 无反馈回退 `0.0`、`GravityCompensation.start()` 有 `disable_all()` 断电窗口——真机护栏参考 `backup/pre-purge-20261107` 的 `src/rebot_rs/gravity_comp.py` |
 

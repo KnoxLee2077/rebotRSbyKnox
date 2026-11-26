@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="1560" viewBox="0 0 1480 1560">
+<defs>
+<marker id="arr-475569" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#475569"/></marker>
+<marker id="arr-3B82F6" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#3B82F6"/></marker>
+<marker id="arr-10B981" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#10B981"/></marker>
+<marker id="arr-EF4444" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#EF4444"/></marker>
+<marker id="arr-94A3B8" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#94A3B8"/></marker>
+</defs>
+<rect width="1480" height="1560" fill="#F8FAFC"/>
+<rect x="24" y="24" width="1432" height="74" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="44" y="56" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="22" font-weight="700" fill="#0F172A">普通竖抓（top） vs --side 横/斜抓（side / oblique）全链路 11 步执行对比</text>
+<text x="44" y="80" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.5" fill="#475569">基线：2026-11-22 本地实码（scripts/main.py + utils/grasp_flow.py + config/default.yaml）— 已同步剔除过时的旧图节点</text>
+<rect x="995.0" y="46" width="58.6" height="28" rx="14" fill="#F1F5F9" stroke="#64748B" stroke-width="1.6"/>
+<text x="1024.3" y="64.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">共用段</text>
+<rect x="1063.6" y="46" width="95.2" height="28" rx="14" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.6"/>
+<text x="1111.2" y="64.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1E3A8A">普通闭环基准</text>
+<rect x="1168.8" y="46" width="103.6" height="28" rx="14" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="1220.6" y="64.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#065F46">11-22 已优化</text>
+<rect x="1282.4" y="46" width="70.8" height="28" rx="14" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.6"/>
+<text x="1317.8" y="64.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#991B1B">现存短板</text>
+<rect x="110.0" y="112" width="570.0" height="30" rx="8" fill="#DBEAFE" stroke="#93C5FD" stroke-width="1"/><text x="395.0" y="132" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#1E3A8A">左泳道：普通抓取（竖直 top，两级视觉闭环）</text>
+<rect x="800.0" y="112" width="570.0" height="30" rx="8" fill="#D1FAE5" stroke="#6EE7B7" stroke-width="1"/><text x="1085.0" y="132" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#065F46">右泳道：当前 --side 横/斜抓（2026-11-22 实码态）</text>
+<line x1="46.0" y1="183" x2="46.0" y2="1362" stroke="#CBD5E1" stroke-width="2"/>
+<rect x="24.0" y="170" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="187.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S0</text>
+<rect x="24.0" y="248" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="265.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S1</text>
+<rect x="24.0" y="329" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="346.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S2</text>
+<rect x="24.0" y="434" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="451.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S2+</text>
+<rect x="24.0" y="547" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="564.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S3</text>
+<rect x="24.0" y="663" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="680.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S4</text>
+<rect x="24.0" y="778" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="795.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S5</text>
+<rect x="24.0" y="905" width="44" height="26" rx="13" fill="#FEE2E2" stroke="#EF4444" stroke-width="1.2"/>
+<text x="46.0" y="922.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#B91C1C">S6</text>
+<rect x="24.0" y="1032" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="1049.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S7</text>
+<rect x="24.0" y="1146" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="1163.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S8</text>
+<rect x="24.0" y="1248" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="1265.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S9</text>
+<rect x="24.0" y="1349" width="44" height="26" rx="13" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+<text x="46.0" y="1366.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12.5" font-weight="700" fill="#334155">S10</text>
+<line x1="740.0" y1="212.0" x2="740.0" y2="230.0" stroke="#475569" stroke-width="2.0" marker-end="url(#arr-475569)"/>
+<line x1="740.0" y1="290.0" x2="740.0" y2="308.0" stroke="#475569" stroke-width="2.0" marker-end="url(#arr-475569)"/>
+<path d="M 620.0 374.0 L 620.0 390.0 L 395.0 390.0 L 395.0 508.0" fill="none" stroke="#3B82F6" stroke-width="2.2" marker-end="url(#arr-3B82F6)"/>
+<rect x="323.0" y="433.0" width="144" height="28" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="395.0" y="451.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" fill="#1E40AF">普通模式直入 S3</text>
+<path d="M 860.0 374.0 L 860.0 390.0 L 1085.0 390.0 L 1085.0 406.0" fill="none" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-10B981)"/>
+<line x1="1085.0" y1="486.0" x2="1085.0" y2="508.0" stroke="#10B981" stroke-width="2.0" marker-end="url(#arr-10B981)"/>
+<line x1="395.0" y1="610.0" x2="395.0" y2="634.0" stroke="#3B82F6" stroke-width="2.0" marker-end="url(#arr-3B82F6)"/>
+<line x1="395.0" y1="716.0" x2="395.0" y2="738.0" stroke="#3B82F6" stroke-width="2.0" marker-end="url(#arr-3B82F6)"/>
+<line x1="395.0" y1="842.0" x2="395.0" y2="866.0" stroke="#3B82F6" stroke-width="2.0" marker-end="url(#arr-3B82F6)"/>
+<line x1="395.0" y1="968.0" x2="395.0" y2="992.0" stroke="#3B82F6" stroke-width="2.0" marker-end="url(#arr-3B82F6)"/>
+<path d="M 395.0 1096.0 L 395.0 1208.0 L 620.0 1208.0 L 620.0 1220.0" fill="none" stroke="#3B82F6" stroke-width="2.2" marker-end="url(#arr-3B82F6)"/>
+<rect x="317.0" y="1145.0" width="156" height="28" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="395.0" y="1163.5" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5" fill="#1E40AF">竖直抓无需 S8 抬升</text>
+<line x1="1085.0" y1="610.0" x2="1085.0" y2="634.0" stroke="#10B981" stroke-width="2.0" marker-end="url(#arr-10B981)"/>
+<line x1="1085.0" y1="716.0" x2="1085.0" y2="738.0" stroke="#10B981" stroke-width="2.0" marker-end="url(#arr-10B981)"/>
+<line x1="1085.0" y1="842.0" x2="1085.0" y2="866.0" stroke="#EF4444" stroke-width="2.0" marker-end="url(#arr-EF4444)"/>
+<line x1="1085.0" y1="968.0" x2="1085.0" y2="992.0" stroke="#EF4444" stroke-width="2.0" marker-end="url(#arr-EF4444)"/>
+<line x1="1085.0" y1="1096.0" x2="1085.0" y2="1118.0" stroke="#10B981" stroke-width="2.0" marker-end="url(#arr-10B981)"/>
+<path d="M 1085.0 1198.0 L 1085.0 1208.0 L 860.0 1208.0 L 860.0 1220.0" fill="none" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-10B981)"/>
+<line x1="740.0" y1="1300.0" x2="740.0" y2="1320.0" stroke="#475569" stroke-width="2.0" marker-end="url(#arr-475569)"/>
+<line x1="684.0" y1="560.0" x2="796.0" y2="560.0" stroke="#10B981" stroke-width="1.3" stroke-dasharray="3 3"/>
+<rect x="694.0" y="538.0" width="92" height="44" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+<text x="740.0" y="557.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#065F46">左路有刹停</text>
+<text x="740.0" y="573.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#065F46">右路无刹停</text>
+<line x1="684.0" y1="791.0" x2="796.0" y2="791.0" stroke="#10B981" stroke-width="1.3" stroke-dasharray="3 3"/>
+<rect x="694.0" y="769.0" width="92" height="44" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.4"/>
+<text x="740.0" y="788.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#065F46">80mm 笛卡尔</text>
+<text x="740.0" y="804.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#065F46">vs 50mm PTP</text>
+<line x1="684.0" y1="918.0" x2="796.0" y2="918.0" stroke="#EF4444" stroke-width="1.3" stroke-dasharray="3 3"/>
+<rect x="694.0" y="896.0" width="92" height="44" rx="8" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.4"/>
+<text x="740.0" y="915.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">关键精度</text>
+<text x="740.0" y="931.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">分水岭!</text>
+<line x1="684.0" y1="1045.0" x2="796.0" y2="1045.0" stroke="#EF4444" stroke-width="1.3" stroke-dasharray="3 3"/>
+<rect x="694.0" y="1023.0" width="92" height="44" rx="8" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.4"/>
+<text x="740.0" y="1042.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">门禁与重试</text>
+<text x="740.0" y="1058.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">仍仅左路有</text>
+<rect x="112.0" y="157.0" width="1260.0" height="58.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="154.0" width="1260.0" height="58.0" rx="10.0" fill="#F1F5F9" stroke="#64748B" stroke-width="1.8"/>
+<rect x="122.0" y="164.0" width="36" height="22" rx="6" fill="#E2E8F0"/>
+<text x="140.0" y="179.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#334155">S0</text>
+<text x="168.0" y="180.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">开机上电：折叠支撑位 rest → 待命位 ready</text>
+<text x="124.0" y="203.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">走笛卡尔 move_to_traj（2.0 s），就位后准备进入待命（scripts/main.py#L810-L813）</text>
+<rect x="112.0" y="235.0" width="1260.0" height="58.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="232.0" width="1260.0" height="58.0" rx="10.0" fill="#F1F5F9" stroke="#64748B" stroke-width="1.8"/>
+<rect x="122.0" y="242.0" width="36" height="22" rx="6" fill="#E2E8F0"/>
+<text x="140.0" y="257.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#334155">S1</text>
+<text x="168.0" y="258.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">ready 待命：挂载 Free-J1 柔顺模式</text>
+<text x="124.0" y="281.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">J2..6 刚性保持；J1 零刚度跟随手推（TeachLock，1 Hz 打印角度/速度诊断）</text>
+<rect x="112.0" y="313.0" width="1260.0" height="64.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="310.0" width="1260.0" height="64.0" rx="10.0" fill="#F8FAFC" stroke="#475569" stroke-width="2.0"/>
+<rect x="122.0" y="320.0" width="36" height="22" rx="6" fill="#E2E8F0"/>
+<text x="140.0" y="335.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1E293B">S2</text>
+<rect x="1292.0" y="320.0" width="66.0" height="22" rx="11" fill="#E2E8F0" stroke="#475569" stroke-width="0.9"/>
+<text x="1325.0" y="335.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#1E293B">分支入口</text>
+<text x="168.0" y="336.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">按下 G：锁紧 J1 + 采首帧 RGB-D + 按命令行分支分流</text>
+<text x="124.0" y="359.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">左路：普通抓取（未加 --side，vertical top 基准闭环）    |    右路：--side 模式（prefer_side 权重 + side_gates 安全门禁）</text>
+<rect x="802.0" y="411.0" width="570.0" height="78.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="408.0" width="570.0" height="78.0" rx="10.0" fill="#ECFDF5" stroke="#10B981" stroke-width="2.0"/>
+<rect x="812.0" y="418.0" width="41" height="22" rx="6" fill="#D1FAE5"/>
+<text x="832.5" y="433.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#047857">S2+</text>
+<rect x="1271.8" y="418.0" width="86.2" height="22" rx="11" fill="#D1FAE5" stroke="#10B981" stroke-width="0.9"/>
+<text x="1314.9" y="433.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#047857">11-22 新增</text>
+<text x="863.0" y="434.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#065F46">ready 原地全池预规划 + [Side] 人工确认</text>
+<text x="814.0" y="457.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">机械臂 0 运动：用 q_obs_est 种子评估 steepest(0~55°)+3模板+param_sweep(55~65°)</text>
+<text x="814.0" y="477.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">原地弹 [Side] 确认；操作员取消/放弃 = 全程零运动直接重挂 Free-J1</text>
+<rect x="112.0" y="513.0" width="570.0" height="100.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="510.0" width="570.0" height="100.0" rx="10.0" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="122.0" y="520.0" width="36" height="22" rx="6" fill="#DBEAFE"/>
+<text x="140.0" y="535.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1D4ED8">S3</text>
+<text x="168.0" y="536.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#1E3A8A">ready → 正俯视 observe（0°，距物 32 cm）</text>
+<text x="124.0" y="559.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">① 先跑 _j1_lead 单轴预转 J1 并刹停</text>
+<text x="124.0" y="579.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">② 再走笛卡尔 move_to_traj（2.0 s）飞正上方俯视</text>
+<text x="124.0" y="599.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">特点：含单轴预转停顿</text>
+<rect x="802.0" y="513.0" width="570.0" height="100.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="510.0" width="570.0" height="100.0" rx="10.0" fill="#ECFDF5" stroke="#10B981" stroke-width="2.0"/>
+<rect x="812.0" y="520.0" width="36" height="22" rx="6" fill="#D1FAE5"/>
+<text x="830.0" y="535.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#047857">S3</text>
+<rect x="1260.3" y="520.0" width="97.7" height="22" rx="11" fill="#D1FAE5" stroke="#10B981" stroke-width="0.9"/>
+<text x="1309.1" y="535.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#047857">11-22 已优化</text>
+<text x="858.0" y="536.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#065F46">ready → 斜视 observe（35°，距物 30 cm）</text>
+<text x="814.0" y="559.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">① 已剔除冗余 _j1_lead！observe_joint_ptp=True</text>
+<text x="814.0" y="579.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">② 直接 1 段 6 轴关节空间 min-jerk PTP 顺滑飞向斜视位</text>
+<text x="814.0" y="599.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">仅 PTP 校验失败回退笛卡尔时才补跑 J1-lead</text>
+<rect x="112.0" y="639.0" width="570.0" height="80.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="636.0" width="570.0" height="80.0" rx="10.0" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="122.0" y="646.0" width="36" height="22" rx="6" fill="#DBEAFE"/>
+<text x="140.0" y="661.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1D4ED8">S4</text>
+<text x="168.0" y="662.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#1E3A8A">observe 近距重拍 RGB-D + steepest 全搜</text>
+<text x="124.0" y="685.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">重测物体 top_surface 基座坐标与高度</text>
+<text x="124.0" y="705.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">单链搜索最小倾角 steepest（0~55°, max_reach=0.65m）</text>
+<rect x="802.0" y="639.0" width="570.0" height="80.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="636.0" width="570.0" height="80.0" rx="10.0" fill="#ECFDF5" stroke="#10B981" stroke-width="2.0"/>
+<rect x="812.0" y="646.0" width="36" height="22" rx="6" fill="#D1FAE5"/>
+<text x="830.0" y="661.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#047857">S4</text>
+<rect x="1260.3" y="646.0" width="97.7" height="22" rx="11" fill="#D1FAE5" stroke="#10B981" stroke-width="0.9"/>
+<text x="1309.1" y="661.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#047857">11-22 已优化</text>
+<text x="858.0" y="662.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#065F46">observe 近距重拍 RGB-D + Top-3 短名单精修</text>
+<text x="814.0" y="685.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">以实测关节作种子仅重验 S2+ 预选 Top-3（~30~50 ms）</text>
+<text x="814.0" y="705.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">关节分支变化 ≤25° 免二次确认（全挂回退全池重选）</text>
+<rect x="112.0" y="743.0" width="570.0" height="102.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="740.0" width="570.0" height="102.0" rx="10.0" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="122.0" y="750.0" width="36" height="22" rx="6" fill="#DBEAFE"/>
+<text x="140.0" y="765.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1D4ED8">S5</text>
+<text x="168.0" y="766.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#1E3A8A">observe → 正上方 pregrasp（退刀 80 mm）</text>
+<text x="124.0" y="789.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">跳过 _j1_lead（观察位已对齐 J1 方位）</text>
+<text x="124.0" y="809.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">1 段笛卡尔直飞上方 pregrasp；to_pregrasp 0.10 m/s 规划</text>
+<text x="124.0" y="829.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">+ 6 轴分轴限速 [0.9,0.9,0.9,1.5,1.5,1.5] 兜底</text>
+<rect x="802.0" y="743.0" width="570.0" height="102.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="740.0" width="570.0" height="102.0" rx="10.0" fill="#ECFDF5" stroke="#10B981" stroke-width="2.0"/>
+<rect x="812.0" y="750.0" width="36" height="22" rx="6" fill="#D1FAE5"/>
+<text x="830.0" y="765.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#047857">S5</text>
+<rect x="1260.3" y="750.0" width="97.7" height="22" rx="11" fill="#D1FAE5" stroke="#10B981" stroke-width="0.9"/>
+<text x="1309.1" y="765.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#047857">11-22 已优化</text>
+<text x="858.0" y="766.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#065F46">observe → 侧后方 pregrasp（退刀 45~50 mm）</text>
+<text x="814.0" y="789.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">同样已剔除冗余 _j1_lead！直接 1 段 6 轴关节空间 PTP 大翻腕</text>
+<text x="814.0" y="809.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">退刀由 80mm 缩至 45mm(模板) / 50mm(param) + 前推 12mm 对心</text>
+<text x="814.0" y="829.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">仅 PTP 失败回退笛卡尔时才恢复 J1-lead</text>
+<rect x="112.0" y="871.0" width="570.0" height="100.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="868.0" width="570.0" height="100.0" rx="10.0" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="122.0" y="878.0" width="36" height="22" rx="6" fill="#DBEAFE"/>
+<text x="140.0" y="893.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1D4ED8">S6</text>
+<rect x="602.0" y="878.0" width="66.0" height="22" rx="11" fill="#DBEAFE" stroke="#3B82F6" stroke-width="0.9"/>
+<text x="635.0" y="893.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#1D4ED8">闭环校准</text>
+<text x="168.0" y="894.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#1E3A8A">pregrasp 近距视觉闭环微调（visual_servo）</text>
+<text x="124.0" y="917.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">静置 0.3s 后最多跑 3 轮：测顶面基座偏差 (dx, dy)</text>
+<text x="124.0" y="937.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">每步 0.35s 迭代平移 pre6d + grasp6d，收敛到 &lt; 3 mm</text>
+<text x="124.0" y="957.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">彻底吃掉翻腕/标定投影误差</text>
+<rect x="802.0" y="871.0" width="570.0" height="100.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="868.0" width="570.0" height="100.0" rx="10.0" fill="#FEF2F2" stroke="#EF4444" stroke-width="2.4"/>
+<rect x="812.0" y="878.0" width="36" height="22" rx="6" fill="#FEE2E2"/>
+<text x="830.0" y="893.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#B91C1C">S6</text>
+<rect x="1269.0" y="878.0" width="89.0" height="22" rx="11" fill="#FEE2E2" stroke="#EF4444" stroke-width="0.9"/>
+<text x="1313.5" y="893.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">核心精度短板</text>
+<text x="858.0" y="894.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#991B1B">完全跳过视觉伺服！翻腕后直接盲推</text>
+<text x="814.0" y="917.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">servo_non_top=false → pregrasp_adjust_hook=None</text>
+<text x="814.0" y="937.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">大翻腕 (60°~110°) 引入的 6~12 mm 投影/挠度偏差未修</text>
+<text x="814.0" y="957.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">仅静置 pregrasp_settle_s = 0.15s 后直接进入推入段</text>
+<rect x="112.0" y="997.0" width="570.0" height="102.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="994.0" width="570.0" height="102.0" rx="10.0" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="122.0" y="1004.0" width="36" height="22" rx="6" fill="#DBEAFE"/>
+<text x="140.0" y="1019.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#1D4ED8">S7</text>
+<rect x="590.5" y="1004.0" width="77.5" height="22" rx="11" fill="#DBEAFE" stroke="#3B82F6" stroke-width="0.9"/>
+<text x="629.2" y="1019.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#1D4ED8">有闭爪门禁</text>
+<text x="168.0" y="1020.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#1E3A8A">推入下降 80 mm → wrap_check 门禁 → 合爪</text>
+<text x="124.0" y="1043.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">笛卡尔下降 80mm（68mm/s, 对称五次 alpha=0）+ 0.15s 停稳</text>
+<text x="124.0" y="1063.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">执行 wrap_check 像素/深度包络检查（当前 retry=false）</text>
+<text x="124.0" y="1083.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#1E40AF">通过后闭爪抓取（grasp_driver.grasp）</text>
+<rect x="802.0" y="997.0" width="570.0" height="102.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="994.0" width="570.0" height="102.0" rx="10.0" fill="#FEF2F2" stroke="#EF4444" stroke-width="2.4"/>
+<rect x="812.0" y="1004.0" width="36" height="22" rx="6" fill="#FEE2E2"/>
+<text x="830.0" y="1019.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#B91C1C">S7</text>
+<rect x="1247.4" y="1004.0" width="110.6" height="22" rx="11" fill="#FEE2E2" stroke="#EF4444" stroke-width="0.9"/>
+<text x="1302.7" y="1019.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#B91C1C">无门禁 / 缺重试</text>
+<text x="858.0" y="1020.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#991B1B">关节 PTP 推入 45~50 mm → 无门禁直抓</text>
+<text x="814.0" y="1043.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">运动段已优化：descend_joint_ptp（3mm 偏差门禁, 68mm/s, ≥0.75s）</text>
+<text x="814.0" y="1063.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">短板：无 wrap_check 包络检查、无空抓重试（retry 未启用）</text>
+<text x="814.0" y="1083.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#B91C1C">停稳 0.15s 后拍 at_grasp.jpg（--log）直接合爪</text>
+<rect x="802.0" y="1123.0" width="570.0" height="78.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="800.0" y="1120.0" width="570.0" height="78.0" rx="10.0" fill="#ECFDF5" stroke="#10B981" stroke-width="2.0"/>
+<rect x="812.0" y="1130.0" width="36" height="22" rx="6" fill="#D1FAE5"/>
+<text x="830.0" y="1145.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#047857">S8</text>
+<rect x="1292.0" y="1130.0" width="66.0" height="22" rx="11" fill="#D1FAE5" stroke="#10B981" stroke-width="0.9"/>
+<text x="1325.0" y="1145.0" text-anchor="middle" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#047857">安全防护</text>
+<text x="858.0" y="1146.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#065F46">post_grasp_lift：抓后保持横抓姿态竖直上抬</text>
+<text x="814.0" y="1169.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">先直上抬升 +45~80mm（plan_safe_duration 限速）避开桌面拖刮</text>
+<text x="814.0" y="1189.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#047857">上抬不可行则原位保持（held_low），禁止盲目斜拉回 ready</text>
+<rect x="112.0" y="1225.0" width="1260.0" height="78.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="1222.0" width="1260.0" height="78.0" rx="10.0" fill="#F1F5F9" stroke="#64748B" stroke-width="1.8"/>
+<rect x="122.0" y="1232.0" width="36" height="22" rx="6" fill="#E2E8F0"/>
+<text x="140.0" y="1247.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#334155">S9</text>
+<text x="168.0" y="1248.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">return_ready 两段式安全回位 + 重挂 Free-J1</text>
+<text x="124.0" y="1271.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">① 保持 J1 不动先收折 J2..6 降臂展刹停 → ② 单转 J1 回 ready 方位 → 重挂 Free-J1 待命</text>
+<text x="124.0" y="1291.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">（任一步安全校验不过则自动回退笛卡尔 _move_ready 兜底）</text>
+<rect x="112.0" y="1325.0" width="1260.0" height="80.0" rx="10.0" fill="#0F172A" fill-opacity="0.06"/>
+<rect x="110.0" y="1322.0" width="1260.0" height="80.0" rx="10.0" fill="#F1F5F9" stroke="#64748B" stroke-width="1.8"/>
+<rect x="122.0" y="1332.0" width="41" height="22" rx="6" fill="#E2E8F0"/>
+<text x="142.5" y="1347.5" text-anchor="middle" font-family="'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace" font-size="12" font-weight="700" fill="#334155">S10</text>
+<text x="173.0" y="1348.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">按 Q / Esc 退出：direct 一段 S 曲线回折叠位 rest → 校验断电</text>
+<text x="124.0" y="1371.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">沿 home→rest 一段 Jerk 限幅 S 曲线归位（校验不过退回 continuous/legs 示教走廊）</text>
+<text x="124.0" y="1391.0" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13.0" fill="#334155">执行 0.5s 静止校验（still_deg=0.5°）→ 确认托住后渐松 MIT 增益至 0 并断开</text>
+<rect x="110.0" y="1424" width="620.0" height="114" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.8"/>
+<text x="126.0" y="1452" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15" font-weight="700" fill="#065F46">已解决（2026-11-22 代码核实）：平顺度与侧推过低问题</text>
+<text x="126.0" y="1478" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#047857">1. S3 与 S5 的 2 次冗余单轴 _j1_lead 刹停已在 T5 移除（改由 6 轴关节 PTP 一体完成）</text>
+<text x="126.0" y="1499" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#047857">2. S5/S7 退刀由 80mm 缩至 45~50mm + 前推 12mm，推入改走 6 轴 PTP（68mm/s, ≥0.75s）</text>
+<text x="126.0" y="1520" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#047857">3. param_sweep 倾角压到 55~65° + min_base_z=0.020m，消除 75° 掌壳擦桌</text>
+<rect x="750.0" y="1424" width="620.0" height="114" rx="10" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.8"/>
+<text x="766.0" y="1452" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15" font-weight="700" fill="#991B1B">唯一剩余核心结构短板：S6 翻腕后闭环缺失</text>
+<text x="766.0" y="1478" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#B91C1C">1. 现状：S4 看完最后一眼后 S5 大翻腕 60°~110°，引入 6~12mm 偏差却直接开环盲推</text>
+<text x="766.0" y="1499" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#B91C1C">2. 实据：at_grasp.jpg 已证实哪怕最贴近位腕部相机仍正对清晰拍到整块积木</text>
+<text x="766.0" y="1520" font-family="'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="13" fill="#B91C1C">3. 建议：单开 S6 1 步 top_surface 基座系 xy 微调（不跑竖直像素 wrap_check）</text>
+</svg>

@@ -137,6 +137,9 @@ class IkPlannerCore {
   double taskSvMin(const Eigen::VectorXd& q);
   Eigen::VectorXd wrapJ6(const Eigen::VectorXd& q,
                         const Eigen::VectorXd& ref) const;
+  void addPayload(const std::string& parent_joint, double mass_kg,
+                  const Eigen::Vector3d& com, const Eigen::Vector3d& box_m);
+  bool payloadApplied() const { return payload_applied_; }
   Eigen::VectorXd gravity(const Eigen::VectorXd& q);
   Eigen::VectorXd rnea(const Eigen::VectorXd& q, const Eigen::VectorXd& qd,
                        const Eigen::VectorXd& qdd);
@@ -170,6 +173,7 @@ class IkPlannerCore {
   int n_ctrl_;
   IkParams params_;
   double margin_rad_;
+  bool payload_applied_ = false;
   // Preallocated solver scratch (sized in ctor; the hot damped loop does
   // not allocate on the heap beyond these).
   Eigen::VectorXd dq_buf_;

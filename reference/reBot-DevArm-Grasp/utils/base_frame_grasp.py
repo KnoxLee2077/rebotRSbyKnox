@@ -44,6 +44,69 @@ except ImportError:
     )
 
 
+# 20261125-02/20261125-04 T4: optional C++ vision kernels. Per the safety
+# rollout taskbook the path is DEFAULT OFF; enabling it explicitly makes an
+# unavailable/incomplete extension a hard error rather than a silent fallback.
+_USE_CPP_VISION = False
+_CPP_VISION_MODULE = None
+
+
+def set_cpp_vision_enabled(enabled: bool) -> None:
+    """Opt-in switch for the C++ vision kernels (default: off)."""
+    global _USE_CPP_VISION
+    _USE_CPP_VISION = bool(enabled)
+
+
+def _vision_cpp():
+    global _CPP_VISION_MODULE
+    if not _USE_CPP_VISION:
+        return None
+    if _CPP_VISION_MODULE is None:
+        try:
+            from cpp_core import _rebot_cpp_core as mod
+        except Exception as exc:  # pragma: no cover - depends on local build
+            raise RuntimeError(
+                "cpp vision explicitly enabled but _rebot_cpp_core is unavailable; "
+                "rebuild cpp_core or disable the C++ vision path"
+            ) from exc
+        missing = [
+            name for name in (
+                "flying_pixels", "mask_cloud_base", "measure_local_table_z",
+                "canonicalize_parallel_gripper_tcp_rotation",
+                "rotation_matrix_to_euler_zyx", "mat4_to_pose6d")
+            if not hasattr(mod, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                "cpp vision explicitly enabled but _rebot_cpp_core is too old; "
+                f"missing: {', '.join(missing)}"
+            )
+        _CPP_VISION_MODULE = mod
+    return _CPP_VISION_MODULE
+
+
+_py_canonicalize_parallel_gripper_tcp_rotation = canonicalize_parallel_gripper_tcp_rotation
+_py_mat4_to_pose6d = mat4_to_pose6d
+
+
+def canonicalize_parallel_gripper_tcp_rotation(R: np.ndarray) -> np.ndarray:
+    """Dispatching wrapper; the Python implementation remains the fallback/reference."""
+    cpp = _vision_cpp()
+    if cpp is not None:
+        return np.asarray(
+            cpp.canonicalize_parallel_gripper_tcp_rotation(
+                np.asarray(R, dtype=np.float64)), dtype=np.float64)
+    return _py_canonicalize_parallel_gripper_tcp_rotation(R)
+
+
+def mat4_to_pose6d(T: np.ndarray) -> tuple:
+    """Dispatching wrapper with the same tuple-of-floats contract as transforms.py."""
+    cpp = _vision_cpp()
+    if cpp is not None:
+        return tuple(float(v) for v in cpp.mat4_to_pose6d(np.asarray(T, dtype=np.float64)))
+    return _py_mat4_to_pose6d(T)
+
+
 # ---------------------------------------------------------------------------
 # Ported depth helpers (backup/pre-purge-20261107)
 # ---------------------------------------------------------------------------
@@ -69,6 +132,11 @@ def flying_pixels(mm: np.ndarray, valid: np.ndarray, ks: int = 5, abs_mm: float 
     backup/.../table_segmentation.py:flying_pixels."""
     if mm is None:
         return None
+    cpp = _vision_cpp()
+    if cpp is not None:
+        return np.asarray(
+            cpp.flying_pixels(np.asarray(mm, dtype=np.float32), valid, ks,
+                              float(abs_mm), float(rel)), dtype=bool)
     big = np.where(valid & np.isfinite(mm), mm, -1e9).astype(np.float32)
     small = np.where(valid & np.isfinite(mm), mm, 1e9).astype(np.float32)
     kern = cv2.getStructuringElement(cv2.MORPH_RECT, (ks, ks))
@@ -106,6 +174,15 @@ def mask_cloud_base(
 ) -> Optional[np.ndarray]:
     """Backproject eroded non-flying mask pixels into outlier-trimmed base-frame 3D points."""
     m = (np.asarray(mask) > 0).astype(np.uint8)
+    cpp = _vision_cpp()
+    if cpp is not None:
+        pts = cpp.mask_cloud_base(
+            np.asarray(depth_mm, dtype=np.float32), m,
+            np.asarray(K, dtype=np.float64),
+            np.asarray(T_cam2base, dtype=np.float64),
+            int(erode_px), int(min_points), float(trim_mult),
+            float(trim_min_width))
+        return None if pts is None else np.asarray(pts, dtype=np.float64)
     if erode_px > 0:
         kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
         m = cv2.erode(m, kern)
@@ -208,6 +285,21 @@ def measure_local_table_z(
     mm = np.asarray(depth_mm, dtype=np.float32)
     if mm.ndim != 2:
         return None
+    cpp = _vision_cpp()
+    if cpp is not None:
+        m_cpp = None
+        if mask is not None:
+            m_cpp = (np.asarray(mask) > 0).astype(np.uint8)
+            if m_cpp.shape != mm.shape:
+                m_cpp = cv2.resize(m_cpp, (mm.shape[1], mm.shape[0]),
+                                   interpolation=cv2.INTER_NEAREST)
+        z = cpp.measure_local_table_z(
+            mm, m_cpp, np.asarray(K, dtype=np.float64),
+            np.asarray(T_cam2base, dtype=np.float64),
+            np.asarray(obj_xyz_base, dtype=np.float64).reshape(3),
+            float(r_in_m), float(r_out_m), float(max_depth_m),
+            int(min_points))
+        return None if z is None else float(z)
     valid = np.isfinite(mm) & (mm > 0) & (mm < float(max_depth_m) * 1000.0)
     sel = valid & ~flying_pixels(mm, valid)
     if mask is not None:

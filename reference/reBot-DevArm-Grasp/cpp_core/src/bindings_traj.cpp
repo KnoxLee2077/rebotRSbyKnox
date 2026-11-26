@@ -1,0 +1,142 @@
+// rebot cpp_core — native smooth-trajectory planner bindings (split from
+// bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
+// the original ones; ReopenedClass only re-opens the already registered
+// IkPlannerCore type because pybind11 class_ cannot span translation units.
+#include "bindings_common.hpp"
+
+using rebot::IkPlannerCore;
+using rebot_bindings_detail::to_se3;
+
+void register_traj(py::module_& m) {
+  rebot_bindings_detail::ReopenedClass<IkPlannerCore> ik(
+      m.attr("IkPlannerCore"));
+  ik
+      // 20261124-04 T1 — native closed-form (Q,V,A) planners. cfg is a
+      // dict; see utils/grasp_flow._cpp_traj_cfg for the keys.
+      .def(
+          "plan_phase_sync_ptp",
+          [](IkPlannerCore& self, const Eigen::Matrix4d& T,
+             const Eigen::VectorXd& qa, const Eigen::VectorXd& q_seed,
+             const py::dict& d) {
+            rebot::PtpPlanConfig c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k)) dst = py::cast<double>(d[k]);
+            };
+            auto vec = [&](const char* k, Eigen::VectorXd& dst) {
+              if (d.contains(k) && !d[k].is_none())
+                dst = py::cast<Eigen::VectorXd>(d[k]);
+            };
+            num("nominal_s", c.nominal_s);
+            num("dt", c.dt);
+            vec("max_vel", c.max_vel);
+            num("max_acc", c.max_acc);
+            num("max_step_rad", c.max_step_rad);
+            if (d.contains("has_jerk_cap"))
+              c.has_jerk_cap = py::cast<bool>(d["has_jerk_cap"]);
+            vec("jerk_cap", c.jerk_cap);
+            if (d.contains("phase_sync"))
+              c.phase_sync = py::cast<bool>(d["phase_sync"]);
+            vec("v_escape", c.v_escape);
+            num("min_phase_deg", c.min_phase_deg);
+            num("min_phase_dur_s", c.min_phase_dur_s);
+            num("phase_acc_cap", c.phase_acc_cap);
+            num("short_min_dur_s", c.short_min_dur_s);
+            num("max_line_dev_m", c.max_line_dev_m);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                d.contains("tz") ? py::cast<Eigen::Vector3d>(d["tz"])
+                                 : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts"))
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts"))
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames"))
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != qa.size())
+              throw py::value_error("max_vel must be n_ctrl");
+            if (c.v_escape.size() != qa.size())
+              c.v_escape = Eigen::VectorXd::Zero(qa.size());
+            auto r = self.planPhaseSyncPtp(to_se3(T), qa, q_seed, c);
+            return py::dict(
+                py::arg("ok") = r.ok,
+                py::arg("used_phase_sync") = r.used_phase_sync,
+                py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("T_axes") = r.T_axes, py::arg("Q") = r.Q,
+                py::arg("V") = r.V, py::arg("A") = r.A);
+          },
+          py::arg("T_goal"), py::arg("qa"), py::arg("q_seed"),
+          py::arg("cfg") = py::dict())
+      .def(
+          "plan_blended_lift_return",
+          [](IkPlannerCore& self, const Eigen::Matrix4d& T,
+             const Eigen::VectorXd& qa, const Eigen::VectorXd& q_seed,
+             const py::dict& d) {
+            rebot::LiftReturnConfig c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k)) dst = py::cast<double>(d[k]);
+            };
+            num("dt", c.dt);
+            if (d.contains("max_vel"))
+              c.max_vel = py::cast<Eigen::VectorXd>(d["max_vel"]);
+            num("max_acc", c.max_acc);
+            num("max_step_rad", c.max_step_rad);
+            num("pregrasp_offset_m", c.pregrasp_offset_m);
+            num("min_lift_m", c.min_lift_m);
+            num("t_lift_min_s", c.t_lift_min_s);
+            num("fold_start_frac", c.fold_start_frac);
+            num("j1_v_escape", c.j1_v_escape);
+            num("j1_min_dur_s", c.j1_min_dur_s);
+            num("j1_min_phase_deg", c.j1_min_phase_deg);
+            num("j1_phase_acc_cap", c.j1_phase_acc_cap);
+            num("j1_short_min_dur_s", c.j1_short_min_dur_s);
+            num("drift_xy_m", c.drift_xy_m);
+            num("dip_z_m", c.dip_z_m);
+            num("drift_frac", c.drift_frac);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                d.contains("tz") ? py::cast<Eigen::Vector3d>(d["tz"])
+                                 : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts"))
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts"))
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames"))
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != qa.size())
+              throw py::value_error("max_vel must be n_ctrl");
+            auto r = self.planBlendedLiftReturn(to_se3(T), qa, q_seed, c);
+            return py::dict(
+                py::arg("ok") = r.ok, py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("dz_lift_m") = r.dz_lift_m,
+                py::arg("t_lift") = r.t_lift, py::arg("t_arm0") = r.t_arm0,
+                py::arg("t_fold") = r.t_fold, py::arg("t_j10") = r.t_j10,
+                py::arg("t_j1") = r.t_j1, py::arg("q_lift") = r.q_lift,
+                py::arg("q_ready") = r.q_ready, py::arg("Q") = r.Q,
+                py::arg("V") = r.V, py::arg("A") = r.A);
+          },
+          py::arg("T_ready"), py::arg("qa"), py::arg("q_seed"),
+          py::arg("cfg") = py::dict());
+
+}

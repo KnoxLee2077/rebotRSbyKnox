@@ -42,6 +42,33 @@ IkPlannerCore::IkPlannerCore(const std::string& urdf_path,
   free_idx_.reserve(static_cast<size_t>(model_.nv));
 }
 
+void IkPlannerCore::addPayload(const std::string& parent_joint,
+                               double mass_kg, const Eigen::Vector3d& com,
+                               const Eigen::Vector3d& box_m) {
+  if (payload_applied_)
+    throw std::runtime_error("IkPlannerCore: payload already applied");
+  const pinocchio::JointIndex jid = model_.getJointId(parent_joint);
+  if (jid == 0 || jid >= static_cast<pinocchio::JointIndex>(model_.njoints))
+    throw std::invalid_argument("IkPlannerCore: unknown payload parent_joint '" +
+                                parent_joint + "'");
+  if (!std::isfinite(mass_kg) || mass_kg <= 0.0 || mass_kg > 1.0)
+    throw std::invalid_argument("IkPlannerCore: payload mass_kg must be in (0, 1]");
+  if (!com.allFinite() || com.cwiseAbs().maxCoeff() > 0.3)
+    throw std::invalid_argument("IkPlannerCore: payload com must be finite and |x| <= 0.3 m");
+  if (!box_m.allFinite() || box_m.minCoeff() <= 0.0)
+    throw std::invalid_argument("IkPlannerCore: payload box_m components must be > 0");
+
+  const double a = box_m[0], b = box_m[1], c = box_m[2];
+  Eigen::Matrix3d inertia = Eigen::Matrix3d::Zero();
+  inertia(0, 0) = (mass_kg / 12.0) * (b * b + c * c);
+  inertia(1, 1) = (mass_kg / 12.0) * (a * a + c * c);
+  inertia(2, 2) = (mass_kg / 12.0) * (a * a + b * b);
+  model_.inertias[jid] =
+      model_.inertias[jid] + pinocchio::Inertia(mass_kg, com, inertia);
+  data_ = pinocchio::Data(model_);
+  payload_applied_ = true;
+}
+
 Eigen::VectorXd IkPlannerCore::padQ(const Eigen::VectorXd& q) const {
   // _pad / pad_q_for_model: zeros(nq), first min(q.size, n_ctrl) copied.
   Eigen::VectorXd qq = Eigen::VectorXd::Zero(model_.nq);

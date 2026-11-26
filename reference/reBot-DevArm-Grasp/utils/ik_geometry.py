@@ -13,9 +13,9 @@ import cv2
 import numpy as np
 
 try:
-    from .base_frame_grasp import _points_m, flying_pixels, trim_outliers
+    from .base_frame_grasp import mask_cloud_base
 except ImportError:  # pragma: no cover - flat import when run from utils/
-    from base_frame_grasp import _points_m, flying_pixels, trim_outliers
+    from base_frame_grasp import mask_cloud_base
 
 
 # ---------------------------------------------------------------------------
@@ -179,27 +179,18 @@ def _axis_angle_deg(a: np.ndarray, b: np.ndarray) -> float:
 
 def _top_cloud_base(depth_mm, mask, K, T_cam2base, *, erode_px, band_m, min_points, top_quantile=0.90):
     """Same cloud steps as base_frame_grasp.measure_top_surface_base, but
-    returns the top-band points so the face ORIENTATION can be measured."""
-    m = (np.asarray(mask) > 0).astype(np.uint8)
-    if erode_px > 0:
-        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
-        m = cv2.erode(m, kern)
-    if int(m.sum()) < min_points:
+    returns the top-band points so the face ORIENTATION can be measured.
+
+    20261125-02 T3: the erosion/flying-pixel/backproject/MAD prefix is shared
+    with base_frame_grasp.mask_cloud_base, so this path follows the optional
+    C++ vision dispatch without keeping a second Python copy in sync.
+    """
+    pts = mask_cloud_base(
+        depth_mm, mask, K, T_cam2base,
+        erode_px=erode_px, min_points=min_points,
+        trim_mult=3.0, trim_min_width=0.02)
+    if pts is None:
         return None
-    mm = np.asarray(depth_mm, dtype=np.float32)
-    valid = np.isfinite(mm) & (mm > 0)
-    sel = (m > 0) & valid & ~flying_pixels(mm, valid)
-    if int(sel.sum()) < min_points:
-        return None
-    vs, us = np.nonzero(sel)
-    z_m = mm[vs, us].astype(np.float64) / 1000.0
-    pts_cam = _points_m(us, vs, z_m, np.asarray(K, dtype=np.float64))
-    T = np.asarray(T_cam2base, dtype=np.float64)
-    pts = pts_cam @ T[:3, :3].T + T[:3, 3]
-    keep, _ = trim_outliers(pts[:, 2], mult=3.0, min_width=0.02)
-    if int(keep.sum()) < max(5, min_points // 3):
-        return None
-    pts = pts[keep]
     z_top = float(np.quantile(pts[:, 2], top_quantile))
     top = pts[np.abs(pts[:, 2] - z_top) <= band_m / 2.0]
     if len(top) < 8:

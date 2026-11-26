@@ -582,6 +582,14 @@ RtLoopCore::~RtLoopCore() {
   gripper_cb_ = py::object();
 }
 
+void RtLoopCore::add_payload(const std::string& parent_joint, double mass_kg,
+                             const Eigen::Vector3d& com,
+                             const Eigen::Vector3d& box_m) {
+  if (running_.load())
+    throw std::logic_error("RtLoopCore: add_payload while control loop is running");
+  planner_.addPayload(parent_joint, mass_kg, com, box_m);
+}
+
 void RtLoopCore::mon_fire_push(int joint, double viol_deg, double meas_deg,
                                double err_deg, int kind, double t) {
   // Restore rated kp/kd/tau immediately on monitor-triggered e-stop.

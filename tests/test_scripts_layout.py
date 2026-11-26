@@ -27,16 +27,17 @@ CALIB = {
     "tcp_touch_marker.py", "verify_handeye.py",
 }
 ANALYSIS = {
-    "ik_center_compare.py", "ik_dataset_export.py", "ik_reach_sweep.py",
-    "j1_friction_identify.py", "motion_trace_report.py",
-    "offline_candidate_check.py", "phase4_direct_gate_audit.py",
-    "profile_cpp_candidates.py", "reach_tilt_sweep.py",
+    "friction_identify.py", "ik_center_compare.py", "ik_dataset_export.py",
+    "ik_reach_sweep.py", "j1_friction_identify.py", "motion_trace_report.py",
+    "offline_candidate_check.py", "payload_gravity_fit.py",
+    "phase4_direct_gate_audit.py", "profile_cpp_candidates.py", "reach_tilt_sweep.py",
     "teach_bias_analysis.py", "teach_report.py", "z_track_stats.py",
 }
 CHECKS = {
     "attitude_feasibility_offline_check.py", "estop_offline_check.py",
     "fault_offline_check.py", "free_j1_offline_check.py",
-    "friction_ff_offline_check.py", "grasp_retry_offline_check.py",
+    "friction_ff_offline_check.py", "friction_identify_offline_check.py",
+    "grasp_retry_offline_check.py",
     "gripper_contact_offline_check.py", "handeye_offline_check.py",
     "ik_approach_offline_check.py", "ik_center_source_offline_check.py",
     "ik_collision_offline_check.py", "ik_dataset_offline_check.py",
@@ -149,8 +150,8 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 10, "analysis": 12,
-                              "checks": 36}[d])
+                             {"calib": 10, "analysis": 14,
+                              "checks": 37}[d])
 
     def test_all_moved_compile(self):
         for p in self.moved_files:
