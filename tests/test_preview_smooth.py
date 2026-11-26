@@ -770,6 +770,35 @@ class InertiaFeedForwardTests(unittest.TestCase):
         print(f"\n[inertia_ff] {us:.2f} us/tick (target <20 us)")
         self.assertLess(us, 500.0)
 
+    def test_vel_clip_follows_vel_ff_max(self):
+        gd = self._driver()
+        captured = []
+
+        def fake_rnea(model, q, v, a, fext=None, data=None):
+            captured.append(np.asarray(v, dtype=np.float64)[:6].copy())
+            return np.zeros(model.nv)
+
+        qdd = np.zeros(6)
+        qdd[0] = -0.8
+        with mock.patch(
+                "reBotArm_control_py.dynamics.compute_inverse_dynamics",
+                side_effect=fake_rnea), \
+                mock.patch(
+                "reBotArm_control_py.dynamics.compute_generalized_gravity",
+                side_effect=lambda m, q, data=None: np.zeros(m.nv)):
+            # Default fallback (no _smooth_cfg): clipped at 1.5 rad/s
+            qd_over_legacy = np.array([0.0, 0.0, 0.0, 2.2, 0.0, 0.0])
+            gd._compute_inertia_extra(qd_over_legacy, qdd)
+            self.assertAlmostEqual(captured[-1][3], 1.5, places=12)
+
+            # With vel_ff_max=2.7: 2.2 passes unclipped, 4.0 clips to 2.7
+            gd._smooth_cfg = {"vel_ff_max": 2.7}
+            gd._compute_inertia_extra(qd_over_legacy, qdd)
+            self.assertAlmostEqual(captured[-1][3], 2.2, places=12)
+            gd._compute_inertia_extra(
+                np.array([0.0, 0.0, 0.0, 4.0, 0.0, 0.0]), qdd)
+            self.assertAlmostEqual(captured[-1][3], 2.7, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

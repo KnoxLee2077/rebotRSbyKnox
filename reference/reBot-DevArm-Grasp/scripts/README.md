@@ -20,7 +20,7 @@
 | `ordinary_grasp_pipeline.py` | **[真机]** 普通抓取流程测试。 |
 | `set.py` | **[真机]** 「把香蕉放进盒子」demo（YOLO）。 |
 
-## `calib/`（10 个，标定与真机测量）
+## `calib/`（11 个，标定与真机测量）
 
 | 脚本 | 用途 |
 |---|---|
@@ -34,8 +34,9 @@
 | `estop_hotkey.py` | E-STOP 热键安装/触发助手（不接臂不接相机；`--send` 可向运行中的真机进程发急停）。 |
 | `cam_gil_probe.py` | **[真机]** 相机 GIL 占用探针（排查 `main.py --IK` 抖动；`--fake-cam` 可无相机自检）。 |
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
+| `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
 
-## `analysis/`（14 个，离线分析/导出，不触硬件）
+## `analysis/`（15 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -53,6 +54,7 @@
 | `offline_candidate_check.py` | 单格 / `--random N` 姿态候选聚焦校验（`--side` 任务书）。 |
 | `ik_reach_sweep.py` | `--IK` 候选的离线可达域扫描（无臂无相机）。 |
 | `reach_tilt_sweep.py` | `approach_mode='steepest'` 的可达×倾角离线扫描（G1）。 |
+| `continuous_obs_report.py` | **[selftest]** `--observe-log` + 500 Hz trace 离线延迟标定与 ±1.5 mm 门禁验收。 |
 
 ## `checks/`（37 个，纯离线校验）
 

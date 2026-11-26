@@ -682,9 +682,13 @@ Eigen::VectorXd RtLoopCore::inertia_extra(const Eigen::VectorXd& qd_cmd,
     for (int i = 0; i < n; ++i) q_ref[i] = q_cmd[i];
     if (!q_ref.allFinite()) return out;
   }
+  const double v_clip =
+      (std::isfinite(cfg_.vel_ff_max) && cfg_.vel_ff_max > 0.0)
+          ? cfg_.vel_ff_max
+          : 1.5;
   Eigen::VectorXd v = Eigen::VectorXd::Zero(n);
   if (qd_cmd.size() >= n && qd_cmd.allFinite())
-    v = qd_cmd.head(n).cwiseMax(-1.5).cwiseMin(1.5);
+    v = qd_cmd.head(n).cwiseMax(-v_clip).cwiseMin(v_clip);
   Eigen::VectorXd a_c =
       a_cmd.cwiseMax(-cfg_.iner_acc_clip).cwiseMin(cfg_.iner_acc_clip);
   Eigen::VectorXd tau = planner_.rnea(q_ref, v, a_c) - planner_.gravity(q_ref);

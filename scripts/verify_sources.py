@@ -13,7 +13,11 @@ import sys
 # with a comment tying the diff to real hardware behaviour.
 ALLOWED_LOCAL_MODS = {
     "reBot-DevArm-Grasp": {
-        # Gemini 305 cannot hardware-align at 1280x720 -> OBAlignMode.SW_MODE
+        # Gemini 305 cannot hardware-align at 1280x720 -> default OBAlignMode.SW_MODE;
+        # + 2026-11-26: opt-in align_mode ('sw'|'hw'|'auto'), frame_sync,
+        #   FULL_FRAME_REQUIRE aggregate mode, get_latest_frame() non-blocking
+        #   backlog drain, and per-frame last_frame_meta without changing
+        #   the default get_frame() return contract.
         "drivers/camera/orbbec_gemini2.py",
         # 2026-11-24 cpp_core task book (20261124-01): pybind11==3.1.0 pin
         # for _rebot_cpp_core (released >7 days; torch's bundled copy is
@@ -442,6 +446,11 @@ ALLOWED_LOCAL_MODS = {
         # + 20261125-03 T3: GraspDriver 构造透传 payload=robot_cfg.get("payload")。
         # + 2026-11-26: 透传 to_pregrasp_vel_scale / to_pregrasp_jerk_scale（observe->pregrasp 独立提速）；
         #   _servo_side_ptp_move nominal 下限 0.45->0.20 + 透传 side_descend_vel_scale / side_descend_jerk_scale。
+        # + 2026-11-26 Verification 1/2: opt-in --observe-log (L3 ContinuousObsRecorder
+        #   read-only 3D logging during motion, auto-enables motion_trace, zero control
+        #   change), --cam-align / --cam-res / --cam-sync in-memory overrides,
+        #   color/depth shape mismatch guard, and _scale_servo_px_for_camera in-memory
+        #   scaling of finger_gap_px via SDK K when running non-1280x720.
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -579,6 +588,7 @@ ALLOWED_LOCAL_MODS = {
         #   RtLoopCore.add_payload 注入，并由既有上电前 g/rnea <1e-9 对拍
         #   兜底（fail-closed）。
         # + 2026-11-26: 新增可选校验参数 gripper.kd_close（默认 null=0.5 逐位不变）调节闭爪空行程阻尼。
+        # + 2026-11-26 P2: _compute_inertia_extra 速度限幅改为跟随 motion_smoothing.vel_ff_max（默认回退 1.5，与 RtLoopCore::inertia_extra 双端一致）。
         "drivers/robot/grasp_driver.py",
     },
     "reBotArm_control_py": {

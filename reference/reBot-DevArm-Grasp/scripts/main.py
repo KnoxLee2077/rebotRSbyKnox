@@ -69,7 +69,8 @@ from utils.base_frame_grasp import (
     select_grasp_within_reach,
     side_observe_pose_for,
 )
-from utils.camera_utils import load_config, load_hand_eye
+from utils.camera_utils import compose_cam_to_base_transform, load_config, load_hand_eye
+from utils.continuous_obs import ContinuousObsRecorder
 from utils.smooth_motion import plan_safe_duration
 from utils.teach_lock import TeachKinematics, TeachLock
 from utils.ordinary_grasp import GraspPose, estimate_grasps, select_best_grasp
@@ -682,7 +683,86 @@ def parse_args() -> argparse.Namespace:
              "error, never a silent fallback (default: "
              "robot.motion_smoothing.rt_backend or 'python')",
     )
+    parser.add_argument(
+        "--observe-log",
+        action="store_true",
+        help="Read-only continuous observation logging during motion "
+             "(forces motion_trace on; writes Log/obs/<stamp>_<class>_obs.json; "
+             "zero change to arm control; recommend combining with --rt-backend cpp)",
+    )
+    parser.add_argument(
+        "--cam-align",
+        choices=("sw", "hw", "auto"),
+        default=None,
+        help="Override wrist Orbbec D2C align mode in memory (default: 'sw')",
+    )
+    parser.add_argument(
+        "--cam-res",
+        default=None,
+        metavar="WxH@FPS",
+        help="Override wrist camera resolution/FPS in memory (e.g. 848x480@60 or 1280x800@30)",
+    )
+    parser.add_argument(
+        "--cam-sync",
+        action="store_true",
+        help="Enable wrist Orbbec SDK color/depth frame sync (enable_frame_sync)",
+    )
     return parser.parse_args()
+
+
+def _scale_servo_px_for_camera(
+    vs_cfg: Optional[dict[str, Any]],
+    K: np.ndarray,
+    *,
+    color_w: int,
+    color_h: int,
+) -> Optional[dict[str, Any]]:
+    """Scale 1280x720-calibrated S6 pixel anchors in memory to another resolution via K."""
+    ref_w, ref_h = 1280, 720
+    if int(color_w) == ref_w and int(color_h) == ref_h:
+        return None
+    if not isinstance(vs_cfg, dict):
+        return None
+
+    ref_fx, ref_fy = 611.7377, 612.1493
+    ref_cx, ref_cy = 640.2551, 359.6596
+    K_arr = np.asarray(K, dtype=np.float64)
+    fx, fy = float(K_arr[0, 0]), float(K_arr[1, 1])
+    cx, cy = float(K_arr[0, 2]), float(K_arr[1, 2])
+    if fx <= 1.0 or fy <= 1.0:
+        return None
+    sx = fx / ref_fx
+    sy = fy / ref_fy
+
+    def _map_pt(pt: Any) -> list[float]:
+        return [
+            round(cx + (float(pt[0]) - ref_cx) * sx, 2),
+            round(cy + (float(pt[1]) - ref_cy) * sy, 2),
+        ]
+
+    old_gap = vs_cfg.get("finger_gap_px")
+    old_u_mid: Optional[float] = None
+    new_u_mid: Optional[float] = None
+    if isinstance(old_gap, (list, tuple)) and len(old_gap) == 2:
+        old_u_mid = 0.5 * (float(old_gap[0][0]) + float(old_gap[1][0]))
+        new_gap = [_map_pt(old_gap[0]), _map_pt(old_gap[1])]
+        vs_cfg["finger_gap_px"] = new_gap
+        new_u_mid = 0.5 * (new_gap[0][0] + new_gap[1][0])
+
+    if isinstance(vs_cfg.get("ref_px"), (list, tuple)) and len(vs_cfg["ref_px"]) == 2:
+        vs_cfg["ref_px"] = _map_pt(vs_cfg["ref_px"])
+    if vs_cfg.get("max_reassoc_px") is not None:
+        vs_cfg["max_reassoc_px"] = round(max(40.0, float(vs_cfg["max_reassoc_px"]) * sx), 1)
+    if vs_cfg.get("wrap_margin_px") is not None:
+        vs_cfg["wrap_margin_px"] = round(max(1.0, float(vs_cfg["wrap_margin_px"]) * sx), 2)
+
+    return {
+        "old_u_mid": old_u_mid,
+        "new_u_mid": new_u_mid,
+        "sx": round(sx, 4),
+        "sy": round(sy, 4),
+        "finger_gap_px": vs_cfg.get("finger_gap_px"),
+    }
 
 
 def _release_on_q(
@@ -763,10 +843,10 @@ def main() -> int:
         print(f"[Error] {exc}")
         return 2
     cfg = load_config(PROJECT_ROOT / args.config)
-    # --log overrides robot.motion_trace.enabled from the yaml: detailed
-    # recording (500 Hz npz + Log/ image dumps) only happens with the flag.
+    # --log (or --observe-log) overrides robot.motion_trace.enabled: detailed
+    # recording (500 Hz npz) runs whenever either flag is active.
     mt = cfg.setdefault("robot", {}).setdefault("motion_trace", {})
-    mt["enabled"] = bool(args.log)
+    mt["enabled"] = bool(args.log or args.observe_log)
 
     # 20261124-01 T4/T7: resolve planner/rt backends BEFORE any hardware is
     # touched. "cpp" without a buildable _rebot_cpp_core exits here — §0.6
@@ -787,6 +867,9 @@ def main() -> int:
         print(f"[cpp] planner_backend={_resolved_planner_backend} "
               f"rt_backend={_resolved_rt_backend} "
               f"build={_cppb.build_info()}")
+    if args.observe_log and _resolved_rt_backend != "cpp":
+        print("[Obs][WARN] --observe-log 在 rt_backend=python 下运行可能因 GIL "
+              "引起 500 Hz 环抖动；建议搭配 --rt-backend cpp")
 
     # --side: scored + presets.prefer_side in memory only (yaml untouched),
     # then the §2 startup gates — every failure prints the reason and exits 2
@@ -887,9 +970,31 @@ def main() -> int:
         "ready_pose",
         {"x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0, "pitch": 1.2, "yaw": 0.0, "duration": 3.0},
     )
-    cam_cfg = cfg.get("camera", {})
+    cam_cfg = cfg.setdefault("camera", {})
+    if args.cam_res:
+        import re as _re
+        _m = _re.match(r"^\s*(\d+)x(\d+)@(\d+)\s*$", str(args.cam_res))
+        if not _m:
+            print(f"[Error] --cam-res must match WxH@FPS (e.g. 848x480@60), got {args.cam_res!r}")
+            return 2
+        _cw, _ch, _cfps = int(_m.group(1)), int(_m.group(2)), int(_m.group(3))
+        if _cw <= 0 or _ch <= 0 or _cfps <= 0:
+            print(f"[Error] --cam-res values must be > 0, got {args.cam_res!r}")
+            return 2
+        cam_cfg["color_width"] = _cw
+        cam_cfg["color_height"] = _ch
+        cam_cfg["depth_width"] = _cw
+        cam_cfg["depth_height"] = _ch
+        cam_cfg["fps"] = _cfps
+        if (_cw, _ch) != (1280, 720) and args.side:
+            print(f"[Cam] 分辨率已改为 {_cw}x{_ch}@{_cfps}，cam.open() 后将按真实内参 K "
+                  "在内存中自动换算 S6 finger_gap_px")
     print(f"=== Camera: {cam_cfg.get('type')} ===")
     cam = make_camera(cfg)
+    if args.cam_align is not None and hasattr(cam, "set_align_mode"):
+        cam.set_align_mode(args.cam_align)
+    if args.cam_sync and hasattr(cam, "set_frame_sync"):
+        cam.set_frame_sync(True)
 
     last_results: list[Any] = []
     last_grasps: list[GraspPose] = []
@@ -917,6 +1022,7 @@ def main() -> int:
     T_hand_eye: Optional[np.ndarray] = None
     yolo_opts: dict[str, Any] = {}
     live_worker: Optional[_LiveInferWorker] = None
+    _active_obs_recorder: Optional[ContinuousObsRecorder] = None
     _ui_ka: Optional[_MotionUIKeepalive] = None
     robot_ready = False
     estop: Any = None
@@ -933,6 +1039,34 @@ def main() -> int:
         cam.open()
         cam.warm_up(15)
         K = cam.K.astype(np.float32)
+        _meta0 = getattr(cam, "last_frame_meta", None) or {}
+        _c_shape = _meta0.get("color_shape")
+        _d_shape = _meta0.get("depth_shape")
+        if _c_shape and _d_shape and list(_c_shape) != list(_d_shape):
+            print(
+                f"[Error] 相机 Color {_c_shape} 与 Depth {_d_shape} 输出尺寸不一致，"
+                "禁止上电（避免内参 K 尺度错位）"
+            )
+            return 2
+        _act_h, _act_w = (
+            (int(_c_shape[0]), int(_c_shape[1]))
+            if _c_shape else (int(cam_cfg.get("color_height", 720)), int(cam_cfg.get("color_width", 1280)))
+        )
+        _vs_raw = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {}).get("visual_servo")
+        _scaled_vs = _scale_servo_px_for_camera(_vs_raw, K, color_w=_act_w, color_h=_act_h)
+        if _scaled_vs is not None and _scaled_vs.get("new_u_mid") is not None:
+            print(
+                f"[Cam] 已按 {_act_w}x{_act_h} 内参 K 自动换算 S6 finger_gap_px: "
+                f"u_mid {_scaled_vs['old_u_mid']:.1f} -> {_scaled_vs['new_u_mid']:.1f} px "
+                f"(scale={_scaled_vs['sx']:.3f}x)"
+            )
+        if args.cam_align or args.cam_res or args.cam_sync or args.observe_log:
+            print(
+                f"[Camera] active align={getattr(cam, 'active_align_mode', 'unknown')} "
+                f"color={getattr(cam, 'actual_color_profile', None)} "
+                f"depth={getattr(cam, 'actual_depth_profile', None)} "
+                f"sync={bool(args.cam_sync)}"
+            )
 
         cam_type = str(cam_cfg.get("type", "")).lower()
         T_hand_eye, hand_eye_mode = load_hand_eye(PROJECT_ROOT, cam_type)
@@ -3534,6 +3668,108 @@ def main() -> int:
                     continue
 
                 _estop_ctx("G: --teach/--stop grasp" if args.stop else "G: normal grasp")
+                _obs_rec: Optional[ContinuousObsRecorder] = None
+                _obs_stop_hook = stop_hook
+                _obs_pregrasp_adjust_hook = pregrasp_adjust_hook
+                _obs_pre_close_check = pre_close_check
+                _obs_retry_runner = retry_runner
+                _obs_pre_close_photo = pre_close_photo
+                if (
+                    getattr(args, "observe_log", False)
+                    and not args.dry_run
+                    and T_hand_eye is not None
+                    and grasp_driver is not None
+                ):
+                    _obs_model = getattr(grasp_driver, "_model", None)
+                    _obs_ee_fid = getattr(controller, "_end_frame_id", None)
+                    _obs_pin_data = (
+                        _obs_model.createData()
+                        if (_obs_model is not None and hasattr(_obs_model, "createData"))
+                        else None
+                    )
+                    if _obs_pin_data is not None and _obs_ee_fid is not None:
+                        import pinocchio as _pin
+
+                        def _obs_fk_cam2base(q_arm: np.ndarray) -> np.ndarray:
+                            _pad = getattr(grasp_driver, "_pad_q_for_model", None)
+                            if _pad is not None:
+                                _q_full = _pad(_obs_model, q_arm, int(getattr(controller, "_n", 6)))
+                            else:
+                                _q_full = np.zeros(_obs_model.nq, dtype=np.float64)
+                                _q_full[: min(len(q_arm), _obs_model.nq)] = q_arm[: min(len(q_arm), _obs_model.nq)]
+                            _pin.forwardKinematics(_obs_model, _obs_pin_data, _q_full)
+                            _pin.updateFramePlacements(_obs_model, _obs_pin_data)
+                            _T_ee = np.asarray(_obs_pin_data.oMf[_obs_ee_fid].homogeneous, dtype=np.float64)
+                            return compose_cam_to_base_transform(_T_ee, T_hand_eye, cfg)
+                    else:
+                        def _obs_fk_cam2base(_q_arm: np.ndarray) -> np.ndarray:
+                            return _cam_to_base(T_hand_eye, grasp_driver, cfg)
+
+                    def _obs_get_q() -> Optional[np.ndarray]:
+                        _fn = getattr(grasp_driver, "_cached_arm_q", None)
+                        return _fn(poll=False) if _fn is not None else None
+
+                    def _obs_get_stage() -> str:
+                        _tr = getattr(grasp_driver, "_trace", None)
+                        _ms = getattr(_tr, "_marks", None) if _tr is not None else None
+                        if _ms:
+                            return str(_ms[-1].get("label", "motion"))
+                        return "motion"
+
+                    _obs_rec = ContinuousObsRecorder(
+                        cam=cam,
+                        predict_fn=_predict_live,
+                        get_q_fn=_obs_get_q,
+                        fk_cam2base_fn=_obs_fk_cam2base,
+                        get_stage_fn=_obs_get_stage,
+                        erode_px=int(grasp_cfg.get("mask_erode_px", 3)),
+                        min_points=int(grasp_cfg.get("min_cloud_points", 30)),
+                        top_band_m=float(grasp_cfg.get("top_band_m", 0.008)),
+                    )
+                    _active_obs_recorder = _obs_rec
+
+                    def _wrap_obs_pause(fn: Optional[Callable[..., Any]], label: str) -> Optional[Callable[..., Any]]:
+                        if fn is None:
+                            return None
+
+                        def _wrapped(*a: Any, **kw: Any) -> Any:
+                            with _obs_rec.paused(label):
+                                return fn(*a, **kw)
+
+                        return _wrapped
+
+                    _obs_stop_hook = _wrap_obs_pause(stop_hook, "stop_hook")
+                    _obs_pregrasp_adjust_hook = _wrap_obs_pause(pregrasp_adjust_hook, "visual_servo")
+                    _obs_pre_close_check = _wrap_obs_pause(pre_close_check, "pre_close_check")
+                    _obs_retry_runner = _wrap_obs_pause(retry_runner, "retry_runner")
+                    _obs_pre_close_photo = _wrap_obs_pause(pre_close_photo, "pre_close_photo")
+
+                    _seed_xyz = (bf_info or {}).get("object_top_xyz_m")
+                    if _seed_xyz is None and T_cam2base is not None and getattr(best, "position", None) is not None:
+                        _seed_xyz = (
+                            T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64)
+                            + T_cam2base[:3, 3]
+                        ).tolist()
+                    _obs_rec.start_session(
+                        target_class=best.class_name,
+                        seed_base_xyz=_seed_xyz,
+                        K=K,
+                        T_hand_eye=T_hand_eye,
+                        hand_eye_comp_m=(cfg.get("calibration") or {}).get("hand_eye_compensation_m"),
+                        extra_meta={
+                            "rt_backend": _resolved_rt_backend,
+                            "planner_backend": _resolved_planner_backend,
+                            "align_mode": getattr(cam, "active_align_mode", "unknown"),
+                            "color_profile": getattr(cam, "actual_color_profile", None),
+                            "depth_profile": getattr(cam, "actual_depth_profile", None),
+                            "frame_sync": bool(args.cam_sync),
+                            "side": bool(args.side),
+                            "side_mode": side_reobs_cfg.get("side_mode"),
+                        },
+                    )
+                    print(f"[Obs] 只读持续观测已启动 target={best.class_name!r} "
+                          f"(align={getattr(cam, 'active_align_mode', 'unknown')}, "
+                          f"rt={_resolved_rt_backend})")
                 try:
                     _grasp_ok = _execute_grasp(
                         controller,
@@ -3546,10 +3782,10 @@ def main() -> int:
                         finger_half_span_m=float(grasp_cfg.get("finger_half_span_m", 0.0)),
                         pregrasp_offset_m=pregrasp_offset_m,
                         tabletop_rpy=tabletop_rpy,
-                        stop_hook=stop_hook,
-                        pregrasp_adjust_hook=pregrasp_adjust_hook,
-                        pre_close_check=pre_close_check,
-                        retry_runner=retry_runner,
+                        stop_hook=_obs_stop_hook,
+                        pregrasp_adjust_hook=_obs_pregrasp_adjust_hook,
+                        pre_close_check=_obs_pre_close_check,
+                        retry_runner=_obs_retry_runner,
                         max_joint_vel=get_max_joint_vel(cfg),
                         max_joint_jerk=get_max_joint_jerk(cfg),
                         held_out=held_low,
@@ -3586,7 +3822,7 @@ def main() -> int:
                         # --side logging/diagnostics only: execution report
                         # sink + pre-close photo hook (None unless --side).
                         exec_report=exec_report if side_record is not None else None,
-                        pre_close_photo=pre_close_photo,
+                        pre_close_photo=_obs_pre_close_photo,
                         descend_lin_vel_m_s=descend_lin_vel_m_s,
                         to_pregrasp_lin_vel_m_s=to_pregrasp_lin_vel_m_s,
                         to_pregrasp_vel_scale=to_pregrasp_scales["vel_scale"],
@@ -3653,6 +3889,8 @@ def main() -> int:
                             att_failed_keys.append(_vk)
                             print(f"[Attitude] 记录失败候选 {_vk}（下次 G 将按 failed_mode 惩罚）")
                 except EStopAbort:
+                    if _obs_rec is not None:
+                        _obs_rec.stop()
                     stop_record["estop"] = None if estop is None else dict(estop.report)
                     if exec_report is not None:
                         exec_report["status"] = "estop"
@@ -3670,6 +3908,23 @@ def main() -> int:
                     last_display = None
                 _estop_ctx("idle (live view)")
                 trace_rel = _trace_dump_normal(grasp_driver)
+                if _obs_rec is not None:
+                    try:
+                        _obs_stamp = time.strftime("%Y%m%d-%H%M%S")
+                        _obs_cls = best.class_name.replace(" ", "_")
+                        _obs_path = PROJECT_ROOT / "Log" / "obs" / f"{_obs_stamp}_{_obs_cls}_obs.json"
+                        _obs_sum = _obs_rec.stop_and_save(_obs_path, trace_path=trace_rel)
+                        _obs_rel = str(_obs_path.relative_to(PROJECT_ROOT))
+                        print(
+                            f"[Obs] {_obs_rel} (frames={_obs_sum['n_frames']}, "
+                            f"det={_obs_sum['n_detected']}, avg={_obs_sum['avg_hz']} Hz, "
+                            f"infer={_obs_sum['infer_ms_med']} ms, cloud={_obs_sum['cloud_ms_med']} ms)"
+                        )
+                        if side_record is not None:
+                            side_record["obs_log"] = _obs_rel
+                    except Exception as exc:
+                        print(f"[Obs][WARN] 持续观测日志保存失败: {exc}")
+                    _active_obs_recorder = None
                 if side_record is not None and side_dir is not None:
                     # side_record is a shallow copy of stop_record taken
                     # BEFORE the servo hook ran — pull its visual_servo
@@ -3694,9 +3949,14 @@ def main() -> int:
 
     finally:
         # T3/T4 teardown first: unhook UI pumping so the shutdown path below
-        # behaves exactly as before, then stop the infer worker thread.
+        # behaves exactly as before, then stop the infer & obs worker threads.
         _safe_exit_mod._ui_pump_hook = None
         _safe_exit_mod._ui_stage_hook = None
+        if _active_obs_recorder is not None:
+            try:
+                _active_obs_recorder.stop()
+            except Exception:
+                pass
         if live_worker is not None:
             live_worker.close()
         if (

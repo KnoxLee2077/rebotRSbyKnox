@@ -22,14 +22,15 @@ LOCKED = {
 }
 CALIB = {
     "calibrate_global_bridge.py", "calibrate_global_intrinsics.py",
-    "cam_gil_probe.py", "estop_hotkey.py", "measure_gripper_limit.py",
-    "sdo_latency_probe.py", "table_span_measure.py", "tcp_touch_calib.py",
-    "tcp_touch_marker.py", "verify_handeye.py",
+    "cam_gil_probe.py", "estop_hotkey.py", "gemini305_hw_probe.py",
+    "measure_gripper_limit.py", "sdo_latency_probe.py",
+    "table_span_measure.py", "tcp_touch_calib.py", "tcp_touch_marker.py",
+    "verify_handeye.py",
 }
 ANALYSIS = {
-    "friction_identify.py", "ik_center_compare.py", "ik_dataset_export.py",
-    "ik_reach_sweep.py", "j1_friction_identify.py", "motion_trace_report.py",
-    "offline_candidate_check.py", "payload_gravity_fit.py",
+    "continuous_obs_report.py", "friction_identify.py", "ik_center_compare.py",
+    "ik_dataset_export.py", "ik_reach_sweep.py", "j1_friction_identify.py",
+    "motion_trace_report.py", "offline_candidate_check.py", "payload_gravity_fit.py",
     "phase4_direct_gate_audit.py", "profile_cpp_candidates.py", "reach_tilt_sweep.py",
     "teach_bias_analysis.py", "teach_report.py", "z_track_stats.py",
 }
@@ -150,7 +151,7 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 10, "analysis": 14,
+                             {"calib": 11, "analysis": 15,
                               "checks": 37}[d])
 
     def test_all_moved_compile(self):

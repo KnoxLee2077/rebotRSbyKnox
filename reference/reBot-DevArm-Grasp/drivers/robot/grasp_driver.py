@@ -932,7 +932,15 @@ class GraspDriver:
             if v.shape[0] < n or not np.all(np.isfinite(v)):
                 v = np.zeros(n, dtype=np.float64)
             else:
-                v = np.clip(v, -1.5, 1.5)
+                sm_cfg = getattr(self, "_smooth_cfg", None) or {}
+                raw_vclip = sm_cfg.get("vel_ff_max", 1.5)
+                try:
+                    v_clip = float(raw_vclip)
+                except (TypeError, ValueError):
+                    v_clip = 1.5
+                if not math.isfinite(v_clip) or v_clip <= 0.0:
+                    v_clip = 1.5
+                v = np.clip(v, -v_clip, v_clip)
         model = self._model
         q_pad = self._pad_q_for_model(model, q_ref, n)
         v_pad = np.zeros(model.nv, dtype=np.float64)

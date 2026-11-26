@@ -41,7 +41,7 @@ joints:
     model: "rs-06"
     vendor: "robstride"
     MIT:
-      kp: 50.0
+      kp: 55.0
       kd: 3.0
     POS_VEL:
       vel_kp: 12.0
@@ -55,7 +55,7 @@ joints:
     model: "rs-06"
     vendor: "robstride"
     MIT:
-      kp: 150.0
+      kp: 180.0
       kd: 10.0
     POS_VEL:
       vel_kp: 14.0
@@ -69,7 +69,7 @@ joints:
     model: "rs-06"
     vendor: "robstride"
     MIT:
-      kp: 150.0
+      kp: 180.0
       kd: 10.0
     POS_VEL:
       vel_kp: 14.0
