@@ -202,6 +202,11 @@ ALLOWED_LOCAL_MODS = {
         #   关断逐位等价）+ j2..j6 结构占位全部 enabled:false/0.0；
         #   reobserve 新增 direct_s6_advance/direct_outbound_phase_sync/
         #   direct_return_blended_arc:false + direct_descend_line_dev_m:null。
+        # + 20261125-03 T4: 新增 robot.payload（默认 enabled:false，
+        #   120g @ [0.080,-0.003,0.045]m, scale 0.5）运行时腕部负载注入开关。
+        #   + 20261125-03 真机验收：payload 默认改为 enabled:true / scale:1.0。
+        # + 2026-11-26 S6/S7/闭爪提速：visual_servo split_only/0.08s/drain=1/3x jerk/0.25s；
+        #   descend 0.11/0.55/0.08 + side_descend_*_scale(1.25/3.5)；gripper.rs.kd_close: 0.22。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -434,6 +439,9 @@ ALLOWED_LOCAL_MODS = {
         # + 20261125-01: header comment now points at
         #   scripts/calib/estop_hotkey.py (scripts/ three-way reorg;
         #   estop_hotkey.py moved to scripts/calib/)
+        # + 20261125-03 T3: GraspDriver 构造透传 payload=robot_cfg.get("payload")。
+        # + 2026-11-26: 透传 to_pregrasp_vel_scale / to_pregrasp_jerk_scale（observe->pregrasp 独立提速）；
+        #   _servo_side_ptp_move nominal 下限 0.45->0.20 + 透传 side_descend_vel_scale / side_descend_jerk_scale。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -563,7 +571,21 @@ ALLOWED_LOCAL_MODS = {
         # + 20261125-01: gripper re-zero hint now names
         #   scripts/calib/measure_gripper_limit.py (scripts/ three-way
         #   reorg; measure_gripper_limit.py moved to scripts/calib/)
+        # + 20261125-03 T2: GraspDriver.__init__ 新增 payload=None 参数与
+        #   _apply_payload()（运行时注入 self._model 与 controller._model），
+        #   以及 rt_backend=='cpp' 混用 fail-closed 守卫。
+        # + 20261125-04 T2: 删除 rt_backend=='cpp' 与 payload 互斥 raise；
+        #   payload 改由 utils/rt_backend.build_rt_loop_core 调
+        #   RtLoopCore.add_payload 注入，并由既有上电前 g/rnea <1e-9 对拍
+        #   兜底（fail-closed）。
+        # + 2026-11-26: 新增可选校验参数 gripper.kd_close（默认 null=0.5 逐位不变）调节闭爪空行程阻尼。
         "drivers/robot/grasp_driver.py",
+    },
+    "reBotArm_control_py": {
+        # 2026-11-25: J1/J2/J3 MIT kp graded stiffness tuning on this RS rig
+        # (J1 50->80->55 (2026-11-26 退回 55 提阻尼比 ζ1，压 2 Hz 欠阻尼回摆), J2/J3 150->180; kd kept unchanged per AGENTS §4).
+        # All other files in reBotArm_control_py stay byte-locked.
+        "config/rebotarm_rs.yaml",
     },
 }
 
@@ -1314,6 +1336,22 @@ ALLOWED_LOCAL_MODS = {
 #   measure_gripper_limit 提示文案新路径）。tests/ 6 文件 8 处、
 #   scripts/README.md 索引与 tests/test_scripts_layout.py 守护单测
 #   同步落地。
+#
+#   20261125-03 腕部负载运行时重力注入与评估:
+#   reBot-DevArm-Grasp/utils/payload.py — parse_payload / apply_payload /
+#   payload_gravity_delta_regressor (不改锁定 URDF)。
+#   reBot-DevArm-Grasp/scripts/analysis/payload_gravity_fit.py — 只读
+#   trace 负载质量拟合与偏置验收脚本。
+#   tests/test_payload_gravity.py — 7 项离线单测。
+#
+#   20261125-04 T2/T4（C++ 安全上线 + vision_cloud_core）：
+#   cpp_core 绑定拆分与 RtLoopCore.add_payload 见 cpp_core/README.md；
+#   utils/rt_backend.build_rt_loop_core 在上电前把 payload 同步注入 C++。
+#   utils/base_frame_grasp.py / utils/ik_geometry.py 只新增可选 C++ 分发
+#   （默认关闭，显式启用但扩展缺失/过旧即 fail-closed）；上游锁定
+#   utils/transforms.py 零字节改动，canonicalize/euler/mat4 的 Python
+#   参考实现继续保留为对拍基准。
+#
 
 
 def main() -> int:

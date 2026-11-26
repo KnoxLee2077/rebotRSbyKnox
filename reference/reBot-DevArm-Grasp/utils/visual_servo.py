@@ -33,6 +33,7 @@ from utils.transforms import pose6d_to_mat4
 AXES = ("xy", "xyz")
 OFFSET_SOURCES = ("hand_eye", "pixel_ref")
 SERVO_MODES = ("iterative", "oneshot")
+ONESHOT_CONFIRM_MODES = ("always", "split_only")
 
 
 class ServoConfigError(ValueError):
@@ -104,6 +105,10 @@ class ServoConfig:
     # caller retreats to ready instead of blind-pushing. Default False
     # keeps the incumbent target_lost->grasp-anyway contract identical.
     oneshot_retreat_on_target_lost: bool = False
+    # 2026-11-26 S6 丝滑对正：always = 原逻辑（每次对正后都停稳重拍确认）；
+    # split_only = 非折半（|dy|<=oneshot_limit_m）单步对正直入 S7、免确认帧与二次来回微调；
+    # 折半大偏差仍走 iter_1+step_2，但跳过纯诊断的 iter_2 复拍。
+    oneshot_confirm_mode: str = "always"
 
 
 def _is_number(val: Any) -> bool:
@@ -396,6 +401,20 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
     else:
         oneshot_retreat_on_target_lost = False
 
+    raw_confirm_mode = cfg.get("oneshot_confirm_mode", "always")
+    if raw_confirm_mode is None:
+        oneshot_confirm_mode = "always"
+    elif (
+        not isinstance(raw_confirm_mode, str)
+        or raw_confirm_mode not in ONESHOT_CONFIRM_MODES
+    ):
+        raise ServoConfigError(
+            f"oneshot_confirm_mode: 仅允许 {ONESHOT_CONFIRM_MODES}，"
+            f"当前为 {raw_confirm_mode!r}"
+        )
+    else:
+        oneshot_confirm_mode = raw_confirm_mode
+
     return ServoConfig(
         enabled=enabled,
         convergence_threshold_m=conv,
@@ -432,6 +451,7 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
         oneshot_max_jerk_rad_s3=oneshot_max_jerk,
         oneshot_depth_fallback=oneshot_depth_fallback,
         oneshot_retreat_on_target_lost=oneshot_retreat_on_target_lost,
+        oneshot_confirm_mode=oneshot_confirm_mode,
     )
 
 
@@ -2167,7 +2187,7 @@ def run_visual_servo(
                             result_applied = False
                             reason = Termination.IK_FAILED
                             return _make_result()
-                    dur_1 = min(max(float(cfg.move_duration_s), 0.3), 1.0)
+                    dur_1 = min(max(float(cfg.move_duration_s), 0.20), 1.0)
                     # Phase-4 T4: split runs move centre-first at the
                     # landing backoff (the far clearance keeps the tilted
                     # body off the front edge); the advance only merges on
@@ -2215,7 +2235,15 @@ def run_visual_servo(
                         )
                         return _make_result()
                     ctx.wait_motion(dur_1)
-                    dwell1 = _dwell_oneshot(cfg.oneshot_settle_s)
+                    _skip_confirm_1 = (
+                        cfg.oneshot_confirm_mode == "split_only"
+                        and not split_pending
+                    )
+                    dwell1 = (
+                        None
+                        if _skip_confirm_1
+                        else _dwell_oneshot(cfg.oneshot_settle_s)
+                    )
                     cum = step_1.copy()
                     cum_norm = float(np.linalg.norm(step_1))
                     pre_moved = True
@@ -2257,6 +2285,11 @@ def run_visual_servo(
                         f"{np.round(step_1 * 1000, 1).tolist()}mm"
                         + ("（半步，待确认帧）" if split_pending else "")
                     )
+                    if _skip_confirm_1:
+                        _show_annotated(vis0, "SERVO: CENTERED")
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
                     # ---- iter_1: confirmation frame — the operator sees the
                     # re-centred jaw and the residual is re-measured from a
                     # fresh frame, never extrapolated.
@@ -2547,7 +2580,14 @@ def run_visual_servo(
                         reason = Termination.CONVERGED
                         return _make_result()
                     ctx.wait_motion(dur_1)
-                    dwell2 = _dwell_oneshot(cfg.oneshot_settle_s)
+                    _skip_final_confirm = (
+                        cfg.oneshot_confirm_mode == "split_only"
+                    )
+                    dwell2 = (
+                        None
+                        if _skip_final_confirm
+                        else _dwell_oneshot(cfg.oneshot_settle_s)
+                    )
                     cum = cum + step_2
                     cum_norm = float(np.linalg.norm(cum))
                     land_adv_done = land_adv_done or bool(
@@ -2587,6 +2627,10 @@ def run_visual_servo(
                         "[Servo] oneshot-2d: 残余补齐移动 "
                         f"{np.round(step_2 * 1000, 1).tolist()}mm"
                     )
+                    if _skip_final_confirm:
+                        converged = True
+                        reason = Termination.CONVERGED
+                        return _make_result()
                     # ---- iter_2: final confirmation frame after the
                     # top-up — logged + previewed, residual recorded.
                     iterations_done = 3

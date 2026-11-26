@@ -381,17 +381,25 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
 
   const double d_j1 = std::abs(dq_j1[0]);
   double T_j1;
-  if (d_j1 >= cfg.j1_min_phase_deg * kDeg2Rad)
-    T_j1 = std::max(kS5VelPeak * d_j1 / cfg.j1_v_escape, cfg.j1_min_dur_s);
-  else
-    T_j1 = std::max(cfg.j1_short_min_dur_s,
-                    std::sqrt(kS5AccPeak * d_j1 / cfg.j1_phase_acc_cap));
+  if (d_j1 >= cfg.j1_min_phase_deg * kDeg2Rad) {
+    T_j1 = std::max({kS5VelPeak * d_j1 / cfg.j1_v_escape,
+                     kS5VelPeak * d_j1 / cfg.max_vel[0],
+                     std::sqrt(kS5AccPeak * d_j1 / cfg.j1_phase_acc_cap),
+                     cfg.j1_min_dur_s});
+  } else {
+    T_j1 = std::max({cfg.j1_short_min_dur_s,
+                     kS5VelPeak * d_j1 / cfg.max_vel[0],
+                     std::sqrt(kS5AccPeak * d_j1 / cfg.j1_phase_acc_cap)});
+  }
 
   const double t_arm0 = cfg.fold_start_frac * T_lift;
-  const double t_j10 = T_lift;
+  auto calc_t_j10 = [&](double T_f) {
+    return std::max(T_lift, t_arm0 + T_f - T_j1);
+  };
 
   auto gen = [&](double T_f, Eigen::MatrixXd& Q, Eigen::MatrixXd& V,
                  Eigen::MatrixXd& A) {
+    const double t_j10 = calc_t_j10(T_f);
     const double T_total = std::max({T_lift, t_arm0 + T_f, t_j10 + T_j1});
     const int rows = int(std::ceil(T_total / cfg.dt)) + 1;
     Q.resize(rows, n);
@@ -426,6 +434,7 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
     T_fold *= cfg.fold_stretch_factor;
   }
 
+  const double t_j10 = calc_t_j10(T_fold);
   res.t_lift = T_lift;
   res.t_arm0 = t_arm0;
   res.t_fold = T_fold;

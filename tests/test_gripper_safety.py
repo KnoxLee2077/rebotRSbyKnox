@@ -23,7 +23,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "reference" / "reBot-DevArm-Grasp"))
 
-from drivers.robot.grasp_driver import GraspDriver  # noqa: E402
+from drivers.robot.grasp_driver import (  # noqa: E402
+    DEFAULT_GRIPPER_KD_CLOSE,
+    GraspDriver,
+    _parse_gripper_kd_close,
+)
 from utils.gripper_contact import GripperContactEstimator  # noqa: E402
 
 
@@ -343,6 +347,38 @@ class TestGripperSafety(unittest.TestCase):
         d.grasp(force=0.5)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], 2.0)
+
+    def test_kd_close_parse_and_closing_emit(self):
+        """Optional gripper.kd_close defaults to 0.5, validates [0.05, 5.0],
+        and drives CLOSING MIT kd without relaxing tau_max."""
+        import yaml
+
+        self.assertEqual(_parse_gripper_kd_close(None), DEFAULT_GRIPPER_KD_CLOSE)
+        self.assertAlmostEqual(_parse_gripper_kd_close(0.22), 0.22)
+        for bad in (0.0, 0.04, 5.1, -0.2, "0.2", float("nan"), True):
+            with self.assertRaises(ValueError, msg=f"kd_close={bad!r}"):
+                _parse_gripper_kd_close(bad)
+
+        d = _driver()
+        d._kd_close = _parse_gripper_kd_close(0.22)
+        d._state = d._STATE_CLOSING
+        d._start_pos = 2.0
+        d._meas[0] = 1.8
+        d._meas[1] = -2.5
+        d.gripper_tick(0.002)
+        _pos, _vel, kp, kd, tau = d.sent[-1]
+        self.assertEqual(kp, 0.0)
+        self.assertAlmostEqual(kd, 0.22)
+        self.assertLessEqual(abs(tau), 1.5)
+
+        cfg_path = (
+            Path(__file__).resolve().parent.parent
+            / "reference" / "reBot-DevArm-Grasp" / "config" / "default.yaml"
+        )
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        rs = cfg["robot"]["gripper"]["rs"]
+        self.assertAlmostEqual(float(rs["kd_close"]), 0.22)
+        self.assertAlmostEqual(float(rs["tau_max"]), 1.5)
 
 
 if __name__ == "__main__":

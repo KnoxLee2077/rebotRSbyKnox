@@ -131,8 +131,9 @@ from utils.grasp_flow import (  # re-export: tests/ scripts patch scripts.main.*
     _move_ready_g, parse_j1lead_config, set_j1lead_config, _trace_mark,
     rotate_j1_to_rad, _j1_aim_at_ready, parse_side_reobserve_cfg,
     parse_descend_lin_vel_m_s, parse_to_pregrasp_lin_vel_m_s,
+    parse_to_pregrasp_scales,
     parse_descend_min_duration_s, parse_descend_ease_out_alpha,
-    parse_settle_s, parse_side_descend)
+    parse_settle_s, parse_side_descend, parse_side_descend_scales)
 import utils.global_cam_bridge as gcb  # 2026-11-23-06: global desk cam bridge
 from utils.side_gates import build_side_env, side_confirm_prompt  # --side safety layer
 from utils.teach_flow import (
@@ -998,6 +999,7 @@ def main() -> int:
         # to_pregrasp_lin_vel_m_s: null = legacy 2.0 s nominal; >0 plans the
         # current->pregrasp leg at that TCP speed (ValueError on bad value).
         to_pregrasp_lin_vel_m_s = parse_to_pregrasp_lin_vel_m_s(grasp_cfg)
+        to_pregrasp_scales = parse_to_pregrasp_scales(grasp_cfg)
         # descend_min_duration_s: null = no floor (legacy nominal); >0 clamps
         # the descend duration up from below (ValueError on bad value).
         descend_min_duration_s = parse_descend_min_duration_s(grasp_cfg)
@@ -1011,6 +1013,7 @@ def main() -> int:
         # --side S7 柔刹组（默认 null = 沿用全局值）: PTP 段线速度/时长
         # 下限/末端 settle，只作用关节空间推入，不动全局 descend 语义。
         side_descend = parse_side_descend(grasp_cfg)
+        side_descend_scales = parse_side_descend_scales(grasp_cfg)
         # robot.motion_limits.max_joint_vel_rad_s startup gate: null = uniform
         # exec_joint_vel fallback; positive scalar / length-6 positive array =
         # uniform / per-joint cap. Illegal values raise ValueError here —
@@ -1117,6 +1120,7 @@ def main() -> int:
             trace_config=robot_cfg.get("motion_trace"),
             friction_ff=robot_cfg.get("friction_ff"),
             inertia_ff=robot_cfg.get("inertia_ff"),
+            payload=robot_cfg.get("payload"),
             deep_check_config=robot_cfg.get("deep_check"),
         )
         grasp_driver.start()
@@ -2099,8 +2103,8 @@ def main() -> int:
                         except Exception as exc:
                             print(f"[Side][J1-Aim][WARN] ready_cfg "
                                   f"更新失败（{exc}）")
-                        # 排空 2 帧驱动缓存（转腰途中的旧画面）再正式重拍
-                        for _ in range(2):
+                        # 排空 4 帧驱动缓存（2026-11-26：配合 0.12s settle 共 ~0.29s，彻底排净 Orbbec SW_MODE ~200-250ms 旧帧）再正式重拍
+                        for _ in range(4):
                             cam.get_frame()
                         _c_aim, _d_aim = cam.get_frame()
                         _aim_best = None
@@ -2186,6 +2190,16 @@ def main() -> int:
                     # Step 2 — 以当前实测 q_aim 作唯一种子跑全池选型（与
                     # Step 3 真实起点 100% 同源），原地弹人工确认；无解
                     # /放弃 = 0 下探直接在已刷新的 ready 位重挂 Free-J1。
+                    # 2026-11-26: 在全池选型前异步预开爪（与 ~1.7s 选型并行），
+                    # 消除首把在直飞前干等 ~1.93s 开爪。
+                    if grasp_driver is not None and not args.dry_run:
+                        try:
+                            grasp_driver.open_gripper(
+                                distance_m=float(FULL_OPEN_M), wait=False)
+                        except TypeError:
+                            pass
+                        except Exception as exc:
+                            print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 前同步开爪")
                     ik_check, q_seed = _ik_chain_for_plan(
                         controller, ready_cfg,
                         min_joint_margin_rad=_ik_margin)
@@ -2404,6 +2418,23 @@ def main() -> int:
                     # 短名单精修（~30-50 ms，免二次确认；近距漏检则沿用首帧）。
                     _estop_ctx("G: re-observe move")
                     try:
+                        # 2026-11-26: ready->observe 飞行同时异步预开爪，消除首把在
+                        # observe 到位后干等 ~1.93 s 开爪的停顿（_execute_grasp 仍做
+                        # wait=True 到位校验）。
+                        if grasp_driver is not None and not args.dry_run:
+                            try:
+                                _pre_open_m = float(plan_jaw_opening(
+                                    float(getattr(best, "jaw_width_m", 0.0) or 0.0),
+                                    startup_retry_cfg.jaw_margin_m,
+                                    startup_retry_cfg.min_open_m,
+                                    FULL_OPEN_M,
+                                )[0])
+                                grasp_driver.open_gripper(
+                                    distance_m=_pre_open_m, wait=False)
+                            except TypeError:
+                                pass
+                            except Exception as exc:
+                                print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 前同步开爪")
                         reobserve_record = _reobserve(
                             controller, cam, model, grasp_driver, yolo_opts, K,
                             depth_quantile, obj_est, best.class_name,
@@ -3115,7 +3146,7 @@ def main() -> int:
                                 controller,
                                 grasp_driver,
                                 pose6d_to_mat4(*p6d),
-                                nominal_s=max(float(dur), 0.45),
+                                nominal_s=max(float(dur), 0.20),
                                 max_joint_vel=get_max_joint_vel(cfg),
                                 max_line_dev_m=0.006,
                                 table_z_m=eff_table_z_m,
@@ -3558,6 +3589,8 @@ def main() -> int:
                         pre_close_photo=pre_close_photo,
                         descend_lin_vel_m_s=descend_lin_vel_m_s,
                         to_pregrasp_lin_vel_m_s=to_pregrasp_lin_vel_m_s,
+                        to_pregrasp_vel_scale=to_pregrasp_scales["vel_scale"],
+                        to_pregrasp_jerk_scale=to_pregrasp_scales["jerk_scale"],
                         descend_min_duration_s=descend_min_duration_s,
                         descend_ease_out_alpha=descend_ease_out_alpha,
                         pregrasp_settle_s=pregrasp_settle_s,
@@ -3582,6 +3615,8 @@ def main() -> int:
                         side_descend_lin_vel_m_s=side_descend["lin_vel_m_s"],
                         side_descend_min_duration_s=side_descend["min_duration_s"],
                         side_descend_settle_s=side_descend["settle_s"],
+                        side_descend_vel_scale=side_descend_scales["vel_scale"],
+                        side_descend_jerk_scale=side_descend_scales["jerk_scale"],
                         # T3 实际夹爪行程：候选 jaw_width_m + 标定 margin，
                         # 未标定时 plan_jaw_opening 回 FULL_OPEN_M（=旧全开）。
                         # 与伺服 jaw_is_full_open 共用 _planned_jaw_open_m。

@@ -96,7 +96,7 @@ class SideModeConfigTests(unittest.TestCase):
                 encoding="utf-8"))
         reobs = cfg["grasp_pipeline"]["grasp"]["reobserve"]
         self.assertEqual(reobs["side_mode"], "reobserve")
-        self.assertEqual(reobs["j1_aim_min_delta_deg"], 8.0)
+        self.assertEqual(reobs["j1_aim_min_delta_deg"], 5.0)
         # frozen safety constants — the task book's untouched red lines
         vs = cfg["grasp_pipeline"]["grasp"]["visual_servo"]
         self.assertEqual(vs["cumulative_limit_m"], 0.030)
@@ -111,6 +111,7 @@ class SideModeConfigTests(unittest.TestCase):
             self.assertIs(out["direct_s6_advance"], False)
             self.assertIs(out["direct_outbound_phase_sync"], False)
             self.assertIs(out["direct_return_blended_arc"], False)
+            self.assertEqual(out["direct_return_vel_scale"], 1.0)
             self.assertIsNone(out["direct_descend_line_dev_m"])
         cfg = yaml.safe_load(
             (GRASP_ROOT / "config" / "default.yaml").read_text(
@@ -118,9 +119,125 @@ class SideModeConfigTests(unittest.TestCase):
         out = grasp_flow.parse_side_reobserve_cfg(
             cfg["grasp_pipeline"]["grasp"]["reobserve"])
         self.assertIs(out["direct_s6_advance"], False)
-        self.assertIs(out["direct_outbound_phase_sync"], False)
-        self.assertIs(out["direct_return_blended_arc"], False)
-        self.assertIsNone(out["direct_descend_line_dev_m"])
+        self.assertIs(out["direct_outbound_phase_sync"], True)
+        self.assertIs(out["direct_return_blended_arc"], True)
+        self.assertAlmostEqual(out["direct_return_vel_scale"], 1.55)
+        self.assertAlmostEqual(out["direct_descend_line_dev_m"], 0.004)
+
+    def test_observe_speedup_cfg_defaults_and_bounds(self):
+        for reobs in (None, {}, {"observe_nominal_s": None,
+                                 "observe_vel_scale": None,
+                                 "observe_jerk_scale": None}):
+            out = grasp_flow.parse_side_reobserve_cfg(reobs)
+            self.assertEqual(out["observe_nominal_s"], 2.0)
+            self.assertEqual(out["observe_vel_scale"], 1.0)
+            self.assertEqual(out["observe_jerk_scale"], 1.0)
+        out = grasp_flow.parse_side_reobserve_cfg(
+            {"observe_nominal_s": 1.0, "observe_vel_scale": 1.25,
+             "observe_jerk_scale": 2.5})
+        self.assertEqual(out["observe_nominal_s"], 1.0)
+        self.assertEqual(out["observe_vel_scale"], 1.25)
+        self.assertEqual(out["observe_jerk_scale"], 2.5)
+        for key, bad_vals in (
+            ("observe_nominal_s", (0.0, -0.5, 10.1, True, float("nan"))),
+            ("observe_vel_scale", (0.0, -1.0, 2.1, True, float("inf"))),
+            ("observe_jerk_scale", (0.0, -1.0, 5.1, True, float("nan"))),
+        ):
+            for val in bad_vals:
+                with self.assertRaises(ValueError, msg=f"{key}={val!r}"):
+                    grasp_flow.parse_side_reobserve_cfg({key: val})
+
+    def test_shipped_default_yaml_observe_speedup(self):
+        cfg = yaml.safe_load(
+            (GRASP_ROOT / "config" / "default.yaml").read_text(
+                encoding="utf-8"))
+        self.assertEqual(cfg["robot"]["motion_smoothing"]["vel_ff_max"], 2.7)
+        out = grasp_flow.parse_side_reobserve_cfg(
+            cfg["grasp_pipeline"]["grasp"]["reobserve"])
+        self.assertEqual(out["observe_nominal_s"], 1.0)
+        self.assertEqual(out["observe_vel_scale"], 1.4)
+        self.assertEqual(out["observe_jerk_scale"], 3.5)
+
+    def test_shipped_default_yaml_side_confirm_disabled(self):
+        cfg = yaml.safe_load(
+            (GRASP_ROOT / "config" / "default.yaml").read_text(
+                encoding="utf-8"))
+        self.assertIs(
+            cfg["grasp_pipeline"]["grasp"]["attitude_select"]["side_confirm"],
+            False)
+
+    def test_open_gripper_wait_flag(self):
+        from drivers.robot.grasp_driver import GraspDriver
+        drv = GraspDriver.__new__(GraspDriver)
+        drv._angle_open = 4.8
+        drv._open_lo = 0.0
+        drv._open_hi = 4.8
+        drv._ensure_running = mock.Mock()
+        drv._estop_check = mock.Mock()
+        drv._set_position_target = mock.Mock()
+        drv._wait_until = mock.Mock(return_value=True)
+        drv._position_done = mock.Mock(return_value=True)
+
+        drv.open_gripper(distance_m=0.090, wait=False)
+        drv._set_position_target.assert_called_once()
+        drv._wait_until.assert_not_called()
+
+        drv._set_position_target.reset_mock()
+        drv.open_gripper(distance_m=0.090)
+        drv._set_position_target.assert_called_once()
+        drv._wait_until.assert_called_once_with(drv._position_done, 3.0)
+
+    def test_reobserve_joint_ptp_applies_observe_scales(self):
+        ctrl = mock.MagicMock()
+        ctrl.move_to_traj.return_value = False
+        drv = mock.MagicMock()
+        v_base = np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5], dtype=np.float64)
+        j_base = np.array([5.6, 12.1, 7.4, 7.5, 12.2, 9.2], dtype=np.float64)
+        calls = []
+
+        def fake_ptp(controller, grasp_driver, T_goal, **kw):
+            calls.append(kw)
+            return False
+
+        with mock.patch.object(grasp_flow, "_pregrasp_ptp",
+                               side_effect=fake_ptp):
+            grasp_flow._reobserve(
+                ctrl, None, None, drv, {}, np.eye(3), 0.75,
+                np.array([0.30, -0.15, 0.05]), "block", np.eye(4), {},
+                {"cam_dist_m": 0.27},
+                observe_joint_ptp=True,
+                max_joint_vel=v_base,
+                max_joint_jerk=j_base,
+            )
+            grasp_flow._reobserve(
+                ctrl, None, None, drv, {}, np.eye(3), 0.75,
+                np.array([0.30, -0.15, 0.05]), "block", np.eye(4), {},
+                {"cam_dist_m": 0.27, "observe_nominal_s": 1.0,
+                 "observe_vel_scale": 1.25, "observe_jerk_scale": 2.5},
+                observe_joint_ptp=True,
+                max_joint_vel=v_base,
+                max_joint_jerk=j_base,
+            )
+            grasp_flow._reobserve(
+                ctrl, None, None, drv, {}, np.eye(3), 0.75,
+                np.array([0.30, -0.15, 0.05]), "block", np.eye(4), {},
+                {"cam_dist_m": 0.27, "observe_nominal_s": 1.0,
+                 "observe_vel_scale": 1.25, "observe_jerk_scale": 2.5},
+                observe_joint_ptp=True,
+                max_joint_vel=0.9,
+                max_joint_jerk=None,
+            )
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]["nominal_s"], 2.0)
+        np.testing.assert_allclose(calls[0]["max_joint_vel"], v_base)
+        np.testing.assert_allclose(calls[0]["max_joint_jerk"], j_base)
+        self.assertEqual(calls[1]["nominal_s"], 1.0)
+        np.testing.assert_allclose(calls[1]["max_joint_vel"], v_base * 1.25)
+        np.testing.assert_allclose(calls[1]["max_joint_jerk"], j_base * 2.5)
+        self.assertEqual(calls[2]["nominal_s"], 1.0)
+        self.assertAlmostEqual(calls[2]["max_joint_vel"], 0.9 * 1.25)
+        self.assertIsNone(calls[2]["max_joint_jerk"])
 
     def test_direct_switches_validation(self):
         """Non-bool switches and out-of-range / non-null-able line-dev
@@ -140,6 +257,14 @@ class SideModeConfigTests(unittest.TestCase):
         out = grasp_flow.parse_side_reobserve_cfg(
             {"direct_descend_line_dev_m": 0.004})
         self.assertAlmostEqual(out["direct_descend_line_dev_m"], 0.004)
+        for bad in (0.0, -1.0, 2.5, True, float("nan"), "1.55"):
+            with self.assertRaises(ValueError, msg=f"ret_scale={bad!r}"):
+                grasp_flow.parse_side_reobserve_cfg(
+                    {"direct_return_vel_scale": bad})
+        self.assertAlmostEqual(
+            grasp_flow.parse_side_reobserve_cfg(
+                {"direct_return_vel_scale": 1.55})["direct_return_vel_scale"],
+            1.55)
 
 
 # ---------------------------------------------------------------------------

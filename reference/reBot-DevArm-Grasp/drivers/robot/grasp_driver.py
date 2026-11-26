@@ -34,6 +34,25 @@ _REBOT_REPO_NAME = "reBotArm_control_py"
 _DEFAULT_REBOT_REPO = _CAMERAWS_ROOT / "sdk" / _REBOT_REPO_NAME
 
 GRIPPER_MAX_DISTANCE_M = 0.09
+DEFAULT_GRIPPER_KD_CLOSE = 0.5
+
+
+def _parse_gripper_kd_close(raw: Any) -> float:
+    """Validate optional ``robot.gripper.<arm>.kd_close`` (2026-11-26):
+    null/omitted -> 0.5 (legacy viscous damping); finite float in [0.05, 5.0]
+    adjusts free-close speed without changing static close_torque / tau_max."""
+    if raw is None:
+        return DEFAULT_GRIPPER_KD_CLOSE
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            f"gripper.kd_close must be null or a finite number in [0.05, 5.0], got {raw!r}"
+        )
+    f = float(raw)
+    if not math.isfinite(f) or not (0.05 <= f <= 5.0):
+        raise ValueError(
+            f"gripper.kd_close must be null or a finite number in [0.05, 5.0], got {raw!r}"
+        )
+    return f
 
 
 @dataclass(frozen=True)
@@ -178,7 +197,7 @@ class GraspDriver:
         self._arrive_tol = 0.12
         self._kp_move = 5.0
         self._kd_move = 1.0
-        self._kd_close = 0.5
+        self._kd_close = _parse_gripper_kd_close(gcfg.get("kd_close", None))
         self._stall_vel = 0.05
         self._startup_dist = 0.30
         # Contact detection for CLOSING (utils/gripper_contact.py):
@@ -1576,7 +1595,7 @@ class GraspDriver:
         raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
         return float(np.clip(raw_target, self._open_lo, self._open_hi))
 
-    def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0) -> None:
+    def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0, wait: bool = True) -> None:
         self._ensure_running()
         self._estop_check()
         d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
@@ -1587,8 +1606,9 @@ class GraspDriver:
         )
 
         self._set_position_target(target)
-        self._wait_until(self._position_done, timeout)
-        self._estop_check()
+        if wait:
+            self._wait_until(self._position_done, timeout)
+            self._estop_check()
 
     def grasp(self, force: Optional[float] = None, timeout: float = 5.0) -> bool:
         self._ensure_running()

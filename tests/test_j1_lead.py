@@ -183,6 +183,16 @@ class J1LeadConfigTests(unittest.TestCase):
     def test_enabled_valid_ok(self):
         self.assertEqual(grasp_flow.parse_j1lead_config({"j1_lead": JL}), JL)
 
+    def test_invalid_j1_jerk_scale_and_acc_cap_raises(self):
+        for key in ("j1_jerk_scale", "j1_acc_cap", "fold_vel_scale"):
+            for bad in (0.0, -1.0, True, "fast", float("nan"), float("inf")):
+                cfg = {"enabled": True, "min_delta_deg": 3.0, "j1_vel_rad_s": 1.40, key: bad}
+                with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
+                    grasp_flow.parse_j1lead_config({"j1_lead": cfg})
+        ok_cfg = {"enabled": True, "min_delta_deg": 3.0, "j1_vel_rad_s": 1.40,
+                  "j1_jerk_scale": 5.0, "j1_acc_cap": 3.5, "fold_vel_scale": 1.50}
+        self.assertEqual(grasp_flow.parse_j1lead_config({"j1_lead": ok_cfg}), ok_cfg)
+
 
 class J1LeadUnitTests(unittest.TestCase):
     """_j1_lead decision + trajectory-shape tests on the real URDF model."""
@@ -1032,6 +1042,86 @@ class StiffenMarkRestTests(unittest.TestCase):
             _override, ok = tf._stiffen_j1_and_update_ready(
                 None, ctrl, drv, cfg, ready_cfg, None, log=lambda s: None)
         self.assertTrue(ok)
+
+
+class J1LeadSpeedScaleTests(unittest.TestCase):
+    """2026-11-26: verify j1_vel_rad_s=0.95 + j1_jerk_scale=3.5 + j1_acc_cap=2.5
+    speeds up J1 moves while respecting velocity and acceleration caps, and
+    keeps legacy behavior unchanged when omitted."""
+
+    P75 = [5.6, 12.1, 7.4, 7.5, 12.2, 9.2]
+
+    def test_j1_jerk_scale_and_acc_cap_speed_up_10deg(self):
+        ctrl = FakeController(np.zeros(6))
+        chk = grasp_flow.make_controller_ik_check(ctrl)
+        q_ready = np.asarray(chk(pose6d_to_mat4(*READY6), np.zeros(6)), dtype=np.float64)
+        q_start = q_ready.copy()
+        q_start[0] += np.radians(10.5)
+        q1_goal = float(q_ready[0])
+
+        jl_legacy = {"enabled": True, "min_delta_deg": 3.0, "j1_vel_rad_s": 0.65}
+        jl_fast = {"enabled": True, "min_delta_deg": 3.0, "j1_vel_rad_s": 0.95,
+                   "j1_jerk_scale": 3.5, "j1_acc_cap": 2.5}
+
+        def _capture(jl):
+            c = FakeController(q_start)
+            d = FakeDriver([])
+            cap = []
+
+            def fake_rp(controller, grasp_driver, Q, wd, stop_s, label):
+                cap.append(np.asarray(Q, dtype=np.float64).copy())
+                return None
+
+            with mock.patch.object(grasp_flow, "_run_path", side_effect=fake_rp), \
+                    mock.patch.object(grasp_flow, "_exit_clearance_planner", return_value=object()), \
+                    mock.patch.object(grasp_flow, "_home_leg_clearance", return_value=None):
+                ok = grasp_flow.rotate_j1_to_rad(
+                    c, d, q1_goal, jl, max_joint_jerk=self.P75, label="[j1-aim]")
+            self.assertTrue(ok)
+            Q = cap[0]
+            dur = (len(Q) - 1) * 0.01
+            vj = float(np.max(np.abs(np.diff(Q[:, 0])) / 0.01))
+            aj = float(np.max(np.abs(np.diff(Q[:, 0], n=2)) / 0.01 ** 2))
+            return dur, vj, aj
+
+        dur_leg, vj_leg, _ = _capture(jl_legacy)
+        dur_fast, vj_fast, aj_fast = _capture(jl_fast)
+        self.assertLess(dur_fast, dur_leg * 0.75,
+                        f"expected >=25% speedup, got fast={dur_fast:.2f}s vs leg={dur_leg:.2f}s")
+        self.assertGreater(vj_fast, vj_leg)
+        self.assertLessEqual(vj_fast, 0.95 + 1e-6)
+        self.assertLessEqual(aj_fast, 2.55)
+
+    def test_j1_180_ceiling_tier_passes_verify_traj_on_40_and_60deg(self):
+        ctrl = FakeController(np.zeros(6))
+        chk = grasp_flow.make_controller_ik_check(ctrl)
+        q_ready = np.asarray(chk(pose6d_to_mat4(*READY6), np.zeros(6)), dtype=np.float64)
+        q1_goal = float(q_ready[0])
+        jl_ceil = {"enabled": True, "min_delta_deg": 3.0, "j1_vel_rad_s": 1.80,
+                   "j1_jerk_scale": 7.5, "j1_acc_cap": 3.9}
+        for deg in (40.0, 60.0):
+            q_start = q_ready.copy()
+            q_start[0] += np.radians(deg)
+            c = FakeController(q_start)
+            d = FakeDriver([])
+            cap = []
+
+            def fake_rp(controller, grasp_driver, Q, wd, stop_s, label):
+                cap.append(np.asarray(Q, dtype=np.float64).copy())
+                return None
+
+            with mock.patch.object(grasp_flow, "_run_path", side_effect=fake_rp), \
+                    mock.patch.object(grasp_flow, "_exit_clearance_planner", return_value=object()), \
+                    mock.patch.object(grasp_flow, "_home_leg_clearance", return_value=None):
+                ok = grasp_flow.rotate_j1_to_rad(
+                    c, d, q1_goal, jl_ceil, max_joint_jerk=self.P75, label="[j1-aim]")
+            self.assertTrue(ok, f"{deg} deg move rejected")
+            Q = cap[0]
+            vj = float(np.max(np.abs(np.diff(Q[:, 0])) / 0.01))
+            aj = float(np.max(np.abs(np.diff(Q[:, 0], n=2)) / 0.01 ** 2))
+            self.assertGreater(vj, 1.25)
+            self.assertLessEqual(vj, 1.80 + 1e-6)
+            self.assertLessEqual(aj, 3.95)
 
 
 if __name__ == "__main__":

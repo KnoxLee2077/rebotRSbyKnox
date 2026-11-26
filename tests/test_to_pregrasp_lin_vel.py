@@ -29,8 +29,10 @@ from utils.grasp_flow import (  # noqa: E402
     _execute_grasp,
     _retry_grasp,
     parse_to_pregrasp_lin_vel_m_s,
+    parse_to_pregrasp_scales,
     to_pregrasp_nominal_s,
 )
+from utils.camera_utils import load_config  # noqa: E402
 from utils.transforms import pose6d_to_mat4  # noqa: E402
 import utils.grasp_flow as gf  # noqa: E402
 
@@ -147,6 +149,76 @@ class NominalReplacesDurationTests(unittest.TestCase):
         self.assertTrue(ok)
         (pre_pose, pre_dur), _ = ctrl.calls
         self.assertAlmostEqual(pre_dur, 2.0, places=9)
+
+
+class PregraspScaleTests(unittest.TestCase):
+    def test_parse_defaults_and_bounds(self):
+        for cfg in (None, {}, {"to_pregrasp_vel_scale": None,
+                               "to_pregrasp_jerk_scale": None}):
+            out = parse_to_pregrasp_scales(cfg)
+            self.assertEqual(out, {"vel_scale": 1.0, "jerk_scale": 1.0})
+        out = parse_to_pregrasp_scales(
+            {"to_pregrasp_vel_scale": 1.25, "to_pregrasp_jerk_scale": 2.5})
+        self.assertEqual(out, {"vel_scale": 1.25, "jerk_scale": 2.5})
+        for key, bad_vals in (
+            ("to_pregrasp_vel_scale", (0.0, -0.5, 2.1, True, float("nan"), "1")),
+            ("to_pregrasp_jerk_scale", (0.0, -1.0, 5.1, True, float("inf"), "2")),
+        ):
+            for bad in bad_vals:
+                with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
+                    parse_to_pregrasp_scales({key: bad})
+
+    def test_shipped_default_yaml_values(self):
+        cfg = load_config(GRASP_ROOT / "config" / "default.yaml")
+        g = cfg["grasp_pipeline"]["grasp"]
+        self.assertAlmostEqual(parse_to_pregrasp_lin_vel_m_s(g), 0.30)
+        self.assertEqual(
+            parse_to_pregrasp_scales(g),
+            {"vel_scale": 1.75, "jerk_scale": 3.5},
+        )
+
+    def test_execute_grasp_signature_defaults(self):
+        params = inspect.signature(_execute_grasp).parameters
+        self.assertEqual(params["to_pregrasp_vel_scale"].default, 1.0)
+        self.assertEqual(params["to_pregrasp_jerk_scale"].default, 1.0)
+
+    def test_execute_grasp_scales_pregrasp_only_not_descend(self):
+        ctrl, drv = _Ctrl(), _Drv()
+        v_base = np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5], dtype=np.float64)
+        j_base = np.array([5.6, 12.1, 7.4, 7.5, 12.2, 9.2], dtype=np.float64)
+        ptp_calls = []
+        close_calls = []
+
+        def fake_ptp(controller, grasp_driver, T_goal, **kw):
+            ptp_calls.append(kw)
+            return True
+
+        def fake_close(controller, grasp_driver, grasp6d, pre6d, *a, **kw):
+            close_calls.append({"max_joint_vel": kw.get("max_joint_vel"),
+                                "max_joint_jerk": kw.get("max_joint_jerk"),
+                                "args": a})
+            return {"ok": True, "status": "holding"}
+
+        with mock.patch.object(gf, "_pregrasp_ptp", side_effect=fake_ptp), \
+                mock.patch.object(gf, "_attempt_close", side_effect=fake_close), \
+                mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(gf, "_move_ready_g"):
+            ok = _execute_grasp(
+                ctrl, drv, GRASP6D, PRE6D, {}, False,
+                max_joint_vel=v_base,
+                max_joint_jerk=j_base,
+                pregrasp_joint_ptp=True,
+                to_pregrasp_lin_vel_m_s=0.15,
+                to_pregrasp_vel_scale=1.25,
+                to_pregrasp_jerk_scale=2.5,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(ptp_calls), 1)
+        np.testing.assert_allclose(ptp_calls[0]["max_joint_vel"], v_base * 1.25)
+        np.testing.assert_allclose(ptp_calls[0]["max_joint_jerk"], j_base * 2.5)
+        self.assertEqual(len(close_calls), 1)
+        np.testing.assert_allclose(close_calls[0]["max_joint_vel"], v_base)
+        np.testing.assert_allclose(close_calls[0]["max_joint_jerk"], j_base)
 
 
 if __name__ == "__main__":

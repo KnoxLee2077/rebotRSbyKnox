@@ -46,6 +46,7 @@ from utils.ordinary_grasp import GraspPose  # noqa: E402
 from utils.transforms import pose6d_to_mat4  # noqa: E402
 from utils.visual_servo import (  # noqa: E402
     ServoConfig,
+    ServoConfigError,
     ServoContext,
     ServoLogger,
     Termination,
@@ -430,7 +431,10 @@ class OneshotSideIsolationTests(unittest.TestCase):
             cfg["grasp_pipeline"]["grasp"].get("visual_servo"))
         self.assertEqual(vs.mode, "oneshot")
         self.assertAlmostEqual(vs.oneshot_limit_m, 0.018)
-        self.assertAlmostEqual(vs.oneshot_settle_s, 0.15)
+        self.assertAlmostEqual(vs.oneshot_settle_s, 0.08)
+        self.assertEqual(vs.oneshot_confirm_mode, "split_only")
+        self.assertEqual(vs.oneshot_drain_frames, 1)
+        self.assertAlmostEqual(vs.move_duration_s, 0.25)
         self.assertTrue(vs.oneshot_non_top)
         # 2026-11-22 --side S6 task book T3: explicit pregrasp align on +
         # the two-step cumulative budget widened to 30 mm.
@@ -1889,6 +1893,86 @@ class Phase3ServoTests(unittest.TestCase):
             print(f"  {r[0]} it{r[1]}: old={r[2] * 1000:+.2f}mm "
                   f"new={r[3] * 1000:+.2f}mm "
                   f"u_cpx={r[4]:.1f} u_obj={r[5]:.1f}")
+
+
+class OneshotConfirmModeTests(unittest.TestCase):
+    """2026-11-26 S6 smooth align: oneshot_confirm_mode='split_only' skips the
+    redundant confirm frame + post-move settle on single-step alignments
+    (|dy|<=oneshot_limit_m), while split >18mm alignments still run iter_1 +
+    step_2 and skip only the diagnostic iter_2 confirm."""
+
+    def test_parse_oneshot_confirm_mode(self):
+        self.assertEqual(parse_servo_config({}).oneshot_confirm_mode, "always")
+        self.assertEqual(
+            parse_servo_config({"oneshot_confirm_mode": None}).oneshot_confirm_mode,
+            "always",
+        )
+        self.assertEqual(
+            parse_servo_config({"oneshot_confirm_mode": "split_only"}).oneshot_confirm_mode,
+            "split_only",
+        )
+        for bad in ("never", 1, True):
+            with self.assertRaises(ServoConfigError, msg=f"bad={bad!r}"):
+                parse_servo_config({"oneshot_confirm_mode": bad})
+
+    def test_split_only_non_split_skips_confirm_frame(self):
+        zg = SIDE_GRASP6D[2]
+        target0 = _side_target0()
+        z_meas = zg + 0.015
+        B = np.array([target0[0], target0[1] + 0.011, z_meas])
+        still_calls: list[float] = []
+        with tempfile.TemporaryDirectory() as td:
+            world = SceneWorld([B, B], SIDE_PRE6D[:3])
+            fm = FakeMove(world)
+            res = _run_side(
+                world,
+                fm,
+                _side_cfg(
+                    oneshot_align_move=True,
+                    oneshot_drain_frames=0,
+                    oneshot_settle_s=0.08,
+                    oneshot_confirm_mode="split_only",
+                ),
+                td=td,
+                wait_still=lambda s: still_calls.append(float(s)) or {"elapsed_s": s, "ptp_deg": 0.01, "settled": True},
+                grasps_fn=lambda *_a, **_k: _scene_grasps(world),
+            )
+            self.assertEqual(res.reason, Termination.CONVERGED)
+            self.assertTrue(res.pre_moved)
+            self.assertEqual(len(fm.calls), 1)
+            self.assertEqual(res.iterations, 1)
+            self.assertEqual(len(still_calls), 1, "pre-frame settle runs once; post-move confirm settle skipped")
+            np.testing.assert_allclose(np.asarray(res.offset), np.array([0.0, 0.011, 0.0]), atol=1e-9)
+
+    def test_split_only_split_runs_step2_and_skips_final_confirm(self):
+        zg = SIDE_GRASP6D[2]
+        target0 = _side_target0()
+        z_meas = zg + 0.015
+        B = np.array([target0[0], target0[1] + 0.024, z_meas])
+        still_calls: list[float] = []
+        with tempfile.TemporaryDirectory() as td:
+            world = SceneWorld([B, B, B, B], SIDE_PRE6D[:3])
+            fm = FakeMove(world)
+            res = _run_side(
+                world,
+                fm,
+                _side_cfg(
+                    oneshot_align_move=True,
+                    oneshot_drain_frames=0,
+                    oneshot_settle_s=0.08,
+                    cumulative_limit_m=0.030,
+                    oneshot_confirm_mode="split_only",
+                ),
+                td=td,
+                wait_still=lambda s: still_calls.append(float(s)) or {"elapsed_s": s, "ptp_deg": 0.01, "settled": True},
+                grasps_fn=lambda *_a, **_k: _scene_grasps(world),
+            )
+            self.assertEqual(res.reason, Termination.CONVERGED)
+            self.assertTrue(res.pre_moved)
+            self.assertEqual(len(fm.calls), 2, "24 mm split still executes step_1 + step_2")
+            self.assertEqual(res.iterations, 2, "diagnostic iter_2 confirm frame skipped")
+            self.assertEqual(len(still_calls), 2, "dwell0 + dwell1 before confirm; dwell2 skipped")
+            np.testing.assert_allclose(np.asarray(res.offset), np.array([0.0, 0.024, 0.0]), atol=1e-9)
 
 
 if __name__ == "__main__":

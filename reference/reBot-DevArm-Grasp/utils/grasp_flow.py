@@ -407,6 +407,66 @@ def parse_to_pregrasp_lin_vel_m_s(
     return float(raw)
 
 
+def _scale_limit(val: Any, scale: float) -> Any:
+    """Scale scalar or sequence motion limit without mutating caller inputs."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple, np.ndarray)):
+        return np.asarray(val, dtype=np.float64) * float(scale)
+    return float(val) * float(scale)
+
+
+def _parse_stage_scales(
+    grasp_cfg: Optional[dict[str, Any]],
+    prefix: str,
+) -> dict[str, float]:
+    """Shared validator for ``<prefix>_{vel,jerk}_scale`` (2026-11-26):
+    null/omitted -> 1.0 (legacy limits unchanged). Bool / NaN / Inf /
+    out-of-range refuse at startup."""
+    g = grasp_cfg or {}
+    out: dict[str, float] = {}
+    for suffix, out_key, hi in (
+        ("vel_scale", "vel_scale", 2.0),
+        ("jerk_scale", "jerk_scale", 5.0),
+    ):
+        cfg_key = f"{prefix}_{suffix}"
+        raw = g.get(cfg_key, None)
+        if raw is None:
+            out[out_key] = 1.0
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(
+                f"grasp_pipeline.grasp.{cfg_key} must be null or a number, "
+                f"got {raw!r}"
+            )
+        f = float(raw)
+        if not math.isfinite(f) or not (0.0 < f <= hi):
+            raise ValueError(
+                f"grasp_pipeline.grasp.{cfg_key} must be in (0.0, {hi}], "
+                f"got {f!r}"
+            )
+        out[out_key] = f
+    return out
+
+
+def parse_to_pregrasp_scales(
+    grasp_cfg: Optional[dict[str, Any]],
+) -> dict[str, float]:
+    """grasp_pipeline.grasp.to_pregrasp_{vel,jerk}_scale (2026-11-26):
+    null/omitted -> 1.0 (legacy observe->pregrasp limits unchanged).
+    Bool / NaN / Inf / out-of-range refuse at startup."""
+    return _parse_stage_scales(grasp_cfg, "to_pregrasp")
+
+
+def parse_side_descend_scales(
+    grasp_cfg: Optional[dict[str, Any]],
+) -> dict[str, float]:
+    """grasp_pipeline.grasp.side_descend_{vel,jerk}_scale (2026-11-26):
+    null/omitted -> 1.0 (legacy S7 joint-PTP descend limits unchanged).
+    Bool / NaN / Inf / out-of-range refuse at startup."""
+    return _parse_stage_scales(grasp_cfg, "side_descend")
+
+
 def to_pregrasp_nominal_s(
     start6d: tuple[float, ...],
     pregrasp6d: tuple[float, ...],
@@ -456,6 +516,21 @@ def _j1lead_full_cfg() -> dict[str, Any]:
     return _J1LEAD_CFG
 
 
+def _scale_j1_jerk(max_joint_jerk: Optional[Any],
+                   j1_jerk_scale: Optional[Any]) -> Optional[Any]:
+    """Scale only J1's jerk cap by ``j1_jerk_scale`` when both are present."""
+    if max_joint_jerk is None or j1_jerk_scale is None:
+        return max_joint_jerk
+    scale = float(j1_jerk_scale)
+    if isinstance(max_joint_jerk, (int, float, np.integer, np.floating)) \
+            and not isinstance(max_joint_jerk, (bool, np.bool_)):
+        return float(max_joint_jerk) * scale
+    arr = np.asarray(max_joint_jerk, dtype=np.float64).copy()
+    if arr.ndim >= 1 and arr.shape[0] >= 1:
+        arr[0] *= scale
+    return arr
+
+
 def parse_j1lead_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """Validate grasp_pipeline.grasp.j1_lead at startup. ``enabled: true``
     with a null parameter is a ValueError — null is not treated as 0."""
@@ -469,6 +544,15 @@ def parse_j1lead_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[dict[st
             if jl.get(k) is None:
                 raise ValueError(
                     f"grasp_pipeline.grasp.j1_lead.enabled is true but {k} is null")
+    for k in ("j1_jerk_scale", "j1_acc_cap", "fold_vel_scale"):
+        v = jl.get(k)
+        if v is not None:
+            if isinstance(v, (bool, np.bool_)) or not isinstance(
+                    v, (int, float, np.integer, np.floating)):
+                raise ValueError(f"grasp_pipeline.grasp.j1_lead.{k} must be numeric")
+            fv = float(v)
+            if not math.isfinite(fv) or fv <= 0.0:
+                raise ValueError(f"grasp_pipeline.grasp.j1_lead.{k} must be > 0")
     return jl
 
 
@@ -500,7 +584,14 @@ def parse_side_reobserve_cfg(
         raise ValueError(
             f"reobserve.side_mode: 仅允许 {SIDE_MODES}，当前为 {mode!r}")
 
-    def _num(key: str, default: float, lo: float, *, lo_incl: bool = True) -> float:
+    def _num(
+        key: str,
+        default: float,
+        lo: float,
+        *,
+        lo_incl: bool = True,
+        hi: Optional[float] = None,
+    ) -> float:
         v = reobs.get(key)
         if v is None:
             return float(default)
@@ -512,6 +603,8 @@ def parse_side_reobserve_cfg(
         if (lo_incl and f < lo) or (not lo_incl and f <= lo):
             rel = ">=" if lo_incl else ">"
             raise ValueError(f"reobserve.{key}: {f} 越界（要求 {rel} {lo}）")
+        if hi is not None and f > hi:
+            raise ValueError(f"reobserve.{key}: {f} 越界（要求 <= {hi}）")
         return f
 
     def _bool(key: str) -> bool:
@@ -548,11 +641,21 @@ def parse_side_reobserve_cfg(
         "direct_front_clear_m": _num(
             "direct_front_clear_m", 0.020, 0.0, lo_incl=False),
         "direct_land_max_m": _num("direct_land_max_m", 0.076, 0.058),
+        # 2026-11-26 ready->observe 独立提速（仅作用于 observe_joint_ptp；
+        # null/省略时与旧行为 2.0s / 1.0x / 1.0x 逐位一致）
+        "observe_nominal_s": _num(
+            "observe_nominal_s", 2.0, 0.0, lo_incl=False, hi=10.0),
+        "observe_vel_scale": _num(
+            "observe_vel_scale", 1.0, 0.0, lo_incl=False, hi=2.0),
+        "observe_jerk_scale": _num(
+            "observe_jerk_scale", 1.0, 0.0, lo_incl=False, hi=5.0),
         # 20261124-04 T5: three independent gray switches, ALL default
         # False at merge — the reobserve main chain stays byte-identical.
         "direct_s6_advance": _bool("direct_s6_advance"),
         "direct_outbound_phase_sync": _bool("direct_outbound_phase_sync"),
         "direct_return_blended_arc": _bool("direct_return_blended_arc"),
+        "direct_return_vel_scale": _num(
+            "direct_return_vel_scale", 1.0, 0.0, lo_incl=False, hi=2.0),
         "direct_descend_line_dev_m": _line_dev(),
     }
 
@@ -650,6 +753,10 @@ def rotate_j1_to_rad(
     max_acc = float(mcfg.get("max_joint_acc", 4.0))
     max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
 
+    j1_jerk_scale = jl.get("j1_jerk_scale")
+    j1_acc_cap = jl.get("j1_acc_cap")
+    eff_acc = min(max_acc, float(j1_acc_cap)) if j1_acc_cap is not None else max_acc
+
     qb = qa.copy()
     qb[0] = q1_goal
     adq = abs(dq)
@@ -657,9 +764,10 @@ def rotate_j1_to_rad(
     # longer of the two limits, then measure the real samples and bump T
     # until the J1 peak stays under j1_vel_rad_s.
     T = max(1.875 * adq / max(v_peak, 1e-6),
-            math.sqrt(5.77 * adq / max(max_acc, 1e-6)))
+            math.sqrt(5.77 * adq / max(eff_acc, 1e-6)))
     # 2026-11-23 Phase-2 T2: global P75 jerk floor (None = legacy).
-    T = _apply_jerk_floor(T, qa, qb, max_joint_jerk, "j1-lead")
+    T = _apply_jerk_floor(
+        T, qa, qb, _scale_j1_jerk(max_joint_jerk, j1_jerk_scale), "j1-lead")
     Q = _minjerk_traj(qa, qb, T)
     for _ in range(8):
         vj = float(np.max(np.abs(np.diff(Q[:, 0])) / 0.01)) if len(Q) > 1 else 0.0
@@ -668,6 +776,8 @@ def rotate_j1_to_rad(
         T *= (vj / v_peak) * 1.03 if vj > 0.0 else 1.5
         Q = _minjerk_traj(qa, qb, T)
 
+    eff_max_vel = max(max_vel, v_peak * 1.05)
+    eff_max_step = max(max_step, v_peak * 0.01 * 1.05)
     try:
         from utils.estop import verify_traj
         model = controller._model
@@ -675,7 +785,7 @@ def rotate_j1_to_rad(
         hi = np.asarray(model.upperPositionLimit[:n], dtype=np.float64)
         ok, why, _stats = verify_traj(
             np.asarray(Q, dtype=np.float64), qa,
-            max_step_rad=max_step, max_vel=max_vel, max_acc=max_acc,
+            max_step_rad=eff_max_step, max_vel=eff_max_vel, max_acc=max_acc,
             lo=lo, hi=hi)
     except Exception as exc:
         ok, why = False, f"verify_traj 异常 {exc}"
@@ -917,7 +1027,7 @@ def _cpp_traj_cfg(
         "jerk_cap": (np.zeros(n) if jerk_cap is None
                      else np.asarray(jerk_cap, dtype=np.float64)[:n]),
         "phase_sync": bool(phase_sync),
-        "v_escape": np.array([0.42, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        "v_escape": np.array([1.10, 0.0, 0.0, 0.0, 0.0, 0.0]),
         "min_phase_deg": 5.0,
         "min_phase_dur_s": 0.55,
         "phase_acc_cap": 2.2,
@@ -1016,6 +1126,13 @@ def _pregrasp_ptp(
              .get("ik_candidates") or {}).get("motion") or {})
     max_acc = float(mcfg.get("max_joint_acc", 4.0))
     max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
+    caps = (_as_joint_vel_limits(max_joint_vel, n)
+            if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
+            else np.full(n, float(max_joint_vel)))
+    # 2026-11-26: allow the per-joint velocity cap (e.g. J4 ~2.1 rad/s under
+    # observe_vel_scale=1.40) instead of false-rejecting at 1.0 deg/10ms
+    # (=1.745 rad/s) and falling back to slow j1_lead + Cartesian move.
+    eff_max_step = max(max_step, float(np.max(caps)) * 0.01 * 1.05)
 
     pts = None
     Vc = Ac = None
@@ -1036,7 +1153,7 @@ def _pregrasp_ptp(
                     np.asarray(q_seed, dtype=np.float64)[:n],
                     _cpp_traj_cfg(
                         bun, nominal_s=nominal_s, max_vel=max_joint_vel,
-                        max_acc=max_acc, max_step_rad=max_step,
+                        max_acc=max_acc, max_step_rad=eff_max_step,
                         has_jerk_cap=max_joint_jerk is not None,
                         jerk_cap=max_joint_jerk, phase_sync=True,
                         max_line_dev_m=(float(max_line_dev_m)
@@ -1086,13 +1203,7 @@ def _pregrasp_ptp(
             return False
     pts = np.asarray(pts, dtype=np.float64)
 
-    if Vc is not None:
-        # Native path: line-dev / per-joint peaks / limits / densify +
-        # checkPointsBatch all ran inside plan_phase_sync_ptp already.
-        caps = (_as_joint_vel_limits(max_joint_vel, n)
-                if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
-                else np.full(n, float(max_joint_vel)))
-    elif max_line_dev_m is not None:
+    if Vc is None and max_line_dev_m is not None:
         # 2026-11-22 --side task book T3: on the pregrasp->grasp push-in the
         # TCP must track the straight FK(qa)->FK(qb) line — a joint min-jerk
         # that bows sideways sweeps the block off the table. Uniformly
@@ -1142,9 +1253,6 @@ def _pregrasp_ptp(
     # their max): duration was sized so no joint exceeds its own cap.
     if Vc is None:
         try:
-            caps = (_as_joint_vel_limits(max_joint_vel, n)
-                    if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
-                    else np.full(n, float(max_joint_vel)))
             peaks = (np.max(np.abs(np.diff(pts, axis=0)) / 0.01, axis=0)
                      if len(pts) > 1 else np.zeros(n))
             over = peaks - caps
@@ -1164,7 +1272,7 @@ def _pregrasp_ptp(
             hi = np.asarray(model.upperPositionLimit[:n], dtype=np.float64)
             ok, why, _st = verify_traj(
                 pts, qa,
-                max_step_rad=max_step, max_vel=float(np.max(caps)),
+                max_step_rad=eff_max_step, max_vel=float(np.max(caps)),
                 max_acc=max_acc, lo=lo, hi=hi)
         except Exception as exc:
             ok, why = False, f"verify_traj 异常 {exc}"
@@ -1246,15 +1354,22 @@ def _move_ready_blended(
             float(ready_cfg.get("pitch", 1.2)), float(ready_cfg.get("yaw", 0.0)))
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
         mcfg = ((gcfg.get("ik_candidates") or {}).get("motion") or {})
+        reobs = (gcfg.get("reobserve") or {})
+        ret_scale = float(reobs.get("direct_return_vel_scale") or 1.0)
+        base_caps = (_as_joint_vel_limits(max_joint_vel, n)
+                     if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
+                     else np.full(n, float(max_joint_vel)))
+        scaled_caps = base_caps * ret_scale
+        max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
+        eff_max_step = max(max_step, float(np.max(scaled_caps)) * 0.01 * 1.05)
         res = bun["core"].plan_blended_lift_return(
             T_ready, qa, q_seed,
             _cpp_traj_cfg(
                 bun,
                 pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.062)),
-                max_vel=max_joint_vel,
+                max_vel=scaled_caps,
                 max_acc=float(mcfg.get("max_joint_acc", 4.0)),
-                max_step_rad=math.radians(
-                    float(mcfg.get("max_joint_step_deg", 1.0)))))
+                max_step_rad=eff_max_step))
     except Exception as exc:
         print(f"[Blended] C++ 规划异常（{exc}）——回退原链")
         return None
@@ -1405,7 +1520,8 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
                     .get("stop_decel_s", 0.15)))
 
     def _checked_leg(q_from: np.ndarray, q_to: np.ndarray, dur: float,
-                     label: str) -> Optional[str]:
+                     label: str, *, leg_max_vel: Optional[float] = None,
+                     leg_max_step: Optional[float] = None) -> Optional[str]:
         """verify_traj + clearance on one leg -> failure string or None.
         Trajectory generation lives in the caller; a leg with duration ~0
         (already at the target) skips silently."""
@@ -1413,8 +1529,9 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
         try:
             ok, why, _stats = verify_traj(
                 np.asarray(Q, dtype=np.float64), np.asarray(q_from, dtype=np.float64),
-                max_step_rad=max_step, max_vel=max_vel, max_acc=max_acc,
-                lo=lo, hi=hi)
+                max_step_rad=(max_step if leg_max_step is None else leg_max_step),
+                max_vel=(max_vel if leg_max_vel is None else leg_max_vel),
+                max_acc=max_acc, lo=lo, hi=hi)
         except Exception as exc:
             return f"verify_traj 异常 {exc}"
         if not ok:
@@ -1434,12 +1551,24 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
     qb_fold[1:] = q_ready[1:]
     adq_fold = float(np.max(np.abs(qb_fold[1:] - qa[1:])))
     if adq_fold > 1e-6:
-        T1 = max(1.875 * adq_fold / max(max_vel, 1e-6),
+        fold_scale = jl.get("fold_vel_scale")
+        fold_vel = max_vel * float(fold_scale) if fold_scale is not None else max_vel
+        T1 = max(1.875 * adq_fold / max(fold_vel, 1e-6),
                  math.sqrt(5.77 * adq_fold / max(max_acc, 1e-6)))
         # 2026-11-23 Phase-2 T2: ready-fold gets the same global jerk floor
         # (measured 133 deg/s^2 on J2 pre-fix); lengthen-only, never cuts.
-        T1 = _apply_jerk_floor(T1, qa, qb_fold, max_joint_jerk, "ready-fold")
-        reason = _checked_leg(qa, qb_fold, T1, "[ready-fold]")
+        fold_jerk = max_joint_jerk
+        if fold_scale is not None and max_joint_jerk is not None:
+            if isinstance(max_joint_jerk, (int, float, np.integer, np.floating)) \
+                    and not isinstance(max_joint_jerk, (bool, np.bool_)):
+                fold_jerk = float(max_joint_jerk) * 3.5
+            else:
+                fold_jerk = np.asarray(max_joint_jerk, dtype=np.float64) * 3.5
+        T1 = _apply_jerk_floor(T1, qa, qb_fold, fold_jerk, "ready-fold")
+        reason = _checked_leg(
+            qa, qb_fold, T1, "[ready-fold]",
+            leg_max_vel=(max(max_vel, fold_vel * 1.05) if fold_scale is not None else None),
+            leg_max_step=(max(max_step, fold_vel * 0.01 * 1.05) if fold_scale is not None else None))
         if reason is not None:
             print(f"[J1-lead] 收臂段 {reason}——走原回位")
             return False
@@ -1448,20 +1577,27 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
 
     # Leg 2: J1 alone to q_ready[0] at j1_vel_rad_s — same speed cap as
     # _j1_lead (min-jerk peak = 1.875*dq/T, bump T until it fits).
+    j1_jerk_scale = jl.get("j1_jerk_scale")
+    j1_acc_cap = jl.get("j1_acc_cap")
+    eff_j1_acc = min(max_acc, float(j1_acc_cap)) if j1_acc_cap is not None else max_acc
     qb_home = qb_fold.copy()
     qb_home[0] = q_ready[0]
     adq1 = abs(float(qb_home[0] - qb_fold[0]))
     T2 = max(1.875 * adq1 / max(v_peak, 1e-6),
-             math.sqrt(5.77 * adq1 / max(max_acc, 1e-6)))
+             math.sqrt(5.77 * adq1 / max(eff_j1_acc, 1e-6)))
     # 2026-11-23 Phase-2 T2: ready-j1 — the measured 228.3 deg/s^2 leg.
-    T2 = _apply_jerk_floor(T2, qb_fold, qb_home, max_joint_jerk, "ready-j1")
+    T2 = _apply_jerk_floor(
+        T2, qb_fold, qb_home, _scale_j1_jerk(max_joint_jerk, j1_jerk_scale), "ready-j1")
     for _ in range(8):
         Q2 = _minjerk_traj(qb_fold, qb_home, T2)
         vj = float(np.max(np.abs(np.diff(Q2[:, 0])) / 0.01)) if len(Q2) > 1 else 0.0
         if vj <= v_peak:
             break
         T2 *= (vj / v_peak) * 1.03 if vj > 0.0 else 1.5
-    reason = _checked_leg(qb_fold, qb_home, T2, "[ready-j1]")
+    reason = _checked_leg(
+        qb_fold, qb_home, T2, "[ready-j1]",
+        leg_max_vel=max(max_vel, v_peak * 1.05),
+        leg_max_step=max(max_step, v_peak * 0.01 * 1.05))
     if reason is not None:
         print(f"[J1-lead] J1 回转段 {reason}——走原回位")
         return False
@@ -1630,6 +1766,9 @@ def _attempt_close(
     # push-in. None keeps the strict 0.003 m guard byte-identical; a
     # configured value only applies when push_dist_m > 0.065.
     direct_descend_line_dev_m: Optional[float] = None,
+    # 2026-11-26: S7 --side joint-PTP 独立速度/急动度倍率（默认 1.0 不变）
+    side_descend_vel_scale: float = 1.0,
+    side_descend_jerk_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Descend to ``grasp6d``, run ``pre_close_check``, and close the gripper (no ready return)."""
     print("[Grasp] Move to grasp")
@@ -1702,9 +1841,10 @@ def _attempt_close(
         try:
             _ptp_done = _pregrasp_ptp(
                 controller, grasp_driver, pose6d_to_mat4(*grasp6d),
-                nominal_s=ptp_dur, max_joint_vel=max_joint_vel,
+                nominal_s=ptp_dur,
+                max_joint_vel=_scale_limit(max_joint_vel, side_descend_vel_scale),
                 max_line_dev_m=_line_dev, table_z_m=table_z_m,
-                max_joint_jerk=max_joint_jerk,
+                max_joint_jerk=_scale_limit(max_joint_jerk, side_descend_jerk_scale),
                 label="pregrasp→grasp")
         except EStopAbort:
             raise
@@ -2357,9 +2497,18 @@ def _execute_grasp(
     direct_return_blended_arc: bool = False,
     direct_descend_line_dev_m: Optional[float] = None,
     pregrasp_land_advanced_fn: Optional[Callable[[], bool]] = None,
+    # 2026-11-26: observe->pregrasp 独立速度/急动度倍率（默认 1.0 逐位不变，
+    # 不影响后续 S6/S7/抬升/回位）。
+    to_pregrasp_vel_scale: float = 1.0,
+    to_pregrasp_jerk_scale: float = 1.0,
+    # 2026-11-26: S7 关节空间推入独立速度/急动度倍率（默认 1.0 逐位不变）。
+    side_descend_vel_scale: float = 1.0,
+    side_descend_jerk_scale: float = 1.0,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
+    _pre_mjv = _scale_limit(max_joint_vel, to_pregrasp_vel_scale)
+    _pre_mjk = _scale_limit(max_joint_jerk, to_pregrasp_jerk_scale)
 
     def _ptp_table_z() -> Optional[float]:
         """Clearance-check table height for the joint PTP legs: the live
@@ -2505,7 +2654,7 @@ def _execute_grasp(
             ik_check = make_controller_ik_check(controller)
             T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp)
             T_goal = pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp)
-            safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nom, max_joint_vel=max_joint_vel)
+            safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nom, max_joint_vel=_pre_mjv)
             if safe_dur is not None and info.get("extended"):
                 print(f"[Motion] 预抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
             return safe_dur
@@ -2542,7 +2691,7 @@ def _execute_grasp(
         try:
             if _j1_lead(controller, grasp_driver,
                         pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp), j1lead,
-                        max_joint_jerk=max_joint_jerk):
+                        max_joint_jerk=_pre_mjk):
                 dur_re = _pre_dur()
                 if dur_re is None:
                     # With the PTP leg enabled a failed Cartesian re-plan is
@@ -2564,14 +2713,14 @@ def _execute_grasp(
     # the wrist ~110 deg (J4) through the Jacobian bottleneck — measured
     # reversals. Any PTP skip/failure falls back to the plain move_to_traj.
     _ptp_done = False
-    if pregrasp_joint_ptp:
+    if pregrasp_joint_ptp and not _ptp_done:
         _trace_mark(grasp_driver, "to_pregrasp_ptp")
         try:
             _ptp_done = _pregrasp_ptp(
                 controller, grasp_driver,
                 pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp),
-                nominal_s=nom, max_joint_vel=max_joint_vel,
-                max_joint_jerk=max_joint_jerk,
+                nominal_s=nom, max_joint_vel=_pre_mjv,
+                max_joint_jerk=_pre_mjk,
                 table_z_m=_ptp_table_z(),
                 phase_sync=direct_outbound_phase_sync)
         except EStopAbort:
@@ -2589,7 +2738,7 @@ def _execute_grasp(
             try:
                 if _j1_lead(controller, grasp_driver,
                             pose6d_to_mat4(xp_l, yp_l, zp_l, rxp, ryp, rzp), j1lead,
-                            max_joint_jerk=max_joint_jerk):
+                            max_joint_jerk=_pre_mjk):
                     dur_re = _pre_dur()
                     if dur_re is not None:
                         dur_pre = dur_re
@@ -2731,6 +2880,8 @@ def _execute_grasp(
         side_descend_lin_vel_m_s=side_descend_lin_vel_m_s,
         side_descend_min_duration_s=side_descend_min_duration_s,
         side_descend_settle_s=side_descend_settle_s,
+        side_descend_vel_scale=side_descend_vel_scale,
+        side_descend_jerk_scale=side_descend_jerk_scale,
         max_joint_jerk=max_joint_jerk,
         direct_descend_line_dev_m=direct_descend_line_dev_m,
     )
@@ -2817,13 +2968,13 @@ def _execute_grasp(
             if rep is not None:
                 rep["held_low"] = True
             return bool(attempt_res["ok"])
-        dur_lift = 1.5
+        dur_lift = 0.80
         try:
             q_now = _read_arm_joint_positions(controller)
             T_now = grasp_driver.get_tcp_pose()
             safe_dur, _info = plan_safe_duration(
                 chk[0], q_now, T_now, pose6d_to_mat4(*lift6d),
-                nominal_s=1.5, max_joint_vel=max_joint_vel)
+                nominal_s=0.80, max_joint_vel=max_joint_vel)
             if safe_dur is not None:
                 dur_lift = safe_dur
         except Exception:
@@ -2891,6 +3042,96 @@ def _reobserve(
     skip/failure runs the original move_to_traj unchanged.
     """
     _trace_mark(grasp_driver, "reobserve")
+    obs6d, used_blend = _observe_pose6d(
+        controller, obj_est, reobs, T_hand_eye,
+        side_observe_tilt_deg, side_observe_azimuth_rad,
+        side_observe_azimuth_blend)
+    rec: dict[str, Any] = {"observe6d": obs6d, "used": False}
+    if side_observe_azimuth_rad is not None \
+            and side_observe_tilt_deg is not None \
+            and float(side_observe_tilt_deg) > 0.0:
+        rec["observe_azimuth_blended"] = bool(used_blend)
+    # J1-lead: pre-position J1 for the slow observe move (same convention as
+    # _execute_grasp — a skipped/failed lead runs the original move_to_traj).
+    _maybe_moved = False
+    # 2026-11-22 --side task book T5 (P5): under observe_joint_ptp the
+    # single-axis lead is redundant — the 6-axis min-jerk owns the J1 swing
+    # (the extra lead + hard brake was the measured pre-PTP jolt). The
+    # Cartesian fallback below re-runs the lead in the incumbent order.
+    if (j1lead or {}).get("enabled", False) and not observe_joint_ptp:
+        try:
+            if _j1_lead(controller, grasp_driver, pose6d_to_mat4(*obs6d), j1lead,
+                        max_joint_jerk=max_joint_jerk):
+                _maybe_moved = True
+        except EStopAbort:
+            raise
+        except Exception as exc:
+            print(f"[J1-lead] 观察位预定位异常（{exc}）——走原 move_to_traj")
+    _ptp_done = False
+    if observe_joint_ptp:
+        # ready→observe as a joint-space min-jerk leg: large wrist/elbow
+        # reorientation stays monotone and plan_safe_duration_joint sizes
+        # the duration (the 2.0 s Cartesian nominal had no joint-vel bound).
+        _obs_cfg = parse_side_reobserve_cfg(reobs)
+        _obs_nom = _obs_cfg["observe_nominal_s"]
+        _mjv = 0.9 if max_joint_vel is None else max_joint_vel
+        _mjv_eff = _scale_limit(_mjv, _obs_cfg["observe_vel_scale"])
+        _mjk_eff = _scale_limit(max_joint_jerk, _obs_cfg["observe_jerk_scale"])
+        try:
+            _ptp_done = _pregrasp_ptp(
+                controller, grasp_driver, pose6d_to_mat4(*obs6d),
+                nominal_s=_obs_nom, max_joint_vel=_mjv_eff,
+                max_joint_jerk=_mjk_eff, label="ready→observe")
+        except EStopAbort:
+            raise
+        except Exception as exc:
+            print(f"[PTP] observe 关节段异常（{exc}）——走原 move_to_traj")
+        _maybe_moved = True   # a PTP attempt may have run part of the leg
+    if not _ptp_done:
+        if observe_joint_ptp and (j1lead or {}).get("enabled", False):
+            # PTP fallback: the lead was skipped because the joint leg owns
+            # the J1 swing — restore the incumbent lead-then-move ordering
+            # for the Cartesian leg.
+            try:
+                if _j1_lead(controller, grasp_driver,
+                            pose6d_to_mat4(*obs6d), j1lead,
+                            max_joint_jerk=max_joint_jerk):
+                    _maybe_moved = True
+            except EStopAbort:
+                raise
+            except Exception as exc:
+                print(f"[J1-lead] 观察位预定位异常（{exc}）——走原 move_to_traj")
+        if not controller.move_to_traj(*obs6d, duration=2.0):
+            rec["reason"] = "observe_ik_failed"
+            # Only when a joint leg could already have moved the arm (PTP
+            # attempt, or a completed J1-lead under a PTP plan) is it honest
+            # to say "not at ready anymore" — the plain Cartesian failure
+            # keeps the legacy flag unset.
+            if _maybe_moved and observe_joint_ptp:
+                rec["moved_to_observe"] = True
+            return rec
+        _wait_motion(controller, 2.0)
+    # The arm really is at the observe pose now — the pregrasp leg after
+    # this starts HERE, not at ready (main.py then passes
+    # pregrasp_j1lead=False into _execute_grasp).
+    rec["moved_to_observe"] = True
+    return _reobserve_detect(
+        cam, model, grasp_driver, yolo_opts, K, depth_quantile,
+        obj_est, cls_name, T_hand_eye, cfg, reobs, rec)
+
+
+def _observe_pose6d(
+    controller: Any,
+    obj_est: np.ndarray,
+    reobs: dict[str, Any],
+    T_hand_eye: np.ndarray,
+    side_observe_tilt_deg: Optional[float],
+    side_observe_azimuth_rad: Optional[float],
+    side_observe_azimuth_blend: float,
+) -> tuple[tuple[float, ...], bool]:
+    """Observe target pose6d + azimuth-blend flag — the selection rules of
+    _reobserve lifted out verbatim (tilted side_observe_pose_for, azimuth
+    blend, single-seed IK back-stop to pure radial)."""
     used_blend = False
     if side_observe_tilt_deg is not None and float(side_observe_tilt_deg) > 0.0:
         # --side: camera looks from behind/above along the approach radial
@@ -2928,71 +3169,26 @@ def _reobserve(
                 pass
     else:
         obs6d = observe_pose_for(obj_est, float(reobs.get("cam_dist_m", 0.27)), T_hand_eye)
-    rec: dict[str, Any] = {"observe6d": obs6d, "used": False}
-    if side_observe_azimuth_rad is not None \
-            and side_observe_tilt_deg is not None \
-            and float(side_observe_tilt_deg) > 0.0:
-        rec["observe_azimuth_blended"] = bool(used_blend)
-    # J1-lead: pre-position J1 for the slow observe move (same convention as
-    # _execute_grasp — a skipped/failed lead runs the original move_to_traj).
-    _maybe_moved = False
-    # 2026-11-22 --side task book T5 (P5): under observe_joint_ptp the
-    # single-axis lead is redundant — the 6-axis min-jerk owns the J1 swing
-    # (the extra lead + hard brake was the measured pre-PTP jolt). The
-    # Cartesian fallback below re-runs the lead in the incumbent order.
-    if (j1lead or {}).get("enabled", False) and not observe_joint_ptp:
-        try:
-            if _j1_lead(controller, grasp_driver, pose6d_to_mat4(*obs6d), j1lead,
-                        max_joint_jerk=max_joint_jerk):
-                _maybe_moved = True
-        except EStopAbort:
-            raise
-        except Exception as exc:
-            print(f"[J1-lead] 观察位预定位异常（{exc}）——走原 move_to_traj")
-    _ptp_done = False
-    if observe_joint_ptp:
-        # ready→observe as a joint-space min-jerk leg: large wrist/elbow
-        # reorientation stays monotone and plan_safe_duration_joint sizes
-        # the duration (the 2.0 s Cartesian nominal had no joint-vel bound).
-        _mjv = 0.9 if max_joint_vel is None else max_joint_vel
-        try:
-            _ptp_done = _pregrasp_ptp(
-                controller, grasp_driver, pose6d_to_mat4(*obs6d),
-                nominal_s=2.0, max_joint_vel=_mjv,
-                max_joint_jerk=max_joint_jerk, label="ready→observe")
-        except EStopAbort:
-            raise
-        except Exception as exc:
-            print(f"[PTP] observe 关节段异常（{exc}）——走原 move_to_traj")
-        _maybe_moved = True   # a PTP attempt may have run part of the leg
-    if not _ptp_done:
-        if observe_joint_ptp and (j1lead or {}).get("enabled", False):
-            # PTP fallback: the lead was skipped because the joint leg owns
-            # the J1 swing — restore the incumbent lead-then-move ordering
-            # for the Cartesian leg.
-            try:
-                if _j1_lead(controller, grasp_driver,
-                            pose6d_to_mat4(*obs6d), j1lead,
-                            max_joint_jerk=max_joint_jerk):
-                    _maybe_moved = True
-            except EStopAbort:
-                raise
-            except Exception as exc:
-                print(f"[J1-lead] 观察位预定位异常（{exc}）——走原 move_to_traj")
-        if not controller.move_to_traj(*obs6d, duration=2.0):
-            rec["reason"] = "observe_ik_failed"
-            # Only when a joint leg could already have moved the arm (PTP
-            # attempt, or a completed J1-lead under a PTP plan) is it honest
-            # to say "not at ready anymore" — the plain Cartesian failure
-            # keeps the legacy flag unset.
-            if _maybe_moved and observe_joint_ptp:
-                rec["moved_to_observe"] = True
-            return rec
-        _wait_motion(controller, 2.0)
-    # The arm really is at the observe pose now — the pregrasp leg after
-    # this starts HERE, not at ready (main.py then passes
-    # pregrasp_j1lead=False into _execute_grasp).
-    rec["moved_to_observe"] = True
+    return obs6d, used_blend
+
+
+def _reobserve_detect(
+    cam: Any,
+    model: Any,
+    grasp_driver: GraspDriver,
+    yolo_opts: dict[str, Any],
+    K: np.ndarray,
+    depth_quantile: float,
+    obj_est: np.ndarray,
+    cls_name: str,
+    T_hand_eye: np.ndarray,
+    cfg: dict[str, Any],
+    reobs: dict[str, Any],
+    rec: dict[str, Any],
+) -> dict[str, Any]:
+    """Observe-pose capture -> YOLO -> estimate -> T_cam2base -> re-associate
+    tail of _reobserve (arm already stopped at the observe pose). Fills
+    ``rec`` exactly like the incumbent inline block did."""
     c2, d2 = cam.get_frame()
     if c2 is None or d2 is None:
         rec["reason"] = "frame_capture_failed"

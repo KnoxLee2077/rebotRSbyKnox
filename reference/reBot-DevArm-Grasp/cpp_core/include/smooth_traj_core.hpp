@@ -81,14 +81,14 @@ struct LiftReturnConfig {
   double pregrasp_offset_m = 0.062;  // probe start: max(this, 0.065)
   double min_lift_m = 0.050;         // pure-vertical lift hard floor
   double lift_probe_step_m = 0.01;   // -10 mm probe decrement
-  double t_lift_min_s = 0.95;
+  double t_lift_min_s = 0.65;
   double fold_start_frac = 0.685;    // s5(0.685) = 0.80 lift completed
   int fold_stretch_iters = 4;
   double fold_stretch_factor = 1.15;
-  double j1_v_escape = 0.50;         // J1 arc escape speed (>=5 deg swing)
+  double j1_v_escape = 1.10;         // J1 arc escape speed (>=5 deg swing)
   double j1_min_dur_s = 0.60;
   double j1_min_phase_deg = 5.0;
-  double j1_phase_acc_cap = 2.2;
+  double j1_phase_acc_cap = 2.4;
   double j1_short_min_dur_s = 0.50;
   double drift_xy_m = 0.006;         // early-lift horizontal drift bound
   double dip_z_m = 0.0005;           // no sample may dip below z(0) - this

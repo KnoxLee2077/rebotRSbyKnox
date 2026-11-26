@@ -611,21 +611,24 @@ class ParseAndYamlTests(unittest.TestCase):
         cfg = yaml.safe_load(DEFAULT_YAML.read_text(encoding="utf-8"))
         grasp = cfg["grasp_pipeline"]["grasp"]
         jl = grasp["j1_lead"]
-        self.assertEqual(float(jl["j1_vel_rad_s"]), 0.65)
+        self.assertEqual(float(jl["j1_vel_rad_s"]), 1.80)
+        self.assertEqual(float(jl["j1_jerk_scale"]), 7.5)
+        self.assertEqual(float(jl["j1_acc_cap"]), 3.9)
+        self.assertEqual(float(jl["fold_vel_scale"]), 1.50)
         # 2026-11-21 --side task book: alpha 0.0 restores the symmetric
         # quintic (ease-out pushed the tail into the stick-slip band);
         # 0.75 s is the safe floor under the symmetric profile
         # (2026-11-22 task book: 0.95 -> 0.75 with the 50 mm param_sweep
         # pregrasp + 12 mm forward push shortening the push-in leg).
-        self.assertEqual(float(grasp["descend_min_duration_s"]), 0.75)
+        self.assertEqual(float(grasp["descend_min_duration_s"]), 0.55)
         self.assertEqual(float(grasp["descend_ease_out_alpha"]), 0.0)
         self.assertEqual(float(grasp["pregrasp_settle_s"]), 0.15)
-        self.assertEqual(float(grasp["descend_settle_s"]), 0.15)
+        self.assertEqual(float(grasp["descend_settle_s"]), 0.08)
         # and every configured value parses cleanly through the startup gates
-        self.assertEqual(parse_descend_min_duration_s(grasp), 0.75)
+        self.assertEqual(parse_descend_min_duration_s(grasp), 0.55)
         self.assertEqual(parse_descend_ease_out_alpha(grasp), 0.0)
         self.assertEqual(parse_settle_s(grasp, "pregrasp_settle_s"), 0.15)
-        self.assertEqual(parse_settle_s(grasp, "descend_settle_s"), 0.15)
+        self.assertEqual(parse_settle_s(grasp, "descend_settle_s"), 0.08)
 
 
 # ---------------------------------------------------------------------------
@@ -817,13 +820,21 @@ class SideDescendAndJawTests(unittest.TestCase):
             parse_side_descend({"side_descend_settle_s": 0.0})["settle_s"], 0.0)
 
     def test_default_yaml_side_descend_values(self):
+        from utils.grasp_flow import parse_side_descend_scales
         cfg = yaml.safe_load(DEFAULT_YAML.read_text(encoding="utf-8"))
         grasp = cfg["grasp_pipeline"]["grasp"]
-        self.assertAlmostEqual(float(grasp["side_descend_lin_vel_m_s"]), 0.050)
-        self.assertAlmostEqual(float(grasp["side_descend_min_duration_s"]), 1.05)
-        self.assertAlmostEqual(float(grasp["side_descend_settle_s"]), 0.25)
-        # locked global values must NOT move
-        self.assertAlmostEqual(float(grasp["descend_lin_vel_m_s"]), 0.068)
+        self.assertAlmostEqual(float(grasp["side_descend_lin_vel_m_s"]), 0.11)
+        self.assertAlmostEqual(float(grasp["side_descend_min_duration_s"]), 0.55)
+        self.assertAlmostEqual(float(grasp["side_descend_settle_s"]), 0.08)
+        self.assertAlmostEqual(float(grasp["side_descend_vel_scale"]), 1.25)
+        self.assertAlmostEqual(float(grasp["side_descend_jerk_scale"]), 3.5)
+        self.assertEqual(
+            parse_side_descend_scales(grasp),
+            {"vel_scale": 1.25, "jerk_scale": 3.5},
+        )
+        self.assertAlmostEqual(float(grasp["descend_lin_vel_m_s"]), 0.11)
+        self.assertAlmostEqual(float(grasp["descend_min_duration_s"]), 0.55)
+        self.assertAlmostEqual(float(grasp["descend_settle_s"]), 0.08)
         self.assertAlmostEqual(float(grasp["descend_ease_out_alpha"]), 0.0)
 
     def test_execute_grasp_jaw_open_m(self):
@@ -881,6 +892,67 @@ class SideDescendAndJawTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(ptp_calls, "PTP descend never invoked")
         self.assertTrue(all(c.get("table_z_m") == 0.043 for c in ptp_calls))
+
+    def test_parse_side_descend_scales_and_attempt_close_forwarding(self):
+        """parse_side_descend_scales defaults to 1.0/1.0, validates bounds,
+        and _attempt_close scales only the joint-PTP descend caps."""
+        from utils.grasp_flow import parse_side_descend_scales
+
+        self.assertEqual(
+            parse_side_descend_scales(None),
+            {"vel_scale": 1.0, "jerk_scale": 1.0},
+        )
+        self.assertEqual(
+            parse_side_descend_scales({}),
+            {"vel_scale": 1.0, "jerk_scale": 1.0},
+        )
+        self.assertEqual(
+            parse_side_descend_scales(
+                {"side_descend_vel_scale": 1.25, "side_descend_jerk_scale": 3.5}
+            ),
+            {"vel_scale": 1.25, "jerk_scale": 3.5},
+        )
+        for key, bads in (
+            ("side_descend_vel_scale", (0.0, -0.5, 2.5, "x", float("nan"), True)),
+            ("side_descend_jerk_scale", (0.0, -1.0, 5.5, "x", float("inf"), False)),
+        ):
+            for bad in bads:
+                with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
+                    parse_side_descend_scales({key: bad})
+
+        ctrl = _Ctrl()
+        drv = _DrvBare()
+        calls = []
+        base_vel = np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5])
+        base_jerk = np.array([5.6, 12.1, 7.4, 7.5, 12.2, 9.2])
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(
+                    gf, "_pregrasp_ptp",
+                    side_effect=lambda *a, **k: calls.append(k) or True):
+            res = _attempt_close(
+                ctrl, drv, GRASP6D, pre6d=PRE6D, ready_cfg={},
+                max_joint_vel=base_vel, max_joint_jerk=base_jerk,
+                descend_joint_ptp=True,
+                side_descend_vel_scale=1.25,
+                side_descend_jerk_scale=3.5,
+            )
+        self.assertEqual(res["status"], "holding")
+        np.testing.assert_allclose(calls[0]["max_joint_vel"], base_vel * 1.25)
+        np.testing.assert_allclose(calls[0]["max_joint_jerk"], base_jerk * 3.5)
+
+        calls_default = []
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(
+                    gf, "_pregrasp_ptp",
+                    side_effect=lambda *a, **k: calls_default.append(k) or True):
+            res_def = _attempt_close(
+                ctrl, drv, GRASP6D, pre6d=PRE6D, ready_cfg={},
+                max_joint_vel=base_vel, max_joint_jerk=base_jerk,
+                descend_joint_ptp=True,
+            )
+        self.assertEqual(res_def["status"], "holding")
+        np.testing.assert_allclose(calls_default[0]["max_joint_vel"], base_vel)
+        np.testing.assert_allclose(calls_default[0]["max_joint_jerk"], base_jerk)
 
 
 if __name__ == "__main__":

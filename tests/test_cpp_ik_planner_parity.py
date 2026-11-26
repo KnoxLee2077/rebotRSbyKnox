@@ -619,7 +619,18 @@ class IkPlannerCoreSmoothTrajTests(unittest.TestCase):
         # J1 strictly fixed during the pure-lift phase
         i_lift = int(round(float(r["t_lift"]) / 0.01))
         np.testing.assert_allclose(Q[:i_lift, 0], qa[0], atol=1e-9)
-        ev, ea = self._fd_err(Q, V, A, 0.01)
+        # J1 back-loaded: starts >= t_lift and finishes simultaneously with fold
+        self.assertGreaterEqual(float(r["t_j10"]), float(r["t_lift"]) - 1e-9)
+        fold_end = float(r["t_arm0"]) + float(r["t_fold"])
+        if fold_end > float(r["t_lift"]) + float(r["t_j1"]) + 1e-9:
+            self.assertGreater(float(r["t_j10"]), float(r["t_lift"]))
+            self.assertAlmostEqual(
+                float(r["t_j10"]) + float(r["t_j1"]), float(r["duration_s"]), places=6)
+        ev, ea = self._fd_err(
+            Q, V, A, 0.01,
+            skip=(int(round(float(r["t_arm0"]) / 0.01)),
+                  int(round(float(r["t_lift"]) / 0.01)),
+                  int(round(float(r["t_j10"]) / 0.01))))
         self.assertLess(ev, 1e-4, f"V FD err {ev}")
         self.assertLess(ea, 0.05, f"A FD err {ea}")
         # unreachable ready -> ok False
