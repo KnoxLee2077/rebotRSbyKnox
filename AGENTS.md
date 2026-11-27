@@ -1,6 +1,6 @@
 # AGENTS.md — rebotRS 协作规则
 
-## 0. 仓库状态（2026-11-22 更新）
+## 0. 仓库状态（2026-11-26 更新）
 
 **主开发线在 `reference/reBot-DevArm-Grasp/` 官方抓取管线镜像内。**
 11-07 清盘移除的顶层自写应用层（src/rebot_rs、scripts/vision、
@@ -10,33 +10,38 @@ rs_kinematics、rs_grasp、rs_object_view、相机脚本、rs 入口、tests/）
 
 11-07 以来的新代码长在 DevArm-Grasp 镜像里：自写模块在
 `reference/reBot-DevArm-Grasp/utils/`（safe_exit、estop、
-grasp_flow、teach_flow、ik_candidates、ik_geometry、arm_planner、
-ik_plan、ik_session、motion_trace、smooth_motion、teach_lock、
-visual_servo、grasp_retry、gripper_contact、handeye_verify、
-base_frame_grasp、attitude_candidates、side_gates、lift_path、
-touch_test、rs_kinematics/ 等），离线校验在 `scripts/checks/`、
-标定在 `scripts/calib/`、分析在 `scripts/analysis/`
-（`*_offline_check.py` 系列），离线测试在根 `tests/`。
-对镜像内官方文件的本机改动全部登记在 `scripts/verify_sources.py`
-的 `ALLOWED_LOCAL_MODS`，新增改动必须同步登记。
+grasp_flow、teach_flow、side_session、ik_candidates、ik_geometry、
+arm_planner、ik_plan、ik_session、motion_trace、smooth_motion、
+teach_lock、visual_servo、grasp_retry、gripper_contact、
+handeye_verify、base_frame_grasp、attitude_candidates、side_gates、
+lift_path、touch_test、continuous_obs、cpp_backend、rt_backend、
+rt_state_proxy、payload、rs_kinematics/ 等）与 C++ 扩展
+`cpp_core/_rebot_cpp_core`（`RtLoopCore`、`smooth_traj_core`、
+`vision_cloud_core`），离线校验在 `scripts/checks/`、标定在
+`scripts/calib/`、分析在 `scripts/analysis/`（`*_offline_check.py` 系列），
+离线测试在根 `tests/`。对镜像内官方文件的本机改动全部登记在
+`scripts/verify_sources.py` 的 `ALLOWED_LOCAL_MODS`，新增改动必须同步登记。
 
 2026-11-16 清理：删除 `reference/reBot-DevArm-Grasp/Log/` 运行日志
 （1.1G，从未入库）、`reference/rebot_control`、`reference/RobstrideSDK`、
 `reference/dofbot_rgbd_reuse` 三个无引用参考仓库及各类缓存残留；
 `archive/` 保留 dm-20261014 与 motorbridge-e2607dc 快照。
 
-2026-11-22 核对状态与防呆记忆（详见 `docs/OPUS对话记录核对与代码状态台账-20261122.md`）：
+2026-11-26 现行态与防呆记忆（含 2026-11-22 台账 `docs/OPUS对话记录核对与代码状态台账-20261122.md`）：
 - **严禁误删上游快照文件**：`scripts/graspnet_camera_demo.py` 等锁定在
   `provenance/upstream-lock.json` 中（不在 `ALLOWED_LOCAL_MODS`），删掉会导致 `verify_sources.py` 失败。
 - **已证伪方案勿重加**：J1 闭环积分摩擦补偿 `tau_i` 与开环低速辅助 `fs_assist_nm`
   已实测+回放双重证伪（Stribeck 负阻尼区自激），J1 粘滑统一在规划层解决
   （`j1_lead` + 线速度规划 + 非 top 关节空间 PTP）。
 - **核心现行态**：YOLO 已切 `cuda:0`（上电前 JIT 预热 + `_LiveInferWorker` 异步预览）；6 轴分轴限速
-  `[0.9, 0.9, 0.9, 1.5, 1.5, 1.5]`；`--side` 采用 `ready` 预规划 + `35°` 斜视
-  `reobserve`（锁死 `side_observe_azimuth_blend: 0`）+ `param_sweep` `55°~65°`（含
-  `pregrasp_offset_m: 0.062`, `forward_push_m: 0.012`）+ S6 `oneshot_plane_2d` 截面 2D
-  自适应与实时局部桌面防碰 + 关节空间 PTP（专属柔刹 `side_descend_*`）。横/斜抓伺服三板斧
-  （`wrap_non_top` 等）、`camera_bracket` 碰撞包络、`jaw_margin_m` 仍未开启/未标定。
+  `[0.9, 0.9, 0.9, 1.5, 1.5, 1.5]`；`planner_backend` 默认 `cpp`（`IkPlannerCore` / `smooth_traj_core`），
+  `rt_backend` 支持 `--rt-backend cpp`（C++ `RtLoopCore` 500 Hz 实时环）；
+  `--side` 默认 `reobserve`（`ready` 预规划 + `35°` 斜视 + `param_sweep` `55°~65°` +
+  S6 `oneshot_plane_2d` 截面 2D 自适应 + 关节空间 PTP + 柔刹 `side_descend_*`），
+  并支持高速 `--fast` 入口（自动展开 `--side-mode continuous_retarget --rt-backend cpp
+  --planner-backend cpp --cam-res 848x480@60 --cam-align hw --cam-sync --cpp-vision`，
+  开启 `vision_cloud_core` 加速与连续 C² 在线 retarget）；`direct_outbound_phase_sync` 与
+  `direct_return_blended_arc` 默认 `true`。`camera_bracket` 碰撞包络、`jaw_margin_m` 仍未开启/未标定。
 
 ## 1. 复用优先（硬性要求）
 
