@@ -19,7 +19,7 @@ reBot Arm B601-RS（散件组装）项目仓库。**主开发线在 `reference/r
 | `src/sdk_info.cpp` + `CMakeLists.txt` | MotorBridge C++ ABI 检查/构建壳 |
 | `tests/` | 正式测试 7 个（grasp_main_stop、gripper_safety、handeye_solvers、j1_always_free、steepest_grasp、teach_lock、base_frame_grasp） |
 | `provenance/` | `upstream-lock.json`：10 个上游快照逐文件 sha 锁定（verify_sources 校验对象） |
-| `archive/` | `dm-20261014/`（旧达妙电机项目）、`motorbridge-e2607dc-20261019/`（motorbridge 旧快照）、论文草稿 `.tex` |
+| `archive/` | `dm-20261014/`（旧达妙电机项目）、`motorbridge-e2607dc-20261019/`（motorbridge 旧快照） |
 | `environments/` | conda 环境与依赖记录 |
 | `docs/` | 运动保护、IK 多候选/震颤定位实机流程、J1 可达范围、接机/验证记录等 |
 

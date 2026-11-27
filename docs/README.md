@@ -19,8 +19,6 @@
   后端开关矩阵、新代码落点；门禁为 `tests/test_layering.py`。
 - [CPP代码导航.md](CPP代码导航.md) — C++ 与电机/控制相关代码导航。
 - [COORDINATES.md](COORDINATES.md) — 坐标系、手眼与 TCP 约定。
-- [普通抓取vs侧抓全链路对比-20261122.md](普通抓取vs侧抓全链路对比-20261122.md) —
-  顶抓/侧抓链路差异。
 - [GRASP_FAR_ACCURACY_SWE.md](GRASP_FAR_ACCURACY_SWE.md) — 远距基座系抓取精度专题。
 - [GRASP_MULTI_ATTITUDE_SWE.md](GRASP_MULTI_ATTITUDE_SWE.md) — 多姿态候选专题。
 - [OPUS对话记录核对与代码状态台账-20261122.md](OPUS对话记录核对与代码状态台账-20261122.md) —
@@ -51,12 +49,9 @@
   后非 IK CPU 热点 top10。
 - [profile_cpp_candidates_T1_20261124.json](profile_cpp_candidates_T1_20261124.json) —
   C++ 选解 T1 profiling 基准。
-- [figures/](figures/) — 报告图表与可视化输出。
 
 ## 历史归档
 
-- [11.20粘连修复.pdf](11.20粘连修复.pdf)、[11.21--side修复.pdf](11.21--side修复.pdf) —
-  历史修复报告 PDF。
 - [源码更新-20261019.md](源码更新-20261019.md) — 上游源码更新记录。
 - [验证记录.md](验证记录.md) — 早期验证记录。
 - [社区CPP检查.md](社区CPP检查.md) — 社区 C++ 检查材料。

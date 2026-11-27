@@ -65,3 +65,9 @@ $RECYCLE.BIN/
 /reference/reBot-DevArm-Grasp/cpp_core/build/
 /reference/reBot-DevArm-Grasp/cpp_core/*.so
 /reference/reBot-DevArm-Grasp/scripts/attitude_feasibility_report*.json
+
+# test/property caches & generated calibration patterns (2026-11-27)
+/.hypothesis/
+/.pytest_cache/
+/reference/reBot-DevArm-Grasp/.pytest_cache/
+/reference/reBot-DevArm-Grasp/config/calibration/insta360/chessboard_*.png
