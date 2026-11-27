@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Global-camera "paper bridge" extrinsic calibration (20261123-06 T3).
+"""Global-camera "paper bridge" extrinsic calibration (20261123-06 T3; fixed 20261127-01 T4).
 
 Lay the printed aruco100x100.pdf flat on the table inside BOTH the wrist
 RGB-D view and the global camera view; when both panes show a marker the
@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-import time
 from pathlib import Path
 from typing import Optional
 
@@ -62,6 +61,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--global-device", default=None, help="override global_camera.device")
     p.add_argument("--frames", type=int, default=None,
                    help="co-visible pairs per capture (default global_camera.bridge_frames)")
+    p.add_argument("--log", action="store_true",
+                   help="save bridge diagnostics JSON/JPG under Log/global_bridge/")
     return p.parse_args()
 
 
@@ -72,11 +73,11 @@ def _theoretical_wrist2base(ready_cfg: dict, T_hand_eye: np.ndarray,
         float(ready_cfg.get("z", 0.35)), float(ready_cfg.get("roll", 0.0)),
         float(ready_cfg.get("pitch", 1.2)), float(ready_cfg.get("yaw", 0.0)))
     if j1_deg is not None:
-        # Rotating J1 rigidly rotates the whole arm about base Z.
+        # RS arm positive J1 rotates about base -Z (j1 = -atan2(y, x)).
         j1_ready = -math.atan2(float(ready_cfg.get("y", 0.0)),
                                float(ready_cfg.get("x", 0.25)))
-        d = math.radians(float(j1_deg)) - j1_ready
-        c, s = math.cos(d), math.sin(d)
+        theta = -(math.radians(float(j1_deg)) - j1_ready)
+        c, s = math.cos(theta), math.sin(theta)
         Rz = np.array([[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0],
                        [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
         T_tcp = Rz @ T_tcp
@@ -128,7 +129,7 @@ def main() -> int:
         cam.open()
         cam.warm_up(15)
         cam.setup_aruco(marker_length_m=ml, dict_id=did, target_marker_id=tid)
-        g_detector = ArUcoDetector(ml, did, tid)
+        g_detector = gcb.make_subpix_aruco_detector(ml, did, tid)
 
         if powered:
             from reBotArm_control_py.actuator import RebotArm
@@ -171,13 +172,16 @@ def main() -> int:
             left = c_bgr.copy() if c_bgr is not None else np.zeros((480, 640, 3), np.uint8)
             right = g_bgr.copy() if g_bgr is not None else np.zeros((480, 640, 3), np.uint8)
             pose_w = cam.detect_aruco(c_bgr) if c_bgr is not None else None
-            pose_g = gcb.detect_marker_global(g_bgr, intr, ml, did, tid) if g_bgr is not None else None
+            pose_g = (
+                gcb.detect_marker_global(g_bgr, intr, ml, did, tid, detector=g_detector)
+                if g_bgr is not None else None
+            )
             if pose_w is not None:
                 left = cam.draw_aruco(left)
             if pose_g is not None:
                 right = _draw_global_markers(right, g_detector)
             ready = pose_w is not None and pose_g is not None
-            banner = "[READY TO BRIDGE]" if ready else "将 aruco100x100.pdf 平铺于双视野"
+            banner = "[READY TO BRIDGE]" if ready else "Place aruco100x100.pdf flat in BOTH views"
             col = (0, 200, 0) if ready else (80, 80, 80)
             h = 480
             left = cv2.resize(left, (int(left.shape[1] * h / left.shape[0]), h))
@@ -191,37 +195,70 @@ def main() -> int:
             if key in (27, ord("q"), ord("Q")):
                 break
             if ready and key in (13, 32, ord("b"), ord("B")):
-                samples = []
-                deadline = time.monotonic() + 3.0
-                while len(samples) < n_frames and time.monotonic() < deadline:
-                    c_bgr, _ = cam.get_frame()
-                    g_bgr, _gts, _gerr = gcam.latest()
-                    if c_bgr is None or g_bgr is None:
-                        continue
-                    pw = cam.detect_aruco(c_bgr)
-                    pg = gcb.detect_marker_global(g_bgr, intr, ml, did, tid)
-                    if pw is None or pg is None:
-                        continue
-                    if powered:
-                        T_wb = _cam_to_base(T_hand_eye, grasp_driver, cfg)
-                    else:
-                        T_wb = T_wrist2base
-                    samples.append((T_wb @ pw.T_marker2cam, pg.T_marker2cam))
+                def _get_twb() -> np.ndarray:
+                    return _cam_to_base(T_hand_eye, grasp_driver, cfg) if powered else T_wrist2base
+
+                cap_meta: dict = {}
+                samples = gcb.capture_bridge_samples(
+                    cam, gcam, intr, _get_twb,
+                    n_frames=n_frames,
+                    marker_length_m=ml,
+                    dict_id=did,
+                    target_marker_id=tid,
+                    timeout_s=3.0,
+                    detector=g_detector,
+                    meta_out=cap_meta,
+                )
+                diag = gcb.diagnose_bridge_samples(samples)
+                status = "ok"
+                reason = None
                 if len(samples) < min_valid:
+                    status = "insufficient"
+                    reason = f"共视帧不足 {len(samples)}/{min_valid}"
                     print(f"[Bridge] 共视帧不足 {len(samples)}/{min_valid} —— 纸张移出视野？")
+                    print(f"[Bridge][Diag] n={diag.get('n_samples', 0)} meta={cap_meta.get('eff_intr')}")
+                else:
+                    gp = diag.get("global_ptp_xyz_mm") or [0.0, 0.0, 0.0]
+                    print(
+                        f"[Bridge][Diag] n={diag['n_samples']} "
+                        f"wrist_ptp={diag['wrist_spread_mm']:.1f}mm "
+                        f"global_ptp={diag['global_spread_mm']:.1f}mm"
+                        f"({gp[0]:.1f},{gp[1]:.1f},{gp[2]:.1f}) "
+                        f"rot={diag['global_rot_spread_deg']:.2f}deg "
+                        f"dist={diag['cam_dist_m']:.2f}m rt={diag['roundtrip_err_mm']:.1f}mm"
+                    )
+                    try:
+                        ext = gcb.solve_bridge_extrinsics(samples)
+                    except ValueError as exc:
+                        status = "reject"
+                        reason = str(exc)
+                        print(f"[Bridge] 借桥解算拒绝：{exc}")
+                    else:
+                        gcb.save_bridge_extrinsics(calib_dir / "bridge_extrinsics.npz", ext)
+                        c = ext.T_global2base[:3, 3]
+                        rt_mm = 0.0 if ext.roundtrip_err_m is None else ext.roundtrip_err_m * 1000.0
+                        print(
+                            f"[Bridge] 借桥标定完成：相机基座 xyz=({c[0]:+.3f},{c[1]:+.3f},{c[2]:+.3f}) m，"
+                            f"纸板实测桌面 Z={ext.marker_z_base_m:.3f} m，"
+                            f"腕部抖动={ext.spread_m * 1000:.1f} mm，"
+                            f"全局抖动={ext.global_spread_m * 1000:.1f} mm，"
+                            f"旋转极差={ext.global_rot_spread_deg:.2f}°，"
+                            f"回环误差={rt_mm:.1f} mm，"
+                            f"内参来源={intr.source}"
+                        )
+                        print("[Bridge] 标定已保存，请收走标定纸")
+                if args.log:
+                    try:
+                        dp = gcb.save_bridge_diag_log(
+                            PROJECT_ROOT / "Log" / "global_bridge",
+                            status=status, reason=reason, diag=diag, intr=intr,
+                            meta=cap_meta, preview_bgr=vis,
+                        )
+                        print(f"[Bridge][Log] 诊断日志已保存 -> {dp}")
+                    except Exception as exc:
+                        print(f"[Bridge][WARN] 诊断日志保存失败：{exc}")
+                if status != "ok":
                     continue
-                try:
-                    ext = gcb.solve_bridge_extrinsics(samples)
-                except ValueError as exc:
-                    print(f"[Bridge] 借桥解算拒绝：{exc}")
-                    continue
-                gcb.save_bridge_extrinsics(calib_dir / "bridge_extrinsics.npz", ext)
-                c = ext.T_global2base[:3, 3]
-                print(f"[Bridge] 借桥标定完成：相机基座 xyz=({c[0]:+.3f},{c[1]:+.3f},{c[2]:+.3f}) m，"
-                      f"纸板实测桌面 Z={ext.marker_z_base_m:.3f} m，"
-                      f"帧间抖动={ext.spread_m * 1000:.1f} mm，"
-                      f"内参来源={intr.source}")
-                print("[Bridge] 标定已保存，请收走标定纸")
     finally:
         gcam.close()
         try:

@@ -17,13 +17,17 @@ from reBotArm_control_py.controllers import RebotArmEndPose
 from utils.base_frame_grasp import (
     build_base_frame_grasp,
     centroid_to_base_xy,
+    check_ik_templates_j1,
+    get_branch_tol_deg,
     get_end_margin_deg,
     measure_top_surface_base,
+    plane_height_at,
+    select_grasp_within_reach,
 )
 from utils.ordinary_grasp import estimate_grasps
 from utils.teach_lock import TeachKinematics, TeachLock
 from utils.transforms import mat4_to_pose6d
-from utils.estop import check_active as _estop_check
+from utils.estop import EStopAbort, check_active as _estop_check
 from utils.estop import get_active as _estop_get
 from utils import safe_exit as _safe_exit_mod
 from utils.safe_exit import _feasible_lift6d, _lift_ik_check, _move_ready, _update_ready_cfg_for_j1
@@ -761,3 +765,260 @@ def _stop_inspection(
             grasp_driver.attach_teach_lock(None)
 
     return retreat6d
+
+
+def run_ik_retry_loop(
+    *,
+    ops: Any,
+    cam: Any,
+    controller: Any,
+    grasp_driver: Any,
+    model: Any,
+    yolo_opts: dict[str, Any],
+    K: Any,
+    depth_quantile: float,
+    best: Any,
+    snap_color: Any,
+    snap_depth: Any,
+    snap_display: Any,
+    snap_grasps: Any,
+    T_cam2base: Any,
+    T_hand_eye: Any,
+    table_z_m: float,
+    table_plane: Any,
+    grasp_cfg: dict[str, Any],
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    max_reach: float,
+    j1_limits: tuple[float, float],
+    j1_margin_rad: float,
+    estop: Any,
+    window_name: str,
+    display_scale: float,
+    dry_run: bool,
+    need_ready: bool,
+    frozen: bool,
+    last_display: Any,
+) -> tuple[bool, bool, bool, Any]:
+    """--IK candidate planning + interactive 1/2/3 execution and empty-grasp retry."""
+    from utils.ik_candidates import load_templates as _load_ik_templates
+    from utils.ik_session import run_ik_session
+
+    ik_cfg_cur = grasp_cfg.get("ik_candidates") or {}
+    ik_templates = _load_ik_templates(ik_cfg_cur)
+    branch_tol_deg = get_branch_tol_deg(cfg)
+    max_retries = int(ik_cfg_cur.get("max_retries", 1))
+    retry = {"failed": [], "of": None, "n": 0}
+    ik_res: dict[str, Any] = {}
+    project_root = getattr(ops, "project_root", Path(__file__).resolve().parent.parent)
+    while True:
+        p_ik = (
+            T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64)
+            + T_cam2base[:3, 3]
+        )
+        check_ik_templates_j1(ik_templates, (p_ik[0], p_ik[1]), branch_tol_deg)
+        ops.estop_ctx("--IK session")
+        try:
+            ik_res = run_ik_session(
+                cam=cam, controller=controller, grasp_driver=grasp_driver,
+                window_name=window_name, display_scale=display_scale,
+                best=best, snap_color=snap_color, snap_depth=snap_depth,
+                snap_display=snap_display, K=K, T_cam2base=T_cam2base,
+                T_hand_eye=T_hand_eye, table_z_m=table_z_m,
+                table_plane=table_plane, grasp_cfg=grasp_cfg,
+                ready_cfg=ready_cfg, dry_run=dry_run, project_root=project_root,
+                failed_variants=retry["failed"], retry_of=retry["of"],
+            )
+        except EStopAbort:
+            need_ready = not ops.estop_recover(
+                estop, controller, cam, window_name, display_scale,
+            )
+            ik_res = {}
+            retry = {"failed": [], "of": None, "n": 0}
+            frozen = False
+            last_display = None
+        ops.estop_ctx("idle (live view)")
+        if not ik_res.get("retry") or dry_run:
+            break
+        if retry["n"] >= max_retries:
+            print("[IK] empty grasp — max_retries reached; arm stays at ready")
+            break
+        retry["failed"] = list(ik_res.get("failed_variants") or retry["failed"])
+        retry["of"] = ik_res.get("log_dir") or retry["of"]
+        print(
+            f"[IK] empty grasp — retry {retry['n'] + 1}/{max_retries}: "
+            f"new snapshot, penalising {retry['failed']}"
+        )
+        snap_color, snap_depth = cam.get_frame()
+        if snap_color is None or snap_depth is None:
+            print("[IK] retry: frame capture failed — staying at ready")
+            break
+        snap_results = model.predict(
+            snap_color, verbose=False,
+            device=yolo_opts.get("device", "cpu"),
+            conf=float(yolo_opts.get("conf", 0.25)),
+            iou=float(yolo_opts.get("iou", 0.45)),
+        )
+        snap_grasps = ops.estimate_grasps(
+            snap_results, snap_depth, K, depth_quantile=depth_quantile,
+        )
+        if T_hand_eye is not None:
+            T_cam2base = ops.cam_to_base(T_hand_eye, grasp_driver, cfg)
+        best, _best_reach_m, _dropped_reach = select_grasp_within_reach(
+            snap_grasps, T_cam2base, max_reach,
+            j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+        )
+        if best is None:
+            print("[IK] retry: no valid grasp in the new snapshot — staying at ready")
+            break
+        ops.print_best_grasp(best)
+        plane_fit = None
+        plane_corr = None
+        if grasp_cfg.get("plane_correction"):
+            T_cam2base, plane_fit, plane_corr = ops.fit_plane_and_correct(
+                snap_depth, K, T_cam2base, snap_grasps, table_z_m, grasp_cfg,
+            )
+            if plane_corr["applied"]:
+                print(
+                    f"[G] Plane correction: rot {plane_corr['rot_deg']:.2f}deg  "
+                    f"dz {plane_corr['dz_m']*1000:+.1f}mm"
+                )
+        table_plane = (
+            plane_fit
+            if (plane_fit is not None and not (plane_corr or {}).get("applied"))
+            else None
+        )
+        snap_display = ops.render_display(
+            snap_color, snap_grasps, best, "RETRY",
+            T_cam2base=T_cam2base, j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+        )
+        last_display = snap_display
+        ops.show_scaled(snap_display)
+        retry["n"] += 1
+    return bool(ik_res.get("quit")), need_ready, frozen, last_display
+
+
+def prepare_stop_inspection_hook(
+    *,
+    ops: Any,
+    args_stop: bool,
+    args_teach: bool,
+    args_log: bool,
+    dry_run: bool,
+    teach_mask: Any,
+    stop_record: dict[str, Any],
+    ready_obs: Any,
+    side_images: list[str],
+    best: Any,
+    bf_info: Optional[dict[str, Any]],
+    grasp6d: Any,
+    pre6d: Any,
+    approach_mode: str,
+    measure_mode: str,
+    best_reach_m: Any,
+    plane_fit: Any,
+    plane_corr: Any,
+    reobserve_record: Optional[dict[str, Any]],
+    grasp_cfg: dict[str, Any],
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    K: Any,
+    T_hand_eye: Any,
+    T_cam2base: Any,
+    snap_color: Any,
+    snap_depth: Any,
+    snap_display: Any,
+    pregrasp_offset_m: float,
+    insertion_depth_m: float,
+    table_z_m: float,
+    table_plane: Any,
+    model: Any,
+    yolo_opts: dict[str, Any],
+    depth_quantile: float,
+    cam: Any,
+    controller: Any,
+    grasp_driver: Any,
+    window_name: str,
+    display_scale: float,
+) -> tuple[Optional[Path], Optional[Callable[[Any, Any], Any]]]:
+    """Build Log/stop/<stamp>_<class> directory and stop_hook for --stop/--teach."""
+    if not (args_stop and not dry_run):
+        return None, None
+    from utils.side_session import attach_ready_observation
+
+    cv2_mod = getattr(ops, "cv2", cv2)
+    project_root = getattr(ops, "project_root", Path(__file__).resolve().parent.parent)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stop_dir = project_root / "Log" / "stop" / f"{stamp}_{best.class_name.replace(' ', '_')}"
+    stop_dir.mkdir(parents=True, exist_ok=True)
+    if args_log:
+        cv2_mod.imwrite(str(stop_dir / "snapshot.png"), snap_color)
+        cv2_mod.imwrite(str(stop_dir / "depth_mm.png"), snap_depth)
+        cv2_mod.imwrite(str(stop_dir / "annotated.jpg"), snap_display)
+        if best.mask is not None:
+            cv2_mod.imwrite(
+                str(stop_dir / "mask.png"),
+                (best.mask > 0).astype(np.uint8) * 255,
+            )
+    stop_record.update(ops.planning_fields(
+        stamp=stamp, best=best, bf_info=bf_info,
+        grasp6d=grasp6d, pre6d=pre6d,
+        approach_mode=approach_mode, measure_mode=measure_mode,
+        best_reach_m=best_reach_m, plane_fit=plane_fit,
+        plane_corr=plane_corr,
+        reobserve_record=reobserve_record, grasp_cfg=grasp_cfg,
+        K=K, T_hand_eye=T_hand_eye, T_cam2base=T_cam2base,
+        cfg=cfg,
+    ))
+    attach_ready_observation(
+        ready_obs, stop_dir, stop_record,
+        side_images=side_images, write_imgs=not dry_run,
+        cv2_mod=cv2_mod,
+    )
+    stop_fn = getattr(ops, "stop_inspection", _stop_inspection)
+
+    def stop_hook(g6d: Any, p6d: Any, _dir: Path = stop_dir, _rec: dict[str, Any] = stop_record) -> Any:
+        ctx = None
+        if args_teach:
+            from reBotArm_control_py.actuator import load_gravity_compensation_config
+
+            if plane_fit is not None and not (plane_corr or {}).get("applied"):
+                _pf = plane_fit
+                table_z_fn = lambda x, y: plane_height_at(_pf, x, y)  # noqa: E731
+            else:
+                table_z_fn = lambda x, y: table_z_m  # noqa: E731
+            ctx = {
+                "kin": TeachKinematics.for_arm(grasp_driver._model, controller._n),
+                "params": load_gravity_compensation_config("velocity_lock"),
+                "mask": teach_mask,
+                "joint_names": tuple(jc.name for jc in grasp_driver._arm_group._jcfgs),
+                "joint_lo": grasp_driver._model.lowerPositionLimit[: controller._n],
+                "joint_hi": grasp_driver._model.upperPositionLimit[: controller._n],
+                "fingertip_beyond_tcp_m": float(grasp_cfg.get("fingertip_beyond_tcp_m", 0.0)),
+                "jaw_half_span_m": float(grasp_cfg.get("finger_half_span_m", 0.0)),
+                "table_z_fn": table_z_fn,
+                "timeout_s": 120.0,
+                "best": best,
+                "snap_depth": snap_depth,
+                "K": K,
+                "T_cam2base": T_cam2base,
+                "grasp_cfg": grasp_cfg,
+                "ready_cfg": ready_cfg,
+                "pregrasp_offset_m": pregrasp_offset_m,
+                "insertion_depth_m": insertion_depth_m,
+                "table_z_m": table_z_m,
+                "table_plane": table_plane,
+                "model": model,
+                "yolo_opts": yolo_opts,
+                "depth_quantile": depth_quantile,
+                "T_hand_eye": T_hand_eye,
+                "cfg": cfg,
+                "class_name": best.class_name,
+            }
+        return stop_fn(
+            cam, controller, grasp_driver, window_name, display_scale,
+            _rec, _dir, g6d, p6d, teach_ctx=ctx,
+        )
+
+    return stop_dir, stop_hook
+

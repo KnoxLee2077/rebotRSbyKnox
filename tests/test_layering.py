@@ -23,7 +23,8 @@ LAYER_MODULES = {
     3: {"arm_planner", "ik_candidates", "ik_plan", "ik_session",
         "attitude_candidates", "side_gates", "lift_path", "base_frame_grasp",
         "visual_servo", "global_cam_bridge", "handeye_verify", "continuous_obs"},
-    4: {"grasp_flow", "teach_flow", "grasp_retry", "touch_test"},
+    4: {"grasp_flow", "teach_flow", "grasp_retry", "touch_test", "side_session",
+        "live_ui", "global_cam_flow"},
 }
 MODULE_LAYER = {m: layer for layer, mods in LAYER_MODULES.items() for m in mods}
 # Non-utils destinations named in the architecture table.
