@@ -3,11 +3,15 @@
 // semantics mirror the Python reference in utils/base_frame_grasp.py.
 #include "vision_cloud_core.hpp"
 
+#include <Eigen/Eigenvalues>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -117,41 +121,124 @@ void flying_pixels(const float* depth_mm, const uint8_t* valid, int H, int W,
   if (H <= 0 || W <= 0 || ks <= 0)
     throw std::invalid_argument("flying_pixels: bad shape or kernel size");
   const int r = ks / 2;
-  std::vector<float> hmax(static_cast<size_t>(H) * W);
-  std::vector<float> hmin(static_cast<size_t>(H) * W);
+  const int ring_rows = 2 * r + 1;
+  std::vector<float> hmax(static_cast<size_t>(ring_rows) * static_cast<size_t>(W));
+  std::vector<float> hmin(static_cast<size_t>(ring_rows) * static_cast<size_t>(W));
+  std::vector<float> row_hi(static_cast<size_t>(W));
+  std::vector<float> row_lo(static_cast<size_t>(W));
 
-  for (int v = 0; v < H; ++v) {
+  auto fill_hrow = [&](int vv) {
+    const size_t row_off = static_cast<size_t>(vv) * static_cast<size_t>(W);
     for (int u = 0; u < W; ++u) {
-      const int u0 = std::max(0, u - r), u1 = std::min(W - 1, u + r);
-      float mx = -std::numeric_limits<float>::infinity();
-      float mn = std::numeric_limits<float>::infinity();
-      for (int uu = u0; uu <= u1; ++uu) {
-        const size_t j = pix_idx(v, uu, W);
-        const bool use = depth_usable(depth_mm, valid, j);
-        mx = std::max(mx, use ? depth_mm[j] : -1e9f);
-        mn = std::min(mn, use ? depth_mm[j] : 1e9f);
-      }
-      const size_t i = pix_idx(v, u, W);
-      hmax[i] = mx;
-      hmin[i] = mn;
+      const size_t j = row_off + static_cast<size_t>(u);
+      const bool use = depth_usable(depth_mm, valid, j);
+      row_hi[static_cast<size_t>(u)] = use ? depth_mm[j] : -1e9f;
+      row_lo[static_cast<size_t>(u)] = use ? depth_mm[j] : 1e9f;
     }
-  }
-  for (int v = 0; v < H; ++v) {
-    const int v0 = std::max(0, v - r), v1 = std::min(H - 1, v + r);
-    for (int u = 0; u < W; ++u) {
-      float mx = -std::numeric_limits<float>::infinity();
-      float mn = std::numeric_limits<float>::infinity();
-      for (int vv = v0; vv <= v1; ++vv) {
-        const size_t j = pix_idx(vv, u, W);
-        mx = std::max(mx, hmax[j]);
-        mn = std::min(mn, hmin[j]);
+    const size_t ring_off =
+        static_cast<size_t>(vv % ring_rows) * static_cast<size_t>(W);
+    float* out_mx = hmax.data() + ring_off;
+    float* out_mn = hmin.data() + ring_off;
+    if (r == 2 && W >= 5) {
+      for (int u = 0; u < 2; ++u) {
+        float mx = -std::numeric_limits<float>::infinity();
+        float mn = std::numeric_limits<float>::infinity();
+        for (int uu = 0; uu <= u + 2; ++uu) {
+          mx = std::max(mx, row_hi[static_cast<size_t>(uu)]);
+          mn = std::min(mn, row_lo[static_cast<size_t>(uu)]);
+        }
+        out_mx[u] = mx;
+        out_mn[u] = mn;
       }
-      const size_t i = pix_idx(v, u, W);
-      const float d = depth_mm[i];
-      const float span = mx - mn;
-      const float thr =
-          std::max(abs_mm, rel * (std::isfinite(d) ? d : 0.0f));
-      fly_out[i] = (valid[i] != 0 && span > thr) ? 1 : 0;
+      for (int u = 2; u <= W - 3; ++u) {
+        const float a0 = row_hi[u - 2], a1 = row_hi[u - 1], a2 = row_hi[u],
+                    a3 = row_hi[u + 1], a4 = row_hi[u + 2];
+        const float b0 = row_lo[u - 2], b1 = row_lo[u - 1], b2 = row_lo[u],
+                    b3 = row_lo[u + 1], b4 = row_lo[u + 2];
+        out_mx[u] =
+            std::max(std::max(std::max(a0, a1), std::max(a2, a3)), a4);
+        out_mn[u] =
+            std::min(std::min(std::min(b0, b1), std::min(b2, b3)), b4);
+      }
+      for (int u = W - 2; u < W; ++u) {
+        float mx = -std::numeric_limits<float>::infinity();
+        float mn = std::numeric_limits<float>::infinity();
+        for (int uu = u - 2; uu < W; ++uu) {
+          mx = std::max(mx, row_hi[static_cast<size_t>(uu)]);
+          mn = std::min(mn, row_lo[static_cast<size_t>(uu)]);
+        }
+        out_mx[u] = mx;
+        out_mn[u] = mn;
+      }
+    } else {
+      for (int u = 0; u < W; ++u) {
+        const int u0 = std::max(0, u - r), u1 = std::min(W - 1, u + r);
+        float mx = -std::numeric_limits<float>::infinity();
+        float mn = std::numeric_limits<float>::infinity();
+        for (int uu = u0; uu <= u1; ++uu) {
+          mx = std::max(mx, row_hi[static_cast<size_t>(uu)]);
+          mn = std::min(mn, row_lo[static_cast<size_t>(uu)]);
+        }
+        out_mx[u] = mx;
+        out_mn[u] = mn;
+      }
+    }
+  };
+
+  int computed_up_to = -1;
+  for (int v = 0; v < H; ++v) {
+    const int v_need = std::min(H - 1, v + r);
+    while (computed_up_to < v_need) fill_hrow(++computed_up_to);
+    const size_t row_off = static_cast<size_t>(v) * static_cast<size_t>(W);
+    if (r == 2 && v >= 2 && v <= H - 3) {
+      const float* mx0 = hmax.data() + static_cast<size_t>((v - 2) % ring_rows) * W;
+      const float* mx1 = hmax.data() + static_cast<size_t>((v - 1) % ring_rows) * W;
+      const float* mx2 = hmax.data() + static_cast<size_t>(v % ring_rows) * W;
+      const float* mx3 = hmax.data() + static_cast<size_t>((v + 1) % ring_rows) * W;
+      const float* mx4 = hmax.data() + static_cast<size_t>((v + 2) % ring_rows) * W;
+      const float* mn0 = hmin.data() + static_cast<size_t>((v - 2) % ring_rows) * W;
+      const float* mn1 = hmin.data() + static_cast<size_t>((v - 1) % ring_rows) * W;
+      const float* mn2 = hmin.data() + static_cast<size_t>(v % ring_rows) * W;
+      const float* mn3 = hmin.data() + static_cast<size_t>((v + 1) % ring_rows) * W;
+      const float* mn4 = hmin.data() + static_cast<size_t>((v + 2) % ring_rows) * W;
+      const float* drow = depth_mm + row_off;
+      const uint8_t* vrow = valid + row_off;
+      uint8_t* frow = fly_out + row_off;
+      for (int u = 0; u < W; ++u) {
+        if (!vrow[u]) {
+          frow[u] = 0;
+          continue;
+        }
+        const float mx = std::max(
+            std::max(std::max(mx0[u], mx1[u]), std::max(mx2[u], mx3[u])),
+            mx4[u]);
+        const float mn = std::min(
+            std::min(std::min(mn0[u], mn1[u]), std::min(mn2[u], mn3[u])),
+            mn4[u]);
+        const float d = drow[u];
+        const float thr =
+            std::max(abs_mm, rel * (std::isfinite(d) ? d : 0.0f));
+        frow[u] = ((mx - mn) > thr) ? 1 : 0;
+      }
+    } else {
+      const int v0 = std::max(0, v - r), v1 = std::min(H - 1, v + r);
+      for (int u = 0; u < W; ++u) {
+        float mx = -std::numeric_limits<float>::infinity();
+        float mn = std::numeric_limits<float>::infinity();
+        for (int vv = v0; vv <= v1; ++vv) {
+          const size_t j =
+              static_cast<size_t>(vv % ring_rows) * static_cast<size_t>(W) +
+              static_cast<size_t>(u);
+          mx = std::max(mx, hmax[j]);
+          mn = std::min(mn, hmin[j]);
+        }
+        const size_t i = row_off + static_cast<size_t>(u);
+        const float d = depth_mm[i];
+        const float span = mx - mn;
+        const float thr =
+            std::max(abs_mm, rel * (std::isfinite(d) ? d : 0.0f));
+        fly_out[i] = (valid[i] != 0 && span > thr) ? 1 : 0;
+      }
     }
   }
 }
@@ -635,6 +722,224 @@ std::optional<double> measure_local_table_z(
   }
   if (static_cast<int>(ring_z.size()) < min_points) return std::nullopt;
   return median_copy(std::move(ring_z));
+}
+
+std::optional<TablePlaneResult> fit_table_plane_base(
+    const float* depth_mm, const uint8_t* exclude_mask_or_null, int H, int W,
+    const Eigen::Matrix3d& K, const Eigen::Matrix4d& T_cam2base,
+    double max_depth_m, double tol_m, int trials, int sample_cap,
+    int min_inliers, uint64_t seed) {
+  if (!depth_mm)
+    throw std::invalid_argument("fit_table_plane_base: null depth");
+  if (H <= 0 || W <= 0)
+    throw std::invalid_argument("fit_table_plane_base: bad shape");
+  if (!(max_depth_m > 0.0) || !(tol_m > 0.0) || trials <= 0 ||
+      sample_cap <= 0) {
+    return std::nullopt;
+  }
+
+  const size_t HW = static_cast<size_t>(H) * static_cast<size_t>(W);
+  const double max_mm = max_depth_m * 1000.0;
+  struct FitScratch {
+    std::vector<uint8_t> valid, fly, used;
+    Eigen::ArrayXf bx, by, bz, sxf, syf, szf;
+    std::vector<int> inl_idx;
+  };
+  thread_local FitScratch sc;
+
+  sc.valid.resize(HW);
+  size_t valid_count = 0;
+  for (size_t i = 0; i < HW; ++i) {
+    const float d = depth_mm[i];
+    const uint8_t ok =
+        (std::isfinite(d) && d > 0.0f && static_cast<double>(d) < max_mm) ? 1
+                                                                          : 0;
+    sc.valid[i] = ok;
+    valid_count += ok;
+  }
+  if (static_cast<int>(valid_count) < std::max(3, min_inliers))
+    return std::nullopt;
+
+  sc.fly.resize(HW);
+  flying_pixels(depth_mm, sc.valid.data(), H, W, 5, 15.0f, 0.04f, sc.fly.data());
+
+  sc.bx.resize(static_cast<Eigen::Index>(valid_count));
+  sc.by.resize(static_cast<Eigen::Index>(valid_count));
+  sc.bz.resize(static_cast<Eigen::Index>(valid_count));
+  Eigen::Index out_n = 0;
+  const double inv_fx = 1.0 / K(0, 0);
+  const double inv_fy = 1.0 / K(1, 1);
+  const double cx = K(0, 2);
+  const double cy = K(1, 2);
+  const double r00 = T_cam2base(0, 0), r01 = T_cam2base(0, 1),
+               r02 = T_cam2base(0, 2), tx = T_cam2base(0, 3);
+  const double r10 = T_cam2base(1, 0), r11 = T_cam2base(1, 1),
+               r12 = T_cam2base(1, 2), ty = T_cam2base(1, 3);
+  const double r20 = T_cam2base(2, 0), r21 = T_cam2base(2, 1),
+               r22 = T_cam2base(2, 2), tz = T_cam2base(2, 3);
+  float* bx_ptr = sc.bx.data();
+  float* by_ptr = sc.by.data();
+  float* bz_ptr = sc.bz.data();
+  for (int v = 0; v < H; ++v) {
+    const size_t row_off = static_cast<size_t>(v) * static_cast<size_t>(W);
+    const double y_norm = (static_cast<double>(v) - cy) * inv_fy;
+    const double row_x = r01 * y_norm + r02;
+    const double row_y = r11 * y_norm + r12;
+    const double row_z = r21 * y_norm + r22;
+    const float* drow = depth_mm + row_off;
+    const uint8_t* vrow = sc.valid.data() + row_off;
+    const uint8_t* frow = sc.fly.data() + row_off;
+    const uint8_t* erow =
+        exclude_mask_or_null ? (exclude_mask_or_null + row_off) : nullptr;
+    for (int u = 0; u < W; ++u) {
+      if (!vrow[u] || frow[u]) continue;
+      if (erow && erow[u] != 0) continue;
+      const double zz = static_cast<double>(drow[u]) * 1e-3;
+      const double x_norm = (static_cast<double>(u) - cx) * inv_fx;
+      bx_ptr[out_n] = static_cast<float>((r00 * x_norm + row_x) * zz + tx);
+      by_ptr[out_n] = static_cast<float>((r10 * x_norm + row_y) * zz + ty);
+      bz_ptr[out_n] = static_cast<float>((r20 * x_norm + row_z) * zz + tz);
+      ++out_n;
+    }
+  }
+  const int N = static_cast<int>(out_n);
+  if (N < 3 || N < min_inliers) return std::nullopt;
+
+  std::mt19937_64 rng(seed);
+  auto fast_rand = [&](int bound) -> int {
+    return static_cast<int>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(rng())) *
+         static_cast<uint64_t>(bound)) >>
+        32);
+  };
+  const int S = std::min(sample_cap, N);
+  const float* sx_ptr = bx_ptr;
+  const float* sy_ptr = by_ptr;
+  const float* sz_ptr = bz_ptr;
+  if (S < N) {
+    sc.used.assign(static_cast<size_t>(N), 0);
+    sc.sxf.resize(S);
+    sc.syf.resize(S);
+    sc.szf.resize(S);
+    float* sxf_p = sc.sxf.data();
+    float* syf_p = sc.syf.data();
+    float* szf_p = sc.szf.data();
+    int si = 0;
+    for (int k = N - S; k < N; ++k) {
+      const int r = fast_rand(k + 1);
+      const size_t pick =
+          static_cast<size_t>(sc.used[static_cast<size_t>(r)] ? k : r);
+      sc.used[pick] = 1;
+      sxf_p[si] = bx_ptr[pick];
+      syf_p[si] = by_ptr[pick];
+      szf_p[si] = bz_ptr[pick];
+      ++si;
+    }
+    sx_ptr = sxf_p;
+    sy_ptr = syf_p;
+    sz_ptr = szf_p;
+  }
+
+  const Eigen::Map<const Eigen::ArrayXf> sx_arr(sx_ptr, S);
+  const Eigen::Map<const Eigen::ArrayXf> sy_arr(sy_ptr, S);
+  const Eigen::Map<const Eigen::ArrayXf> sz_arr(sz_ptr, S);
+  const float tol_f = static_cast<float>(tol_m);
+
+  bool have_best = false;
+  int best_count = 0;
+  Eigen::Vector3d best_n = Eigen::Vector3d::UnitZ();
+  double best_d = 0.0;
+  for (int t = 0; t < trials; ++t) {
+    const int i0 = fast_rand(S);
+    int i1 = fast_rand(S);
+    while (i1 == i0) i1 = fast_rand(S);
+    int i2 = fast_rand(S);
+    while (i2 == i0 || i2 == i1) i2 = fast_rand(S);
+    const Eigen::Vector3d a(sx_ptr[i0], sy_ptr[i0], sz_ptr[i0]);
+    const Eigen::Vector3d b(sx_ptr[i1], sy_ptr[i1], sz_ptr[i1]);
+    const Eigen::Vector3d c(sx_ptr[i2], sy_ptr[i2], sz_ptr[i2]);
+    Eigen::Vector3d n = (b - a).cross(c - a);
+    const double norm = n.norm();
+    if (norm < 1e-6) continue;
+    n /= norm;
+    const double d = -n.dot(a);
+    const float nf0 = static_cast<float>(n[0]);
+    const float nf1 = static_cast<float>(n[1]);
+    const float nf2 = static_cast<float>(n[2]);
+    const float df = static_cast<float>(d);
+    const int count = static_cast<int>(
+        ((nf0 * sx_arr + nf1 * sy_arr + nf2 * sz_arr + df).abs() < tol_f)
+            .count());
+    if (count > best_count) {
+      have_best = true;
+      best_count = count;
+      best_n = n;
+      best_d = d;
+    }
+  }
+  if (!have_best || best_count < 3) return std::nullopt;
+
+  sc.inl_idx.clear();
+  sc.inl_idx.reserve(static_cast<size_t>(best_count));
+  const double bnx = best_n[0], bny = best_n[1], bnz = best_n[2];
+  Eigen::Vector3d centre = Eigen::Vector3d::Zero();
+  for (int k = 0; k < S; ++k) {
+    const double px = static_cast<double>(sx_ptr[k]);
+    const double py = static_cast<double>(sy_ptr[k]);
+    const double pz = static_cast<double>(sz_ptr[k]);
+    if (std::abs(bnx * px + bny * py + bnz * pz + best_d) < tol_m) {
+      sc.inl_idx.push_back(k);
+      centre[0] += px;
+      centre[1] += py;
+      centre[2] += pz;
+    }
+  }
+  if (sc.inl_idx.size() < 3) return std::nullopt;
+  centre /= static_cast<double>(sc.inl_idx.size());
+
+  Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+  for (int k : sc.inl_idx) {
+    const double dx = static_cast<double>(sx_ptr[k]) - centre[0];
+    const double dy = static_cast<double>(sy_ptr[k]) - centre[1];
+    const double dz = static_cast<double>(sz_ptr[k]) - centre[2];
+    cov(0, 0) += dx * dx;
+    cov(0, 1) += dx * dy;
+    cov(0, 2) += dx * dz;
+    cov(1, 1) += dy * dy;
+    cov(1, 2) += dy * dz;
+    cov(2, 2) += dz * dz;
+  }
+  cov(1, 0) = cov(0, 1);
+  cov(2, 0) = cov(0, 2);
+  cov(2, 1) = cov(1, 2);
+
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(cov);
+  if (es.info() != Eigen::Success) return std::nullopt;
+  Eigen::Vector3d n = es.eigenvectors().col(0).normalized();
+  double d = -n.dot(centre);
+  if (n[2] < 0.0) {
+    n = -n;
+    d = -d;
+  }
+
+  const Eigen::Map<const Eigen::ArrayXf> bx_arr(bx_ptr, N);
+  const Eigen::Map<const Eigen::ArrayXf> by_arr(by_ptr, N);
+  const Eigen::Map<const Eigen::ArrayXf> bz_arr(bz_ptr, N);
+  const int n_inliers = static_cast<int>(
+      ((static_cast<float>(n[0]) * bx_arr + static_cast<float>(n[1]) * by_arr +
+        static_cast<float>(n[2]) * bz_arr + static_cast<float>(d))
+           .abs() < tol_f)
+          .count());
+  if (n_inliers < min_inliers) return std::nullopt;
+
+  constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
+  TablePlaneResult res;
+  res.n = n;
+  res.d = d;
+  res.n_inliers = n_inliers;
+  res.tilt_deg = std::acos(std::clamp(n[2], -1.0, 1.0)) * kRad2Deg;
+  res.height_m = -d / std::max(n[2], 1e-9);
+  return res;
 }
 
 Eigen::Matrix3d nearest_rotation_matrix(const Eigen::Matrix3d& R) {

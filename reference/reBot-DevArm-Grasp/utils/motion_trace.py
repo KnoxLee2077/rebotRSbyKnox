@@ -248,7 +248,7 @@ class MotionTrace:
         return (np.concatenate([self._t[k:], self._t[:k]]),
                 np.concatenate([self._data[k:], self._data[:k]], axis=0))
 
-    def dump(self, path: Any) -> Optional[Path]:
+    def dump(self, path: Any, *, since_t_mono: Optional[float] = None) -> Optional[Path]:
         try:
             p = Path(path)
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +266,26 @@ class MotionTrace:
             else:
                 t, d = self._ordered()
                 with self._lock:
-                    marks = list(self._marks)
+                    marks = [dict(m) for m in self._marks]
+            if since_t_mono is not None:
+                cutoff = float(since_t_mono)
+                if len(t) > 0:
+                    idx = int(np.searchsorted(t, cutoff, side="left"))
+                    t = t[idx:]
+                    d = d[idx:]
+                kept_marks = []
+                for m in marks:
+                    if float(m["t_mono"]) >= cutoff - 1e-6:
+                        mc = dict(m)
+                        if len(t) > 0:
+                            tk = int(np.searchsorted(t, float(mc["t_mono"]), side="left"))
+                            if tk >= len(t):
+                                tk = len(t) - 1
+                            mc["tick"] = tk
+                        else:
+                            mc["tick"] = 0
+                        kept_marks.append(mc)
+                marks = kept_marks
             save_kw: dict[str, Any] = {
                 "t": t,
                 "data": d,

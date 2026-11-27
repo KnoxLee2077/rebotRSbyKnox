@@ -35,6 +35,8 @@
 
 namespace rebot {
 
+struct C2RetargetConfig;
+struct C2RetargetResult;
 struct LiftReturnConfig;
 struct LiftReturnResult;
 struct PtpPlanConfig;
@@ -156,6 +158,13 @@ class IkPlannerCore {
                                          const Eigen::VectorXd& qa,
                                          const Eigen::VectorXd& q_seed_fallback,
                                          const LiftReturnConfig& cfg);
+  // 20261126-01 T2: two-segment C2 continuous-retarget hot-swap planner.
+  C2RetargetResult planC2Retarget(const pinocchio::SE3& T_pre,
+                                  const pinocchio::SE3& T_grasp,
+                                  const Eigen::VectorXd& q0,
+                                  const Eigen::VectorXd& v0,
+                                  const Eigen::VectorXd& a0,
+                                  const C2RetargetConfig& cfg);
 
  private:
   Eigen::VectorXd padQ(const Eigen::VectorXd& q) const;

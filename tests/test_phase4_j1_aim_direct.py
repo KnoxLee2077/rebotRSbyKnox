@@ -96,7 +96,7 @@ class SideModeConfigTests(unittest.TestCase):
                 encoding="utf-8"))
         reobs = cfg["grasp_pipeline"]["grasp"]["reobserve"]
         self.assertEqual(reobs["side_mode"], "reobserve")
-        self.assertEqual(reobs["j1_aim_min_delta_deg"], 5.0)
+        self.assertEqual(reobs["j1_aim_min_delta_deg"], 7.5)
         # frozen safety constants — the task book's untouched red lines
         vs = cfg["grasp_pipeline"]["grasp"]["visual_servo"]
         self.assertEqual(vs["cumulative_limit_m"], 0.030)
@@ -121,7 +121,8 @@ class SideModeConfigTests(unittest.TestCase):
         self.assertIs(out["direct_s6_advance"], False)
         self.assertIs(out["direct_outbound_phase_sync"], True)
         self.assertIs(out["direct_return_blended_arc"], True)
-        self.assertAlmostEqual(out["direct_return_vel_scale"], 1.55)
+        self.assertAlmostEqual(out["direct_return_vel_scale"], 1.75)
+        self.assertAlmostEqual(out["direct_return_lift_min_s"], 0.48)
         self.assertAlmostEqual(out["direct_descend_line_dev_m"], 0.004)
 
     def test_observe_speedup_cfg_defaults_and_bounds(self):

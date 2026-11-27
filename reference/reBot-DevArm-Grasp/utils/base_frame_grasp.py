@@ -72,6 +72,7 @@ def _vision_cpp():
         missing = [
             name for name in (
                 "flying_pixels", "mask_cloud_base", "measure_local_table_z",
+                "fit_table_plane_base",
                 "canonicalize_parallel_gripper_tcp_rotation",
                 "rotation_matrix_to_euler_zyx", "mat4_to_pose6d")
             if not hasattr(mod, name)
@@ -473,7 +474,31 @@ def fit_table_plane_base(
     Returns dict(n, d, n_inliers, tilt_deg, height_m) or None when the fit is
     untrustworthy — callers must then keep the uncorrected transform.
     """
+    if depth_mm is None or K is None or T_cam2base is None:
+        return None
     mm = np.asarray(depth_mm, dtype=np.float32)
+    if mm.ndim != 2:
+        return None
+    if rng is None:
+        cpp = _vision_cpp()
+        if cpp is not None:
+            m_cpp = None
+            if exclude_mask is not None:
+                m_arr = np.asarray(exclude_mask)
+                if m_arr.dtype == np.uint8:
+                    m_cpp = m_arr
+                else:
+                    m_cpp = (m_arr > 0).astype(np.uint8)
+                if m_cpp.shape != mm.shape:
+                    m_cpp = cv2.resize(
+                        m_cpp, (mm.shape[1], mm.shape[0]),
+                        interpolation=cv2.INTER_NEAREST)
+            return cpp.fit_table_plane_base(
+                mm, m_cpp,
+                np.asarray(K, dtype=np.float64),
+                np.asarray(T_cam2base, dtype=np.float64),
+                float(max_depth_m), float(tol_m), int(trials),
+                int(sample_cap), int(min_inliers), 0)
     valid = np.isfinite(mm) & (mm > 0) & (mm < max_depth_m * 1000.0)
     sel = valid & ~flying_pixels(mm, valid)
     if exclude_mask is not None:

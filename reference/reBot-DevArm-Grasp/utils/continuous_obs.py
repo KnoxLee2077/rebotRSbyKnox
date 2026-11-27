@@ -11,7 +11,9 @@ visual servo, reobserve, or at-grasp logging.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import threading
@@ -29,7 +31,10 @@ try:
         _instance_mask,
         _rect_points,
     )
-    from .base_frame_grasp import mask_cloud_base as _py_mask_cloud_base
+    from .base_frame_grasp import (
+        mask_cloud_base as _py_mask_cloud_base,
+        measure_local_table_z as _py_measure_local_table_z,
+    )
 except ImportError:
     from common_utils import class_name as _cls_name, detection_count
     from ordinary_grasp import (
@@ -38,11 +43,16 @@ except ImportError:
         _instance_mask,
         _rect_points,
     )
-    from base_frame_grasp import mask_cloud_base as _py_mask_cloud_base
+    from base_frame_grasp import (
+        mask_cloud_base as _py_mask_cloud_base,
+        measure_local_table_z as _py_measure_local_table_z,
+    )
 
 
 _CPP_CLOUD_FN: Optional[Any] = None
 _CPP_CLOUD_CHECKED = False
+_CPP_TABLE_Z_FN: Optional[Any] = None
+_CPP_TABLE_Z_CHECKED = False
 
 
 def _get_cpp_mask_cloud_fn() -> Optional[Any]:
@@ -57,6 +67,20 @@ def _get_cpp_mask_cloud_fn() -> Optional[Any]:
         except Exception:
             _CPP_CLOUD_FN = None
     return _CPP_CLOUD_FN
+
+
+def _get_cpp_measure_table_z_fn() -> Optional[Any]:
+    """Lazily resolve the native local-table probe without mutating vision switches."""
+    global _CPP_TABLE_Z_FN, _CPP_TABLE_Z_CHECKED
+    if not _CPP_TABLE_Z_CHECKED:
+        _CPP_TABLE_Z_CHECKED = True
+        try:
+            from cpp_core import _rebot_cpp_core as mod
+            if hasattr(mod, "measure_local_table_z"):
+                _CPP_TABLE_Z_FN = mod.measure_local_table_z
+        except Exception:
+            _CPP_TABLE_Z_FN = None
+    return _CPP_TABLE_Z_FN
 
 
 def _project_point_uv(
@@ -225,6 +249,337 @@ def measure_object_obs(
     }
 
 
+@dataclass
+class FusedTargetSnapshot:
+    xyz_base: np.ndarray
+    std_xyz_m: np.ndarray
+    live_table_z_m: Optional[float]
+    n_used: int
+    n_raw: int
+    z_cam_min_m: float
+    z_cam_last_m: float
+    t_last_exp_mono: float
+    converged: bool
+    reject_reason: Optional[str]
+
+
+class OnlineTargetFuser:
+    """Online 1/z² + MAD target fusion from timestamp-aligned flying frames.
+
+    The fuser is deliberately fail-closed: frames outside the calibrated
+    near-range/bbox/confidence gates are ignored, and any frame whose exact
+    exposure-time arm configuration cannot be interpolated by the C++ 500 Hz
+    ``QMeasRing`` is dropped (never substituted with a stale live pose).
+    """
+
+    Z_MIN_M = 0.14
+    Z_MAX_M = 0.22
+    GOLD_Z_M = 0.22
+    TABLE_Z_MAX_CAM_M = 0.24
+    BBOX_MARGIN_PX = 15
+    MIN_POINTS = 250
+    MIN_CONF = 0.40
+    OUTLIER_M = 0.045
+    FRESHNESS_S = 0.120
+    MAX_STD_M = 0.0025
+    MIN_INLIERS = 5
+    FAST_NEAR_Z_M = 0.20
+    FAST_NEAR_MAX_STD_M = 0.0018
+    FAST_NEAR_MIN_INLIERS = 4
+
+    def __init__(
+        self,
+        *,
+        lookup_q_fn: Callable[[float], Optional[np.ndarray]],
+        fk_cam2base_fn: Callable[[np.ndarray], np.ndarray],
+        seed_base_xyz: Optional[Any] = None,
+        window_size: int = 8,
+    ) -> None:
+        self._lookup_q_fn = lookup_q_fn
+        self._fk_cam2base_fn = fk_cam2base_fn
+        self._seed_base_xyz = (
+            None if seed_base_xyz is None
+            else np.asarray(seed_base_xyz, dtype=np.float64).reshape(3)
+        )
+        self._entries: deque[dict[str, Any]] = deque(maxlen=int(window_size))
+        self._table_z_vals: deque[float] = deque(maxlen=int(window_size))
+        self._clock_offsets: deque[float] = deque(maxlen=31)
+        self._lock = threading.Lock()
+
+    def note_frame_timing(self, t_mono_arrival: Any, t_wall_arrival: Any) -> None:
+        """Update the sliding CLOCK_MONOTONIC-minus-CLOCK_REALTIME offset."""
+        try:
+            dm = float(t_mono_arrival)
+            dw = float(t_wall_arrival)
+        except Exception:
+            return
+        if not (np.isfinite(dm) and np.isfinite(dw)):
+            return
+        with self._lock:
+            self._clock_offsets.append(dm - dw)
+
+    def _mono_minus_wall(self) -> Optional[float]:
+        with self._lock:
+            if not self._clock_offsets:
+                return None
+            return float(np.median(np.asarray(self._clock_offsets, dtype=np.float64)))
+
+    @staticmethod
+    def _valid_ts_us(v: Any) -> bool:
+        try:
+            x = float(v)
+        except Exception:
+            return False
+        return np.isfinite(x) and x > 0.0
+
+    def _measure_table_z(
+        self,
+        depth_mm: np.ndarray,
+        mask: Optional[np.ndarray],
+        K: np.ndarray,
+        T_cb_exp: np.ndarray,
+        p_base: np.ndarray,
+    ) -> Optional[float]:
+        if depth_mm is None or K is None:
+            return None
+        try:
+            depth32 = np.asarray(depth_mm, dtype=np.float32)
+            if depth32.ndim != 2:
+                return None
+            mask_u8 = None
+            if mask is not None:
+                mask_u8 = (np.asarray(mask) > 0).astype(np.uint8)
+                if mask_u8.shape != depth32.shape:
+                    mask_u8 = cv2.resize(
+                        mask_u8,
+                        (depth32.shape[1], depth32.shape[0]),
+                        interpolation=cv2.INTER_NEAREST,
+                    )
+            K64 = np.asarray(K, dtype=np.float64).reshape(3, 3)
+            obj = np.asarray(p_base, dtype=np.float64).reshape(3)
+            cpp_fn = _get_cpp_measure_table_z_fn()
+            if cpp_fn is not None:
+                z = cpp_fn(
+                    depth32,
+                    mask_u8,
+                    K64,
+                    np.asarray(T_cb_exp, dtype=np.float64),
+                    obj,
+                    0.04,
+                    0.22,
+                    0.9,
+                    200,
+                )
+                return None if z is None else float(z)
+            z = _py_measure_local_table_z(
+                depth32,
+                mask_u8,
+                K64,
+                np.asarray(T_cb_exp, dtype=np.float64),
+                obj,
+                r_in_m=0.04,
+                r_out_m=0.22,
+                max_depth_m=0.9,
+                min_points=200,
+            )
+            return None if z is None else float(z)
+        except Exception:
+            return None
+
+    def add_frame(
+        self,
+        *,
+        p_cam: Any,
+        z_cam_m: Any,
+        bbox_xyxy: Any,
+        image_shape: tuple[int, int],
+        n_pts: Any,
+        conf: Any,
+        t_mono_arrival: Any,
+        t_wall_arrival: Any,
+        color_global_ts_us: Any = None,
+        color_sys_ts_us: Any = None,
+        depth_mm: Optional[np.ndarray] = None,
+        mask: Optional[np.ndarray] = None,
+        K: Optional[np.ndarray] = None,
+        now_mono: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Ingest one detected frame; return compact accept/reject diagnostics."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        out: dict[str, Any] = {
+            "accepted": False,
+            "reject_reason": None,
+            "t_exp_mono": None,
+            "z_cam_m": None,
+        }
+
+        def reject(reason: str) -> dict[str, Any]:
+            out["reject_reason"] = reason
+            return out
+
+        self.note_frame_timing(t_mono_arrival, t_wall_arrival)
+        try:
+            z_cam = float(z_cam_m)
+        except Exception:
+            return reject("bad_z")
+        out["z_cam_m"] = z_cam
+        if not np.isfinite(z_cam) or z_cam < self.Z_MIN_M or z_cam > self.Z_MAX_M:
+            return reject("z_window")
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bbox_xyxy]
+            h_img, w_img = int(image_shape[0]), int(image_shape[1])
+        except Exception:
+            return reject("bad_bbox")
+        if min(x1, y1, float(w_img) - x2, float(h_img) - y2) < float(self.BBOX_MARGIN_PX):
+            return reject("bbox_margin")
+        try:
+            npts = int(n_pts)
+            cf = float(conf)
+        except Exception:
+            return reject("bad_quality")
+        if npts < self.MIN_POINTS or cf < self.MIN_CONF:
+            return reject("quality")
+        try:
+            pc = np.asarray(p_cam, dtype=np.float64).reshape(3)
+        except Exception:
+            return reject("bad_point")
+        if not np.all(np.isfinite(pc)):
+            return reject("bad_point")
+
+        off = self._mono_minus_wall()
+        if off is None:
+            return reject("no_clock_offset")
+        if self._valid_ts_us(color_global_ts_us):
+            t_exp = float(color_global_ts_us) * 1e-6 + off
+        elif self._valid_ts_us(color_sys_ts_us):
+            t_exp = float(color_sys_ts_us) * 1e-6 + off - 0.0135
+        else:
+            return reject("no_hw_timestamp")
+        out["t_exp_mono"] = t_exp
+
+        try:
+            q_exp = self._lookup_q_fn(float(t_exp))
+        except Exception:
+            q_exp = None
+        if q_exp is None:
+            return reject("no_q_meas")
+        try:
+            q_arr = np.asarray(q_exp, dtype=np.float64).reshape(-1)[:6]
+        except Exception:
+            return reject("bad_q_meas")
+        if q_arr.size != 6 or not np.all(np.isfinite(q_arr)):
+            return reject("bad_q_meas")
+        try:
+            T_cb_exp = np.asarray(self._fk_cam2base_fn(q_arr), dtype=np.float64).reshape(4, 4)
+        except Exception:
+            return reject("fk_error")
+        if not np.all(np.isfinite(T_cb_exp)):
+            return reject("fk_error")
+        p_base = T_cb_exp[:3, :3] @ pc + T_cb_exp[:3, 3]
+        if not np.all(np.isfinite(p_base)):
+            return reject("fk_error")
+
+        with self._lock:
+            existing = list(self._entries)
+        ref = self._seed_base_xyz
+        if ref is None and existing:
+            ref = np.median(np.asarray([e["p_base"] for e in existing], dtype=np.float64), axis=0)
+        if ref is not None and float(np.linalg.norm(p_base - ref)) > self.OUTLIER_M:
+            return reject("outlier")
+
+        table_z = None
+        if z_cam <= self.TABLE_Z_MAX_CAM_M and depth_mm is not None and K is not None:
+            table_z = self._measure_table_z(depth_mm, mask, K, T_cb_exp, p_base)
+
+        with self._lock:
+            self._entries.append({
+                "p_base": np.asarray(p_base, dtype=np.float64).copy(),
+                "z_cam": float(z_cam),
+                "t_exp": float(t_exp),
+            })
+            if table_z is not None and np.isfinite(float(table_z)):
+                self._table_z_vals.append(float(table_z))
+        out["accepted"] = True
+        out["reject_reason"] = None
+        out["table_z_m"] = table_z
+        out["now_mono"] = now
+        return out
+
+    def snapshot(self, now_mono: Optional[float] = None) -> Optional[FusedTargetSnapshot]:
+        """Thread-safe weighted/MAD snapshot, or None before the first valid frame."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            entries = list(self._entries)
+            table_vals = list(self._table_z_vals)
+        if not entries:
+            return None
+
+        P = np.asarray([e["p_base"] for e in entries], dtype=np.float64)
+        z = np.asarray([e["z_cam"] for e in entries], dtype=np.float64)
+        weights = 1.0 / np.square(np.maximum(z, 0.12))
+        med = np.median(P, axis=0)
+        dev = np.linalg.norm(P - med, axis=1)
+        med_dev = float(np.median(dev))
+        mad = float(np.median(np.abs(dev - med_dev)))
+        sigma = max(1.4826 * mad, 0.0012)
+        thresh = max(3.0 * sigma, 0.004)
+        inl = dev <= thresh
+        if not np.any(inl):
+            inl = np.ones(len(entries), dtype=bool)
+        P_i = P[inl]
+        w_i = weights[inl]
+        z_i = z[inl]
+        w_sum = float(np.sum(w_i))
+        xyz = np.sum(P_i * w_i[:, None], axis=0) / w_sum
+        var = np.sum((P_i - xyz) ** 2 * w_i[:, None], axis=0) / w_sum
+        std_xyz = np.sqrt(np.maximum(var, 0.0))
+
+        n_raw = int(len(entries))
+        n_used = int(len(P_i))
+        z_min = float(np.min(z_i)) if n_used else float(np.min(z))
+        z_last = float(z[-1])
+        t_last = float(entries[-1]["t_exp"])
+        live_table_z = (
+            float(np.median(np.asarray(table_vals, dtype=np.float64)))
+            if table_vals else None
+        )
+
+        max_std = float(np.max(std_xyz))
+        fast_near = (
+            z_min <= self.FAST_NEAR_Z_M
+            and max_std <= self.FAST_NEAR_MAX_STD_M
+            and n_used >= self.FAST_NEAR_MIN_INLIERS
+        )
+        fresh = (now - t_last) <= self.FRESHNESS_S
+        converged = True
+        reason: Optional[str] = None
+        if not fast_near and n_used < self.MIN_INLIERS:
+            converged = False
+            reason = "insufficient_inliers"
+        elif z_min > self.GOLD_Z_M:
+            converged = False
+            reason = "not_close_enough"
+        elif max_std > self.MAX_STD_M:
+            converged = False
+            reason = "unstable"
+        elif not fresh:
+            converged = False
+            reason = "stale"
+
+        return FusedTargetSnapshot(
+            xyz_base=np.asarray(xyz, dtype=np.float64),
+            std_xyz_m=np.asarray(std_xyz, dtype=np.float64),
+            live_table_z_m=live_table_z,
+            n_used=n_used,
+            n_raw=n_raw,
+            z_cam_min_m=z_min,
+            z_cam_last_m=z_last,
+            t_last_exp_mono=t_last,
+            converged=bool(converged),
+            reject_reason=reason,
+        )
+
+
 class ContinuousObsRecorder:
     """Dedicated daemon worker logging read-only 3D detections during motion."""
 
@@ -240,6 +595,8 @@ class ContinuousObsRecorder:
         erode_px: int = 3,
         min_points: int = 30,
         top_band_m: float = 0.008,
+        lookup_q_fn: Optional[Callable[[float], Optional[np.ndarray]]] = None,
+        enable_fuser: bool = False,
     ) -> None:
         self._cam = cam
         self._predict_fn = predict_fn
@@ -250,6 +607,9 @@ class ContinuousObsRecorder:
         self._erode_px = int(erode_px)
         self._min_points = int(min_points)
         self._top_band_m = float(top_band_m)
+        self._lookup_q_fn = lookup_q_fn
+        self._enable_fuser = bool(enable_fuser)
+        self._fuser: Optional[OnlineTargetFuser] = None
 
         self._step_lock = threading.Lock()
         self._data_lock = threading.Lock()
@@ -309,6 +669,16 @@ class ContinuousObsRecorder:
                 "hand_eye_comp_m": dict(hand_eye_comp_m or {}),
                 "extra": dict(extra_meta or {}),
             }
+        self._fuser = (
+            OnlineTargetFuser(
+                lookup_q_fn=self._lookup_q_fn,
+                fk_cam2base_fn=self._fk_cam2base_fn,
+                seed_base_xyz=self._seed_base_xyz,
+                window_size=8,
+            )
+            if self._enable_fuser and self._lookup_q_fn is not None
+            else None
+        )
         self._stop_evt.clear()
         self._active_evt.set()
         self._thread = threading.Thread(
@@ -342,6 +712,13 @@ class ContinuousObsRecorder:
                     })
                 if was_active and not self._stop_evt.is_set():
                     self._active_evt.set()
+
+    def get_fused_snapshot(self, now_mono: Optional[float] = None) -> Optional[FusedTargetSnapshot]:
+        """Latest thread-safe online fusion snapshot (None when disabled/empty)."""
+        fuser = self._fuser
+        if fuser is None:
+            return None
+        return fuser.snapshot(now_mono=now_mono)
 
     def stop(self) -> None:
         """Stop the worker thread cleanly (safe to call repeatedly)."""
@@ -423,6 +800,11 @@ class ContinuousObsRecorder:
         meta = dict(getattr(self._cam, "last_frame_meta", None) or {})
         t_arrival_fallback = time.monotonic()
         t_wall_fallback = time.time()
+        if self._fuser is not None:
+            self._fuser.note_frame_timing(
+                meta.get("t_mono_arrival", t_arrival_fallback),
+                meta.get("t_wall_arrival", t_wall_fallback),
+            )
 
         if not self._active_evt.is_set() or self._stop_evt.is_set():
             return
@@ -441,7 +823,18 @@ class ContinuousObsRecorder:
 
         T_cb_live = self._fk_cam2base_fn(q_live) if q_live is not None else None
         stage = self._get_stage_fn() if self._get_stage_fn is not None else "unknown"
-        pred_uv = _project_point_uv(self._seed_base_xyz, T_cb_live, self._K)
+        # 2026-11-26: close the anchor loop on the live fuser — once >=2
+        # inliers are accepted, reproject the FUSED base point instead of
+        # the stale seed (near-range anchor drift ran 45-57 px). Disabled
+        # or still-sparse fuser falls back to the seed, unchanged.
+        anchor_xyz = self._seed_base_xyz
+        if self._fuser is not None:
+            snap = self._fuser.snapshot()
+            if (snap is not None and int(snap.n_used) >= 2
+                    and np.all(np.isfinite(
+                        np.asarray(snap.xyz_base, dtype=np.float64)))):
+                anchor_xyz = np.asarray(snap.xyz_base, dtype=np.float64)
+        pred_uv = _project_point_uv(anchor_xyz, T_cb_live, self._K)
 
         t0 = time.perf_counter()
         results = self._predict_fn(color_bgr)
@@ -471,6 +864,25 @@ class ContinuousObsRecorder:
                 use_cpp_cloud=self._use_cpp_cloud,
             )
             cloud_ms = (time.perf_counter() - tc) * 1000.0
+
+        fuser_diag: Optional[dict[str, Any]] = None
+        if self._fuser is not None and det is not None and obs3d is not None:
+            fuser_diag = self._fuser.add_frame(
+                p_cam=obs3d["p_top_cam"],
+                z_cam_m=obs3d["z_cam_m"],
+                bbox_xyxy=det["bbox_xyxy"],
+                image_shape=depth_mm.shape[:2],
+                n_pts=obs3d["n_pts"],
+                conf=det["conf"],
+                t_mono_arrival=meta.get("t_mono_arrival", t_arrival_fallback),
+                t_wall_arrival=meta.get("t_wall_arrival", t_wall_fallback),
+                color_global_ts_us=meta.get("color_global_ts_us"),
+                color_sys_ts_us=meta.get("color_sys_ts_us"),
+                depth_mm=depth_mm,
+                mask=det["mask"],
+                K=self._K,
+                now_mono=time.monotonic(),
+            )
 
         rec: dict[str, Any] = {
             "seq": len(self._records),
@@ -502,6 +914,7 @@ class ContinuousObsRecorder:
             "n_pts": None if obs3d is None else obs3d["n_pts"],
             "n_top": None if obs3d is None else obs3d["n_top"],
             "cloud_backend": None if obs3d is None else obs3d["backend"],
+            "fuser": fuser_diag,
         }
         with self._data_lock:
             self._records.append(rec)

@@ -110,6 +110,27 @@ class RtStreamFacade:
     def eval_acc(self, now: float) -> np.ndarray:
         return self._rt.stream_eval_acc(float(now))
 
+    def eval_state_at(self, t_query: float):
+        """(q, qd, qdd, gen) of the active native stream at ``t_query``,
+        or None outside its analytic time range."""
+        return self._rt.stream_eval_state_at(float(t_query))
+
+    def schedule_swap(self, Q: np.ndarray, V: np.ndarray, A: np.ndarray,
+                      dt: float, t_swap: float, expected_gen: int,
+                      max_late_s: float = 0.015) -> int:
+        """Arm a timed atomic native-stream replacement (generation or -1)."""
+        return int(self._rt.stream_schedule_swap(
+            np.ascontiguousarray(Q, dtype=np.float64),
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(A, dtype=np.float64),
+            float(dt), float(t_swap), int(expected_gen), float(max_late_s)))
+
+    def cancel_pending(self) -> None:
+        self._rt.stream_cancel_pending()
+
+    def swap_stats(self) -> tuple[int, int]:
+        return tuple(self._rt.stream_swap_stats())
+
     def cut(self, now: float, stop_s: float) -> None:
         """Same semantics as ``SetpointStream.cut`` — done natively; the
         python-visible ``_Q`` mirror is refreshed with the stop-profile

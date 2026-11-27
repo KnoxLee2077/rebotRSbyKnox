@@ -126,6 +126,48 @@ void register_vision(py::module_& m) {
       py::arg("r_in_m") = 0.04, py::arg("r_out_m") = 0.22,
       py::arg("max_depth_m") = 0.9, py::arg("min_points") = 200);
 
+  m.def(
+      "fit_table_plane_base",
+      [](const ArrF& depth, py::object exclude_mask, const Eigen::Matrix3d& K,
+         const Eigen::Matrix4d& T_cam2base, double max_depth_m, double tol_m,
+         int trials, int sample_cap, int min_inliers,
+         uint64_t seed) -> py::object {
+        if (depth.ndim() != 2)
+          throw py::value_error("fit_table_plane_base: depth_mm must be 2-D");
+        std::optional<ArrU8> mask_arr;
+        const uint8_t* mask_ptr = nullptr;
+        if (!exclude_mask.is_none()) {
+          mask_arr.emplace(py::cast<ArrU8>(exclude_mask));
+          check_same_image_shape(depth, *mask_arr, "fit_table_plane_base");
+          mask_ptr = mask_arr->data();
+        }
+        std::optional<rebot::vision::TablePlaneResult> plane;
+        {
+          py::gil_scoped_release release;
+          plane = rebot::vision::fit_table_plane_base(
+              depth.data(), mask_ptr, static_cast<int>(depth.shape(0)),
+              static_cast<int>(depth.shape(1)), K, T_cam2base, max_depth_m,
+              tol_m, trials, sample_cap, min_inliers, seed);
+        }
+        if (!plane) return py::none();
+        py::list n_list;
+        n_list.append(plane->n[0]);
+        n_list.append(plane->n[1]);
+        n_list.append(plane->n[2]);
+        py::dict out;
+        out["n"] = std::move(n_list);
+        out["d"] = plane->d;
+        out["n_inliers"] = plane->n_inliers;
+        out["tilt_deg"] = plane->tilt_deg;
+        out["height_m"] = plane->height_m;
+        return out;
+      },
+      py::arg("depth_mm"), py::arg("exclude_mask"), py::arg("K"),
+      py::arg("T_cam2base"), py::arg("max_depth_m") = 0.9,
+      py::arg("tol_m") = 0.005, py::arg("trials") = 80,
+      py::arg("sample_cap") = 30000, py::arg("min_inliers") = 5000,
+      py::arg("seed") = 0);
+
   m.def("canonicalize_parallel_gripper_tcp_rotation",
         &rebot::vision::canonicalize_parallel_gripper_tcp_rotation,
         py::arg("R"));

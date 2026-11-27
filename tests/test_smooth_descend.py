@@ -823,14 +823,14 @@ class SideDescendAndJawTests(unittest.TestCase):
         from utils.grasp_flow import parse_side_descend_scales
         cfg = yaml.safe_load(DEFAULT_YAML.read_text(encoding="utf-8"))
         grasp = cfg["grasp_pipeline"]["grasp"]
-        self.assertAlmostEqual(float(grasp["side_descend_lin_vel_m_s"]), 0.11)
-        self.assertAlmostEqual(float(grasp["side_descend_min_duration_s"]), 0.55)
+        self.assertAlmostEqual(float(grasp["side_descend_lin_vel_m_s"]), 0.14)
+        self.assertAlmostEqual(float(grasp["side_descend_min_duration_s"]), 0.45)
         self.assertAlmostEqual(float(grasp["side_descend_settle_s"]), 0.08)
-        self.assertAlmostEqual(float(grasp["side_descend_vel_scale"]), 1.25)
-        self.assertAlmostEqual(float(grasp["side_descend_jerk_scale"]), 3.5)
+        self.assertAlmostEqual(float(grasp["side_descend_vel_scale"]), 1.40)
+        self.assertAlmostEqual(float(grasp["side_descend_jerk_scale"]), 4.5)
         self.assertEqual(
             parse_side_descend_scales(grasp),
-            {"vel_scale": 1.25, "jerk_scale": 3.5},
+            {"vel_scale": 1.40, "jerk_scale": 4.5},
         )
         self.assertAlmostEqual(float(grasp["descend_lin_vel_m_s"]), 0.11)
         self.assertAlmostEqual(float(grasp["descend_min_duration_s"]), 0.55)

@@ -137,6 +137,77 @@ void register_traj(py::module_& m) {
                 py::arg("V") = r.V, py::arg("A") = r.A);
           },
           py::arg("T_ready"), py::arg("qa"), py::arg("q_seed"),
-          py::arg("cfg") = py::dict());
+          py::arg("cfg") = py::dict())
+      .def(
+          "plan_c2_retarget",
+          [](IkPlannerCore& self, const Eigen::Matrix4d& T_pre,
+             const Eigen::Matrix4d& T_grasp, const Eigen::VectorXd& q0,
+             const Eigen::VectorXd& v0, const Eigen::VectorXd& a0,
+             const py::dict& d) {
+            rebot::C2RetargetConfig c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k)) dst = py::cast<double>(d[k]);
+            };
+            auto vec = [&](const char* k, Eigen::VectorXd& dst) {
+              if (d.contains(k) && !d[k].is_none())
+                dst = py::cast<Eigen::VectorXd>(d[k]);
+            };
+            num("dt", c.dt);
+            vec("max_vel", c.max_vel);
+            num("max_acc", c.max_acc);
+            vec("max_acc_vec", c.max_acc_vec);
+            num("hard_max_acc", c.hard_max_acc);
+            num("max_step_rad", c.max_step_rad);
+            if (d.contains("has_jerk_cap"))
+              c.has_jerk_cap = py::cast<bool>(d["has_jerk_cap"]);
+            vec("jerk_cap", c.jerk_cap);
+            num("beta_pass", c.beta_pass);
+            num("t1_min_s", c.t1_min_s);
+            num("t2_min_s", c.t2_min_s);
+            num("max_line_dev_m", c.max_line_dev_m);
+            num("max_backup_m", c.max_backup_m);
+            if (d.contains("stretch_iters"))
+              c.stretch_iters = py::cast<int>(d["stretch_iters"]);
+            num("stretch_factor", c.stretch_factor);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                d.contains("tz") ? py::cast<Eigen::Vector3d>(d["tz"])
+                                 : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts"))
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts"))
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames"))
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != q0.size())
+              throw py::value_error("max_vel must be n_ctrl");
+            if (c.max_acc_vec.size() != 0 &&
+                c.max_acc_vec.size() != q0.size())
+              throw py::value_error("max_acc_vec must be n_ctrl");
+            auto r = self.planC2Retarget(to_se3(T_pre), to_se3(T_grasp),
+                                         q0, v0, a0, c);
+            return py::dict(
+                py::arg("ok") = r.ok, py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("t1_s") = r.t1_s, py::arg("t2_s") = r.t2_s,
+                py::arg("beta_used") = r.beta_used,
+                py::arg("idx_pre") = r.idx_pre,
+                py::arg("q_pre") = r.q_pre,
+                py::arg("q_grasp") = r.q_grasp,
+                py::arg("Q") = r.Q, py::arg("V") = r.V,
+                py::arg("A") = r.A);
+          },
+          py::arg("T_pre"), py::arg("T_grasp"), py::arg("q0"),
+          py::arg("v0"), py::arg("a0"), py::arg("cfg") = py::dict());
 
 }

@@ -14,7 +14,23 @@
 | RT 共享状态 `RtSharedState` | `include/seqlock_vec.hpp` | 头文件内实现 | `src/bindings_rt.cpp` | `utils/rt_state_proxy.py` | `tests/test_rt_state_proxy.py` | 仅随 `rt_backend=cpp` 使用 |
 | 电机 sink（`MotorSink`/`AbiMotorSink`/`MockMotorAbi`/`PyCallbackMotorSink`） | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py` | `MockMotorAbi` 离线；硬件 ABI 只在上电前 ABI 探测通过后构造 |
 | 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
-| 视觉点云/旋转清理 | `include/vision_cloud_core.hpp` | `src/vision_cloud_core.cpp` | `src/bindings_vision.cpp` | `utils/base_frame_grasp.py` 动态分发；`cpp_core.vision_available()` 能力探测 | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；显式启用但 API 缺失即 fail-closed |
+| 视觉点云/旋转清理 | `include/vision_cloud_core.hpp` | `src/vision_cloud_core.cpp` | `src/bindings_vision.cpp` | `utils/base_frame_grasp.py` 动态分发（含 `mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base` 等）；`cpp_core.vision_available()` 能力探测 | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；`--cpp-vision`/`--fast` 显式启用，缺失即 fail-closed |
+
+## 20261126-01 continuous_retarget 内核扩展
+
+- `RtLoopCore::lookup_q_meas(t_mono)`：500 Hz `QMeasRing`（512 槽 seqlock）
+  只记录有效反馈；缺反馈/NaN/越界/跨度 >20 ms 查询返回 `None`，绝不合成
+  `0.0`。读端无 mutex、无 GIL、无 CAN TX。
+- `RtStream::schedule_swap(Q,V,A,dt,t_swap,expected_gen,max_late_s)`：
+  写线程在空闲轨迹槽预装 generation-2；RT 线程在 tick 边界原子晋升。
+  错峰、生成号失配、`cut/clear/load/E-stop` 均丢弃 pending，原 gen1 完整
+  走完；`swap_stats()` 返回 `(applied, missed)`。
+- `IkPlannerCore::plan_c2_retarget(T_pre,T_grasp,q0,v0,a0,cfg)`：同支链式
+  IK + 整 `dt` 网格两段解析五次多项式，起止位置/速度/加速度边界精确，
+  `idx_pre` 处 C² 连续；沿用限位/限步/加速度、Segment-2 直线偏差与实时
+  桌面 `checkPointsBatch` 门禁。
+- 默认生产开关不变；只有 `--side-mode continuous_retarget --rt-backend cpp
+  --planner-backend cpp` 显式灰度启用，任一前置不满足上电前 fail-closed。
 
 ## 绑定拆分规则
 

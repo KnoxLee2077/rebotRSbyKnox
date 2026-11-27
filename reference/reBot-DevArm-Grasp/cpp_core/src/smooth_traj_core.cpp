@@ -110,6 +110,37 @@ bool gate_line_dev(IkPlannerCore& core, const Eigen::MatrixXd& Q,
   return true;
 }
 
+// Reject any backward TCP excursion along the push-in axis (p_grasp - p_pre)
+// exceeding max_backup_m across the entire sampled trajectory.
+bool gate_no_backup(IkPlannerCore& core, const Eigen::MatrixXd& Q,
+                    const pinocchio::SE3& T_pre,
+                    const pinocchio::SE3& T_grasp, double max_backup_m,
+                    std::string& reason) {
+  if (max_backup_m < 0.0 || Q.rows() < 2) return true;
+  const Eigen::Vector3d d = T_grasp.translation() - T_pre.translation();
+  const Eigen::Vector3d u_x =
+      (d.norm() > 1e-6) ? d.normalized() : T_grasp.rotation().col(0).normalized();
+  const Eigen::Vector3d p0 = core.fk(Q.row(0)).block<3, 1>(0, 3);
+  double max_s = 0.0;
+  double worst_drop = 0.0;
+  double min_s = 0.0;
+  for (Eigen::Index r = 0; r < Q.rows(); ++r) {
+    const Eigen::Vector3d p = core.fk(Q.row(r)).block<3, 1>(0, 3);
+    const double s = (p - p0).dot(u_x);
+    if (s > max_s) max_s = s;
+    const double drop = max_s - s;
+    if (drop > worst_drop) worst_drop = drop;
+    if (s < min_s) min_s = s;
+  }
+  if (worst_drop > max_backup_m + 1e-9) {
+    reason = "backup " + std::to_string(worst_drop * 1000.0) +
+             " mm (min " + std::to_string(min_s * 1000.0) +
+             " mm) > limit " + std::to_string(max_backup_m * 1000.0) + " mm";
+    return false;
+  }
+  return true;
+}
+
 // densify(2 deg) + checkPointsBatch over the WHOLE path (Neon guardrail #2:
 // never a start/end-only check).
 bool gate_clearance(IkPlannerCore& core, const Eigen::MatrixXd& Q,
@@ -186,6 +217,169 @@ void gen_quintic(const Eigen::VectorXd& qa, const Eigen::VectorXd& dq,
       A(k, j) = dq[j] * s5dd(u) / (Ti * Ti);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// General boundary-value quintic helpers for planC2Retarget.
+// q(tau) = qa + va tau + 1/2 aa tau^2 + c3 tau^3 + c4 tau^4 + c5 tau^5.
+// ---------------------------------------------------------------------------
+struct Quintic3 {
+  double c3 = 0.0, c4 = 0.0, c5 = 0.0;
+};
+
+inline Quintic3 quintic_boundary_coeffs(double qa, double va, double aa,
+                                        double qb, double vb, double ab,
+                                        double T) {
+  const double T2 = T * T;
+  const double dq = qb - qa - va * T - 0.5 * aa * T2;
+  const double dv = vb - va - aa * T;
+  const double da = ab - aa;
+  Quintic3 c;
+  c.c3 = (10.0 * dq - 4.0 * dv * T + 0.5 * da * T2) / (T2 * T);
+  c.c4 = (-15.0 * dq + 7.0 * dv * T - da * T2) / (T2 * T2);
+  c.c5 = (6.0 * dq - 3.0 * dv * T + 0.5 * da * T2) / (T2 * T2 * T);
+  return c;
+}
+
+inline void eval_boundary_quintic(double qa, double va, double aa,
+                                  const Quintic3& c, double tau,
+                                  double& q, double& qd, double& qdd) {
+  const double t2 = tau * tau;
+  q = qa + va * tau + 0.5 * aa * t2 + c.c3 * t2 * tau +
+      c.c4 * t2 * t2 + c.c5 * t2 * t2 * tau;
+  qd = va + aa * tau + 3.0 * c.c3 * t2 + 4.0 * c.c4 * t2 * tau +
+       5.0 * c.c5 * t2 * t2;
+  qdd = aa + 6.0 * c.c3 * tau + 12.0 * c.c4 * t2 +
+        20.0 * c.c5 * t2 * tau;
+}
+
+// Generate rows [0..n_rows-1] on the exact uniform grid. T is already
+// n_intervals*dt; endpoint snapping removes the last-bit boundary residual.
+void gen_boundary_quintic(const Eigen::VectorXd& qa,
+                          const Eigen::VectorXd& va,
+                          const Eigen::VectorXd& aa,
+                          const Eigen::VectorXd& qb,
+                          const Eigen::VectorXd& vb,
+                          const Eigen::VectorXd& ab, double T, double dt,
+                          int n_rows, Eigen::MatrixXd& Q,
+                          Eigen::MatrixXd& V, Eigen::MatrixXd& A,
+                          Eigen::MatrixXd& coeffs) {
+  const int n = qa.size();
+  Q.resize(n_rows, n);
+  V.resize(n_rows, n);
+  A.resize(n_rows, n);
+  coeffs.resize(n, 3);
+  for (int j = 0; j < n; ++j) {
+    const Quintic3 c = quintic_boundary_coeffs(qa[j], va[j], aa[j], qb[j],
+                                               vb[j], ab[j], T);
+    coeffs(j, 0) = c.c3;
+    coeffs(j, 1) = c.c4;
+    coeffs(j, 2) = c.c5;
+    for (int k = 0; k < n_rows; ++k) {
+      const double tau = std::min(k * dt, T);
+      eval_boundary_quintic(qa[j], va[j], aa[j], c, tau, Q(k, j), V(k, j),
+                            A(k, j));
+    }
+    Q(0, j) = qa[j];
+    V(0, j) = va[j];
+    A(0, j) = aa[j];
+    Q(n_rows - 1, j) = qb[j];
+    V(n_rows - 1, j) = vb[j];
+    A(n_rows - 1, j) = ab[j];
+  }
+}
+
+inline int grid_intervals(double T, double dt) {
+  return std::max(2, int(std::ceil(T / dt - 1e-12)));
+}
+
+// Analytic jerk maximum of 6c3 + 24c4 tau + 60c5 tau^2 on [0,T].
+double jerk_peak(const Eigen::MatrixXd& coeffs, int j, double T) {
+  const double c3 = coeffs(j, 0), c4 = coeffs(j, 1), c5 = coeffs(j, 2);
+  auto jk = [&](double tau) {
+    return 6.0 * c3 + 24.0 * c4 * tau + 60.0 * c5 * tau * tau;
+  };
+  double out = std::max(std::abs(jk(0.0)), std::abs(jk(T)));
+  if (std::abs(c5) > 1e-14) {
+    const double tau_v = -c4 / (5.0 * c5);  // 24c4 + 120c5 tau = 0
+    if (tau_v > 0.0 && tau_v < T) out = std::max(out, std::abs(jk(tau_v)));
+  }
+  return out;
+}
+
+// a0_bound (seg1 only): the immutable row-0 boundary A1(0) = a0. A legal
+// flying boundary (|a0[j]| <= hard_max_acc + 0.05) above the axis' target
+// cap can never be stretched away, so that axis' effective seg1 cap is
+// raised to just above the boundary value instead of false-rejecting.
+bool segment_caps_ok(const Eigen::MatrixXd& V, const Eigen::MatrixXd& A,
+                     const Eigen::MatrixXd& coeffs, double T,
+                     const C2RetargetConfig& cfg, const char* label,
+                     const Eigen::VectorXd* a0_bound,
+                     std::string& reason) {
+  const int n = V.cols();
+  const bool per_axis = cfg.max_acc_vec.size() == n;
+  for (int j = 0; j < n; ++j) {
+    const double vpk = V.col(j).cwiseAbs().maxCoeff();
+    if (vpk > cfg.max_vel[j] + 1e-9) {
+      reason = std::string(label) + " J" + std::to_string(j + 1) +
+               " vel cap";
+      return false;
+    }
+    double cap = per_axis ? cfg.max_acc_vec[j] : cfg.max_acc;
+    if (a0_bound != nullptr) {
+      const double ab = std::abs((*a0_bound)[j]);
+      if (ab > cap && ab <= cfg.hard_max_acc + 0.05) {
+        cap = std::max(cap, std::min(cfg.hard_max_acc + 0.05, ab) + 1e-3);
+      }
+    }
+    const double apk = A.col(j).cwiseAbs().maxCoeff();
+    if (apk > cap + 1e-9) {
+      reason = std::string(label) + " acc cap";
+      return false;
+    }
+  }
+  if (cfg.has_jerk_cap && cfg.jerk_cap.size() == n) {
+    for (int j = 0; j < n; ++j) {
+      if (cfg.jerk_cap[j] <= 0.0) continue;
+      const double jpk = jerk_peak(coeffs, j, T);
+      if (jpk > cfg.jerk_cap[j] + 1e-9) {
+        reason = std::string(label) + " J" + std::to_string(j + 1) +
+                 " jerk cap";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void build_c2_samples(const Eigen::VectorXd& q0, const Eigen::VectorXd& v0,
+                      const Eigen::VectorXd& a0,
+                      const Eigen::VectorXd& q_pre,
+                      const Eigen::VectorXd& q_grasp, double beta_pass,
+                      double T1, double T2, double dt, int n1, int n2,
+                      Eigen::MatrixXd& Q, Eigen::MatrixXd& V,
+                      Eigen::MatrixXd& A, Eigen::MatrixXd& Q1,
+                      Eigen::MatrixXd& V1, Eigen::MatrixXd& A1,
+                      Eigen::MatrixXd& C1, Eigen::MatrixXd& Q2,
+                      Eigen::MatrixXd& V2, Eigen::MatrixXd& A2,
+                      Eigen::MatrixXd& C2) {
+  const Eigen::VectorXd zero = Eigen::VectorXd::Zero(q0.size());
+  const Eigen::VectorXd v_mid =
+      beta_pass * (q_grasp - q_pre) / T2;
+  gen_boundary_quintic(q0, v0, a0, q_pre, v_mid, zero, T1, dt, n1 + 1,
+                       Q1, V1, A1, C1);
+  gen_boundary_quintic(q_pre, v_mid, zero, q_grasp, zero, zero, T2, dt,
+                       n2 + 1, Q2, V2, A2, C2);
+  const int rows = n1 + n2 + 1;
+  Q.resize(rows, q0.size());
+  V.resize(rows, q0.size());
+  A.resize(rows, q0.size());
+  Q.topRows(n1 + 1) = Q1;
+  V.topRows(n1 + 1) = V1;
+  A.topRows(n1 + 1) = A1;
+  Q.bottomRows(n2) = Q2.bottomRows(n2);
+  V.bottomRows(n2) = V2.bottomRows(n2);
+  A.bottomRows(n2) = A2.bottomRows(n2);
 }
 
 }  // namespace
@@ -481,6 +675,141 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
   res.Q = std::move(Q);
   res.V = std::move(V);
   res.A = std::move(A);
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Engine C — two-segment C2 continuous-retarget hot swap (20261126-01 T2).
+// ---------------------------------------------------------------------------
+C2RetargetResult IkPlannerCore::planC2Retarget(
+    const pinocchio::SE3& T_pre, const pinocchio::SE3& T_grasp,
+    const Eigen::VectorXd& q0, const Eigen::VectorXd& v0,
+    const Eigen::VectorXd& a0, const C2RetargetConfig& cfg) {
+  C2RetargetResult res;
+  const int n = n_ctrl_;
+  if (q0.size() != n || v0.size() != n || a0.size() != n) {
+    res.reason = "boundary state size mismatch";
+    return res;
+  }
+  if (!q0.allFinite() || !v0.allFinite() || !a0.allFinite()) {
+    res.reason = "non-finite boundary state";
+    return res;
+  }
+  if (!std::isfinite(cfg.dt) || cfg.dt <= 0.0 ||
+      !std::isfinite(cfg.beta_pass) || !std::isfinite(cfg.max_backup_m) ||
+      !std::isfinite(cfg.t1_min_s) || cfg.t1_min_s <= 0.0 ||
+      !std::isfinite(cfg.t2_min_s) || cfg.t2_min_s <= 0.0 ||
+      !std::isfinite(cfg.stretch_factor) || cfg.stretch_factor <= 1.0 ||
+      cfg.max_vel.size() != n || !cfg.max_vel.allFinite() ||
+      (cfg.max_vel.array() <= 0.0).any() ||
+      (cfg.max_acc_vec.size() != 0 &&
+       (cfg.max_acc_vec.size() != n || !cfg.max_acc_vec.allFinite() ||
+        (cfg.max_acc_vec.array() <= 0.0).any()))) {
+    res.reason = "bad c2 retarget config";
+    return res;
+  }
+  if (cfg.has_jerk_cap &&
+      (cfg.jerk_cap.size() != n || !cfg.jerk_cap.allFinite())) {
+    res.reason = "bad jerk cap";
+    return res;
+  }
+
+  // Same-branch chained IK: pregrasp seeded at the flying boundary state,
+  // grasp seeded at pregrasp. J6 wrapping never jumps to the opposite wrist.
+  std::string reason;
+  auto qp = solveIkChecked(T_pre, q0, reason);
+  if (!qp) {
+    res.reason = "pre_ik:" + reason;
+    return res;
+  }
+  const Eigen::VectorXd q_pre = wrapJ6(*qp, q0);
+  auto qg = solveIkChecked(T_grasp, q_pre, reason);
+  if (!qg) {
+    res.reason = "grasp_ik:" + reason;
+    return res;
+  }
+  const Eigen::VectorXd q_grasp = wrapJ6(*qg, q_pre);
+  res.q_pre = q_pre;
+  res.q_grasp = q_grasp;
+
+  // Anti-backup beta_pass ladder: try requested beta_pass first, then step
+  // down through {0.75, 0.45, 0.20, 0.0} if the tool_x backup gate rejects.
+  std::vector<double> beta_ladder;
+  beta_ladder.push_back(cfg.beta_pass);
+  for (double b : {0.75, 0.45, 0.20, 0.0}) {
+    if (b < beta_ladder.back() - 1e-9) beta_ladder.push_back(b);
+  }
+
+  std::string last_reason;
+  for (double beta : beta_ladder) {
+    double T1_cand = cfg.t1_min_s;
+    double T2_cand = cfg.t2_min_s;
+    int n1 = 2, n2 = 2;
+    double T1 = 2.0 * cfg.dt, T2 = 2.0 * cfg.dt;
+    Eigen::MatrixXd Q, V, A, Q1, V1, A1, C1, Q2, V2, A2, C2;
+    bool caps1 = false, caps2 = false;
+    std::string why1, why2;
+    for (int it = 0;; ++it) {
+      n1 = grid_intervals(T1_cand, cfg.dt);
+      n2 = grid_intervals(T2_cand, cfg.dt);
+      T1 = n1 * cfg.dt;
+      T2 = n2 * cfg.dt;
+      build_c2_samples(q0, v0, a0, q_pre, q_grasp, beta, T1, T2,
+                       cfg.dt, n1, n2, Q, V, A, Q1, V1, A1, C1, Q2, V2, A2,
+                       C2);
+      why1.clear();
+      why2.clear();
+      caps1 = segment_caps_ok(V1, A1, C1, T1, cfg, "seg1", &a0, why1);
+      caps2 = segment_caps_ok(V2, A2, C2, T2, cfg, "seg2", nullptr, why2);
+      if ((caps1 && caps2) || it >= cfg.stretch_iters) break;
+      T1_cand = caps1 ? T1 : T1 * cfg.stretch_factor;
+      T2_cand = caps2 ? T2 : T2 * cfg.stretch_factor;
+    }
+    if (!caps1 || !caps2) {
+      last_reason = (!caps1 ? why1 : why2) + " after stretch";
+      continue;
+    }
+
+    // Hard native gates in the required order: limits/step/hard acceleration,
+    // Segment-2 TCP chord deviation, anti-backup along tool_x (retries lower
+    // beta_pass), then densified full-path table clearance.
+    const double hard_eff = std::max(
+        cfg.hard_max_acc,
+        std::min(cfg.hard_max_acc + 0.05,
+                 a0.cwiseAbs().maxCoeff()) + 1e-3);
+    if (!gate_limits(Q, V, A, q0, model_.lowerPositionLimit.head(n),
+                     model_.upperPositionLimit.head(n), cfg.max_vel,
+                     hard_eff, cfg.max_step_rad, reason)) {
+      res.reason = reason;
+      return res;
+    }
+    const Eigen::MatrixXd Q_seg2 = Q.bottomRows(n2 + 1);
+    if (!gate_line_dev(*this, Q_seg2, cfg.max_line_dev_m, reason)) {
+      res.reason = reason;
+      return res;
+    }
+    if (!gate_no_backup(*this, Q, T_pre, T_grasp, cfg.max_backup_m, reason)) {
+      last_reason = reason;
+      continue;
+    }
+    if (!gate_clearance(*this, Q, cfg.table, reason)) {
+      res.reason = reason;
+      return res;
+    }
+
+    res.ok = true;
+    res.duration_s = T1 + T2;
+    res.t1_s = T1;
+    res.t2_s = T2;
+    res.beta_used = beta;
+    res.idx_pre = n1;
+    res.Q = std::move(Q);
+    res.V = std::move(V);
+    res.A = std::move(A);
+    return res;
+  }
+
+  res.reason = last_reason.empty() ? "c2 retarget failed" : last_reason;
   return res;
 }
 

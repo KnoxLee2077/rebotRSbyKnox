@@ -66,6 +66,7 @@ def build_info() -> Optional[dict]:
 
 _VISION_EXPORTS = (
     "flying_pixels", "mask_cloud_base", "measure_local_table_z",
+    "fit_table_plane_base",
     "canonicalize_parallel_gripper_tcp_rotation",
     "rotation_matrix_to_euler_zyx", "mat4_to_pose6d")
 

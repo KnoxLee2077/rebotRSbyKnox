@@ -447,6 +447,133 @@ class CppVisionCloudParityTests(unittest.TestCase):
             self.assertGreaterEqual(ratio, 5.0)
             self.assertLess(cc_ms, 12.0)
 
+    def test_fit_table_plane_base_parity_and_boundaries(self):
+        from cpp_core import _rebot_cpp_core as C
+
+        # Empty / sparse / insufficient points return None on both paths.
+        H, W = 240, 320
+        K = np.array([[400.0, 0.0, W / 2.0],
+                      [0.0, 400.0, H / 2.0],
+                      [0.0, 0.0, 1.0]], dtype=np.float64)
+        T = np.eye(4, dtype=np.float64)
+        for bad_mm in (
+            np.zeros((H, W), dtype=np.float32),
+            np.full((H, W), np.nan, dtype=np.float32),
+            np.full((H, W), 1200.0, dtype=np.float32),  # > max_depth_m=0.9
+        ):
+            bfg.set_cpp_vision_enabled(False)
+            self.assertIsNone(bfg.fit_table_plane_base(bad_mm, K, T))
+            bfg.set_cpp_vision_enabled(True)
+            self.assertIsNone(bfg.fit_table_plane_base(bad_mm, K, T))
+            self.assertIsNone(C.fit_table_plane_base(bad_mm, None, K, T))
+
+        # Synthetic tilted table + outliers + exclude_mask (including mismatched mask resize).
+        H, W = 480, 640
+        K = np.array([[520.0, 0.0, W / 2.0],
+                      [0.0, 520.0, H / 2.0],
+                      [0.0, 0.0, 1.0]], dtype=np.float64)
+        ang = np.deg2rad(3.5)
+        Rx = np.array([[1.0, 0.0, 0.0],
+                       [0.0, np.cos(ang), -np.sin(ang)],
+                       [0.0, np.sin(ang), np.cos(ang)]], dtype=np.float64)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = Rx
+        T[:3, 3] = [0.10, -0.05, 0.42]
+        rng = np.random.default_rng(20261126)
+        v, u = np.mgrid[:H, :W]
+        mm = (560.0 + 0.02 * (u - W / 2.0) + rng.normal(0.0, 0.35, (H, W))).astype(np.float32)
+        mask = np.zeros((H, W), dtype=np.uint8)
+        mask[160:280, 220:380] = 255
+        mm[mask > 0] -= 65.0  # elevated object block
+        outliers = rng.random((H, W)) < 0.04
+        mm[outliers] -= 95.0
+
+        bfg.set_cpp_vision_enabled(False)
+        py_res = bfg.fit_table_plane_base(mm, K, T, exclude_mask=mask)
+        bfg.set_cpp_vision_enabled(True)
+        cc_res = bfg.fit_table_plane_base(mm, K, T, exclude_mask=mask)
+        self.assertIsNotNone(py_res)
+        self.assertIsNotNone(cc_res)
+        self.assertEqual(set(cc_res.keys()), {"n", "d", "n_inliers", "tilt_deg", "height_m"})
+        self.assertIsInstance(cc_res["n"], list)
+        self.assertIsInstance(cc_res["n_inliers"], int)
+
+        n_py = np.asarray(py_res["n"], dtype=np.float64)
+        n_cc = np.asarray(cc_res["n"], dtype=np.float64)
+        ang_err_deg = float(np.degrees(np.arccos(np.clip(float(n_py @ n_cc), -1.0, 1.0))))
+        self.assertLess(ang_err_deg, 0.05)
+        self.assertLess(abs(float(py_res["height_m"]) - float(cc_res["height_m"])) * 1000.0, 0.5)
+        self.assertLess(abs(float(py_res["tilt_deg"]) - float(cc_res["tilt_deg"])), 0.05)
+        self.assertLess(
+            abs(int(py_res["n_inliers"]) - int(cc_res["n_inliers"])) / max(1, int(py_res["n_inliers"])),
+            0.02,
+        )
+
+        # Mismatched exclude_mask shape resizes cleanly via INTER_NEAREST in wrapper.
+        cc_small_mask = bfg.fit_table_plane_base(mm, K, T, exclude_mask=mask[::2, ::2])
+        self.assertIsNotNone(cc_small_mask)
+        self.assertLess(abs(float(cc_small_mask["tilt_deg"]) - float(py_res["tilt_deg"])), 0.05)
+
+        # Custom rng stays strictly on Python baseline even when _USE_CPP_VISION=True.
+        py_custom_a = bfg.fit_table_plane_base(mm, K, T, exclude_mask=mask, rng=np.random.default_rng(77))
+        bfg.set_cpp_vision_enabled(False)
+        py_custom_b = bfg.fit_table_plane_base(mm, K, T, exclude_mask=mask, rng=np.random.default_rng(77))
+        self.assertEqual(py_custom_a, py_custom_b)
+
+    def test_fit_table_plane_base_real_snapshot_192504_parity_and_speed(self):
+        import json
+        snap_dir = DEVARM / "Log" / "stop" / "20261126-192504_orange_rectangular_block"
+        if not (snap_dir / "depth_mm.png").is_file() or not (snap_dir / "info.json").is_file():
+            self.skipTest("20261126-192504 snapshot absent")
+
+        info = json.loads((snap_dir / "info.json").read_text(encoding="utf-8"))
+        depth = cv2.imread(str(snap_dir / "depth_mm.png"), cv2.IMREAD_UNCHANGED).astype(np.float32)
+        mask = cv2.imread(str(snap_dir / "mask.png"), cv2.IMREAD_GRAYSCALE)
+        K = np.asarray(info["K"], dtype=np.float64)
+        T = np.asarray(info["T_cam2base"], dtype=np.float64)
+
+        bfg.set_cpp_vision_enabled(False)
+        py_res = bfg.fit_table_plane_base(depth, K, T, exclude_mask=mask)
+        bfg.set_cpp_vision_enabled(True)
+        cc_res = bfg.fit_table_plane_base(depth, K, T, exclude_mask=mask)
+        self.assertIsNotNone(py_res)
+        self.assertIsNotNone(cc_res)
+        n_py = np.asarray(py_res["n"], dtype=np.float64)
+        n_cc = np.asarray(cc_res["n"], dtype=np.float64)
+        ang_err = float(np.degrees(np.arccos(np.clip(float(n_py @ n_cc), -1.0, 1.0))))
+        self.assertLess(
+            abs(int(py_res["n_inliers"]) - int(cc_res["n_inliers"])) / max(1, int(py_res["n_inliers"])),
+            0.15,
+        )
+        self.assertLess(ang_err, 3.0)
+
+        def _py_call():
+            bfg.set_cpp_vision_enabled(False)
+            return bfg.fit_table_plane_base(depth, K, T, exclude_mask=mask)
+
+        def _cc_call():
+            bfg.set_cpp_vision_enabled(True)
+            return bfg.fit_table_plane_base(depth, K, T, exclude_mask=mask)
+
+        _py_call()
+        _cc_call()
+        py_samples, cc_samples = [], []
+        for i in range(15):
+            first, second = (_py_call, _cc_call) if i % 2 == 0 else (_cc_call, _py_call)
+            t0 = time.perf_counter(); first(); dt_first = (time.perf_counter() - t0) * 1e3
+            t0 = time.perf_counter(); second(); dt_second = (time.perf_counter() - t0) * 1e3
+            if i % 2 == 0:
+                py_samples.append(dt_first); cc_samples.append(dt_second)
+            else:
+                cc_samples.append(dt_first); py_samples.append(dt_second)
+        bfg.set_cpp_vision_enabled(False)
+        py_ms = float(np.median(py_samples))
+        cc_ms = float(np.median(cc_samples))
+        ratio = py_ms / cc_ms
+        print(f"[vision-speed] fit_table_plane_base 192504 (848x480) python={py_ms:.2f}ms cpp={cc_ms:.2f}ms ratio={ratio:.1f}x")
+        self.assertLess(cc_ms, 5.0)
+        self.assertGreaterEqual(ratio, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

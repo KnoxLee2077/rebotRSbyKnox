@@ -35,6 +35,7 @@ from utils.estop import EStopAbort, check_active as _estop_check, get_active as 
 from utils.lift_path import (
     FADE_S,
     POSITION_LIMIT_RAD,
+    TEACH_REST_ZERO_RAD,
     TICK_S,
     dedupe_poses,
     landed_supported,
@@ -702,6 +703,7 @@ def _stream_path(
     label: str,
     V: Optional[np.ndarray] = None,
     A: Optional[np.ndarray] = None,
+    gen_update_hook: Optional[Callable[[Any, int], Any]] = None,
 ) -> Optional[str]:
     """Precomputed trajectory streamed through SetpointStream — the control
     thread writes _q_target; we only wait + watch. Failure → cut → reason.
@@ -712,9 +714,42 @@ def _stream_path(
                       V=None if V is None else np.asarray(V, dtype=np.float64),
                       A=None if A is None else np.asarray(A, dtype=np.float64))
     deadline = time.monotonic() + float(dur_s) + max(3.0, 0.5 * float(dur_s))
+    active_gen = int(gen)
+    armed_gen: Optional[int] = None
+    follow_swap = False
     while True:
         _pump_ui()
-        if stream.wait_gen_end(gen, 0.02):
+        if gen_update_hook is not None:
+            try:
+                res_hook = gen_update_hook(stream, active_gen)
+                if isinstance(res_hook, bool):
+                    follow_swap = follow_swap or res_hook
+                elif isinstance(res_hook, (int, np.integer)) and int(res_hook) >= 0:
+                    armed_gen = int(res_hook)
+                    follow_swap = True
+            except Exception:
+                pass
+        if (follow_swap and int(stream.gen) != active_gen
+                and bool(getattr(stream, "active", False))):
+            if armed_gen is None or int(stream.gen) == armed_gen:
+                active_gen = int(stream.gen)
+                rem_s = max(0.0, float(stream.end_time()) - time.perf_counter())
+                deadline = max(deadline, time.monotonic() + rem_s + 3.0)
+        if stream.wait_gen_end(active_gen, 0.02):
+            cur_gen = int(stream.gen)
+            cur_done = int(getattr(stream, "done_gen", -2))
+            if follow_swap:
+                # Timed swap promoted gen2 during wait_gen_end(gen1): adopt
+                # gen2 and keep waiting instead of falsely aborting.
+                if (cur_gen != active_gen
+                        and bool(getattr(stream, "active", False))
+                        and (armed_gen is None or cur_gen == armed_gen)):
+                    active_gen = cur_gen
+                    rem_s = max(0.0, float(stream.end_time()) - time.perf_counter())
+                    deadline = max(deadline, time.monotonic() + rem_s + 3.0)
+                    continue
+                if armed_gen is not None and cur_done == armed_gen:
+                    active_gen = armed_gen
             break
         if time.monotonic() > deadline:
             reason = wd()   # an e-stop drops the stream first (driver-side
@@ -728,7 +763,7 @@ def _stream_path(
             _cut_and_wait(stream, stop_s)
             return f"{label} {reason}"
         _pump_ui()
-    if stream.done_gen != gen:
+    if stream.done_gen != active_gen:
         reason = wd()       # same race: estop latch -> _stream_drop -> gen
         if reason is not None:              # ends before the next 20 ms poll
             return f"{label} {reason}"
@@ -795,10 +830,12 @@ def _run_path(
     label: str,
     V: Optional[np.ndarray] = None,
     A: Optional[np.ndarray] = None,
+    gen_update_hook: Optional[Callable[[Any, int], bool]] = None,
 ) -> Optional[str]:
     stream = getattr(controller, "_smooth_stream", None)
     if stream is not None:
-        return _stream_path(stream, Q, wd, stop_s, label, V=V, A=A)
+        return _stream_path(stream, Q, wd, stop_s, label, V=V, A=A,
+                            gen_update_hook=gen_update_hook)
     return _direct_path(controller, Q, wd, label)
 
 
@@ -868,17 +905,20 @@ def _verify_rest_settle(
     last = Q[-1]
     err = np.abs(last - np.asarray(rest, dtype=np.float64)[:n])
     folded = all(rest_is_folded(q) and landed_supported(q) for q in samples)
+    pos_ok = bool(np.all(err <= TEACH_REST_ZERO_RAD))
     still_ok = still is not None and bool(np.all(rng < still))
     err_s = " ".join(f"j{i+1}={math.degrees(float(e)):.1f}" for i, e in enumerate(err))
     rng_s = " ".join(f"j{i+1}={math.degrees(float(e)):.1f}" for i, e in enumerate(rng))
     parts = [f"末帧误差deg[{err_s}]", f"窗口波动deg[{rng_s}]"]
     if not folded:
         parts.append("未达折叠支撑位")
+    if not pos_ok:
+        parts.append(f"末帧误差超过{math.degrees(TEACH_REST_ZERO_RAD):.0f}°")
     if still is None:
         parts.append("still_deg 未实测(null)→判为不通过")
     elif not still_ok:
         parts.append("波动超过 still_deg")
-    ok = bool(folded and still_ok)
+    ok = bool(folded and pos_ok and still_ok)
     return ok, "; ".join(parts)
 
 

@@ -556,7 +556,7 @@ def parse_j1lead_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[dict[st
     return jl
 
 
-SIDE_MODES = ("reobserve", "j1_aim_direct")
+SIDE_MODES = ("reobserve", "j1_aim_direct", "continuous_retarget")
 
 
 def parse_side_reobserve_cfg(
@@ -634,6 +634,14 @@ def parse_side_reobserve_cfg(
                 f"(0.002, 0.005] 内的数字，当前为 {v!r}")
         return float(v)
 
+    def _bool_default(key: str, default: bool) -> bool:
+        v = reobs.get(key)
+        if v is None:
+            return bool(default)
+        if not isinstance(v, bool):
+            raise ValueError(f"reobserve.{key}: 必须是 true/false，当前为 {v!r}")
+        return bool(v)
+
     return {
         "side_mode": mode,
         "j1_aim_min_delta_deg": _num("j1_aim_min_delta_deg", 8.0, 0.0),
@@ -656,7 +664,26 @@ def parse_side_reobserve_cfg(
         "direct_return_blended_arc": _bool("direct_return_blended_arc"),
         "direct_return_vel_scale": _num(
             "direct_return_vel_scale", 1.0, 0.0, lo_incl=False, hi=2.0),
+        "direct_return_lift_min_s": (
+            None if reobs.get("direct_return_lift_min_s") is None
+            else _num("direct_return_lift_min_s", 0.65, 0.25, hi=2.0)
+        ),
         "direct_descend_line_dev_m": _line_dev(),
+        # 20261126-01 continuous_retarget gray gates (defaults inert unless
+        # side_mode is explicitly switched on).
+        "retarget_lead_s": _num("retarget_lead_s", 0.030, 0.010, lo_incl=False, hi=0.100),
+        "retarget_min_rem_s": _num("retarget_min_rem_s", 0.080, 0.0, lo_incl=False),
+        "retarget_max_rem_s": _num("retarget_max_rem_s", 0.350, 0.080, hi=1.0),
+        "retarget_max_corr_m": _num("retarget_max_corr_m", 0.030, 0.0, lo_incl=False),
+        "retarget_lock_tool_x": _bool_default("retarget_lock_tool_x", True),
+        "retarget_require_live_table_z": _bool_default("retarget_require_live_table_z", True),
+        "retarget_beta_pass": _num("retarget_beta_pass", 0.75, 0.3, hi=1.0),
+        "retarget_t2_min_s": _num("retarget_t2_min_s", 0.55, 0.25, hi=2.0),
+        "retarget_fwd_limit_m": _num("retarget_fwd_limit_m", 0.0, 0.0, hi=0.040),
+        "retarget_bwd_limit_m": (
+            None if reobs.get("retarget_bwd_limit_m") is None
+            else _num("retarget_bwd_limit_m", 0.0, 0.0, hi=0.040)
+        ),
     }
 
 
@@ -954,6 +981,8 @@ def _controller_cpp_planner_bundle(
     except Exception:
         bun = None
     if bun is not None:
+        if table_z_m is not None and math.isfinite(float(table_z_m)):
+            return {**bun, "tz": (0.0, 0.0, float(table_z_m))}
         return bun
     try:
         from utils import cpp_backend
@@ -1049,6 +1078,301 @@ def _cpp_traj_cfg(
     return cfg
 
 
+def compute_retarget_grasp_pose(
+    *,
+    fused_xyz_base: Any,
+    seed_top_xyz: Any,
+    grasp6d: tuple[float, ...],
+    pregrasp_offset_m: float,
+    oneshot_side_insertion_m: float,
+    oneshot_z_down_limit_m: float,
+    oneshot_z_up_limit_m: float,
+    live_table_z_m: float,
+    palm_drop_m: float,
+    tip_drop_m: float,
+    fingertip_clearance_m: float,
+    oneshot_live_table_clear_m: float,
+    retarget_max_corr_m: float = 0.030,
+    retarget_lock_tool_x: bool = True,
+    raw_pregrasp_xyz: Any = None,
+    retarget_fwd_limit_m: float = 0.0,
+    retarget_bwd_limit_m: Optional[float] = None,
+) -> dict[str, Any]:
+    """Shared continuous-retarget geometry correction (visual-servo parity).
+
+    Returns a dict with ``ok``/``reason``; on success ``pre6d_new`` and
+    ``grasp6d_new`` keep orientation unchanged, shift laterally along the
+    horizontalized jaw axis, optionally apply bounded purely-horizontal forward
+    correction along ``u_fwd``, preserve the pure tool_x push-in vector, and
+    clamp height by the measured live-table hard floor.
+    """
+    try:
+        fused = np.asarray(fused_xyz_base, dtype=np.float64).reshape(3)
+        seed = np.asarray(seed_top_xyz, dtype=np.float64).reshape(3)
+        xg, yg, zg, rxg, ryg, rzg = [float(v) for v in grasp6d]
+        eff_pre_off = float(pregrasp_offset_m)
+        if raw_pregrasp_xyz is not None:
+            raw_p = np.asarray(raw_pregrasp_xyz, dtype=np.float64).reshape(3)
+            dist_pre = float(np.linalg.norm(
+                np.array([xg, yg, zg], dtype=np.float64) - raw_p))
+            if dist_pre > 1e-4:
+                eff_pre_off = dist_pre
+        R = pose6d_to_mat4(xg, yg, zg, rxg, ryg, rzg)[:3, :3]
+        tool_x = R[:, 0].copy()
+        ty = R[:, 1]
+        un = float(math.hypot(float(ty[0]), float(ty[1])))
+        u_lat = (np.array([ty[0] / un, ty[1] / un, 0.0])
+                 if un > 1e-9 else np.array([ty[0], ty[1], 0.0]))
+        fn = float(math.hypot(float(tool_x[0]), float(tool_x[1])))
+        u_fwd = (np.array([tool_x[0] / fn, tool_x[1] / fn, 0.0])
+                 if fn > 1e-9 else np.zeros(3, dtype=np.float64))
+        diff = fused - seed
+        dy = float(np.dot(diff, u_lat))
+        if abs(dy) > float(retarget_max_corr_m):
+            return {"ok": False, "reason": "corr_over_limit", "dy_m": dy}
+        fwd_lim = max(0.0, float(retarget_fwd_limit_m))
+        bwd_lim = fwd_lim if retarget_bwd_limit_m is None else max(0.0, float(retarget_bwd_limit_m))
+        dfwd_raw = float(np.dot(diff, u_fwd))
+        if fwd_lim > 0.0 or bwd_lim > 0.0:
+            dfwd = float(np.clip(dfwd_raw, -bwd_lim, +fwd_lim))
+            dx = dfwd
+            shift = u_lat * dy + u_fwd * dfwd
+        else:
+            dfwd = 0.0
+            dx = 0.0 if retarget_lock_tool_x else float(np.dot(diff, tool_x))
+            shift = u_lat * dy + (0.0 if retarget_lock_tool_x else tool_x * dx)
+        z_want = float(fused[2]) - float(oneshot_side_insertion_m)
+        dz_reg = float(np.clip(z_want - zg,
+                               -float(oneshot_z_down_limit_m),
+                               +float(oneshot_z_up_limit_m)))
+        floor_z = float(live_table_z_m) + max(
+            float(palm_drop_m) + float(oneshot_live_table_clear_m),
+            float(tip_drop_m) + float(fingertip_clearance_m) + 0.002)
+        zg_new = max(zg + dz_reg, floor_z)
+        xyz_g = np.array([xg, yg, zg_new], dtype=np.float64) + shift
+        xyz_g[2] = zg_new
+        xyz_pre = xyz_g - eff_pre_off * tool_x
+        g_new = tuple(float(v) for v in (*xyz_g, rxg, ryg, rzg))
+        p_new = tuple(float(v) for v in (*xyz_pre, rxg, ryg, rzg))
+        return {"ok": True, "reason": "", "pre6d_new": p_new,
+                "grasp6d_new": g_new, "dy_m": dy, "dx_m": dx,
+                "dfwd_m": dfwd, "dfwd_raw_m": dfwd_raw,
+                "dz_m": float(zg_new - zg), "floor_z_m": floor_z,
+                "pregrasp_offset_used_m": eff_pre_off}
+    except Exception as exc:
+        return {"ok": False, "reason": f"geometry_error:{exc}"}
+
+
+def _make_c2_retarget_hook(
+    controller: Any,
+    cfg: dict[str, Any],
+    *,
+    seed_top_xyz: Any,
+    grasp6d: tuple[float, ...],
+    snapshot_fn: Callable[[], Any],
+    retarget_cfg: dict[str, Any],
+    pregrasp_offset_m: float,
+    oneshot_side_insertion_m: float,
+    oneshot_z_down_limit_m: float,
+    oneshot_z_up_limit_m: float,
+    palm_drop_m: float,
+    tip_drop_m: float,
+    fingertip_clearance_m: float,
+    oneshot_live_table_clear_m: float,
+    max_joint_vel: Any,
+    max_line_dev_m: Optional[float],
+    diag: dict[str, Any],
+    grasp_driver: Any = None,
+    raw_pregrasp_xyz: Any = None,
+) -> Callable[[Any, int], Optional[int]]:
+    """Build the one-shot timed hot-swap hook used by the outbound PTP wait loop."""
+    state: dict[str, Any] = {"tried": False, "gen2": None, "attempts": 0, "last_snap": None}
+
+    def hook(stream: Any, active_gen: int) -> Optional[int]:
+        if state["tried"]:
+            return state["gen2"]
+        diag.update({"enabled": True, "triggered": False, "applied": False,
+                     "reason": "not_attempted"})
+        try:
+            now = time.perf_counter()
+            rem = float(stream.end_time()) - now
+            if rem < float(retarget_cfg.get("retarget_min_rem_s", 0.080)):
+                state["tried"] = True
+                diag["reason"] = "too_late"
+                ls = state.get("last_snap")
+                if ls is None:
+                    diag["last_snap_reason"] = "no_snap"
+                else:
+                    diag["last_snap_reason"] = str(getattr(ls, "reject_reason", None) or "unconverged")
+                    diag["last_n_used"] = int(getattr(ls, "n_used", 0))
+                    diag["last_n_raw"] = int(getattr(ls, "n_raw", 0))
+                    diag["last_z_min_m"] = float(getattr(ls, "z_cam_min_m", 0.0))
+                    _std = getattr(ls, "std_xyz_m", None)
+                    if _std is not None:
+                        diag["last_std_mm"] = float(np.max(np.asarray(_std, dtype=np.float64))) * 1000.0
+                return None
+            if rem > float(retarget_cfg.get("retarget_max_rem_s", 0.350)):
+                diag["reason"] = "waiting_near_window"
+                return None
+            snap = snapshot_fn()
+            state["last_snap"] = snap
+            if snap is None or not bool(getattr(snap, "converged", False)):
+                diag["reason"] = "waiting_convergence"
+                return None
+            state["tried"] = True
+            live_tz = getattr(snap, "live_table_z_m", None)
+            if (bool(retarget_cfg.get("retarget_require_live_table_z", True))
+                    and (live_tz is None or not math.isfinite(float(live_tz)))):
+                diag["reason"] = "no_live_table_z"
+                return None
+            live_tz = 0.0 if live_tz is None else float(live_tz)
+            geom = compute_retarget_grasp_pose(
+                fused_xyz_base=snap.xyz_base,
+                seed_top_xyz=seed_top_xyz,
+                grasp6d=grasp6d,
+                pregrasp_offset_m=pregrasp_offset_m,
+                oneshot_side_insertion_m=oneshot_side_insertion_m,
+                oneshot_z_down_limit_m=oneshot_z_down_limit_m,
+                oneshot_z_up_limit_m=oneshot_z_up_limit_m,
+                live_table_z_m=live_tz,
+                palm_drop_m=palm_drop_m,
+                tip_drop_m=tip_drop_m,
+                fingertip_clearance_m=fingertip_clearance_m,
+                oneshot_live_table_clear_m=oneshot_live_table_clear_m,
+                retarget_max_corr_m=float(retarget_cfg.get("retarget_max_corr_m", 0.030)),
+                retarget_lock_tool_x=bool(retarget_cfg.get("retarget_lock_tool_x", True)),
+                raw_pregrasp_xyz=raw_pregrasp_xyz,
+                retarget_fwd_limit_m=float(retarget_cfg.get("retarget_fwd_limit_m", 0.0)),
+                retarget_bwd_limit_m=retarget_cfg.get("retarget_bwd_limit_m"))
+            if not geom.get("ok"):
+                diag["reason"] = str(geom.get("reason"))
+                diag["dy_mm"] = float(geom.get("dy_m", 0.0)) * 1000.0
+                return None
+            diag["triggered"] = True
+            t_swap = time.perf_counter() + float(retarget_cfg.get("retarget_lead_s", 0.030))
+            st = stream.eval_state_at(t_swap)
+            if st is None:
+                diag["reason"] = "no_boundary_state"
+                return None
+            q0, v0, a0, gen1 = [np.asarray(x, dtype=np.float64) if i < 3 else int(x)
+                                for i, x in enumerate(st)]
+            if int(gen1) != int(active_gen):
+                diag["reason"] = "gen_mismatch"
+                return None
+            # 2026-11-26: the frozen boundary A1(0)=a0 legally reads up to
+            # hard_max_acc+0.05 while J4 is still on its outbound
+            # deceleration peak — that peak passes in 1~2 ticks (~20-40
+            # ms), so wait it out instead of latching a rejection on a
+            # boundary no planner could ever satisfy. The tried latch
+            # stays open; once rem <= 0.18 the swap goes ahead with the
+            # boundary-tolerant seg1 caps as-is.
+            if float(np.max(np.abs(a0))) > 3.75 and rem > 0.18:
+                state["tried"] = False
+                diag["reason"] = "waiting_a0_calm"
+                return None
+            bun = _controller_cpp_planner_bundle(controller, cfg, live_tz)
+            if bun is None:
+                diag["reason"] = "no_cpp_planner"
+                return None
+            pre6d_use = geom["pre6d_new"]
+            grasp6d_use = geom["grasp6d_new"]
+            if hasattr(bun["core"], "fk"):
+                p0 = np.asarray(bun["core"].fk(q0), dtype=np.float64)[:3, 3]
+                p_pre = np.asarray(pre6d_use[:3], dtype=np.float64)
+                p_grasp = np.asarray(grasp6d_use[:3], dtype=np.float64)
+                tool_x = pose6d_to_mat4(*grasp6d_use)[:3, 0]
+                s_pre = float(np.dot(p_pre - p0, tool_x))
+                s_grasp = float(np.dot(p_grasp - p0, tool_x))
+                min_pre_ahead_m = float(retarget_cfg.get("retarget_min_pre_ahead_m", 0.012))
+                min_push_rem_m = float(retarget_cfg.get("retarget_min_push_rem_m", 0.025))
+                if s_pre < min_pre_ahead_m:
+                    push_rem_m = s_grasp - min_pre_ahead_m
+                    if push_rem_m < min_push_rem_m:
+                        diag["reason"] = "pre_passed_too_close"
+                        diag["s_pre_mm"] = s_pre * 1000.0
+                        diag["push_rem_mm"] = push_rem_m * 1000.0
+                        return None
+                    p_pre_adj = p_pre + (min_pre_ahead_m - s_pre) * tool_x
+                    pre6d_use = (
+                        float(p_pre_adj[0]), float(p_pre_adj[1]), float(p_pre_adj[2]),
+                        float(pre6d_use[3]), float(pre6d_use[4]), float(pre6d_use[5]),
+                    )
+            caps = (np.asarray(max_joint_vel, dtype=np.float64)[:6]
+                    if isinstance(max_joint_vel, (list, tuple, np.ndarray))
+                    else np.full(6, float(max_joint_vel)))
+            # Match _pregrasp_ptp: allow scaled per-joint velocity caps (e.g.
+            # J4-J6 1.875 rad/s under side_descend_vel_scale=1.25) instead of
+            # false-rejecting at the 1.0 deg/10ms (=1.745 rad/s) step default.
+            eff_max_step = max(0.0174533, float(np.max(caps)) * 0.01 * 1.05)
+            ccfg = _cpp_traj_cfg(
+                bun, max_vel=caps, max_acc=3.8, max_step_rad=eff_max_step,
+                max_line_dev_m=(float(max_line_dev_m) if max_line_dev_m is not None else 0.004))
+            # 2026-11-26: per-axis target caps — the hot swap used to kick
+            # J1 at 2.7-3.4 rad/s^2 mid-flight; far-reach targets (>0.58 m
+            # horizontal) get an even lower J1 cap, the rest stay at 3.8.
+            _reach = math.hypot(float(grasp6d_use[0]), float(grasp6d_use[1]))
+            _j1_acc = 1.2 if _reach > 0.58 else 1.5
+            ccfg.update({
+                "hard_max_acc": 4.0,
+                "max_acc_vec": np.array(
+                    [_j1_acc, 3.8, 3.8, 3.8, 3.8, 3.8], dtype=np.float64),
+                "beta_pass": float(retarget_cfg.get("retarget_beta_pass", 0.75)),
+                "t1_min_s": float(np.clip(rem, 0.14, 0.35)),
+                "t2_min_s": float(retarget_cfg.get("retarget_t2_min_s", 0.55)),
+                "stretch_iters": 12,
+                "stretch_factor": 1.15,
+            })
+            t_plan0 = time.perf_counter()
+            res = bun["core"].plan_c2_retarget(
+                pose6d_to_mat4(*pre6d_use),
+                pose6d_to_mat4(*grasp6d_use),
+                q0, v0, a0, ccfg)
+            diag["plan_ms"] = (time.perf_counter() - t_plan0) * 1000.0
+            state["attempts"] += 1
+            if not res.get("ok"):
+                diag["reason"] = "plan_reject:" + str(res.get("reason"))
+                diag["tries"] = int(state["attempts"])
+                # 2026-11-26: a rejection is not terminal while the window
+                # still has margin — up to 4 plan calls may retry on the
+                # next tick; only the last failure or a tight rem latches.
+                if (rem > float(retarget_cfg.get("retarget_min_rem_s", 0.080)) + 0.04
+                        and int(state["attempts"]) < 4):
+                    state["tried"] = False
+                return None
+            gen2 = int(stream.schedule_swap(
+                np.asarray(res["Q"], dtype=np.float64),
+                np.asarray(res["V"], dtype=np.float64),
+                np.asarray(res["A"], dtype=np.float64),
+                0.01, t_swap, int(gen1), 0.015))
+            if gen2 < 0:
+                diag["reason"] = "schedule_reject"
+                return None
+            state["gen2"] = int(gen2)
+            _trace_mark(grasp_driver, "c2_retarget_armed", gen2=int(gen2))
+            diag.update({
+                "reason": "armed", "gen2": gen2, "tries": int(state["attempts"]),
+                "lead_ms": float(retarget_cfg.get("retarget_lead_s", 0.030)) * 1000.0,
+                "n_used": int(getattr(snap, "n_used", 0)),
+                "z_min_m": float(getattr(snap, "z_cam_min_m", 0.0)),
+                "dy_mm": float(geom.get("dy_m", 0.0)) * 1000.0,
+                "dfwd_mm": float(geom.get("dfwd_m", 0.0)) * 1000.0,
+                "dfwd_raw_mm": float(geom.get("dfwd_raw_m", 0.0)) * 1000.0,
+                "dz_mm": float(geom.get("dz_m", 0.0)) * 1000.0,
+                "live_table_z_m": live_tz,
+                "t1_s": float(res.get("t1_s", 0.0)),
+                "t2_s": float(res.get("t2_s", 0.0)),
+                "beta_used": float(res.get("beta_used", ccfg["beta_pass"])),
+                "pre6d_new": list(pre6d_use),
+                "grasp6d_new": list(grasp6d_use),
+            })
+            return int(gen2)
+        except Exception as exc:
+            diag["reason"] = f"hook_error:{exc}"
+            return None
+
+    return hook
+
+
 def _pregrasp_ptp(
     controller: Any,
     grasp_driver: Any,
@@ -1061,6 +1385,7 @@ def _pregrasp_ptp(
     table_z_m: Optional[float] = None,
     max_joint_jerk: Optional[Any] = None,
     phase_sync: bool = False,
+    gen_update_hook: Optional[Callable[[Any, int], bool]] = None,
 ) -> bool:
     """observe -> pregrasp joint-space PTP leg (T1-C, --side lateral grasps).
 
@@ -1148,17 +1473,23 @@ def _pregrasp_ptp(
             bun = None
         if bun is not None:
             try:
+                ccfg = _cpp_traj_cfg(
+                    bun, nominal_s=nominal_s, max_vel=max_joint_vel,
+                    max_acc=max_acc, max_step_rad=eff_max_step,
+                    has_jerk_cap=max_joint_jerk is not None,
+                    jerk_cap=max_joint_jerk, phase_sync=True,
+                    max_line_dev_m=(float(max_line_dev_m)
+                                    if max_line_dev_m is not None
+                                    else -1.0))
+                # 2026-11-26: far outbound reaches (>0.55 m horizontal)
+                # soften J1's early phase-sync brake for THIS call only;
+                # near moves and the default stay at 2.2 rad/s^2.
+                _Tg = np.asarray(T_goal, dtype=np.float64)
+                if math.hypot(float(_Tg[0, 3]), float(_Tg[1, 3])) > 0.55:
+                    ccfg["phase_acc_cap"] = 1.6
                 res = bun["core"].plan_phase_sync_ptp(
                     np.asarray(T_goal, dtype=np.float64), qa,
-                    np.asarray(q_seed, dtype=np.float64)[:n],
-                    _cpp_traj_cfg(
-                        bun, nominal_s=nominal_s, max_vel=max_joint_vel,
-                        max_acc=max_acc, max_step_rad=eff_max_step,
-                        has_jerk_cap=max_joint_jerk is not None,
-                        jerk_cap=max_joint_jerk, phase_sync=True,
-                        max_line_dev_m=(float(max_line_dev_m)
-                                        if max_line_dev_m is not None
-                                        else -1.0)))
+                    np.asarray(q_seed, dtype=np.float64)[:n], ccfg)
             except Exception as exc:
                 res = {"ok": False, "reason": f"C++ 规划异常 {exc}"}
             if res.get("ok"):
@@ -1300,7 +1631,8 @@ def _pregrasp_ptp(
                     .get("stop_decel_s", 0.15)))
     try:
         reason = _run_path(controller, grasp_driver, pts, wd, stop_s,
-                           f"[PTP] {label}", V=Vc, A=Ac)
+                           f"[PTP] {label}", V=Vc, A=Ac,
+                           gen_update_hook=gen_update_hook)
     except EStopAbort:
         raise
     except Exception as exc:
@@ -1362,14 +1694,16 @@ def _move_ready_blended(
         scaled_caps = base_caps * ret_scale
         max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
         eff_max_step = max(max_step, float(np.max(scaled_caps)) * 0.01 * 1.05)
-        res = bun["core"].plan_blended_lift_return(
-            T_ready, qa, q_seed,
-            _cpp_traj_cfg(
-                bun,
-                pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.062)),
-                max_vel=scaled_caps,
-                max_acc=float(mcfg.get("max_joint_acc", 4.0)),
-                max_step_rad=eff_max_step))
+        lcfg = _cpp_traj_cfg(
+            bun,
+            pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.062)),
+            max_vel=scaled_caps,
+            max_acc=float(mcfg.get("max_joint_acc", 4.0)),
+            max_step_rad=eff_max_step)
+        ret_lift_min = reobs.get("direct_return_lift_min_s")
+        if ret_lift_min is not None:
+            lcfg["t_lift_min_s"] = float(ret_lift_min)
+        res = bun["core"].plan_blended_lift_return(T_ready, qa, q_seed, lcfg)
     except Exception as exc:
         print(f"[Blended] C++ 规划异常（{exc}）——回退原链")
         return None
@@ -1769,110 +2103,111 @@ def _attempt_close(
     # 2026-11-26: S7 --side joint-PTP 独立速度/急动度倍率（默认 1.0 不变）
     side_descend_vel_scale: float = 1.0,
     side_descend_jerk_scale: float = 1.0,
+    skip_descend: bool = False,
 ) -> dict[str, Any]:
     """Descend to ``grasp6d``, run ``pre_close_check``, and close the gripper (no ready return)."""
-    print("[Grasp] Move to grasp")
-    nominal_s = descend_nominal_s(pre6d, grasp6d, descend_lin_vel_m_s,
-                                  descend_min_duration_s)
-    dur_grasp = nominal_s
-    if descend_lin_vel_m_s is not None:
-        print(f"[Motion] 推入段按 {descend_lin_vel_m_s * 1000:.0f} mm/s 规划，"
-              f"nominal {nominal_s:.2f} s（plan_safe_duration 兜底）")
-    if hasattr(controller, "_model") and getattr(controller, "_running", False):
-        try:
-            q_seed = _read_arm_joint_positions(controller)
-            ik_check = make_controller_ik_check(controller)
-            T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(*pre6d)
-            T_goal = pose6d_to_mat4(*grasp6d)
-            mjv: Any = max_joint_vel
-            if descend_ease_out_alpha > 0.0:
-                # warp_ease_out amplifies the velocity peak by
-                # ease_out_peak_ratio (~1.17x at alpha=1.2): shrink the
-                # planner's budget by that factor so the WARPED joint peak
-                # still stays strictly under max_joint_vel.
-                mjv_arr = np.asarray(max_joint_vel, dtype=np.float64) \
-                    / ease_out_peak_ratio(descend_ease_out_alpha)
-                mjv = float(mjv_arr) if mjv_arr.ndim == 0 else mjv_arr
-            safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nominal_s, max_joint_vel=mjv)
-            if safe_dur is None:
-                print("[Grasp] Grasp safe duration IK check failed")
-                return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
-            dur_grasp = safe_dur
-            if info.get("extended"):
-                print(f"[Motion] 抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
-        except Exception:
-            pass
-    _trace_mark(grasp_driver, "descend")
-    _ptp_done = False
-    if descend_joint_ptp and descend_ease_out_alpha == 0.0:
-        # 2026-11-22 --side task book T3 (P3): the pregrasp->grasp push-in
-        # rides the same _pregrasp_ptp joint leg as observe->pregrasp —
-        # monotone min-jerk, IK seeded from the commanded start qa (no
-        # q_meas blend-start reversal), max_line_dev_m=0.003 pins the TCP
-        # to the straight FK(qa)->FK(qb) line. Any skip/failure falls back
-        # to the incumbent move_to_traj below unchanged.
-        # 2026-11-22 --side S7 柔刹：PTP 段专属线速度/时长下限（默认
-        # 0.050 m/s + 1.05 s）只作用于关节空间推入；回退笛卡尔时仍由
-        # 上方 dur_grasp（全局 0.068 m/s 规划）驱动，绝不让笛卡尔段
-        # 以 50 mm/s 跌入 J1 粘滑区。
-        _ptp_vel = (float(side_descend_lin_vel_m_s)
-                    if (side_descend_lin_vel_m_s is not None
-                        and float(side_descend_lin_vel_m_s) > 0.0)
-                    else descend_lin_vel_m_s)
-        _ptp_min = (float(side_descend_min_duration_s)
-                    if (side_descend_min_duration_s is not None
-                        and float(side_descend_min_duration_s) > 0.0)
-                    else descend_min_duration_s)
-        ptp_dur = max(float(dur_grasp), float(descend_nominal_s(
-            pre6d, grasp6d, _ptp_vel, _ptp_min)))
-        # 20261124-04 T5 (Muse #3): strict 0.003 m guard unless an explicit
-        # configured value AND a >65 mm push-in — the >65 mm straight push
-        # is where the wider envelope was gray-verified offline.
-        _line_dev = 0.003
-        if direct_descend_line_dev_m is not None:
+    _ptp_done = bool(skip_descend)
+    if not skip_descend:
+        print("[Grasp] Move to grasp")
+        nominal_s = descend_nominal_s(pre6d, grasp6d, descend_lin_vel_m_s,
+                                      descend_min_duration_s)
+        dur_grasp = nominal_s
+        if descend_lin_vel_m_s is not None:
+            print(f"[Motion] 推入段按 {descend_lin_vel_m_s * 1000:.0f} mm/s 规划，"
+                  f"nominal {nominal_s:.2f} s（plan_safe_duration 兜底）")
+        if hasattr(controller, "_model") and getattr(controller, "_running", False):
             try:
-                _push_dist = float(np.linalg.norm(
-                    np.asarray(grasp6d[:3], dtype=np.float64)
-                    - np.asarray(pre6d[:3], dtype=np.float64)))
-                if _push_dist > 0.065:
-                    _line_dev = float(direct_descend_line_dev_m)
+                q_seed = _read_arm_joint_positions(controller)
+                ik_check = make_controller_ik_check(controller)
+                T_start = grasp_driver.get_tcp_pose() if (grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")) else pose6d_to_mat4(*pre6d)
+                T_goal = pose6d_to_mat4(*grasp6d)
+                mjv: Any = max_joint_vel
+                if descend_ease_out_alpha > 0.0:
+                    # warp_ease_out amplifies the velocity peak by
+                    # ease_out_peak_ratio (~1.17x at alpha=1.2): shrink the
+                    # planner's budget by that factor so the WARPED joint peak
+                    # still stays strictly under max_joint_vel.
+                    mjv_arr = np.asarray(max_joint_vel, dtype=np.float64) \
+                        / ease_out_peak_ratio(descend_ease_out_alpha)
+                    mjv = float(mjv_arr) if mjv_arr.ndim == 0 else mjv_arr
+                safe_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nominal_s, max_joint_vel=mjv)
+                if safe_dur is None:
+                    print("[Grasp] Grasp safe duration IK check failed")
+                    return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
+                dur_grasp = safe_dur
+                if info.get("extended"):
+                    print(f"[Motion] 抓取移动延长 {info['nominal_duration_s']:.1f}→{info['duration_s']:.1f} s（{info['worst_joint_name']} 预测峰值 {info['max_joint_vel_nominal']:.2f}→{info['max_joint_vel_final']:.2f} rad/s）")
             except Exception:
                 pass
-        try:
-            _ptp_done = _pregrasp_ptp(
-                controller, grasp_driver, pose6d_to_mat4(*grasp6d),
-                nominal_s=ptp_dur,
-                max_joint_vel=_scale_limit(max_joint_vel, side_descend_vel_scale),
-                max_line_dev_m=_line_dev, table_z_m=table_z_m,
-                max_joint_jerk=_scale_limit(max_joint_jerk, side_descend_jerk_scale),
-                label="pregrasp→grasp")
-        except EStopAbort:
-            raise
-        except Exception as exc:
-            print(f"[PTP] 推入关节段异常（{exc}）——走原 move_to_traj")
-            _ptp_done = False
-    armed_ease_out = bool(
-        descend_ease_out_alpha > 0.0
-        and grasp_driver is not None
-        and hasattr(grasp_driver, "arm_next_ease_out"))
-    if not _ptp_done:
-        if armed_ease_out:
-            # One-shot: GraspDriver._smooth_send_loop consumes + clears the
-            # value at entry, so it can never leak into the retreat leg.
-            grasp_driver.arm_next_ease_out(float(descend_ease_out_alpha))
-        try:
-            move_ok = bool(controller.move_to_traj(*grasp6d, duration=dur_grasp))
-        except BaseException:
+        _trace_mark(grasp_driver, "descend")
+        if descend_joint_ptp and descend_ease_out_alpha == 0.0:
+            # 2026-11-22 --side task book T3 (P3): the pregrasp->grasp push-in
+            # rides the same _pregrasp_ptp joint leg as observe->pregrasp —
+            # monotone min-jerk, IK seeded from the commanded start qa (no
+            # q_meas blend-start reversal), max_line_dev_m=0.003 pins the TCP
+            # to the straight FK(qa)->FK(qb) line. Any skip/failure falls back
+            # to the incumbent move_to_traj below unchanged.
+            # 2026-11-22 --side S7 柔刹：PTP 段专属线速度/时长下限（默认
+            # 0.050 m/s + 1.05 s）只作用于关节空间推入；回退笛卡尔时仍由
+            # 上方 dur_grasp（全局 0.068 m/s 规划）驱动，绝不让笛卡尔段
+            # 以 50 mm/s 跌入 J1 粘滑区。
+            _ptp_vel = (float(side_descend_lin_vel_m_s)
+                        if (side_descend_lin_vel_m_s is not None
+                            and float(side_descend_lin_vel_m_s) > 0.0)
+                        else descend_lin_vel_m_s)
+            _ptp_min = (float(side_descend_min_duration_s)
+                        if (side_descend_min_duration_s is not None
+                            and float(side_descend_min_duration_s) > 0.0)
+                        else descend_min_duration_s)
+            ptp_dur = max(float(dur_grasp), float(descend_nominal_s(
+                pre6d, grasp6d, _ptp_vel, _ptp_min)))
+            # 20261124-04 T5 (Muse #3): strict 0.003 m guard unless an explicit
+            # configured value AND a >65 mm push-in — the >65 mm straight push
+            # is where the wider envelope was gray-verified offline.
+            _line_dev = 0.003
+            if direct_descend_line_dev_m is not None:
+                try:
+                    _push_dist = float(np.linalg.norm(
+                        np.asarray(grasp6d[:3], dtype=np.float64)
+                        - np.asarray(pre6d[:3], dtype=np.float64)))
+                    if _push_dist > 0.065:
+                        _line_dev = float(direct_descend_line_dev_m)
+                except Exception:
+                    pass
+            try:
+                _ptp_done = _pregrasp_ptp(
+                    controller, grasp_driver, pose6d_to_mat4(*grasp6d),
+                    nominal_s=ptp_dur,
+                    max_joint_vel=_scale_limit(max_joint_vel, side_descend_vel_scale),
+                    max_line_dev_m=_line_dev, table_z_m=table_z_m,
+                    max_joint_jerk=_scale_limit(max_joint_jerk, side_descend_jerk_scale),
+                    label="pregrasp→grasp")
+            except EStopAbort:
+                raise
+            except Exception as exc:
+                print(f"[PTP] 推入关节段异常（{exc}）——走原 move_to_traj")
+                _ptp_done = False
+        armed_ease_out = bool(
+            descend_ease_out_alpha > 0.0
+            and grasp_driver is not None
+            and hasattr(grasp_driver, "arm_next_ease_out"))
+        if not _ptp_done:
             if armed_ease_out:
-                grasp_driver.arm_next_ease_out(0.0)   # send thread never started
-            raise
-        if not move_ok:
-            if armed_ease_out:
-                grasp_driver.arm_next_ease_out(0.0)   # send thread never started
-            print("[Grasp] Grasp IK failed")
-            return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
-        _wait_motion(controller, dur_grasp)
-
+                # One-shot: GraspDriver._smooth_send_loop consumes + clears the
+                # value at entry, so it can never leak into the retreat leg.
+                grasp_driver.arm_next_ease_out(float(descend_ease_out_alpha))
+            try:
+                move_ok = bool(controller.move_to_traj(*grasp6d, duration=dur_grasp))
+            except BaseException:
+                if armed_ease_out:
+                    grasp_driver.arm_next_ease_out(0.0)   # send thread never started
+                raise
+            if not move_ok:
+                if armed_ease_out:
+                    grasp_driver.arm_next_ease_out(0.0)   # send thread never started
+                print("[Grasp] Grasp IK failed")
+                return {"status": "ik_failed", "ok": False, "wrap_res": None, "grasp6d": grasp6d}
+            _wait_motion(controller, dur_grasp)
     # Settle window: the warped/slowed descend still carries a small
     # overshoot — let it decay fully before sampling the tracking error,
     # taking the pre-close photo or wrapping the fingers (e-stop aware).
@@ -1884,7 +2219,11 @@ def _attempt_close(
             and float(side_descend_settle_s) >= 0.0)
         else float(descend_settle_s)
     )
-    if _eff_settle_s > 0.0:
+    if skip_descend:
+        # C² 热切换已沿连续轨迹平滑减速到位，跳过长停稳门禁，
+        # 仅保留极短固定稳定窗（<= 0.04 s）避免静置期间误差反涨。
+        _wait_settle(min(max(_eff_settle_s, 0.0), 0.04))
+    elif _eff_settle_s > 0.0:
         # 2026-11-22-06 T3: measured stillness gate (s==0 keeps the legacy
         # zero-wait contract — mock drivers/tests see no behaviour change).
         _wait_arm_still(
@@ -2504,6 +2843,7 @@ def _execute_grasp(
     # 2026-11-26: S7 关节空间推入独立速度/急动度倍率（默认 1.0 逐位不变）。
     side_descend_vel_scale: float = 1.0,
     side_descend_jerk_scale: float = 1.0,
+    retarget_ctx: Optional[dict[str, Any]] = None,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
@@ -2713,6 +3053,41 @@ def _execute_grasp(
     # the wrist ~110 deg (J4) through the Jacobian bottleneck — measured
     # reversals. Any PTP skip/failure falls back to the plain move_to_traj.
     _ptp_done = False
+    _rt_diag: Optional[dict[str, Any]] = None
+    _rt_hook = None
+    if retarget_ctx is not None and pregrasp_joint_ptp:
+        try:
+            _rt_diag = dict(retarget_ctx.get("diag") or {})
+            retarget_ctx["diag"] = _rt_diag
+            rcfg = dict(retarget_ctx.get("config") or {})
+            _cand_pre_dist = float(np.linalg.norm(
+                np.array([xg - xp, yg - yp, zg - zp], dtype=np.float64)))
+            _rt_pre_off = (_cand_pre_dist if _cand_pre_dist > 1e-4
+                           else float(pregrasp_offset_m))
+            _rt_hook = _make_c2_retarget_hook(
+                controller, _j1lead_full_cfg(),
+                seed_top_xyz=retarget_ctx.get("seed_top_xyz"),
+                grasp6d=(xg, yg, zg, rxg, ryg, rzg),
+                snapshot_fn=retarget_ctx.get("snapshot_fn"),
+                retarget_cfg=rcfg,
+                pregrasp_offset_m=_rt_pre_off,
+                oneshot_side_insertion_m=float(retarget_ctx.get("oneshot_side_insertion_m", 0.0)),
+                oneshot_z_down_limit_m=float(retarget_ctx.get("oneshot_z_down_limit_m", 0.02)),
+                oneshot_z_up_limit_m=float(retarget_ctx.get("oneshot_z_up_limit_m", 0.02)),
+                palm_drop_m=float(retarget_ctx.get("palm_drop_m", 0.0)),
+                tip_drop_m=float(retarget_ctx.get("tip_drop_m", 0.0)),
+                fingertip_clearance_m=float(retarget_ctx.get("fingertip_clearance_m", 0.005)),
+                oneshot_live_table_clear_m=float(retarget_ctx.get("oneshot_live_table_clear_m", 0.005)),
+                max_joint_vel=_scale_limit(max_joint_vel, side_descend_vel_scale),
+                max_line_dev_m=direct_descend_line_dev_m,
+                diag=_rt_diag,
+                grasp_driver=grasp_driver,
+                raw_pregrasp_xyz=(xp, yp, zp))
+        except Exception as exc:
+            _rt_diag = {"enabled": True, "triggered": False, "applied": False,
+                        "reason": f"setup_error:{exc}"}
+            retarget_ctx["diag"] = _rt_diag
+            _rt_hook = None
     if pregrasp_joint_ptp and not _ptp_done:
         _trace_mark(grasp_driver, "to_pregrasp_ptp")
         try:
@@ -2722,7 +3097,8 @@ def _execute_grasp(
                 nominal_s=nom, max_joint_vel=_pre_mjv,
                 max_joint_jerk=_pre_mjk,
                 table_z_m=_ptp_table_z(),
-                phase_sync=direct_outbound_phase_sync)
+                phase_sync=direct_outbound_phase_sync,
+                gen_update_hook=_rt_hook)
         except EStopAbort:
             raise
         except Exception as exc:
@@ -2761,12 +3137,39 @@ def _execute_grasp(
                 rep["status"] = "pregrasp_ik_failed"
             return False
         _wait_motion(controller, dur_pre)
+    _retarget_applied = False
+    if _rt_diag is not None:
+        try:
+            _st = getattr(controller, "_smooth_stream", None)
+            _g2 = int(_rt_diag.get("gen2", -1))
+            _retarget_applied = bool(
+                _ptp_done and _g2 >= 0 and _st is not None
+                and int(getattr(_st, "done_gen", -2)) == _g2)
+        except Exception:
+            _retarget_applied = False
+        _rt_diag["applied"] = bool(_retarget_applied)
+        if _retarget_applied:
+            _rt_diag["reason"] = "applied"
+            _trace_mark(grasp_driver, "c2_retarget_applied", gen2=_g2)
+            print(f"[Retarget] C² 热切换直推到位: dy={_rt_diag.get('dy_mm', 0.0):+.1f}mm "
+                  f"dz={_rt_diag.get('dz_mm', 0.0):+.1f}mm "
+                  f"T1={_rt_diag.get('t1_s', 0.0):.2f}s+T2={_rt_diag.get('t2_s', 0.0):.2f}s（跳过 S6/S7）")
+            try:
+                xg, yg, zg, rxg, ryg, rzg = [float(v) for v in _rt_diag["grasp6d_new"]]
+                xp, yp, zp, rxp, ryp, rzp = [float(v) for v in _rt_diag["pre6d_new"]]
+            except Exception:
+                pass
+        elif _rt_diag.get("reason") == "armed":
+            _rt_diag["reason"] = "swap_missed_fallback_s6"
+        if rep is not None:
+            rep["c2_retarget"] = dict(_rt_diag)
+
     # Settle window after the pregrasp leg: non-vertical approaches skip
     # the visual servo entirely, so without this dwell the descend starts
     # on top of the previous leg's residual swing (0 ms gap before). With
     # the servo mounted its own settle_time_s already covers this — do not
     # double-wait.
-    if pregrasp_adjust_hook is None and pregrasp_settle_s > 0.0:
+    if pregrasp_adjust_hook is None and pregrasp_settle_s > 0.0 and not _retarget_applied:
         # 2026-11-22-06 T3: measured stillness gate instead of the blind
         # fixed dwell (hook-mounted servo covers its own settle anyway).
         _wait_arm_still(
@@ -2774,7 +3177,7 @@ def _execute_grasp(
             max_wait_s=max(float(pregrasp_settle_s), 0.60))
 
     # G3 / wrist visual servo at the pregrasp pose.
-    if pregrasp_adjust_hook is not None:
+    if pregrasp_adjust_hook is not None and not _retarget_applied:
         _trace_mark(grasp_driver, "visual_servo")
         try:
             # cmd_pre_xyz is the servo's move base — hand it the landed
@@ -2884,6 +3287,7 @@ def _execute_grasp(
         side_descend_jerk_scale=side_descend_jerk_scale,
         max_joint_jerk=max_joint_jerk,
         direct_descend_line_dev_m=direct_descend_line_dev_m,
+        skip_descend=bool(_retarget_applied),
     )
     status = str(attempt_res["status"])
     if rep is not None:

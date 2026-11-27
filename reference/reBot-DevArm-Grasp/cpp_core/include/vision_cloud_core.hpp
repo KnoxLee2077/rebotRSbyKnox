@@ -35,6 +35,20 @@ std::optional<double> measure_local_table_z(
     double r_out_m = 0.22, double max_depth_m = 0.9,
     int min_points = 200);
 
+struct TablePlaneResult {
+  Eigen::Vector3d n;
+  double d = 0.0;
+  int n_inliers = 0;
+  double tilt_deg = 0.0;
+  double height_m = 0.0;
+};
+
+std::optional<TablePlaneResult> fit_table_plane_base(
+    const float* depth_mm, const uint8_t* exclude_mask_or_null, int H, int W,
+    const Eigen::Matrix3d& K, const Eigen::Matrix4d& T_cam2base,
+    double max_depth_m = 0.9, double tol_m = 0.005, int trials = 80,
+    int sample_cap = 30000, int min_inliers = 5000, uint64_t seed = 0);
+
 Eigen::Matrix3d nearest_rotation_matrix(const Eigen::Matrix3d& R);
 Eigen::Vector3d rotation_matrix_to_euler_zyx(const Eigen::Matrix3d& R);
 Eigen::Matrix3d canonicalize_parallel_gripper_tcp_rotation(

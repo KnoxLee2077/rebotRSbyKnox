@@ -7,8 +7,8 @@ ik_candidates.motion.exec_joint_vel), fast rs-00 wrist J4-J6 at 1.5 rad/s
 (aligned with motion_smoothing.vel_ff_max). The ~83 deg wrist turn on the
 lateral observe->pregrasp leg used to drag the whole move past 3 s.
 
-Also regresses the 2026-11-20 default.yaml edits: yolo cuda:0,
-rest_settle.still_deg [0.5]*6, confirm_before_poweroff stays true.
+Also regresses the default.yaml settings: yolo cuda:0,
+rest_settle.still_deg [0.5]*6, and verified auto-poweroff (confirm_before_poweroff false).
 
 Run: python -m unittest tests/test_per_joint_vel_limit.py
 """
@@ -259,7 +259,7 @@ class DefaultYamlRegressionTests(unittest.TestCase):
     def test_rest_settle_still_deg(self):
         rs = self.cfg["robot"]["rest_settle"]
         self.assertEqual(list(rs["still_deg"]), [0.5] * 6)
-        self.assertIs(rs["confirm_before_poweroff"], True)
+        self.assertIs(rs["confirm_before_poweroff"], False)
 
     def test_per_joint_limits_value(self):
         out = get_max_joint_vel(self.cfg)

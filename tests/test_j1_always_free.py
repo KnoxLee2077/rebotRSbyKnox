@@ -568,6 +568,53 @@ class TestJ1AlwaysFreeExamples(unittest.TestCase):
                 self.assertTrue(ctrl._running)
                 self.assertFalse(ctrl.ended)
 
+    def test_safe_exit_default_config_auto_poweroff_and_rejects_rest_j1_offset(self):
+        """Shipped default.yaml powers off automatically once settled at rest,
+        but holds (no disconnect) when J1 stays >10 deg away from rest."""
+        from utils.camera_utils import load_config
+        from utils.safe_exit import _verify_rest_settle
+
+        shipped = load_config(GRASP / "config" / "default.yaml")
+        self.assertIs(shipped["robot"]["rest_settle"]["confirm_before_poweroff"], False)
+
+        # 1. Shipped default settings on a normal return -> auto poweroff, no input prompt
+        q_init = np.array([math.radians(25.0), 0.1, 0.2, 0.0, 0.5, 0.0], dtype=np.float64)
+        ctrl = MockController(q_init=q_init, model=self.model)
+        driver = MockGraspDriver(self.model, ctrl=ctrl)
+        driver.get_tcp_pose = lambda: np.array(
+            [[1.0, 0.0, 0.0, 0.25], [0.0, 1.0, 0.0, 0.0],
+             [0.0, 0.0, 1.0, 0.50], [0.0, 0.0, 0.0, 1.0]])
+        ready_cfg = dict(shipped["robot"]["ready_pose"])
+        cfg = {
+            "robot": {
+                **shipped["robot"],
+                "lift_path": str(REPO / "config" / "rs_lift_path.json"),
+                "rest_settle": {
+                    **shipped["robot"]["rest_settle"],
+                    "window_s": 0.05,
+                    "max_vel_rad_s": 1.0,
+                },
+            },
+            "estop": shipped.get("estop") or {},
+        }
+        input_guard = mock.Mock(side_effect=AssertionError("unexpected Enter prompt"))
+        with mock.patch("time.sleep", return_value=None), \
+                mock.patch("builtins.input", input_guard), \
+                mock.patch("utils.safe_exit._move_ready", return_value=None):
+            res = safe_exit(ctrl, driver, ready_cfg, estop=None, cfg=cfg)
+        self.assertEqual(res, "ended")
+        input_guard.assert_not_called()
+        ctrl.rebotarm.disconnect.assert_called_once()
+
+        # 2. Even if J2/J3 are folded (0 deg) and still, J1 >10 deg off rest must fail settle
+        q_off_j1 = REST_RAD.copy()
+        q_off_j1[0] -= math.radians(15.0)
+        ctrl_bad = MockController(q_init=q_off_j1, model=self.model)
+        drv_bad = MockGraspDriver(self.model, ctrl=ctrl_bad)
+        ok, report = _verify_rest_settle(drv_bad, REST_RAD, 0.05, [0.5] * 6, 6)
+        self.assertFalse(ok)
+        self.assertIn("末帧误差超过10°", report)
+
 
 if __name__ == "__main__":
     unittest.main()

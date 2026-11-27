@@ -208,7 +208,7 @@ struct RtStreamBuf {
 
 class RtStream {
  public:
-  static constexpr int kBufs = 4;
+  static constexpr int kBufs = 6;
   static constexpr int kMaxRows = 16384;
 
   // Write-side arbitration: descriptor/buffer slots are read lock-free,
@@ -254,15 +254,63 @@ class RtStream {
     }
   };
 
+  // Scheduled atomic replacement for desc_. The writer fills one free
+  // stream buffer, publishes this seqlock descriptor, then arms the fast
+  // atomic gate. The RT thread is the only promoter: at t_swap it republishes
+  // desc_ with t0 == t_swap so position/velocity/acceleration are continuous
+  // across the boundary with no extra control tick.
+  struct PendingDesc {
+    std::atomic<uint64_t> seq{0};
+    int buf{-1};
+    uint64_t gen{0};
+    uint64_t expected_gen{0};
+    double t_swap{0.0};
+    double dt{0.01};
+    int n_rows{0};
+    double max_late_s{0.015};
+
+    void publish(int b, uint64_t g, uint64_t eg, double ts, double d,
+                 int n, double max_late) {
+      seq.fetch_add(1, std::memory_order_acq_rel);
+      buf = b; gen = g; expected_gen = eg; t_swap = ts; dt = d; n_rows = n;
+      max_late_s = max_late;
+      seq.fetch_add(1, std::memory_order_release);
+    }
+    void clear() { publish(-1, 0, 0, 0.0, 0.01, 0, 0.015); }
+    bool read(PendingDesc& s) const {
+      for (uint32_t spins = 0;; ++spins) {
+        const uint64_t s0 = seq.load(std::memory_order_acquire);
+        if (s0 & 1) {
+          if (spins > (1u << 20)) return false;
+          continue;
+        }
+        s.buf = buf; s.gen = gen; s.expected_gen = expected_gen;
+        s.t_swap = t_swap; s.dt = dt; s.n_rows = n_rows;
+        s.max_late_s = max_late_s;
+        if (seq.load(std::memory_order_acquire) == s0) {
+          s.seq.store(s0, std::memory_order_relaxed);
+          return true;
+        }
+        if (spins > (1u << 16)) std::this_thread::yield();
+      }
+    }
+  };
+
   Desc desc_;
   RtStreamBuf bufs_[kBufs];
   int wr_ = 0;              // next free buffer (writer only)
+  uint64_t gen_seed_ = 0;   // monotonic allocation seed (wr_lock_ side)
+  PendingDesc pending_;
+  std::atomic<bool> pending_armed_{false};
+  std::atomic<uint64_t> swap_applied_{0};
+  std::atomic<uint64_t> swap_missed_{0};
   std::atomic<int64_t> done_gen_{-1};
   SeqSlot last_q_;          // valid flag mirrors python last_q is not None
   std::atomic<bool> last_q_valid_{false};
   SeqSlot last_qdd_;        // always written (zeros when cleared)
   // wait_gen_end wake channel: notified (never held) by the RT thread /
-  // python writer whenever gen changes.
+  // python writer whenever gen changes. wait_cv_ is only ever notified,
+  // never waited on, by the RT thread.
   std::mutex wait_mu_;
   std::condition_variable wait_cv_;
 
@@ -303,6 +351,25 @@ class RtStream {
   // cut(now, stop_s): eval + stop_profile + load — same semantics as the
   // python method (also a writer-side call).
   void cut(double now, double stop_s);
+
+  // Analytic state of the currently published stream at t_query. Returns
+  // false without extrapolating past the final row.
+  bool eval_state_at(double t_query, Eigen::VectorXd& q,
+                     Eigen::VectorXd& qd, Eigen::VectorXd& qdd,
+                     uint64_t& gen_out) const;
+
+  // Writer-side timed hot swap. The pending stream starts at t_swap (its
+  // first row is the exact boundary state of the old stream) and is promoted
+  // by the RT thread only while the expected generation is still active.
+  // Returns the new generation, or -1 when validation fails.
+  int64_t schedule_swap(const Eigen::MatrixXd& Q, const Eigen::MatrixXd& V,
+                        const Eigen::MatrixXd& A, double dt, double t_swap,
+                        uint64_t expected_gen, double max_late_s = 0.015);
+  void cancel_pending();
+
+  // RT-side promotion/drop hook. `sd` is the already-snapshotted active
+  // descriptor and is updated in-place when a pending stream is promoted.
+  bool try_promote_pending(double now, Desc& sd);
 
   // RT-side eval. finished=true when u >= n-1 (python eval semantics).
   bool eval(const Desc& s, double now, Eigen::Ref<Eigen::VectorXd> q,
@@ -503,6 +570,25 @@ class RtLoopCore {
     return true;
   }
 
+  // Lock-free measured-position history written by the 500 Hz RT thread.
+  // 512 slots span ~1.024 s at the nominal 2 ms tick. The seqlock protocol
+  // is the same as the stream descriptor: odd while writing, even once the
+  // complete slot is committed. `valid == false` means feedback was missing
+  // or non-finite on that tick; lookup never treats it as a zero pose.
+  struct QHistSlot {
+    std::atomic<uint64_t> seq{0};
+    double t_mono{0.0};
+    double q[6]{};
+    bool valid{false};
+  };
+  static constexpr size_t kQHistCap = 512;
+
+  // Interpolated measured configuration at t_mono. Returns false when the
+  // time is outside the retained window, either bracketing frame is invalid,
+  // the frame spacing exceeds 20 ms, or the data are non-finite. Never
+  // extrapolates and never synthesises 0.0 for missing feedback.
+  bool lookup_q_meas(double t_mono, Eigen::VectorXd& q_out) const;
+
   // Model services for the startup model check + tests.
   void add_payload(const std::string& parent_joint, double mass_kg,
                    const Eigen::Vector3d& com, const Eigen::Vector3d& box_m);
@@ -519,6 +605,7 @@ class RtLoopCore {
  private:
   void tick(double now);
   void tick_normal(double now, double q_meas[6], bool meas_ok);
+  void record_q_meas(double now, const double q_meas[6], bool meas_ok);
   void monitor_tick(double now, const RtStream::Desc& sd,
                     const double q_meas[6], bool meas_ok);
   void compute_gravity(const double* q_src, double* tau_out);
@@ -565,6 +652,10 @@ class RtLoopCore {
   // tail-window fade; -1 = not latched)
   std::array<int64_t, 6> fric_latched_gen_{-1, -1, -1, -1, -1, -1};
   std::array<double, 6> fric_latch_t0_{};
+
+  // measured-position ring (RT writer, lock-free readers)
+  QHistSlot q_hist_[kQHistCap];
+  std::atomic<uint64_t> q_hist_head_{0};
 
   // measured cache + the per-tick J1 feedforward (trace column
   // tau_ff_extra_0)

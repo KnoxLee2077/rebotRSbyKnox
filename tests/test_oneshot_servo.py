@@ -412,17 +412,32 @@ class OneshotSideIsolationTests(unittest.TestCase):
             and (not att_non_top or vs_off.oneshot_non_top)))
 
     def test_main_source_keeps_wrap_retry_under_gate(self):
-        """Wiring guard: pre_close_check and the retry mount must stay under
-        run_top_wrap_retry in scripts/main.py (decoupled from run_s6_servo)."""
-        src = (GRASP_ROOT / "scripts" / "main.py").read_text(encoding="utf-8")
-        hook_pos = src.find("def pre_close_check")
-        gate_pos = src.find("if run_top_wrap_retry:")
-        self.assertGreater(hook_pos, gate_pos > 0,
-                           "def pre_close_check must live under 'if run_top_wrap_retry:'")
-        retry_pos = src.find("def _run_retry")
-        retry_gate = src.find("run_top_wrap_retry and retry_cfg.enabled")
-        self.assertGreater(retry_pos, retry_gate > 0,
-                           "retry mount must require run_top_wrap_retry")
+        """Wiring guard: scripts/main.py forwards run_top_wrap_retry into
+        utils/side_session.py::build_servo_adjust_hook, where pre_close_check
+        and _run_retry remain gated under run_top_wrap_retry (decoupled from
+        run_s6_servo)."""
+        main_src = (GRASP_ROOT / "scripts" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("run_top_wrap_retry = bool(", main_src)
+        self.assertIn("build_servo_adjust_hook(", main_src)
+        self.assertIn("run_top_wrap_retry=run_top_wrap_retry", main_src)
+
+        sess_src = (
+            GRASP_ROOT / "utils" / "side_session.py"
+        ).read_text(encoding="utf-8")
+        gate_pos = sess_src.find("if run_top_wrap_retry:")
+        hook_pos = sess_src.find("def pre_close_check")
+        self.assertGreater(gate_pos, 0)
+        self.assertGreater(
+            hook_pos, gate_pos,
+            "def pre_close_check must live under 'if run_top_wrap_retry:'",
+        )
+        retry_gate = sess_src.find("run_top_wrap_retry and retry_cfg.enabled")
+        retry_pos = sess_src.find("def _run_retry")
+        self.assertGreater(retry_gate, 0)
+        self.assertGreater(
+            retry_pos, retry_gate,
+            "retry mount must require run_top_wrap_retry",
+        )
 
     def test_default_yaml_carries_oneshot(self):
         from utils.camera_utils import load_config
@@ -1973,6 +1988,64 @@ class OneshotConfirmModeTests(unittest.TestCase):
             self.assertEqual(res.iterations, 2, "diagnostic iter_2 confirm frame skipped")
             self.assertEqual(len(still_calls), 2, "dwell0 + dwell1 before confirm; dwell2 skipped")
             np.testing.assert_allclose(np.asarray(res.offset), np.array([0.0, 0.024, 0.0]), atol=1e-9)
+
+    def test_parse_fwd_bwd_limit_defaults_and_bounds(self):
+        cfg0 = parse_servo_config({"enabled": True})
+        self.assertEqual(cfg0.oneshot_fwd_limit_m, 0.0)
+        self.assertIsNone(cfg0.oneshot_bwd_limit_m)
+        cfg1 = parse_servo_config({
+            "enabled": True,
+            "oneshot_fwd_limit_m": 0.020,
+            "oneshot_bwd_limit_m": 0.022,
+        })
+        self.assertAlmostEqual(cfg1.oneshot_fwd_limit_m, 0.020)
+        self.assertAlmostEqual(cfg1.oneshot_bwd_limit_m, 0.022)
+        for bad in (-0.001, 0.041, True, "bad", float("nan")):
+            with self.assertRaises(Exception):
+                parse_servo_config({"oneshot_fwd_limit_m": bad})
+            with self.assertRaises(Exception):
+                parse_servo_config({"oneshot_bwd_limit_m": bad})
+
+    def test_plane2d_bounded_horizontal_fwd_bwd_and_z_down_22mm(self):
+        # Tilted 55 deg pose (pitch=35 deg): tool_x has nonzero Z component, yet
+        # u_fwd correction MUST stay purely horizontal (zero Z crosstalk).
+        from utils.visual_servo import object_ref_from_grasp6d
+        g6 = (0.30, 0.00, 0.045, 0.0, math.radians(35.0), 0.0)
+        p6 = (0.24, 0.00, 0.080, 0.0, math.radians(35.0), 0.0)
+        zg = g6[2]
+        target0 = object_ref_from_grasp6d(g6, SIDE_INS)
+        # 1. Pure forward +30 mm -> clamped to +20 mm along base X, Z unchanged.
+        obj_fwd = np.array([target0[0] + 0.030, 0.00, zg + 0.015], dtype=np.float64)
+        with tempfile.TemporaryDirectory() as td:
+            world = FakeWorld(obj_fwd, np.array(p6[:3]))
+            res = _run_side(
+                world, FakeMove(world),
+                _side_cfg(
+                    oneshot_limit_m=0.025,
+                    oneshot_fwd_limit_m=0.020,
+                    oneshot_bwd_limit_m=0.022,
+                    oneshot_z_down_limit_m=0.022,
+                ),
+                td=td, grasp6d=g6, pre6d=p6,
+            )
+            np.testing.assert_allclose(np.asarray(res.offset), np.array([0.020, 0.0, 0.0]), atol=1e-9)
+
+        # 2. Pure backward -35 mm + high-altitude outlier Z (-20 mm vs target zg):
+        # backward clamped to -22 mm along u_fwd, Z drops -20 mm (< old 12 mm cap).
+        obj_bwd = np.array([target0[0] - 0.035, 0.00, zg + 0.015 - 0.020], dtype=np.float64)
+        with tempfile.TemporaryDirectory() as td:
+            world = FakeWorld(obj_bwd, np.array(p6[:3]))
+            res = _run_side(
+                world, FakeMove(world),
+                _side_cfg(
+                    oneshot_limit_m=0.025,
+                    oneshot_fwd_limit_m=0.020,
+                    oneshot_bwd_limit_m=0.022,
+                    oneshot_z_down_limit_m=0.022,
+                ),
+                td=td, grasp6d=g6, pre6d=p6,
+            )
+            np.testing.assert_allclose(np.asarray(res.offset), np.array([-0.022, 0.0, -0.020]), atol=1e-9)
 
 
 if __name__ == "__main__":

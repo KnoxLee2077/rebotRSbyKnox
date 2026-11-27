@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -357,15 +358,30 @@ void RtStream::load(const Eigen::MatrixXd& Q, const Eigen::MatrixXd& V,
   if (Q.rows() < 2 || Q.rows() > kMaxRows || Q.cols() != 6)
     throw std::runtime_error("RtStream.load: bad Q shape");
   wr_lock_.lock();
-  // pick a buffer != the published one
-  int b = wr_ % kBufs;
+  // A normal load supersedes any timed replacement. Disarm it before buffer
+  // selection so a stale pending stream can never be revived after clear(),
+  // cut(), estop/E6 drops, or an ordinary planner load.
+  pending_armed_.store(false, std::memory_order_release);
+  pending_.clear();
   Desc s;
-  if (read_desc(s) && s.buf == b) b = (b + 1) % kBufs;
+  const bool have_desc = read_desc(s);
+  PendingDesc pend;
+  const int pend_buf = (pending_.read(pend) ? pend.buf : -1);
+  int b = wr_ % kBufs;
+  for (int k = 0; k < kBufs; ++k) {
+    const int cand = (wr_ + k) % kBufs;
+    if ((!have_desc || cand != s.buf) && cand != pend_buf) {
+      b = cand;
+      break;
+    }
+  }
   wr_ = b + 1;
   bufs_[b].Q = Q;
   bufs_[b].V = V;
   bufs_[b].A = A;
-  const uint64_t gen = (read_desc(s) ? s.gen : 0) + 1;
+  const uint64_t cur_gen = have_desc ? s.gen : 0;
+  if (gen_seed_ < cur_gen) gen_seed_ = cur_gen;
+  const uint64_t gen = ++gen_seed_;
   desc_.publish(b, gen, t0, dt, int(Q.rows()));
   wr_lock_.unlock();
   wait_cv_.notify_all();
@@ -373,8 +389,12 @@ void RtStream::load(const Eigen::MatrixXd& Q, const Eigen::MatrixXd& V,
 
 void RtStream::clear() {
   wr_lock_.lock();
+  pending_armed_.store(false, std::memory_order_release);
+  pending_.clear();
   Desc s;
-  const uint64_t gen = (read_desc(s) ? s.gen : 0) + 1;
+  const uint64_t cur_gen = read_desc(s) ? s.gen : 0;
+  if (gen_seed_ < cur_gen) gen_seed_ = cur_gen;
+  const uint64_t gen = ++gen_seed_;
   desc_.publish(-1, gen, 0.0, 0.01, 0);
   last_q_valid_.store(false);
   double z[6] = {};
@@ -437,6 +457,147 @@ bool RtStream::eval_acc(const Desc& s, double now,
   const double f = u - i;
   a = ((1.0 - f) * B->A.row(i) + f * B->A.row(i + 1)).transpose();
   return true;
+}
+
+bool RtStream::eval_state_at(double t_query, Eigen::VectorXd& q,
+                             Eigen::VectorXd& qd, Eigen::VectorXd& qdd,
+                             uint64_t& gen_out) const {
+  if (!std::isfinite(t_query)) return false;
+  Desc s;
+  if (!read_desc(s) || s.buf < 0 || s.n_rows < 2) return false;
+  const double end = s.t0 + double(s.n_rows - 1) * s.dt;
+  if (t_query >= end) return false;  // no end-effector extrapolation
+  q.resize(6);
+  qd.resize(6);
+  qdd.resize(6);
+  bool finished = false;
+  if (!eval(s, t_query, q, qd, finished) || finished) return false;
+  if (!eval_acc(s, t_query, qdd)) return false;
+  if (!q.allFinite() || !qd.allFinite() || !qdd.allFinite()) return false;
+  gen_out = s.gen;
+  return true;
+}
+
+static inline bool same_pending_desc(const RtStream::PendingDesc& a,
+                                     const RtStream::PendingDesc& b) {
+  return a.buf == b.buf && a.gen == b.gen &&
+         a.expected_gen == b.expected_gen && a.t_swap == b.t_swap &&
+         a.dt == b.dt && a.n_rows == b.n_rows &&
+         a.max_late_s == b.max_late_s;
+}
+
+int64_t RtStream::schedule_swap(const Eigen::MatrixXd& Q,
+                                const Eigen::MatrixXd& V,
+                                const Eigen::MatrixXd& A, double dt,
+                                double t_swap, uint64_t expected_gen,
+                                double max_late_s) {
+  const auto bad_shape = [&]() {
+    return Q.rows() < 2 || Q.rows() > kMaxRows || Q.cols() != 6 ||
+           V.rows() != Q.rows() || V.cols() != 6 ||
+           A.rows() != Q.rows() || A.cols() != 6;
+  };
+  if (bad_shape() || !Q.allFinite() || !V.allFinite() || !A.allFinite() ||
+      !std::isfinite(dt) || dt <= 0.0 || !std::isfinite(t_swap) ||
+      !std::isfinite(max_late_s) || max_late_s < 0.0)
+    return -1;
+
+  wr_lock_.lock();
+  int64_t out = -1;
+  Desc cur;
+  PendingDesc old_pend;
+  const bool pend_read = pending_.read(old_pend);
+  if (!pending_armed_.load(std::memory_order_acquire) && read_desc(cur) &&
+      cur.buf >= 0 && cur.gen == expected_gen) {
+    const int pend_buf = (pend_read ? old_pend.buf : -1);
+    int b = -1;
+    for (int k = 0; k < kBufs; ++k) {
+      const int cand = (wr_ + k) % kBufs;
+      if (cand != cur.buf && cand != pend_buf) {
+        b = cand;
+        break;
+      }
+    }
+    if (b >= 0) {
+      wr_ = b + 1;
+      bufs_[b].Q = Q;
+      bufs_[b].V = V;
+      bufs_[b].A = A;
+      if (gen_seed_ < cur.gen) gen_seed_ = cur.gen;
+      const uint64_t new_gen = ++gen_seed_;
+      pending_.publish(b, new_gen, expected_gen, t_swap, dt, int(Q.rows()),
+                       max_late_s);
+      pending_armed_.store(true, std::memory_order_release);
+      out = int64_t(new_gen);
+    }
+  }
+  wr_lock_.unlock();
+  return out;
+}
+
+void RtStream::cancel_pending() {
+  wr_lock_.lock();
+  pending_armed_.store(false, std::memory_order_release);
+  pending_.clear();
+  wr_lock_.unlock();
+}
+
+bool RtStream::try_promote_pending(double now, Desc& sd) {
+  if (!pending_armed_.load(std::memory_order_acquire)) return false;
+  PendingDesc p0;
+  if (!pending_.read(p0) || p0.buf < 0) return false;
+
+  const bool stale_gen = sd.buf < 0 || sd.gen != p0.expected_gen;
+  const bool too_late = now > p0.t_swap + p0.max_late_s;
+  if (stale_gen || too_late) {
+    wr_lock_.lock();
+    if (pending_armed_.load(std::memory_order_acquire)) {
+      PendingDesc p;
+      if (pending_.read(p) && same_pending_desc(p, p0)) {
+        pending_armed_.store(false, std::memory_order_release);
+        pending_.clear();
+        swap_missed_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    wr_lock_.unlock();
+    return false;
+  }
+  if (now < p0.t_swap) return false;
+
+  bool promoted = false;
+  wr_lock_.lock();
+  if (pending_armed_.load(std::memory_order_acquire)) {
+    PendingDesc p;
+    Desc cur;
+    if (pending_.read(p) && read_desc(cur) && same_pending_desc(p, p0) &&
+        cur.buf >= 0 && cur.gen == p.expected_gen && now >= p.t_swap &&
+        now <= p.t_swap + p.max_late_s) {
+      desc_.publish(p.buf, p.gen, p.t_swap, p.dt, p.n_rows);
+      pending_armed_.store(false, std::memory_order_release);
+      pending_.clear();
+      swap_applied_.fetch_add(1, std::memory_order_relaxed);
+      Desc published;
+      if (read_desc(published)) {
+        sd.buf = published.buf;
+        sd.gen = published.gen;
+        sd.t0 = published.t0;
+        sd.dt = published.dt;
+        sd.n_rows = published.n_rows;
+      }
+      promoted = true;
+    } else if (pending_.read(p) && same_pending_desc(p, p0) &&
+               (!read_desc(cur) || cur.buf < 0 || cur.gen != p.expected_gen ||
+                now > p.t_swap + p.max_late_s)) {
+      // The active generation disappeared or the lateness budget expired
+      // while waiting for the write-side spinlock. Drop fail-safe; the old
+      // trajectory (if any) continues to its normal end.
+      pending_armed_.store(false, std::memory_order_release);
+      pending_.clear();
+      swap_missed_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  wr_lock_.unlock();
+  if (promoted) wait_cv_.notify_all();
+  return promoted;
 }
 
 void RtStream::cut(double now, double stop_s) {
@@ -603,6 +764,101 @@ void RtLoopCore::mon_fire_push(int joint, double viol_deg, double meas_deg,
   e.v[3] = err_deg;
   e.v[4] = double(kind);
   events_.push(e);
+}
+
+void RtLoopCore::record_q_meas(double now, const double q_meas[6],
+                               bool meas_ok) {
+  const uint64_t head = q_hist_head_.load(std::memory_order_relaxed);
+  QHistSlot& s = q_hist_[head % kQHistCap];
+  bool finite = meas_ok;
+  double qv[6];
+  for (int i = 0; i < 6; ++i) {
+    finite = finite && std::isfinite(q_meas[i]);
+    qv[i] = meas_ok ? q_meas[i] : std::numeric_limits<double>::quiet_NaN();
+  }
+  s.seq.fetch_add(1, std::memory_order_acq_rel);  // odd: write in progress
+  s.t_mono = now;
+  for (int i = 0; i < 6; ++i) s.q[i] = qv[i];
+  s.valid = meas_ok && finite;
+  s.seq.fetch_add(1, std::memory_order_release);  // even: committed
+  q_hist_head_.store(head + 1, std::memory_order_release);
+}
+
+static bool read_qhist_slot(const RtLoopCore::QHistSlot& s, double& t,
+                            double q[6], bool& valid) {
+  for (uint32_t spins = 0;; ++spins) {
+    const uint64_t s0 = s.seq.load(std::memory_order_acquire);
+    if (s0 & 1) {
+      if (spins > (1u << 20)) return false;
+      continue;
+    }
+    t = s.t_mono;
+    for (int i = 0; i < 6; ++i) q[i] = s.q[i];
+    valid = s.valid;
+    if (s.seq.load(std::memory_order_acquire) == s0) return true;
+    if (spins > (1u << 16)) std::this_thread::yield();
+  }
+}
+
+bool RtLoopCore::lookup_q_meas(double t_mono, Eigen::VectorXd& q_out) const {
+  if (!std::isfinite(t_mono)) return false;
+  const uint64_t head = q_hist_head_.load(std::memory_order_acquire);
+  const size_t count = size_t(std::min<uint64_t>(head, uint64_t(kQHistCap)));
+  if (count == 0) return false;
+  const size_t oldest = size_t((head - count) % kQHistCap);
+
+  auto read_logical = [&](size_t k, double& t, double q[6],
+                          bool& valid) -> bool {
+    const size_t idx = (oldest + k) % kQHistCap;
+    return read_qhist_slot(q_hist_[idx], t, q, valid);
+  };
+
+  // Timestamps are appended monotonically, so the logical ring order is
+  // binary-searchable. lower_bound finds the first frame at or after the
+  // query; exact hits are measurements, otherwise the neighbouring frames
+  // must bracket the query without extrapolation.
+  size_t lo = 0, hi = count;
+  double qt[6];
+  bool qv = false;
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    double tm = 0.0;
+    if (!read_logical(mid, tm, qt, qv)) return false;
+    if (tm < t_mono)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo >= count) return false;  // newer than the newest frame
+  double t1 = 0.0;
+  double q1[6];
+  bool v1 = false;
+  if (!read_logical(lo, t1, q1, v1)) return false;
+
+  q_out.resize(6);
+  if (t1 == t_mono) {
+    if (!v1) return false;
+    for (int i = 0; i < 6; ++i) {
+      if (!std::isfinite(q1[i])) return false;
+      q_out[i] = q1[i];
+    }
+    return true;
+  }
+  if (lo == 0) return false;  // older than the oldest retained frame
+
+  double t0 = 0.0;
+  double q0[6];
+  bool v0 = false;
+  if (!read_logical(lo - 1, t0, q0, v0)) return false;
+  if (!v0 || !v1) return false;
+  const double span = t1 - t0;
+  if (!(span > 0.0) || span > 0.020 + 1e-9) return false;
+  const double a = (t_mono - t0) / span;
+  for (int i = 0; i < 6; ++i) {
+    if (!std::isfinite(q0[i]) || !std::isfinite(q1[i])) return false;
+    q_out[i] = q0[i] + a * (q1[i] - q0[i]);
+  }
+  return true;
 }
 
 void RtLoopCore::compute_gravity(const double* q_src, double* tau_out) {
@@ -778,6 +1034,7 @@ void RtLoopCore::monitor_tick(double now, const RtStream::Desc& sd,
 
 void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
   const int n = cfg_.n;
+  record_q_meas(now, q_meas, meas_ok);
   RtStream::Desc sd;
   if (!stream_.read_desc(sd)) sd.buf = -1;
 
@@ -800,6 +1057,11 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
       if (!stream_.read_desc(sd)) sd.buf = -1;
     }
   }
+
+  // Timed atomic hot swap: checked after the E6 external-write drop and
+  // before evaluating this tick so the first post-boundary command comes
+  // from the new generation with zero position/velocity/acceleration jump.
+  stream_.try_promote_pending(now, sd);
 
   // ---- SetpointStream.tick equivalent ------------------------------------
   Eigen::VectorXd q_cmd(n), qd_cmd(n), a_cmd(n);

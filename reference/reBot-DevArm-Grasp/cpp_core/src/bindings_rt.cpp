@@ -389,6 +389,31 @@ void register_rt(py::module_& m) {
            })
       .def("stream_active",
            [](rebot::RtLoopCore& self) { return self.stream().active(); })
+      .def("stream_eval_state_at",
+           [](rebot::RtLoopCore& self, double t_query) {
+             Eigen::VectorXd q, qd, qdd;
+             uint64_t gen = 0;
+             if (!self.stream().eval_state_at(t_query, q, qd, qdd, gen))
+               return py::object(py::none());
+             return py::object(py::make_tuple(q, qd, qdd, gen));
+           })
+      .def("stream_schedule_swap",
+           [](rebot::RtLoopCore& self, const Eigen::MatrixXd& Q,
+              const Eigen::MatrixXd& V, const Eigen::MatrixXd& A, double dt,
+              double t_swap, uint64_t expected_gen, double max_late_s) {
+             return self.stream().schedule_swap(Q, V, A, dt, t_swap,
+                                                expected_gen, max_late_s);
+           },
+           py::arg("Q"), py::arg("V"), py::arg("A"), py::arg("dt"),
+           py::arg("t_swap"), py::arg("expected_gen"),
+           py::arg("max_late_s") = 0.015)
+      .def("stream_cancel_pending",
+           [](rebot::RtLoopCore& self) { self.stream().cancel_pending(); })
+      .def("stream_swap_stats",
+           [](rebot::RtLoopCore& self) {
+             return py::make_tuple(self.stream().swap_applied_.load(),
+                                   self.stream().swap_missed_.load());
+           })
       .def("stream_wait_gen_end",
            [](rebot::RtLoopCore& self, uint64_t gen, double timeout) {
              py::gil_scoped_release g;
@@ -410,6 +435,14 @@ void register_rt(py::module_& m) {
              self.stream().last_qdd_.read(buf);
              return Eigen::Map<Eigen::VectorXd>(buf, 6);
            })
+      .def("lookup_q_meas",
+           [](rebot::RtLoopCore& self, double t_mono) {
+             Eigen::VectorXd q;
+             if (!self.lookup_q_meas(t_mono, q))
+               return py::object(py::none());
+             return py::object(py::cast(q));
+           },
+           py::arg("t_mono"))
       // --- events / grip bridge ------------------------------------------
       .def("pop_event",
            [](rebot::RtLoopCore& self) {

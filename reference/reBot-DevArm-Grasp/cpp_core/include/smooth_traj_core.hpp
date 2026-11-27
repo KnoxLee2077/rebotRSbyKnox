@@ -107,4 +107,40 @@ struct LiftReturnResult {
   Eigen::MatrixXd Q, V, A;
 };
 
+// ---- engine C: two-segment C2 continuous-retarget hot swap --------------
+// Starts from the exact flying boundary state (q0,v0,a0), passes through the
+// updated pregrasp configuration with nonzero pass velocity and zero pass
+// acceleration, then pushes on to the updated grasp configuration with zero
+// terminal velocity/acceleration. Both segments are general quintics sharing
+// the same strict dt grid; row idx_pre is the single handoff sample.
+struct C2RetargetConfig {
+  double dt = 0.01;
+  Eigen::VectorXd max_vel;           // (n_ctrl) rad/s, per axis
+  double max_acc = 3.8;              // adaptive-stretch target rad/s^2
+  Eigen::VectorXd max_acc_vec;       // optional (n_ctrl) per-axis target; empty -> scalar max_acc
+  double hard_max_acc = 4.0;         // gate_limits hard cap rad/s^2
+  double max_step_rad = 0.0174533;   // 1 deg inter-row step
+  bool has_jerk_cap = false;
+  Eigen::VectorXd jerk_cap;          // (n_ctrl) rad/s^3
+  double beta_pass = 0.75;
+  double t1_min_s = 0.25;
+  double t2_min_s = 0.55;
+  double max_line_dev_m = 0.004;
+  double max_backup_m = 0.0015;
+  int stretch_iters = 12;
+  double stretch_factor = 1.15;
+  TableGateCtx table;
+};
+
+struct C2RetargetResult {
+  bool ok = false;
+  std::string reason;
+  double duration_s = 0.0;
+  double t1_s = 0.0, t2_s = 0.0;
+  double beta_used = 0.0;
+  int idx_pre = 0;
+  Eigen::VectorXd q_pre, q_grasp;
+  Eigen::MatrixXd Q, V, A;
+};
+
 }  // namespace rebot

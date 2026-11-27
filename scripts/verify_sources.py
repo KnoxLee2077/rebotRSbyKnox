@@ -211,6 +211,10 @@ ALLOWED_LOCAL_MODS = {
         #   + 20261125-03 真机验收：payload 默认改为 enabled:true / scale:1.0。
         # + 2026-11-26 S6/S7/闭爪提速：visual_servo split_only/0.08s/drain=1/3x jerk/0.25s；
         #   descend 0.11/0.55/0.08 + side_descend_*_scale(1.25/3.5)；gripper.rs.kd_close: 0.22。
+        # + 2026-11-27: robot.rest_settle.confirm_before_poweroff false（正常回 rest 通过到位校验后自动渐松断电）。
+        # + 20261127-03 T2: global_camera 新增 infer_imgsz(1280)/conf_threshold(0.25)/
+        #   preview_dual_view(true)/preview_infer_hz(4.0)，仅在 --global-cam 或
+        #   global_camera.enabled=true 时驱动双屏全局高分辨/低阈值实时推理与预览。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -451,6 +455,14 @@ ALLOWED_LOCAL_MODS = {
         #   change), --cam-align / --cam-res / --cam-sync in-memory overrides,
         #   color/depth shape mismatch guard, and _scale_servo_px_for_camera in-memory
         #   scaling of finger_gap_px via SDK K when running non-1280x720.
+        # + 2026-11-27 (20261127-01): 深度瘦身拆分 — UI/worker/estop/shutdown 迁入
+        #   L4 utils/live_ui.py，--side 辅助/编排收口入 L4 utils/side_session.py，
+        #   --IK retry 与 --stop/--teach 构造迁入 L4 utils/teach_flow.py，全局相机
+        #   初始化/B 键借桥/G 键盲区转向迁入 L4 utils/global_cam_flow.py；scripts/main.py
+        #   保留全部测试 monkeypatch 同名 re-export 并缩减至 <=1500 行。
+        # + 20261127-03 T2/T3: 全局相机 CUDA 预热、_LiveInferWorker 单线程串行
+        #   global_runner 接入、主窗 compose_dual_live_preview 双路实时拼接、
+        #   try_global_blindspot_resnap 透传 args_log=bool(args.log)（默认单屏零改动）。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -1361,6 +1373,17 @@ ALLOWED_LOCAL_MODS = {
 #   （默认关闭，显式启用但扩展缺失/过旧即 fail-closed）；上游锁定
 #   utils/transforms.py 零字节改动，canonicalize/euler/mat4 的 Python
 #   参考实现继续保留为对拍基准。
+#
+#   20261127-03（全局相机双路实时画面、高分辨全局推理与按 G 盲区逐框诊断）:
+#   reBot-DevArm-Grasp/utils/global_cam_bridge.py — L3 新增 GlobalDetectionEval、
+#   evaluate_global_detections、project_table_ring_px（防飞线断点切分）、
+#   render_global_overlay，及 select_global_lookat_target(evals_out=) 向后兼容扩展。
+#   reBot-DevArm-Grasp/utils/live_ui.py — _LiveInferWorker 扩展单锁串行
+#   global_runner/submit_global/poll_global，quiesce() 双路同步静默。
+#   reBot-DevArm-Grasp/utils/global_cam_flow.py — predict_global_frame、
+#   compose_dual_live_preview、save_global_lookat_log、_draw_bridge_preview_pane
+#   缺帧提示，及 try_global_blindspot_resnap 逐框 [GlobalCam][Det] 与 --log 留档。
+#   tests/test_global_cam_bridge.py — 追加 5 项离线回归单测。
 #
 
 
