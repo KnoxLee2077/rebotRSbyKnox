@@ -32,7 +32,7 @@ from utils.transforms import pose6d_to_mat4
 
 AXES = ("xy", "xyz")
 OFFSET_SOURCES = ("hand_eye", "pixel_ref")
-SERVO_MODES = ("iterative", "oneshot")
+SERVO_MODES = ("oneshot",)
 ONESHOT_CONFIRM_MODES = ("always", "split_only")
 
 
@@ -62,7 +62,7 @@ class ServoConfig:
     z_track_tol_m: Optional[float] = None        # [0.0, 0.050], null falls back to table_z + clearance
     # S6 oneshot: one still frame -> bounded terminal offset, zero servo
     # micro-moves (the returned offset is applied to grasp6d directly).
-    mode: str = "iterative"                      # "iterative" | "oneshot"
+    mode: str = "oneshot"                        # "oneshot" only (20261130-03 T1)
     oneshot_limit_m: float = 0.018               # (0, 0.050]
     oneshot_settle_s: float = 0.15               # [0.0, 2.0] — dwell before the single frame
     oneshot_non_top: bool = False                # allow oneshot on non-top attitudes
@@ -319,9 +319,9 @@ def parse_servo_config(cfg: Optional[dict[str, Any]]) -> ServoConfig:
             )
         finger_gap_px = (p1, p2)
 
-    mode = cfg.get("mode", "iterative")
+    mode = cfg.get("mode", "oneshot")
     if mode is None:
-        mode = "iterative"
+        mode = "oneshot"
     if not isinstance(mode, str) or mode not in SERVO_MODES:
         raise ServoConfigError(f"mode: 仅允许 {SERVO_MODES}，当前为 {mode!r}")
 
@@ -2492,214 +2492,6 @@ def _run_oneshot_servo(st: _ServoRunState) -> None:
     )
 
 
-def _run_iterative_servo(st: _ServoRunState) -> None:
-    """Multi-step closed-loop iterative visual servo branch."""
-    ctx, cfg, logger = st.ctx, st.cfg, st.logger
-    for it in range(cfg.max_iterations):
-        t_iter0 = time.monotonic()
-        st.iterations_done = it + 1
-
-        color, depth = ctx.get_frame()
-        if color is None or depth is None:
-            st.last_jaw_width_m = None
-            st.last_pick_conf = None
-            st.fail_count += 1
-            logger.record_iter(
-                it, None, None, time.monotonic() - t_iter0, None,
-                note="frame_failed", status="frame_failed",
-            )
-            print(f"[Servo][WARN] iter {it}: 相机取帧失败 ({st.fail_count}/{cfg.max_frame_failures})")
-            if st.fail_count >= cfg.max_frame_failures:
-                st.reason = Termination.FRAME_FAILED
-                break
-            continue
-
-        st.fail_count = 0
-        logger.save_frame(it, color, depth)
-
-        T_cam2base = np.asarray(ctx.cam_to_base(), dtype=np.float64)
-        diag: dict[str, Any] = {}
-        m = measure_object_base(
-            color,
-            depth,
-            detect=ctx.detect,
-            K=ctx.K,
-            T_cam2base=T_cam2base,
-            class_name=ctx.class_name,
-            target_top_xyz=st.target,
-            max_reassoc_px=cfg.max_reassoc_px,
-            depth_quantile=ctx.depth_quantile,
-            sources=ctx.allowed_sources,
-            any_class=True,
-            diag_out=diag,
-            erode_px=ctx.mask_erode_px,
-            top_band_m=ctx.top_band_m,
-            min_cloud_points=ctx.min_cloud_points,
-        )
-        if m is None:
-            st.last_jaw_width_m = None
-            st.last_pick_conf = None
-            logger.save_annotated(
-                it, color, None, cfg.ref_px,
-                grasps=diag.get("grasps"), predicted_px=diag.get("predicted_px"),
-            )
-            logger.record_iter(
-                it, None, None, time.monotonic() - t_iter0, None,
-                note="target_lost", status="target_lost",
-                predicted_px=diag.get("predicted_px"),
-                detections=diag.get("detections", []),
-            )
-            print(f"[Servo][WARN] iter {it}: 目标丢失，终止伺服")
-            st.reason = Termination.TARGET_LOST
-            break
-
-        logger.save_annotated(it, color, m, cfg.ref_px)
-        jw_raw = getattr(m.pick, "jaw_width_m", None)
-        st.last_jaw_width_m = (
-            float(jw_raw)
-            if (
-                getattr(m.pick, "is_valid", False)
-                and jw_raw is not None
-                and math.isfinite(float(jw_raw))
-                and float(jw_raw) > 0.0
-            )
-            else None
-        )
-        conf_raw = getattr(m.pick, "conf", None)
-        st.last_pick_conf = (
-            float(conf_raw)
-            if (conf_raw is not None and math.isfinite(float(conf_raw)))
-            else None
-        )
-
-        if cfg.offset_source == "hand_eye":
-            raw3 = filter_axes(m.xyz_base - st.target, cfg.adjust_axes)
-        else:
-            has_depth = (
-                m.pick.is_valid
-                and getattr(m.pick, "position", None) is not None
-                and float(m.pick.position[2]) > 0.0
-            )
-            raw3 = pixel_ref_offset(
-                m.pick.center_px,
-                cfg.ref_px,
-                float(m.pick.position[2]) if has_depth else None,
-                ctx.K,
-                T_cam2base[:3, :3],
-                known_z_m=float(st.target[2]),
-                T_cam2base=T_cam2base,
-                fallback_point_base=st.target,
-            )
-        raw_axes = raw3[: st.n_axes]
-        raw_norm = float(np.linalg.norm(raw3))
-        st.last_raw_norm = raw_norm
-
-        if raw_norm < cfg.convergence_threshold_m:
-            logger.record_iter(
-                it, raw_axes, np.zeros(st.n_axes, dtype=np.float64),
-                time.monotonic() - t_iter0, m.source, status="ok",
-                center_px=m.pick.center_px, predicted_px=m.predicted_px,
-                xyz_base_m=m.xyz_base, T_cam2base=m.T_cam2base,
-            )
-            st.converged = True
-            st.reason = Termination.CONVERGED
-            print(
-                f"[Servo] iter {it}: 已收敛 err={raw_norm * 1000:.1f}mm "
-                f"(< {cfg.convergence_threshold_m * 1000:.1f}mm)"
-            )
-            break
-
-        step = clamp_norm(raw3, cfg.per_step_limit_m)
-        hit_cum_limit = False
-        if cumulative_exceeded(float(np.linalg.norm(step)), st.cum_norm, cfg.cumulative_limit_m):
-            remain = max(0.0, float(cfg.cumulative_limit_m) - st.cum_norm)
-            if remain < 1e-4:
-                logger.record_iter(
-                    it, raw_axes, np.zeros(st.n_axes, dtype=np.float64),
-                    time.monotonic() - t_iter0, m.source,
-                    note="cumulative_limit", status="ok",
-                    center_px=m.pick.center_px, predicted_px=m.predicted_px,
-                    xyz_base_m=m.xyz_base, T_cam2base=m.T_cam2base,
-                )
-                st.reason = Termination.CUMULATIVE_LIMIT
-                print(f"[Servo] iter {it}: 达到累积上限 {cfg.cumulative_limit_m * 1000:.1f}mm")
-                break
-            step = clamp_norm(step, remain)
-            hit_cum_limit = True
-
-        if st.dry_run:
-            logger.record_iter(
-                it, raw_axes, step[: st.n_axes], time.monotonic() - t_iter0, m.source,
-                note="dry_run", status="ok", center_px=m.pick.center_px,
-                predicted_px=m.predicted_px, xyz_base_m=m.xyz_base,
-                T_cam2base=m.T_cam2base,
-            )
-            print(
-                f"[Servo][dry-run] iter {it}: raw={np.round(raw_axes * 1000, 1).tolist()}mm "
-                f"step={np.round(step[:st.n_axes] * 1000, 1).tolist()}mm ({m.source})"
-            )
-            st.reason = Termination.DRY_RUN
-            break
-
-        p_xyz = st.cmd_pre_xyz + st.cum + step
-        pose_cmd = (
-            float(p_xyz[0]), float(p_xyz[1]), float(p_xyz[2]),
-            st.cmd_pre_rpy[0], st.cmd_pre_rpy[1], st.cmd_pre_rpy[2],
-        )
-        dur = min(max(float(cfg.move_duration_s), 0.3), 1.0)
-        if not ctx.move(pose_cmd, dur):
-            logger.record_iter(
-                it, raw_axes, np.zeros(st.n_axes, dtype=np.float64),
-                time.monotonic() - t_iter0, m.source, note="ik_failed", status="ok",
-                center_px=m.pick.center_px, predicted_px=m.predicted_px,
-                xyz_base_m=m.xyz_base, T_cam2base=m.T_cam2base,
-            )
-            print(f"[Servo][WARN] iter {it}: 微调 IK 失败，终止伺服")
-            st.reason = Termination.IK_FAILED
-            break
-
-        ctx.wait_motion(dur)
-        if cfg.settle_time_s > 0.0:
-            ctx.sleep(cfg.settle_time_s)
-        ctx.estop_check()
-
-        step_norm = float(np.linalg.norm(step))
-        st.cum = st.cum + step
-        st.cum_norm = min(float(cfg.cumulative_limit_m), st.cum_norm + step_norm)
-        st.target = st.target + step
-
-        if not ctx.feedback_ok():
-            logger.record_iter(
-                it, raw_axes, step[: st.n_axes], time.monotonic() - t_iter0, m.source,
-                note="feedback_lost", status="ok", center_px=m.pick.center_px,
-                predicted_px=m.predicted_px, xyz_base_m=m.xyz_base,
-                T_cam2base=m.T_cam2base,
-            )
-            print("[Servo][ERROR] 运动后反馈丢失，保持最后有效构型，终止伺服")
-            st.reason = Termination.FEEDBACK_LOST
-            break
-
-        logger.record_iter(
-            it, raw_axes, step[: st.n_axes], time.monotonic() - t_iter0, m.source,
-            status="ok", center_px=m.pick.center_px, predicted_px=m.predicted_px,
-            xyz_base_m=m.xyz_base, T_cam2base=m.T_cam2base,
-        )
-        print(
-            f"[Servo] iter {it}: step={np.round(step[:st.n_axes] * 1000, 1).tolist()}mm "
-            f"cum={st.cum_norm * 1000:.1f}mm ({m.source})"
-        )
-        if hit_cum_limit:
-            st.reason = Termination.CUMULATIVE_LIMIT
-            print(f"[Servo] iter {it}: 达到累积上限 {cfg.cumulative_limit_m * 1000:.1f}mm")
-            break
-    else:
-        st.reason = Termination.MAX_ITERATIONS
-        final_mm = (
-            (st.last_raw_norm * 1000.0) if st.last_raw_norm is not None else float("nan")
-        )
-        print(f"[Servo][WARN] 未收敛 final={final_mm:.1f}mm")
-
-
 def run_visual_servo(
     ctx: ServoContext,
     cfg: ServoConfig,
@@ -2796,10 +2588,9 @@ def run_visual_servo(
             st.reason = Termination.FEEDBACK_LOST
             return _servo_make_result(st)
 
-        if cfg.mode == "oneshot":
-            _run_oneshot_servo(st)
-        else:
-            _run_iterative_servo(st)
+        if cfg.mode != "oneshot":
+            raise ServoConfigError(f"mode: 仅允许 {SERVO_MODES}，当前为 {cfg.mode!r}")
+        _run_oneshot_servo(st)
 
         return _servo_make_result(st)
     except BaseException:

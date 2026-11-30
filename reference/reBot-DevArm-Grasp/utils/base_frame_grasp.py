@@ -27,7 +27,7 @@ deleted in the wipe, this is the intended "git show then adapt" reuse.
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -636,6 +636,61 @@ def resolve_reach_limits(max_reach_m: Any, fallback_max_reach_m: Any) -> tuple[f
     return sel, fb
 
 
+def filter_grasps_within_reach(
+    grasps: list[Any],
+    T_cam2base: Optional[np.ndarray],
+    max_reach_m: float,
+    *,
+    j1_limits: Optional[tuple[float, float]] = None,
+    j1_margin_rad: float = 0.0,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
+) -> tuple[list[Any], int]:
+    """Filter grasps by validity, exclude_classes, reach, J1 limits and exclude_zones.
+
+    Returns (kept_grasps, dropped_count). Shared by select_grasp_within_reach
+    and VLM Set-of-Mark target selection so physical reach/J1 gates stay identical.
+    """
+    if not grasps:
+        return [], 0
+    if exclude_zones or exclude_classes:
+        try:
+            from .place_plan import is_excluded_class, point_in_exclude_zones
+        except ImportError:
+            from utils.place_plan import is_excluded_class, point_in_exclude_zones
+    else:
+        is_excluded_class = None  # type: ignore[assignment]
+        point_in_exclude_zones = None  # type: ignore[assignment]
+
+    valid_grasps = [g for g in grasps if getattr(g, "is_valid", True)]
+    dropped = len(grasps) - len(valid_grasps)
+    kept = valid_grasps
+    if T_cam2base is not None or exclude_classes:
+        T = None if T_cam2base is None else np.asarray(T_cam2base, dtype=np.float64)
+        new_kept = []
+        for g in valid_grasps:
+            if exclude_classes and is_excluded_class(getattr(g, "class_name", ""), exclude_classes):
+                continue
+            if T is not None:
+                pos = getattr(g, "position", None)
+                if pos is None:
+                    continue
+                p = T[:3, :3] @ np.asarray(pos, dtype=np.float64) + T[:3, 3]
+                reach = float(math.hypot(p[0], p[1]))
+                if max_reach_m > 0.0 and reach > max_reach_m:
+                    continue
+                if j1_limits is not None:
+                    margin = j1_reach_margin_rad((p[0], p[1]), j1_limits[0], j1_limits[1])
+                    if margin < j1_margin_rad:
+                        continue
+                if exclude_zones and point_in_exclude_zones((float(p[0]), float(p[1])), exclude_zones) is not None:
+                    continue
+            new_kept.append(g)
+        dropped = len(grasps) - len(new_kept)
+        kept = new_kept
+    return kept, dropped
+
+
 def select_grasp_within_reach(
     grasps: list[Any],
     T_cam2base: Optional[np.ndarray],
@@ -644,31 +699,24 @@ def select_grasp_within_reach(
     conf_eps: float = 0.05,
     j1_limits: Optional[tuple[float, float]] = None,
     j1_margin_rad: float = 0.0,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
 ) -> tuple[Optional[Any], Optional[float], int]:
     """Like select_best_grasp but reach-aware (G4): drops candidates whose
     base-frame xy reach exceeds `max_reach_m` (0 = unlimited), and drops
     candidates whose J1 margin to limit is less than `j1_margin_rad` if
-    `j1_limits` is provided. Among the near-top-confidence picks prefers the
-    NEAREST one. Returns (best, reach_m, dropped_count)."""
-    if not grasps:
-        return None, None, 0
-    dropped = 0
-    kept = grasps
-    if T_cam2base is not None:
-        T = np.asarray(T_cam2base, dtype=np.float64)
-        new_kept = []
-        for g in grasps:
-            p = T[:3, :3] @ np.asarray(g.position, dtype=np.float64) + T[:3, 3]
-            reach = float(math.hypot(p[0], p[1]))
-            if max_reach_m > 0.0 and reach > max_reach_m:
-                continue
-            if j1_limits is not None:
-                margin = j1_reach_margin_rad((p[0], p[1]), j1_limits[0], j1_limits[1])
-                if margin < j1_margin_rad:
-                    continue
-            new_kept.append(g)
-        dropped = len(grasps) - len(new_kept)
-        kept = new_kept
+    `j1_limits` is provided, plus any detection inside `exclude_zones` or
+    matching `exclude_classes`. Among the near-top-confidence picks prefers
+    the NEAREST one. Returns (best, reach_m, dropped_count)."""
+    kept, dropped = filter_grasps_within_reach(
+        grasps,
+        T_cam2base,
+        max_reach_m,
+        j1_limits=j1_limits,
+        j1_margin_rad=j1_margin_rad,
+        exclude_zones=exclude_zones,
+        exclude_classes=exclude_classes,
+    )
     if not kept:
         return None, None, dropped
     best_conf = max(g.conf for g in kept)
@@ -1034,6 +1082,51 @@ def reassociate_grasp(
     return _pick(list(grasps))
 
 
+def reassociate_grasp_base_xy(
+    grasps: Sequence[Any],
+    T_cam2base: np.ndarray,
+    target_base_xy: tuple[float, float],
+    *,
+    class_name: Optional[str] = None,
+    max_dist_m: float = 0.08,
+) -> tuple[Optional[Any], Optional[float], Optional[float]]:
+    """Re-associate a locked target by base-frame XY distance after an arm
+    rotation (e.g. J1-Aim). Never switches to another distant/nearer block:
+    returns (None, None, None) when no valid candidate falls within ``max_dist_m``.
+    Among near-coincident detections (within 15 mm of closest), prefers matching
+    ``class_name``, then smaller XY distance, then higher confidence."""
+    if not grasps or T_cam2base is None:
+        return None, None, None
+    T = np.asarray(T_cam2base, dtype=np.float64)
+    tx, ty = float(target_base_xy[0]), float(target_base_xy[1])
+    hits: list[tuple[Any, float, float]] = []
+    for g in grasps:
+        if not getattr(g, "is_valid", True):
+            continue
+        pos = getattr(g, "position", None)
+        if pos is None:
+            continue
+        p = T[:3, :3] @ np.asarray(pos, dtype=np.float64) + T[:3, 3]
+        dist_xy = float(math.hypot(float(p[0]) - tx, float(p[1]) - ty))
+        if dist_xy <= float(max_dist_m):
+            reach_m = float(math.hypot(float(p[0]), float(p[1])))
+            hits.append((g, reach_m, dist_xy))
+    if not hits:
+        return None, None, None
+    min_d = min(h[2] for h in hits)
+    cls_norm = str(class_name or "").strip()
+    chosen, reach_m, dist_xy = min(
+        hits,
+        key=lambda h: (
+            0 if (h[2] <= min_d + 0.015 and cls_norm
+                  and str(getattr(h[0], "class_name", "")).strip() == cls_norm) else 1,
+            h[2],
+            -float(getattr(h[0], "conf", 0.0) or 0.0),
+        ),
+    )
+    return chosen, reach_m, dist_xy
+
+
 def centroid_to_base_xy(
     center_px: tuple[float, float],
     known_z_m: float,
@@ -1286,6 +1379,7 @@ def _iter_steepest_poses(
 # v_tcp = (-0.0831, ±0.0125, ±0.0340) m -> half height 34 mm, rear offset 83 mm behind TCP.
 PALM_HOUSING_HALF_Z_M: float = 0.034
 PALM_HOUSING_BACK_X_M: float = 0.083
+PALM_HOUSING_HALF_Y_M: float = 0.0125
 
 
 def fingertip_floor_drop_m(

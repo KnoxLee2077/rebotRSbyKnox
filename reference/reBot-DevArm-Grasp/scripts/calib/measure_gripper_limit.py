@@ -45,11 +45,34 @@ ensure_rebot_sdk_in_syspath((_cfg0.get("robot") or {}).get("repo_root"))
 from reBotArm_control_py.actuator import RebotArm  # noqa: E402
 from reBotArm_control_py.controllers import RebotArmEndPose  # noqa: E402
 
-HARD_CAP_RAD = 4.8      # absolute refuse line, regardless of config
+HARD_CAP_RAD = 4.8      # legacy absolute refuse line (kept for external refs)
+# 20261130-04 T5: the refuse line is now a CLI knob (--hard-cap) so the
+# real 5.0+ rad physical stop can be probed safely; TORQUE_TRIP still
+# guards every step. Bounds keep the knob inside a sane envelope.
+DEFAULT_HARD_CAP_RAD = 5.2
+MIN_HARD_CAP_RAD = 4.8
+MAX_HARD_CAP_RAD = 6.5
 TORQUE_TRIP = 0.35      # N·m — refuse further OPEN steps above this
 STEP_SMALL = 0.05
 STEP_BIG = 0.20
 SETTLE_S = 0.4
+
+
+def parse_hard_cap(raw) -> float:
+    """Validate --hard-cap: a finite float in [MIN, MAX] rad. bool /
+    non-numeric / NaN/Inf / out of range raise ValueError (fail-closed —
+    main() refuses to power the arm on a bad value)."""
+    import math
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            f"--hard-cap must be a finite number in "
+            f"[{MIN_HARD_CAP_RAD}, {MAX_HARD_CAP_RAD}] rad, got {raw!r}")
+    f = float(raw)
+    if not math.isfinite(f) or not (MIN_HARD_CAP_RAD <= f <= MAX_HARD_CAP_RAD):
+        raise ValueError(
+            f"--hard-cap must be a finite number in "
+            f"[{MIN_HARD_CAP_RAD}, {MAX_HARD_CAP_RAD}] rad, got {raw!r}")
+    return f
 
 
 def send(d: GraspDriver, pos: float) -> None:
@@ -107,7 +130,17 @@ def width_calibration(d: GraspDriver, target: float) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config/default.yaml")
+    ap.add_argument("--hard-cap", type=float, default=DEFAULT_HARD_CAP_RAD,
+                    help=f"absolute OPEN refuse line in rad "
+                         f"[{MIN_HARD_CAP_RAD}, {MAX_HARD_CAP_RAD}] "
+                         f"(default {DEFAULT_HARD_CAP_RAD})")
     args = ap.parse_args()
+
+    try:
+        hard_cap = parse_hard_cap(args.hard_cap)
+    except ValueError as exc:
+        print(f"[Init] {exc}")
+        return 2
 
     cfg = yaml.safe_load(open(args.config))
     robot_cfg = cfg.get("robot", {})
@@ -126,6 +159,9 @@ def main() -> int:
     print(f"[Init] arm holding. gripper pos={pos:+.3f} rad  torq={torq:+.2f}")
     print("[Jog]  +/Enter=+0.05  ++=+0.20  -=-0.05  --=-0.20")
     print("[Jog]  z=set encoder 0 HERE  w=width  q=quit")
+    print(f"[Jog]  hard cap={hard_cap:.2f} rad   torque trip={TORQUE_TRIP:.2f} N·m")
+    print("[Jog]  仅当两指完全闭合且编码器读数明显偏离 0.00 时再按 z 归零，"
+          "勿在张开态误按 z")
     print("[Jog]  motor moves ONLY on keypress. Watch the fingers, not the screen.")
     if abs(pos) > 0.3:
         print(f"\n  ** encoder reads {pos:+.3f} rad — zero has drifted (broken-mount")
@@ -176,8 +212,8 @@ def main() -> int:
                 if open_blocked:
                     print("\n  BLOCKED: torque trip earlier — close first (-) before retrying")
                     continue
-                if d._open_sign * new_target > HARD_CAP_RAD:
-                    print(f"\n  REFUSED: {new_target:+.3f} rad > hard cap {HARD_CAP_RAD}")
+                if d._open_sign * new_target > hard_cap:
+                    print(f"\n  REFUSED: {new_target:+.3f} rad > hard cap {hard_cap:.2f}")
                     continue
                 target = new_target
             elif k in ("-", "--"):

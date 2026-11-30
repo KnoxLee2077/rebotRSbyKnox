@@ -490,17 +490,6 @@ def dump_motion_trace(grasp_driver: Any, path: Any) -> Optional[Path]:
     return p
 
 
-def _hold_last_valid(controller: Any, session: Any, reason: str) -> str:
-    q = _last_valid_q(controller, session)
-    if q is not None and controller is not None and getattr(controller, "_q_target", None) is not None:
-        n = int(getattr(controller, "_n", len(q)))
-        controller._q_target[:] = q[:n]
-        if getattr(controller, "_qd_target", None) is not None:
-            controller._qd_target[:] = 0.0
-    print(reason)
-    return "held"
-
-
 # ---------------------------------------------------------------------------
 # measured-path descent + verified poweroff
 # ---------------------------------------------------------------------------

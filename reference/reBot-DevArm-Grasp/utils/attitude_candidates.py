@@ -133,6 +133,17 @@ class AttitudeConfig:
     side_extra_clearance_m: Optional[float] = None  # extra table margin; null = base thresholds
     side_confirm: bool = True               # human confirm before any lateral motion
     side_fallback: str = "top"              # top | reject — no feasible lateral candidate
+    # --- 20261128-01 fused launch profile (--legacy escape hatch) ---
+    active_preset: str = "prefer_side"      # preset name apply_side_preset resolved ("auto" = fused multi-IK)
+    top_fast_exec: bool = False             # auto preset: top winners reuse joint PTP outbound + blended return
+    # --- 20261128-02 VLM soft biases (grasp_vlm_advisor.apply_vlm_advice_to_
+    # att_cfg writes these on a per-G copy; all defaults inert -> bit-identical) ---
+    target_tilt_deg: Optional[float] = None      # continuous tilt anchor (deg from vertical)
+    tilt_target_weight: float = 0.0
+    preferred_heading_sign: int = 0               # -1 left / +1 right / 0 none
+    heading_pref_weight: float = 0.0
+    preferred_open_axis: Optional[str] = None     # "short" | "long" | None
+    open_axis_pref_weight: float = 0.0
 
 
 def _weight_dict(raw: Any, where: str) -> dict[str, float]:
@@ -318,6 +329,19 @@ def parse_attitude_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[Attit
     if sf not in ("top", "reject"):
         raise ValueError(f"attitude_select.side_fallback must be top|reject, got {sf!r}")
     cfg.side_fallback = sf
+
+    # 20261128-01 fused launch profile: active_preset records which preset
+    # apply_side_preset resolved ("prefer_side" default keeps the legacy
+    # fallback semantics; "auto" = fused multi-IK where a top winner is a
+    # legitimate scored outcome, never a lateral fallback). Explicit null /
+    # empty -> ValueError, never silently guessed.
+    ap = raw.get("active_preset", "prefer_side")
+    if ap is None:
+        raise ValueError("attitude_select.active_preset must be a non-empty string")
+    cfg.active_preset = str(ap).strip()
+    if not cfg.active_preset:
+        raise ValueError("attitude_select.active_preset must be a non-empty string")
+    cfg.top_fast_exec = bool(raw.get("top_fast_exec", False))
     return cfg
 
 
@@ -329,14 +353,28 @@ def to_score_policy(cfg: AttitudeConfig) -> ScorePolicy:
     p.failed_mode = cfg.failed_mode
     p.failed_penalty = cfg.failed_penalty
     p.sv_ref = cfg.sv_ref
+    # 20261128-02 VLM soft biases: inert (weight 0 / target None) unless a
+    # per-G effective AttitudeConfig carried them in.
+    p.w_tilt_target = float(getattr(cfg, "tilt_target_weight", 0.0) or 0.0)
+    p.tilt_target_deg = getattr(cfg, "target_tilt_deg", None)
+    p.w_heading_pref = float(getattr(cfg, "heading_pref_weight", 0.0) or 0.0)
+    p.heading_pref_sign = int(getattr(cfg, "preferred_heading_sign", 0) or 0)
+    p.w_open_axis_pref = float(getattr(cfg, "open_axis_pref_weight", 0.0) or 0.0)
+    p.open_axis_pref = getattr(cfg, "preferred_open_axis", None)
     return p
 
 
 def apply_side_preset(grasp_cfg: Optional[dict[str, Any]], *,
-                      bias: float = 1.0) -> None:
+                      bias: float = 1.0,
+                      preset: str = "prefer_side") -> None:
     """``--side`` CLI override (scripts/main.py): force ``attitude_select``
-    into scored mode weighted by the yaml ``presets.prefer_side`` — IN
-    MEMORY ONLY, the config file is never rewritten.
+    into scored mode weighted by the yaml ``presets.<preset>`` — IN MEMORY
+    ONLY, the config file is never rewritten.
+
+    ``preset`` (20261128-01) selects the weight preset: ``"prefer_side"``
+    keeps the legacy lateral preference; ``"auto"`` is the fused default —
+    unified top/oblique/side scoring that also arms ``top_fast_exec`` so a
+    top winner reuses the joint-PTP outbound and blended return legs.
 
     ``bias`` (--side-bias, default 1.0, range [0, 5]) amplifies ONLY the
     ``tilt_pref`` weight; every other weight keeps its preset value.
@@ -349,32 +387,39 @@ def apply_side_preset(grasp_cfg: Optional[dict[str, Any]], *,
     bias = float(bias)
     if not (0.0 <= bias <= 5.0):
         raise ValueError(f"--side-bias must be in [0, 5], got {bias}")
+    preset = str(preset)
     raw = grasp_cfg.get("attitude_select")
     if not isinstance(raw, dict):
         raise ValueError(
             "--side requires grasp_pipeline.grasp.attitude_select "
             "(block missing or not a mapping)")
     presets = raw.get("presets")
-    preset = presets.get("prefer_side") if isinstance(presets, dict) else None
-    if not isinstance(preset, dict):
+    preset_w = presets.get(preset) if isinstance(presets, dict) else None
+    if not isinstance(preset_w, dict):
         raise ValueError(
-            "--side: attitude_select.presets.prefer_side is missing — "
+            f"--side: attitude_select.presets.{preset} is missing — "
             "define the preset weights in config/default.yaml first")
     if raw.get("finger_half_thickness_m", None) is None:
         raise ValueError(
             "--side: attitude_select.finger_half_thickness_m is null — "
             "measure the finger half-thickness along tool-z with calipers "
             "and fill it into config/default.yaml (no default is assumed)")
-    weights = dict(preset)
+    weights = dict(preset_w)
     weights["tilt_pref"] = float(weights.get("tilt_pref", 0.0)) * bias
     merged = dict(raw)
     merged["mode"] = "scored"
     merged["weights"] = weights
+    merged["active_preset"] = preset
+    if preset == "auto":
+        merged["top_fast_exec"] = True
     # Validate the would-be config through the real parser BEFORE mutating,
     # so a refused --side leaves cfg exactly as loaded.
     parse_attitude_config({"attitude_select": merged})
     raw["mode"] = "scored"
     raw["weights"] = weights
+    raw["active_preset"] = preset
+    if preset == "auto":
+        raw["top_fast_exec"] = True
 
 
 def family_of(tilt_deg: float, side_min_tilt_deg: float) -> str:
@@ -1381,6 +1426,27 @@ def compute_terms(
     n_tgt, n_tx = float(np.linalg.norm(tgt_xy)), float(np.linalg.norm(tx))
     if n_tgt > 1e-9 and n_tx > 1e-9:
         radial_align = float(np.clip(np.dot(tx / n_tx, tgt_xy / n_tgt), -1.0, 1.0))
+    # 20261128-02 VLM soft-bias terms (inert unless policy carries targets):
+    # tilt_target_dev anchors the continuous tilt spectrum (not top/side
+    # binary); heading_pref rewards the advised lean side; open_axis_pref
+    # rewards the advised jaw-open axis. Empty/unknown axes stay neutral.
+    tilt_target_dev = 0.0
+    if policy.tilt_target_deg is not None:
+        tilt_target_dev = float(np.clip(
+            abs(float(cand.tilt_deg) - float(policy.tilt_target_deg)) / 90.0,
+            0.0, 1.0))
+    heading_pref = 0.0
+    if policy.heading_pref_sign:
+        hs = (1.0 if cand.heading_offset_deg > 1e-9
+              else (-1.0 if cand.heading_offset_deg < -1e-9 else 0.0))
+        heading_pref = float(np.clip(
+            -float(policy.heading_pref_sign) * hs, -1.0, 1.0))
+    open_axis_pref = 0.0
+    if policy.open_axis_pref:
+        oa = str(cand.open_axis or "")
+        if oa:
+            open_axis_pref = (-1.0 if oa == str(policy.open_axis_pref)
+                              else 1.0)
     return {
         "dmax_norm": float(branch),
         "dsum_norm": float(dsum_norm),
@@ -1392,6 +1458,9 @@ def compute_terms(
         "clear_pen": clear_pen,
         "opening_pen": opening_pen,
         "radial_align": radial_align,
+        "tilt_target_dev": tilt_target_dev,
+        "heading_pref": heading_pref,
+        "open_axis_pref": open_axis_pref,
     }
 
 
@@ -1761,8 +1830,16 @@ def select_attitude_grasp(
             short_res = _validate(short_pool)
             _run_side_gates(short_res)
             feas_short = [r for r in short_res if r.feasible]
-            hit = (any(str(r.cand.family) != "top" for r in feas_short)
-                   if side is not None else bool(feas_short))
+            if side is not None:
+                hit = any(str(r.cand.family) != "top" for r in feas_short)
+                if not hit and str(att_cfg.active_preset) != "prefer_side":
+                    # 20261128-02: fused auto preset treats a feasible TOP
+                    # short-list member as a legitimate hit — otherwise a
+                    # top winner would re-validate the whole pool for
+                    # nothing. prefer_side keeps the strict non-top rule.
+                    hit = bool(feas_short)
+            else:
+                hit = bool(feas_short)
             if hit:
                 results = short_res
                 fast_refine_used = True
@@ -1832,7 +1909,7 @@ def select_attitude_grasp(
         winner_lat = winner is not None and _is_non_top(winner.cand.family)
         side_info = {
             "enabled": True,
-            "preset": "prefer_side",
+            "preset": str(att_cfg.active_preset),
             "extra_clearance_m": att_cfg.side_extra_clearance_m,
             "side_confirm": bool(att_cfg.side_confirm),
             "side_fallback": att_cfg.side_fallback,
@@ -1846,7 +1923,14 @@ def select_attitude_grasp(
         if winner_lat:
             side_info["winner_gates"] = winner.side_gates or {}
         elif not feas_non_top:
-            if att_cfg.side_fallback == "reject":
+            if str(att_cfg.active_preset) != "prefer_side":
+                # 20261128-01 fused auto preset: a top winner is a legitimate
+                # scored outcome, not a lateral fallback — never reject and
+                # never print the prefer_side WARN.
+                if winner is not None:
+                    side_info["note"] = "top winner (auto preset)"
+                    log(f"[Fused] 本次选型 top 胜出 (preset={att_cfg.active_preset})")
+            elif att_cfg.side_fallback == "reject":
                 side_reject = True
             elif winner is not None:
                 side_info["fallback"] = "top"

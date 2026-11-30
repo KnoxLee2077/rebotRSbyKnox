@@ -24,10 +24,18 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "reference" / "reBot-DevArm-Grasp"))
 
 from drivers.robot.grasp_driver import (  # noqa: E402
+    DEFAULT_GRIPPER_ARRIVE_TOL_RAD,
     DEFAULT_GRIPPER_KD_CLOSE,
+    DEFAULT_GRIPPER_KD_MOVE,
+    DEFAULT_GRIPPER_KP_MOVE,
+    DEFAULT_GRIPPER_MAX_RATE_RAD_S,
+    DEFAULT_GRIPPER_OPEN_VEL_FF,
     GraspDriver,
+    _parse_gripper_bool,
+    _parse_gripper_float,
     _parse_gripper_kd_close,
 )
+from utils.estop import EStopAbort  # noqa: E402
 from utils.gripper_contact import GripperContactEstimator  # noqa: E402
 
 
@@ -379,6 +387,210 @@ class TestGripperSafety(unittest.TestCase):
         rs = cfg["robot"]["gripper"]["rs"]
         self.assertAlmostEqual(float(rs["kd_close"]), 0.22)
         self.assertAlmostEqual(float(rs["tau_max"]), 1.5)
+
+
+class TestGripperOpenSpeed(unittest.TestCase):
+    """20261130-04 T1/T2/T5: real 4.90 rad full-open, faster ramp with
+    optional velocity feed-forward, tighter arrive tolerance, the async
+    wait_gripper_open gate, and the --hard-cap jog bound."""
+
+    def _rs50_driver(self):
+        """Bare driver mirroring the new rs block (angle_open 5.0 ->
+        _open_hi = 0.98*5.0 = 4.90; rate 7.5; kp 8.0/kd 0.35; tol 0.05;
+        vel-ff on; hold gains locked at the legacy 5.0/1.0)."""
+        d = _driver()
+        d._open_lo = 0.0
+        d._open_hi = 0.98 * 5.0
+        d._kp_move = 8.0
+        d._kd_move = 0.35
+        d._arrive_tol = 0.05
+        d._grip_rate = 7.5
+        d._open_vel_ff = True
+        d._kp_hold = 5.0
+        d._kd_hold = 1.0
+        return d
+
+    def test_parse_optional_motion_params(self):
+        """All five new gripper.<arm> params: None -> legacy constants,
+        legal values honored, bool/NaN/Inf/out-of-range refuse."""
+        self.assertEqual(_parse_gripper_float(
+            None, "max_rate_rad_s", DEFAULT_GRIPPER_MAX_RATE_RAD_S, 0.5, 12.0), 3.0)
+        self.assertEqual(_parse_gripper_float(
+            None, "kp_move", DEFAULT_GRIPPER_KP_MOVE, 1.0, 15.0), 5.0)
+        self.assertEqual(_parse_gripper_float(
+            None, "kd_move", DEFAULT_GRIPPER_KD_MOVE, 0.05, 5.0), 1.0)
+        self.assertEqual(_parse_gripper_float(
+            None, "arrive_tol_rad", DEFAULT_GRIPPER_ARRIVE_TOL_RAD, 0.01, 0.30), 0.12)
+        self.assertIs(_parse_gripper_bool(
+            None, "open_vel_ff", DEFAULT_GRIPPER_OPEN_VEL_FF), False)
+
+        self.assertEqual(_parse_gripper_float(7.5, "max_rate_rad_s", 3.0, 0.5, 12.0), 7.5)
+        self.assertIs(_parse_gripper_bool(True, "open_vel_ff", False), True)
+
+        for bad in (True, "7.5", float("nan"), float("inf"), 0.49, 12.01):
+            with self.assertRaises(ValueError, msg=f"max_rate_rad_s={bad!r}"):
+                _parse_gripper_float(bad, "max_rate_rad_s", 3.0, 0.5, 12.0)
+        for bad in (True, "8", float("nan"), 0.99, 15.01):
+            with self.assertRaises(ValueError, msg=f"kp_move={bad!r}"):
+                _parse_gripper_float(bad, "kp_move", 5.0, 1.0, 15.0)
+        for bad in (True, "0.3", float("inf"), 0.049, 5.01):
+            with self.assertRaises(ValueError, msg=f"kd_move={bad!r}"):
+                _parse_gripper_float(bad, "kd_move", 1.0, 0.05, 5.0)
+        for bad in (True, "0.05", float("nan"), 0.009, 0.31):
+            with self.assertRaises(ValueError, msg=f"arrive_tol_rad={bad!r}"):
+                _parse_gripper_float(bad, "arrive_tol_rad", 0.12, 0.01, 0.30)
+        for bad in (0, 1, "true", 0.5, float("nan")):
+            with self.assertRaises(ValueError, msg=f"open_vel_ff={bad!r}"):
+                _parse_gripper_bool(bad, "open_vel_ff", False)
+
+    def test_vel_ff_ramp_and_zero_overshoot_stop(self):
+        """open_vel_ff=True: ramp ticks emit vel_cmd=+_grip_rate, the tick
+        the command lands on tgt emits 0.0 (kd brake), dt=0 never divides."""
+        d = self._rs50_driver()
+        d._set_position_target(4.9)
+        d.gripper_tick(0.002)
+        _pos, vel, kp, kd, _tau = d.sent[-1]
+        self.assertAlmostEqual(vel, 7.5)
+        self.assertAlmostEqual(kp, 8.0)
+        self.assertAlmostEqual(kd, 0.35)
+        # drive measured pos = commanded pos: the ramp climbs to the top
+        for _ in range(4000):
+            d._meas[0] = d.sent[-1][0]
+            d.gripper_tick(0.002)
+            if d.sent[-1][0] == 4.9:
+                break
+        self.assertAlmostEqual(d.sent[-1][0], 4.9)
+        self.assertAlmostEqual(d.sent[-1][1], 0.0)     # arrival tick brakes
+        self.assertTrue(d._position_reached)
+        # dt=0: command jumps to target, vel stays 0 (no div-by-zero)
+        d2 = self._rs50_driver()
+        d2._set_position_target(4.9)
+        d2.gripper_tick(0.0)
+        self.assertAlmostEqual(d2.sent[-1][0], 4.9)
+        self.assertAlmostEqual(d2.sent[-1][1], 0.0)
+
+    def test_vel_ff_off_stays_bit_identical(self):
+        """A bare __new__ driver (no _open_vel_ff) emits vel_cmd=0.0 as before."""
+        d = _driver()
+        d._set_position_target(2.0)
+        for _ in range(5):
+            d.gripper_tick(0.002)
+            self.assertAlmostEqual(d.sent[-1][1], 0.0)
+
+    def test_holding_gains_isolated_from_move_gains(self):
+        """_STATE_HOLDING keeps the legacy kp=5.0/kd=1.0 regardless of the
+        tuned move gains — the clamped-hold feel is unchanged."""
+        d = self._rs50_driver()
+        d._state = d._STATE_HOLDING
+        d._target_pos = 1.2
+        d.gripper_tick(0.002)
+        _pos, _vel, kp, kd, tau = d.sent[-1]
+        self.assertAlmostEqual(kp, 5.0)
+        self.assertAlmostEqual(kd, 1.0)
+        self.assertAlmostEqual(tau, -0.3)
+
+    def test_arrive_tol_checked_against_clipped_target(self):
+        """tol 0.05 vs clipped tgt 4.90: pos 4.84 does NOT release,
+        4.86 does — kills the 4.78 rad early-release of the old 0.12 tol."""
+        d = self._rs50_driver()
+        d._set_position_target(4.9)
+        d._meas[0] = 4.84
+        d.gripper_tick(0.002)
+        self.assertFalse(d._position_reached)
+        d._meas[0] = 4.86
+        d.gripper_tick(0.002)
+        self.assertTrue(d._position_reached)
+
+    def test_repeat_same_target_keeps_reached(self):
+        """A second open_gripper(wait=False) for the SAME arrived target
+        must not blink _position_reached (no 2 ms stall window)."""
+        d = self._rs50_driver()
+        d._set_position_target(4.9)
+        d._meas[0] = 4.90
+        d.gripper_tick(0.002)
+        self.assertTrue(d._position_reached)
+        d._set_position_target(4.9)
+        self.assertTrue(d._position_reached)
+        d._set_position_target(4.0)     # a different target still resets
+        self.assertFalse(d._position_reached)
+
+    def test_wait_gripper_open_gate(self):
+        """wait_gripper_open: arrived/non-position -> 0 ms True; in-flight
+        waits until the tick marks arrival; latched e-stop -> EStopAbort."""
+        d = self._rs50_driver()
+        d._ensure_running = lambda: None
+        d._estop = None
+        d._position_reached = True
+        t0 = time.monotonic()
+        self.assertTrue(d.wait_gripper_open())
+        self.assertLess(time.monotonic() - t0, 0.05)
+        d._state = d._STATE_HOLDING
+        self.assertTrue(d.wait_gripper_open())
+
+        # in-flight POSITION target: a background tick loop finishes it
+        d._state = d._STATE_POSITION
+        d._position_reached = False
+        stop = threading.Event()
+
+        def _drive():
+            while not stop.is_set():
+                d.gripper_tick(0.002)
+                d._meas[0] = d.sent[-1][0]
+                time.sleep(0.001)
+
+        th = threading.Thread(target=_drive, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(d.wait_gripper_open(timeout=2.0))
+        finally:
+            stop.set()
+            th.join(timeout=1.0)
+
+        d2 = self._rs50_driver()
+        d2._ensure_running = lambda: None
+        d2._estop = SimpleNamespace(latched=True)
+        with self.assertRaises(EStopAbort):
+            d2.wait_gripper_open()
+
+    def test_rs_yaml_contract_20261130(self):
+        """default.yaml robot.gripper.rs: real 4.90 rad full-open plus the
+        five tuning fields — close torque/tau_max stay locked."""
+        import yaml
+        cfg_path = (
+            Path(__file__).resolve().parent.parent
+            / "reference" / "reBot-DevArm-Grasp" / "config" / "default.yaml"
+        )
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        rs = cfg["robot"]["gripper"]["rs"]
+        self.assertAlmostEqual(float(rs["angle_open"]), 5.0)
+        self.assertAlmostEqual(0.98 * float(rs["angle_open"]), 4.90, places=6)
+        self.assertAlmostEqual(float(rs["max_rate_rad_s"]), 7.5)
+        self.assertAlmostEqual(float(rs["kp_move"]), 8.0)
+        self.assertAlmostEqual(float(rs["kd_move"]), 0.35)
+        self.assertAlmostEqual(float(rs["arrive_tol_rad"]), 0.05)
+        self.assertIs(rs["open_vel_ff"], True)
+        self.assertAlmostEqual(float(rs["kd_close"]), 0.22)
+        self.assertAlmostEqual(float(rs["tau_max"]), 1.5)
+
+    def test_measure_gripper_limit_parse_hard_cap(self):
+        """--hard-cap accepts [4.8, 6.5]; everything else refuses BEFORE
+        the arm is connected (pure-function test — no hardware)."""
+        from scripts.calib.measure_gripper_limit import (
+            DEFAULT_HARD_CAP_RAD,
+            HARD_CAP_RAD,
+            MAX_HARD_CAP_RAD,
+            MIN_HARD_CAP_RAD,
+            parse_hard_cap,
+        )
+        self.assertAlmostEqual(HARD_CAP_RAD, 4.8)          # legacy ref kept
+        self.assertAlmostEqual(DEFAULT_HARD_CAP_RAD, 5.2)
+        self.assertAlmostEqual(MIN_HARD_CAP_RAD, 4.8)
+        self.assertAlmostEqual(MAX_HARD_CAP_RAD, 6.5)
+        self.assertAlmostEqual(parse_hard_cap(4.8), 4.8)
+        self.assertAlmostEqual(parse_hard_cap(6.5), 6.5)
+        for bad in (4.79, 6.51, True, "5.2", float("nan"), float("inf"), None):
+            with self.assertRaises(ValueError, msg=f"hard_cap={bad!r}"):
+                parse_hard_cap(bad)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ from utils.transforms import pose6d_to_mat4  # noqa: E402
 from utils.ordinary_grasp import GraspPose  # noqa: E402
 from utils.motion_trace import MotionTrace, load_trace  # noqa: E402
 from utils import grasp_flow as _gf  # noqa: E402
+import utils.base_frame_grasp as _bfg  # noqa: E402
 import utils.estop as _estop_mod  # noqa: E402
 from utils.estop import EStopAbort  # noqa: E402
 import json  # noqa: E402
@@ -120,11 +121,13 @@ def _side_yaml(fht, *, beyond=0.02, smooth=True, monitor=True, grasp_extra=None,
 def _run_main(argv):
     buf = io.StringIO()
     prev_j1cfg = _gf._J1LEAD_CFG
+    prev_vis = _bfg._USE_CPP_VISION
     try:
         with mock.patch.object(sys, "argv", argv), redirect_stdout(buf):
             rc = main.main()
     finally:
         _gf._J1LEAD_CFG = prev_j1cfg
+        _bfg.set_cpp_vision_enabled(prev_vis)
     return rc, buf.getvalue()
 
 
@@ -177,7 +180,10 @@ class SideOverrideTests(unittest.TestCase):
         apply_side_preset(_grasp_cfg(), bias=5.0)
 
     def test_side_bias_cli_rejected(self):
-        rc, out = _run_main(["main.py", "--side-bias", "2.0"])
+        # 20261128-01: fused default rejects --side-bias without explicit
+        # --side at argparse time (SystemExit); --legacy keeps the old
+        # prepare_live_startup gate.
+        rc, out = _run_main(["main.py", "--legacy", "--side-bias", "2.0"])
         self.assertEqual(rc, 2)
         self.assertIn("--side", out)
         for bad in ("-0.5", "9"):
@@ -257,9 +263,12 @@ class StartupGateTests(unittest.TestCase):
                           "estop.monitor")
 
     def test_side_ik_exits_2(self):
-        rc, out = _run_main(["main.py", "--side", "--IK"])
-        self.assertEqual(rc, 2)
-        self.assertIn("--IK", out)
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            _run_main(["main.py", "--side", "--IK"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("--IK", err.getvalue())
 
     def test_missing_preset_exits_2(self):
         yd = _side_yaml(0.010)
@@ -287,6 +296,7 @@ class StartupGateTests(unittest.TestCase):
             cam = mock.Mock()
             cam.open.side_effect = RuntimeError("offline")
             prev_j1cfg = _gf._J1LEAD_CFG
+            prev_vis = _bfg._USE_CPP_VISION
             try:
                 with mock.patch.object(
                         _estop_mod, "_keyboard_event_nodes",
@@ -304,6 +314,7 @@ class StartupGateTests(unittest.TestCase):
                         pass
             finally:
                 _gf._J1LEAD_CFG = prev_j1cfg
+                _bfg.set_cpp_vision_enabled(prev_vis)
             out = buf.getvalue()
             self.assertNotIn("estop.require_evdev_on_side is true", out)
 
@@ -317,6 +328,7 @@ class StartupGateTests(unittest.TestCase):
             cam = mock.Mock()
             cam.open.side_effect = RuntimeError("offline")
             prev_j1cfg = _gf._J1LEAD_CFG
+            prev_vis = _bfg._USE_CPP_VISION
             try:
                 with mock.patch.object(sys, "argv",
                                        ["main.py", "--side", "--config", str(yp)]), \
@@ -329,6 +341,7 @@ class StartupGateTests(unittest.TestCase):
                         pass
             finally:
                 _gf._J1LEAD_CFG = prev_j1cfg
+                _bfg.set_cpp_vision_enabled(prev_vis)
             out = buf.getvalue()
             self.assertIn("横向偏好已开启 preset=prefer_side bias=1", out)
             self.assertNotIn("[Error] --side", out)
@@ -1114,7 +1127,10 @@ def _run_side_main(tmp, *, log=True, confirm="confirm", grasp_ok=True,
                    trace=MotionTrace() if trace else None)
     T_eye = np.eye(4)
     keys = iter([ord("g")] + [ord("q")] * 50)
-    argv = ["main.py", "--config", str(yaml_path), "--side"]
+    # 20261128-01: --legacy keeps the pre-fusion --side semantics these
+    # suites were written against (yaml-driven reobserve.side_mode); the
+    # fused default would force continuous_retarget.
+    argv = ["main.py", "--config", str(yaml_path), "--side", "--legacy"]
     if log:
         argv.append("--log")
     if argv_extra:
@@ -1171,8 +1187,11 @@ def _run_side_main(tmp, *, log=True, confirm="confirm", grasp_ok=True,
     patches.extend(extra_patches or [])
     # main() calls set_j1lead_config(cfg) which caches into the module
     # global _J1LEAD_CFG — restore it so later test modules still see
-    # default.yaml (same pollution guard as the j1lead tests use).
+    # default.yaml (same pollution guard as the j1lead tests use). A
+    # non-legacy fused run likewise leaves bfg._USE_CPP_VISION on — restore
+    # it too so downstream suites keep the Python baseline assertion.
     prev_j1cfg = _gf._J1LEAD_CFG
+    prev_vis = _bfg._USE_CPP_VISION
     try:
         with ExitStack() as stack:
             for pt in patches:
@@ -1180,6 +1199,7 @@ def _run_side_main(tmp, *, log=True, confirm="confirm", grasp_ok=True,
             rc = main.main()
     finally:
         _gf._J1LEAD_CFG = prev_j1cfg
+        _bfg.set_cpp_vision_enabled(prev_vis)
     if out_mocks is not None:
         out_mocks.update(select=sel_mock, prompt=prompt_mock,
                          reobserve=reobserve_mock)
@@ -1492,6 +1512,152 @@ class SideReadyPreplanTests(unittest.TestCase):
             self.assertEqual(info["side_confirm"], "rejected")
 
 
+class ReturnSingularityGuardTests(unittest.TestCase):
+    """20261128-03: default-off return singularity guard plumbing."""
+
+    def test_blended_lift_to_pose_respects_explicit_min_lift_over_sing_guard(self):
+        class _Core:
+            def __init__(self):
+                self.cfgs = []
+
+            def plan_blended_lift_return(self, T, qa, q_seed, cfg):
+                self.cfgs.append(dict(cfg))
+                return {
+                    "ok": True, "reason": "", "duration_s": 0.10,
+                    "dz_lift_m": 0.05,
+                    "Q": np.zeros((2, 6)), "V": np.zeros((2, 6)),
+                    "A": np.zeros((2, 6)),
+                }
+
+        core = _Core()
+        bundle = {
+            "core": core, "tz": (0.0, 0.0, 0.0),
+            "finger_pts": np.zeros((1, 3)),
+            "housing_pts": np.zeros((1, 3)),
+            "body_frames": [], "T_he": None,
+            "finger_clearance_m": 0.005, "body_clearance_m": 0.02,
+        }
+        ctrl = types.SimpleNamespace(
+            _model=object(), _running=True, _n=6,
+            _q_target=np.zeros(6))
+        drv = _FakeDrv()
+        cfg = {
+            "grasp_pipeline": {"grasp": {
+                "pregrasp_offset_m": 0.062,
+                "ik_candidates": {"motion": {}},
+                "reobserve": {
+                    "direct_return_sing_guard_enabled": True,
+                    "direct_return_max_lift_j2_inc_deg": 2.0,
+                    "direct_return_max_lift_j3_inc_deg": 15.0,
+                    "direct_return_sing_min_lift_m": 0.035,
+                },
+            }},
+            "robot": {"motion_smoothing": {"stop_decel_s": 0.15}},
+            "estop": {"monitor": {}},
+        }
+        ready = {"x": 0.25, "y": 0.0, "z": 0.35,
+                 "roll": 0.0, "pitch": 1.2, "yaw": 0.0}
+        with mock.patch.object(_gf, "_j1lead_full_cfg", return_value=cfg), \
+                mock.patch.object(_gf, "_controller_cpp_planner_bundle",
+                                  return_value=bundle), \
+                mock.patch.object(_gf, "_read_arm_joint_positions",
+                                  return_value=np.zeros(6)), \
+                mock.patch.object(_gf, "_make_watchdog", return_value=None), \
+                mock.patch.object(_gf, "_run_path", return_value=None), \
+                mock.patch.object(_gf, "_trace_mark", lambda *_a, **_k: None), \
+                mock.patch.object(_gf, "_estop_get", return_value=None):
+            dz_ready = _gf._move_ready_blended(ctrl, drv, ready)
+            dz_place = _gf._blended_lift_to_pose(
+                ctrl, drv, np.eye(4), min_lift_m=0.060)
+        self.assertAlmostEqual(dz_ready, 0.05)
+        self.assertAlmostEqual(dz_place, 0.05)
+        self.assertEqual(len(core.cfgs), 2)
+        ready_cfg, place_cfg = core.cfgs
+        self.assertAlmostEqual(ready_cfg["max_lift_j2_inc_deg"], 2.0)
+        self.assertAlmostEqual(ready_cfg["max_lift_j3_inc_deg"], 15.0)
+        self.assertAlmostEqual(ready_cfg["sing_min_lift_m"], 0.035)
+        self.assertNotIn("max_lift_j2_inc_deg", place_cfg)
+        self.assertNotIn("max_lift_j3_inc_deg", place_cfg)
+        self.assertNotIn("sing_min_lift_m", place_cfg)
+        self.assertAlmostEqual(place_cfg["min_lift_m"], 0.060)
+
+    def test_parse_side_mode_return_sing_guard_and_fallback_lift(self):
+        out = _gf.parse_side_reobserve_cfg({})
+        self.assertIs(out["direct_return_sing_guard_enabled"], False)
+        self.assertAlmostEqual(out["direct_return_max_lift_j2_inc_deg"], 2.0)
+        self.assertAlmostEqual(out["direct_return_max_lift_j3_inc_deg"], 15.0)
+        self.assertAlmostEqual(out["direct_return_sing_min_lift_m"], 0.035)
+        out_on = _gf.parse_side_reobserve_cfg({
+            "direct_return_sing_guard_enabled": True,
+            "direct_return_max_lift_j2_inc_deg": 3.0,
+            "direct_return_max_lift_j3_inc_deg": 12.0,
+            "direct_return_sing_min_lift_m": 0.040,
+        })
+        self.assertIs(out_on["direct_return_sing_guard_enabled"], True)
+        self.assertAlmostEqual(out_on["direct_return_max_lift_j2_inc_deg"], 3.0)
+        self.assertAlmostEqual(out_on["direct_return_max_lift_j3_inc_deg"], 12.0)
+        self.assertAlmostEqual(out_on["direct_return_sing_min_lift_m"], 0.040)
+        for key, bad_vals in (
+            ("direct_return_sing_guard_enabled", (1, "true", 0.0)),
+            ("direct_return_max_lift_j2_inc_deg", (True, 0.0, -0.1, 20.1, float("nan"))),
+            ("direct_return_max_lift_j3_inc_deg", (True, 0.0, -0.1, 45.1, float("inf"))),
+            ("direct_return_sing_min_lift_m", (True, 0.029, -0.1, 0.066, float("nan"))),
+        ):
+            for val in bad_vals:
+                with self.assertRaises(ValueError, msg=f"{key}={val!r}"):
+                    _gf.parse_side_reobserve_cfg({key: val})
+
+        default_cfg = yaml.safe_load(
+            (GRASP_ROOT / "config" / "default.yaml").read_text(encoding="utf-8"))
+        q_now = np.deg2rad([37.1, 145.2, 125.8, -39.3, 16.5, 25.0])
+        base_z = float(_SIDE_GRASP6D[2])
+
+        def ik_height(T, q, *, always_bad=False):
+            dz = float(T[2, 3] - base_z)
+            high = always_bad or dz >= 0.045
+            out = np.asarray(q, dtype=np.float64).copy()
+            out[1] += math.radians(3.0 if high else 1.0)
+            out[2] += math.radians(20.0 if high else 10.0)
+            return out
+
+        def run_lift(enabled, *, always_bad=False):
+            cfg = yaml.safe_load(yaml.safe_dump(default_cfg))
+            reobs = cfg["grasp_pipeline"]["grasp"]["reobserve"]
+            reobs["direct_return_sing_guard_enabled"] = bool(enabled)
+            ctrl = _FakeCtrl()
+            drv = _FakeDrv(trace=MotionTrace())
+            rep = {}
+            pre6d = list(_SIDE_PRE6D)
+            pre6d[2] = 0.08
+            with mock.patch.object(main, "_wait_motion"), \
+                    mock.patch.object(_gf, "_j1lead_full_cfg", return_value=cfg), \
+                    mock.patch.object(
+                        _gf, "_lift_ik_check",
+                        return_value=(
+                            lambda T, q: ik_height(T, q, always_bad=always_bad),
+                            q_now)):
+                ok = main._execute_grasp(
+                    ctrl, drv, _SIDE_GRASP6D, tuple(pre6d),
+                    {"x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0,
+                     "pitch": 1.2, "yaw": 0.0, "duration": 3.0},
+                    dry_run=False, table_z_m=0.0, pregrasp_offset_m=0.060,
+                    finger_half_span_m=0.04,
+                    pregrasp_adjust_hook=lambda **kw: None,
+                    post_grasp_lift=True, exec_report=rep)
+            return ok, rep
+
+        ok_off, rep_off = run_lift(False)
+        self.assertTrue(ok_off)
+        self.assertAlmostEqual(rep_off["post_grasp_lift_dz_m"], 0.060, places=6)
+        ok_on, rep_on = run_lift(True)
+        self.assertTrue(ok_on)
+        self.assertAlmostEqual(rep_on["post_grasp_lift_dz_m"], 0.040, places=6)
+        ok_bad, rep_bad = run_lift(True, always_bad=True)
+        self.assertTrue(ok_bad)
+        self.assertAlmostEqual(rep_bad["post_grasp_lift_dz_m"], 0.060, places=6)
+        self.assertFalse(rep_bad["held_low"])
+
+
 class SemanticTraceMarkTests(unittest.TestCase):
     """tr.mark labels land in the 500 Hz trace for the report tool."""
 
@@ -1566,6 +1732,73 @@ class SemanticTraceMarkTests(unittest.TestCase):
         self.assertIn("return_ready", labels2)
 
 
+class EmptyGraspBlendedReturnTests(unittest.TestCase):
+    """20261130-04 T3: an empty grasp (ok=False) rides the same C++
+    _move_ready_blended arc — the ok-gate left the blended branch while
+    skip_return_ready's ok-gate (placement carry) is untouched."""
+
+    def _run_attempt(self, grasp_ok, *, skip_return_ready=False):
+        ctrl = _FakeCtrl()
+        drv = _FakeDrv(grasp_ok=grasp_ok)
+        blended = []
+        rep: dict = {}
+        with mock.patch.object(main, "_wait_motion"), \
+                mock.patch.object(
+                    _gf, "_move_ready_blended",
+                    side_effect=lambda *a, **k: blended.append((a, k)) or 0.05), \
+                mock.patch.object(_gf, "_move_ready_g", return_value=None):
+            ok = main._execute_grasp(
+                ctrl, drv, _SIDE_GRASP6D, _SIDE_PRE6D,
+                {"x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0,
+                 "pitch": 1.2, "yaw": 0.0, "duration": 3.0},
+                dry_run=False, table_z_m=0.0, pregrasp_offset_m=0.08,
+                finger_half_span_m=0.04,
+                post_grasp_lift=True, direct_return_blended_arc=True,
+                skip_return_ready=skip_return_ready, exec_report=rep)
+        return ok, blended, rep
+
+    def test_empty_grasp_rides_blended_arc_and_returns_false(self):
+        ok, blended, rep = self._run_attempt(False)
+        self.assertFalse(ok)
+        self.assertEqual(len(blended), 1,
+                         "empty_grasp must take the blended return arc")
+        self.assertAlmostEqual(rep["post_grasp_lift_dz_m"], 0.05)
+        self.assertNotIn("holding_at_grasp", rep)
+
+    def test_skip_return_ready_still_gated_by_ok(self):
+        """skip_return_ready (pick-and-place direct carry) keeps its ok
+        gate — an empty grasp must NEVER enter the placement chain."""
+        ok, blended, rep = self._run_attempt(False, skip_return_ready=True)
+        self.assertFalse(ok)
+        self.assertEqual(len(blended), 1,
+                         "empty grasp still retreats via the blended arc")
+        self.assertNotIn("holding_at_grasp", rep)
+
+        ok2, blended2, rep2 = self._run_attempt(True, skip_return_ready=True)
+        self.assertTrue(ok2)
+        self.assertEqual(len(blended2), 0,
+                         "holding + skip_return_ready carries at the pose")
+        self.assertTrue(rep2["holding_at_grasp"])
+
+    def test_default_yaml_return_switches_on_code_defaults_off(self):
+        """default.yaml turns both return-speed switches ON while the
+        parsers keep their False code defaults."""
+        cfg = yaml.safe_load(
+            (GRASP_ROOT / "config" / "default.yaml").read_text(encoding="utf-8"))
+        grasp = cfg["grasp_pipeline"]["grasp"]
+        self.assertIs(
+            grasp["reobserve"]["direct_return_sing_guard_enabled"], True)
+        self.assertIs(
+            grasp["j1_lead"]["joint_fold_when_small_j1"], True)
+        # code defaults unchanged (empty config -> False / absent)
+        self.assertIs(
+            _gf.parse_side_reobserve_cfg({})["direct_return_sing_guard_enabled"],
+            False)
+        jl = _gf.parse_j1lead_config({})
+        self.assertTrue(jl is None
+                        or jl.get("joint_fold_when_small_j1", False) is False)
+
+
 # ---------------------------------------------------------------------------
 # 2026-11-21 --side ready-preplan state machine (task book T4, reobserve.on)
 # ---------------------------------------------------------------------------
@@ -1597,7 +1830,10 @@ def _run_preplan_main(tmp, *, log=True, confirm="confirm",
     drv = _FakeDrv()
     T_eye = np.eye(4)
     keys = iter([ord("g")] + [ord("q")] * 50)
-    argv = ["main.py", "--config", str(yaml_path), "--side"]
+    # 20261128-01: --legacy keeps the pre-fusion --side semantics these
+    # suites were written against (yaml-driven reobserve.side_mode); the
+    # fused default would force continuous_retarget.
+    argv = ["main.py", "--config", str(yaml_path), "--side", "--legacy"]
     if log:
         argv.append("--log")
 
@@ -1659,6 +1895,7 @@ def _run_preplan_main(tmp, *, log=True, confirm="confirm",
                           side_effect=lambda *a: next(keys)),
     ]
     prev_j1cfg = _gf._J1LEAD_CFG
+    prev_vis = _bfg._USE_CPP_VISION
     try:
         with ExitStack() as stack:
             for pt in patches:
@@ -1666,6 +1903,7 @@ def _run_preplan_main(tmp, *, log=True, confirm="confirm",
             rc = main.main()
     finally:
         _gf._J1LEAD_CFG = prev_j1cfg
+        _bfg.set_cpp_vision_enabled(prev_vis)
     infos = sorted((tmp / "Log" / "stop").glob("*/info.json"))
     info = json.loads(infos[-1].read_text(encoding="utf-8")) if infos else None
     mocks = {

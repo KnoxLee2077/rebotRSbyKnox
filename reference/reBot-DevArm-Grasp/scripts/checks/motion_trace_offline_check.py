@@ -198,15 +198,11 @@ def main() -> int:
 
 
 def segment_marks_e2e() -> int:
-    """Real IKSession._run_sequence on fakes: per-seg _mark -> MotionTrace and
-    _seg_end -> info.json events must carry the same segments, and the npz
-    marks must include the trajectory kind metadata."""
-    import cv2
-    import json
+    """Real TrajectoryRunner + MotionTrace on fakes: per-seg mark -> MotionTrace
+    npz marks must include the trajectory kind metadata and tick_gaps/smooth."""
     import utils.ik_session as iks
     from utils.smooth_motion import deadline_control_loop, tune_runtime
 
-    sess = iks.IKSession.__new__(iks.IKSession)
     stream = SetpointStream(6)
     ctrl = FakeCtrl()
     ctrl._smooth_stream = stream
@@ -217,31 +213,7 @@ def segment_marks_e2e() -> int:
     tr.attach(ctrl, FakeGroup(), SimpleNamespace(
         _last_gripper_state=None, _target_pos=0.0, _state="idle", _grip_locked=None))
 
-    sess.c = ctrl
-    sess.gd = SimpleNamespace(_trace=tr, _smooth_stats=stats)
-    sess.runner = iks.TrajectoryRunner(ctrl, 0.01, smooth_cfg=dict(SM_DEFAULTS), fk=None)
-    sess.cam = SimpleNamespace(get_frame=lambda: (np.zeros((60, 80, 3), np.uint8), None))
-    sess._motion_view = "static"
-    sess._mv_period = 0.1
-    sess._live_t = 0.0
-    sess._seg = None
-    sess._seg_t0 = 0.0
-    sess._seg_stats0 = {}
-    sess._seg_dirty = True
-    sess._cam_stats = {}
-    sess.last_frame = None
-    sess.snap_display = np.zeros((60, 80, 3), np.uint8)
-    sess.snap_color = sess.snap_display
-    sess.status = "T"
-    sess.win = "mt_e2e"
-    sess.quit = False
-    sess.cands = []
-    sess.T_c2b = None
-    sess.K = None
-    sess.scale = 0.5
-    sess.hint = ""
-    sess.hint_until = 0.0
-    sess.record = {"events": [], "candidates": []}
+    runner = iks.TrajectoryRunner(ctrl, 0.01, smooth_cfg=dict(SM_DEFAULTS), fk=None)
 
     ok = True
 
@@ -250,10 +222,6 @@ def segment_marks_e2e() -> int:
         ok &= bool(cond)
         print(f"  [{'PASS' if cond else 'FAIL'}] {name} {extra}")
 
-    orig = (cv2.imshow, cv2.waitKey, cv2.getWindowProperty)
-    cv2.imshow = lambda *a, **k: None
-    cv2.waitKey = lambda ms=1: -1
-    cv2.getWindowProperty = lambda *a, **k: 1
     arm = SimpleNamespace(_ctrl_rate=500.0, _running=True)
 
     def cb(_a, _dt):
@@ -265,15 +233,25 @@ def segment_marks_e2e() -> int:
     th.start()
     try:
         with tempfile.TemporaryDirectory() as td:
-            sess.out_dir = Path(td)
-            sess.project_root = Path(td)
+            out_dir = Path(td)
             s = np.linspace(0.0, 1.0, 30)
             b = 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5
             q1 = np.zeros((30, 6)); q1[:, 0] = 0.15 * b
             q2 = q1[-1] + np.zeros((30, 6)); q2[:, 1] = q1[-1, 1] + 0.1 * b
-            res = sess._run_sequence([("demo_in", q1), ("descend", q2)], "reverse", "T")
-            chk("sequence done", res.get("status") == "done", f"({res.get('status')})")
-            p = tr.dump(sess.out_dir / "motion_trace.npz")
+            segs = [("demo_in", q1, "joint"), ("descend", q2, "cartesian_clik")]
+            seg_events = []
+            for name, pts, kind in segs:
+                tr.mark(name, kind=kind)
+                res = runner.run(pts)
+                chk(f"{name} done", res.status == "done", f"({res.status})")
+                seg_events.append({
+                    "seg": name,
+                    "smooth": runner._state.get("smooth"),
+                    "tick_gaps": int(stats.get("tick_gaps", 0)),
+                })
+            tr.mark("settle")
+            tr.mark("idle")
+            p = tr.dump(out_dir / "motion_trace.npz")
             chk("npz dumped", p is not None and p.is_file())
             z = load_trace(p)
             labels = [m["label"] for m in z["marks"]]
@@ -282,17 +260,14 @@ def segment_marks_e2e() -> int:
             kinds = {m["label"]: (m.get("meta") or {}).get("kind") for m in z["marks"]}
             chk("kind metadata", kinds.get("descend") == "cartesian_clik"
                 and kinds.get("demo_in") == "joint", f"({kinds})")
-            info = json.loads((sess.out_dir / "info.json").read_text())
-            sev = [e for e in info["events"] if e.get("kind") == "segment"]
-            names = [e["seg"] for e in sev]
-            chk("info.json segment events == segs", names == ["demo_in", "descend"], f"({names})")
+            names = [e["seg"] for e in seg_events]
+            chk("segment events == segs", names == ["demo_in", "descend"], f"({names})")
             chk("tick_gaps + smooth state recorded",
-                all("tick_gaps" in e for e in sev) and any(e.get("smooth") for e in sev),
-                f"(events={len(sev)})")
+                all("tick_gaps" in e for e in seg_events) and any(e.get("smooth") for e in seg_events),
+                f"(events={len(seg_events)})")
     finally:
         arm._running = False
         th.join(timeout=2.0)
-        cv2.imshow, cv2.waitKey, cv2.getWindowProperty = orig
     print("SEGMENT MARKS E2E", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

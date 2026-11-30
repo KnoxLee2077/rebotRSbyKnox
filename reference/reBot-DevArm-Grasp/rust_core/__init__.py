@@ -1,0 +1,108 @@
+"""L1 facade for the rebotRS Rust numeric kernels (task book 20261129-03).
+
+Lazy loader: importing this module never loads the native extension. Call
+``require_rust_core()`` to validate ABI/API version, required exports and
+capabilities before any backend is allowed to dispatch to Rust.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+_EXPECTED_ABI = 1
+_EXPECTED_API_PREFIX = "rebot_rust_core/"
+_REQUIRED_EXPORTS = (
+    "neighbor_support_filter",
+    "TemporalMedian",
+    "backproject_pixels",
+    "build_voxel_esdf_core",
+    "build_mesh_packed",
+    "place_grid_build",
+    "place_grid_finish",
+)
+
+_mod: Optional[Any] = None
+_load_error: Optional[BaseException] = None
+
+
+def _candidate_names() -> list[str]:
+    return ["_rebot_rust_core"]
+
+
+def _try_import() -> Any:
+    for name in _candidate_names():
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    # Last resort: look for a wheel-installed .so next to this package dir.
+    here = Path(__file__).resolve().parent
+    for so in sorted(here.glob("_rebot_rust_core*.so")):
+        try:
+            return importlib.import_module(so.stem)
+        except ImportError:
+            continue
+    raise ImportError("_rebot_rust_core extension not found")
+
+
+def rust_core_available() -> bool:
+    """True iff the extension imports and passes version/export checks."""
+    global _mod, _load_error
+    if _mod is not None:
+        return True
+    if _load_error is not None:
+        return False
+    try:
+        mod = _try_import()
+        require_rust_core(mod)
+    except BaseException as exc:  # noqa: BLE001 - facade reports, never raises here
+        _load_error = exc
+        return False
+    _mod = mod
+    return True
+
+
+def require_rust_core(mod: Optional[Any] = None) -> Any:
+    """Return the validated ``_rebot_rust_core`` module or raise.
+
+    Raises ImportError/RuntimeError on missing wheel, ABI/API mismatch or a
+    missing required export — callers must treat this as fail-closed.
+    """
+    global _mod, _load_error
+    if mod is None:
+        if _mod is not None:
+            return _mod
+        if _load_error is not None:
+            raise _load_error
+        try:
+            mod = _try_import()
+        except ImportError as exc:
+            _load_error = exc
+            raise
+    abi = getattr(mod, "__abi__", None)
+    ver = getattr(mod, "__version__", None)
+    if abi != _EXPECTED_ABI:
+        raise RuntimeError(
+            f"rust_core ABI mismatch: expected {_EXPECTED_ABI}, got {abi!r}"
+        )
+    if not isinstance(ver, str) or not ver.startswith(_EXPECTED_API_PREFIX):
+        raise RuntimeError(f"rust_core API version mismatch: {ver!r}")
+    missing = [name for name in _REQUIRED_EXPORTS if not hasattr(mod, name)]
+    if missing:
+        raise RuntimeError(f"rust_core missing exports: {missing}")
+    _mod = mod
+    _load_error = None
+    return mod
+
+
+def reset_for_tests() -> None:
+    """Test hook: forget the cached module/error."""
+    global _mod, _load_error
+    _mod = None
+    _load_error = None
+
+
+__all__ = ["require_rust_core", "rust_core_available", "reset_for_tests"]

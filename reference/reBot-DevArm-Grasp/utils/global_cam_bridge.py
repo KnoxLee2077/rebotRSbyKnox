@@ -878,8 +878,10 @@ def evaluate_global_detections(
     min_reach_m: float = 0.12,
     reach_slack_m: float = 0.0,
     mask_y_quantile: float = 0.5,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
 ) -> tuple[Optional[GlobalTarget], dict[str, Any], list[GlobalDetectionEval]]:
-    """Evaluate every global YOLO detection against plane/reach/J1 gates.
+    """Evaluate every global YOLO detection against plane/reach/J1/exclusion gates.
 
     Returns ``(best_target, stats, evals)`` where ``evals`` keeps one entry
     per detection with its keep/drop reason and ``selected=True`` on the
@@ -888,7 +890,16 @@ def evaluate_global_detections(
     stats: dict[str, Any] = {
         "detections": 0, "no_ray": 0, "dropped_reach": 0,
         "dropped_close": 0, "dropped_j1": 0,
+        "dropped_zone": 0, "dropped_tray": 0,
     }
+    if exclude_zones or exclude_classes:
+        try:
+            from .place_plan import is_excluded_class, point_in_exclude_zones
+        except ImportError:
+            from utils.place_plan import is_excluded_class, point_in_exclude_zones
+    else:
+        is_excluded_class = None  # type: ignore[assignment]
+        point_in_exclude_zones = None  # type: ignore[assignment]
     for _r0 in (yolo_results or []):
         _osh = getattr(_r0, "orig_shape", None)
         if _osh is not None and len(_osh) >= 2:
@@ -925,6 +936,18 @@ def evaluate_global_detections(
             u, v = _det_center_px(
                 result, i, bbox_t, img_shape, mask_y_quantile=mask_y_quantile)
             hit = ray_plane_xy_base(u, v, res_intr, T_global2base, z_plane_m)
+            xy_m = None if hit is None else (float(hit[0]), float(hit[1]))
+            reach = None if hit is None else float(math.hypot(hit[0], hit[1]))
+            q1_rad = None if hit is None else j1_needed_rad(hit)
+            if exclude_classes and is_excluded_class(str(class_name), exclude_classes):
+                stats["dropped_tray"] += 1
+                evals.append(GlobalDetectionEval(
+                    class_name=str(class_name), conf=float(conf),
+                    bbox_xyxy=bbox_t, center_px=(float(u), float(v)),
+                    xy_base_m=xy_m, reach_m=reach, q1_goal_rad=q1_rad,
+                    status="tray", reason="TRAY",
+                ))
+                continue
             if hit is None:
                 stats["no_ray"] += 1
                 evals.append(GlobalDetectionEval(
@@ -934,9 +957,18 @@ def evaluate_global_detections(
                     status="no_ray", reason="NO-RAY",
                 ))
                 continue
-            xy_m = (float(hit[0]), float(hit[1]))
-            reach = float(math.hypot(hit[0], hit[1]))
-            q1_rad = j1_needed_rad(hit)
+            assert xy_m is not None and reach is not None and q1_rad is not None
+            if exclude_zones:
+                z_hit = point_in_exclude_zones(xy_m, exclude_zones)
+                if z_hit is not None:
+                    stats["dropped_zone"] += 1
+                    evals.append(GlobalDetectionEval(
+                        class_name=str(class_name), conf=float(conf),
+                        bbox_xyxy=bbox_t, center_px=(float(u), float(v)),
+                        xy_base_m=xy_m, reach_m=reach, q1_goal_rad=q1_rad,
+                        status="drop_zone", reason=f"DROP-ZONE:{z_hit}",
+                    ))
+                    continue
             if eff_max_reach > 0.0 and reach > eff_max_reach:
                 stats["dropped_reach"] += 1
                 evals.append(GlobalDetectionEval(
@@ -1000,14 +1032,16 @@ def select_global_lookat_target(
     reach_slack_m: float = 0.0,
     mask_y_quantile: float = 0.5,
     evals_out: Optional[list[GlobalDetectionEval]] = None,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
 ) -> tuple[Optional[GlobalTarget], dict[str, Any]]:
     """Best J1 look-at candidate on the table plane.
 
     Same policy as the wrist select_grasp_within_reach: drop detections
     whose ray misses the plane / exceeds max_reach_m + reach_slack_m / sits
     inside the <0.12 m dead zone / has less than j1_margin_rad of J1
-    headroom, then pick the NEAREST of the near-top-confidence candidates.
-    The q1 goal reuses j1_needed_rad (J1 = -atan2(y, x), the verified sign).
+    headroom / sits inside exclude_zones or exclude_classes, then pick the
+    NEAREST of the near-top-confidence candidates.
     """
     tgt, stats, evals = evaluate_global_detections(
         yolo_results,
@@ -1021,39 +1055,30 @@ def select_global_lookat_target(
         min_reach_m=min_reach_m,
         reach_slack_m=reach_slack_m,
         mask_y_quantile=mask_y_quantile,
+        exclude_zones=exclude_zones,
+        exclude_classes=exclude_classes,
     )
     if evals_out is not None:
         evals_out.extend(evals)
     return tgt, stats
 
 
-def project_table_ring_px(
-    radius_m: float,
-    z_plane_m: float,
+def _project_table_polyline_px(
+    pts_base: np.ndarray,
     intr: GlobalIntrinsics,
     T_global2base: np.ndarray,
     *,
-    n_samples: int = 120,
+    close_seam: bool = True,
 ) -> list[np.ndarray]:
-    """Project a base-frame horizontal ring at ``z_plane_m`` into image polylines.
-
-    Splits segments at ``z_cam <= 0.05`` breaks, out-of-frame boundaries, or
-    adjacent pixel jumps ``> max(w, h) * 0.35`` so wide-angle distortion never
-    draws cross-frame fly-lines.
-    """
-    n = int(n_samples)
-    if float(radius_m) <= 0.0 or n <= 0:
+    """Project base-frame 3D polyline points into split pixel polylines."""
+    pts_arr = np.asarray(pts_base, dtype=np.float64).reshape(-1, 3)
+    n = int(pts_arr.shape[0])
+    if n < 2:
         return []
     w = max(1, int(intr.width))
     h = max(1, int(intr.height))
-    theta = np.linspace(-math.pi, math.pi, n, endpoint=False)
-    pts_base = np.column_stack([
-        float(radius_m) * np.cos(theta),
-        float(radius_m) * np.sin(theta),
-        np.full_like(theta, float(z_plane_m)),
-    ]).astype(np.float64)
     T_b2g = np.linalg.inv(np.asarray(T_global2base, dtype=np.float64))
-    pts_cam = pts_base @ T_b2g[:3, :3].T + T_b2g[:3, 3]
+    pts_cam = pts_arr @ T_b2g[:3, :3].T + T_b2g[:3, 3]
     in_front = np.isfinite(pts_cam).all(axis=1) & (pts_cam[:, 2] > 0.05)
     if not np.any(in_front):
         return []
@@ -1100,13 +1125,41 @@ def project_table_ring_px(
             cur = [p]
             continue
         cur.append(p)
-    if valid[n - 1] and valid[0] and cur:
+    if close_seam and valid[n - 1] and valid[0] and cur:
         p0 = (int(round(float(pts_px[0, 0]))), int(round(float(pts_px[0, 1]))))
         if math.hypot(float(p0[0] - cur[-1][0]), float(p0[1] - cur[-1][1])) <= max_jump:
             cur.append(p0)
     if len(cur) >= 2:
         segments.append(cur)
     return [np.asarray(seg, dtype=np.int32).reshape(-1, 1, 2) for seg in segments]
+
+
+def project_table_ring_px(
+    radius_m: float,
+    z_plane_m: float,
+    intr: GlobalIntrinsics,
+    T_global2base: np.ndarray,
+    *,
+    n_samples: int = 120,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+) -> list[np.ndarray]:
+    """Project a base-frame horizontal ring at ``z_plane_m`` into image polylines.
+
+    Splits segments at ``z_cam <= 0.05`` breaks, out-of-frame boundaries, or
+    adjacent pixel jumps ``> max(w, h) * 0.35`` so wide-angle distortion never
+    draws cross-frame fly-lines.
+    """
+    n = int(n_samples)
+    if float(radius_m) <= 0.0 or n <= 0:
+        return []
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    theta = np.linspace(-math.pi, math.pi, n, endpoint=False)
+    pts_base = np.column_stack([
+        cx + float(radius_m) * np.cos(theta),
+        cy + float(radius_m) * np.sin(theta),
+        np.full_like(theta, float(z_plane_m)),
+    ]).astype(np.float64)
+    return _project_table_polyline_px(pts_base, intr, T_global2base, close_seam=True)
 
 
 def _put_label_tag(
@@ -1145,10 +1198,11 @@ def _draw_table_ring(
     color: tuple[int, int, int],
     thickness: int,
     label: Optional[str] = None,
+    center_xy: tuple[float, float] = (0.0, 0.0),
 ) -> None:
     if float(radius_m) <= 0.0:
         return
-    segs = project_table_ring_px(radius_m, z_plane_m, intr, T_global2base)
+    segs = project_table_ring_px(radius_m, z_plane_m, intr, T_global2base, center_xy=center_xy)
     if not segs:
         return
     line_aa = getattr(cv, "LINE_AA", 16)
@@ -1171,6 +1225,65 @@ def _draw_table_ring(
         _put_label_tag(cv, vis, label, anchor, color, font_scale=0.5, thickness=1)
 
 
+def _draw_drop_zones(
+    cv: Any,
+    vis: np.ndarray,
+    drop_zones: Sequence[Any],
+    zone_counts: Optional[dict[str, int]],
+    z_plane_m: float,
+    intr: GlobalIntrinsics,
+    T_global2base: np.ndarray,
+) -> None:
+    line_aa = getattr(cv, "LINE_AA", 16)
+    h, w = int(vis.shape[0]), int(vis.shape[1])
+    for dz in drop_zones:
+        if isinstance(dz, dict):
+            zname = str(dz.get("name", "zone"))
+            xy = dz.get("xy_base_m", (0.0, 0.0))
+            rad = float(dz.get("exclude_radius_m", 0.13) or 0.13)
+            half_xy = dz.get("exclude_half_xy_m")
+            yaw = float(dz.get("yaw_rad", 0.0) or 0.0)
+            grid = dz.get("grid_shape", (2, 2))
+            src = str(dz.get("source", "static"))
+        else:
+            zname = str(getattr(dz, "name", "zone"))
+            xy = getattr(dz, "xy_base_m", (0.0, 0.0))
+            rad = float(getattr(dz, "exclude_radius_m", 0.13) or 0.13)
+            half_xy = getattr(dz, "exclude_half_xy_m", None)
+            yaw = float(getattr(dz, "yaw_rad", 0.0) or 0.0)
+            grid = getattr(dz, "grid_shape", (2, 2))
+            src = str(getattr(dz, "source", "static"))
+        zx, zy = float(xy[0]), float(xy[1])
+        cap = max(1, int(grid[0]) * int(grid[1]))
+        cnt = int((zone_counts or {}).get(zname, 0))
+        src_tag = "dyn" if "dynamic" in src else ("taught" if src == "taught" else "static")
+        color = (255, 180, 255) if "dynamic" in src else (255, 255, 0)
+        lbl = f"{zname} [{cnt}/{cap}] ({src_tag})"
+        if half_xy is not None and len(half_xy) == 2:
+            hx, hy = float(half_xy[0]), float(half_xy[1])
+            corners_local = np.array(
+                [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]], dtype=np.float64)
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            pts_b = np.column_stack([
+                zx + cy * corners_local[:, 0] - sy * corners_local[:, 1],
+                zy + sy * corners_local[:, 0] + cy * corners_local[:, 1],
+                np.full(4, float(z_plane_m)),
+            ])
+            segs = _project_table_polyline_px(pts_b, intr, T_global2base, close_seam=True)
+            for seg in segs:
+                cv.polylines(vis, [seg], False, color, 2, line_aa)
+            if segs:
+                p0 = segs[0].reshape(-1, 2)[0]
+                ax = max(8, min(w - 140, int(p0[0])))
+                ay = max(24, min(h - 10, int(p0[1])))
+                _put_label_tag(cv, vis, lbl, (ax, ay), color, font_scale=0.5, thickness=1)
+        else:
+            _draw_table_ring(
+                cv, vis, rad, z_plane_m, intr, T_global2base,
+                color, 2, label=lbl, center_xy=(zx, zy),
+            )
+
+
 def render_global_overlay(
     bgr: Optional[np.ndarray],
     intr: GlobalIntrinsics,
@@ -1184,9 +1297,11 @@ def render_global_overlay(
     fps_value: float = 0.0,
     err_text: Optional[str] = None,
     raw_boxes: Optional[Sequence[tuple[str, float, tuple[int, int, int, int]]]] = None,
+    drop_zones: Sequence[Any] = (),
+    zone_counts: Optional[dict[str, int]] = None,
     cv2_mod: Any = None,
 ) -> np.ndarray:
-    """Render the global camera pane with reachability rings, boxes, and reasons."""
+    """Render the global camera pane with reachability rings, drop zones, boxes, and reasons."""
     cv = cv2_mod or cv2
     if bgr is None:
         vis = np.zeros((480, 854, 3), dtype=np.uint8)
@@ -1213,6 +1328,10 @@ def render_global_overlay(
                     cv, vis, float(max_reach_m) + float(reach_slack_m), z_plane_m,
                     eff_intr, bridge.T_global2base, (160, 110, 0), 1,
                 )
+        if drop_zones:
+            _draw_drop_zones(
+                cv, vis, drop_zones, zone_counts, z_plane_m, eff_intr, bridge.T_global2base,
+            )
     else:
         _put_label_tag(
             cv, vis, "[GLOBAL: UNCALIBRATED - press B]", (12, 60),
@@ -1243,6 +1362,10 @@ def render_global_overlay(
             r_s = f"{ev.reach_m:.2f}m" if ev.reach_m is not None else "?"
             j1_s = f"{math.degrees(ev.q1_goal_rad):+.0f}" if ev.q1_goal_rad is not None else "?"
             label = f"{ev.class_name} {ev.conf:.2f} r={r_s} J1={j1_s} [OK]"
+        elif ev.status in ("drop_zone", "tray"):
+            color = (220, 140, 180) if ev.status == "tray" else (200, 180, 80)
+            thickness = 2
+            label = f"{ev.class_name} {ev.conf:.2f} [{ev.reason}]"
         else:
             color = (0, 0, 255) if ev.status in ("j1_limit", "no_ray") else (0, 140, 255)
             thickness = 2

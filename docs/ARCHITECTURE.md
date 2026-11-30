@@ -24,10 +24,10 @@ flowchart TB
 | 层 | 职责 | 登记成员 |
 |---|---|---|
 | L0 上游与硬件适配 | 只读真源或已登记本机改动；硬件/相机/标定/上游基础工具 | `reference/reBotArm_control_py/**`、`drivers/camera/**`、`calibration/**`、`utils/{__init__,camera_utils,common_utils,graspnet_utils,ordinary_grasp,transforms,yolo_utils}.py` |
-| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体）、`utils/payload.py`、`utils/ik_geometry.py` |
+| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体）、`utils/payload.py`、`utils/ik_geometry.py`、`rust_core/`（PyO3+NumPy+rayon 扩展 `_rebot_rust_core` + 惰性门面 `rust_core/__init__.py`；20261129-03 离线原型） |
 | L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact}.py` |
-| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、视觉伺服、相机桥、手眼核验、只读持续观测 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,visual_servo,global_cam_bridge,handeye_verify,continuous_obs}.py` |
-| L4 流程编排 | 抓取/示教状态机、重试、触碰测试、上游入口脚本 | `utils/{grasp_flow,teach_flow,grasp_retry,touch_test,side_session,live_ui,global_cam_flow}.py`、`scripts/*.py` 根目录 7 个锁定脚本 |
+| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、放物路由/坐标/腕部 RGB-D 表面与占位决策、视觉伺服、相机桥、手眼核验、只读持续观测、实时 3D 桌面建模 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,place_plan,visual_servo,global_cam_bridge,handeye_verify,continuous_obs,grasp_vlm_advisor,scene_3d}.py` |
+| L4 流程编排 | 抓取/放物/示教状态机、重试、触碰测试、上游入口脚本 | `utils/{grasp_flow,place_flow,teach_flow,grasp_retry,touch_test,side_session,live_ui,global_cam_flow,vlm_chat_ui,scene_3d_ui}.py`、`scripts/*.py` 根目录 7 个锁定脚本 |
 | L5 离线工具 | 只读分析、标定、检查、测试、工具；禁止被运行时代码反向依赖 | `scripts/{analysis,calib,checks}/`、`tests/`、`tools/` |
 
 ### 当前冻结例外
@@ -72,17 +72,36 @@ flowchart TB
 6. **灰度后才改默认值**：先在 CLI 显式开关下有支撑灰度；默认值是否切换
    由用户审阅录波后另行决定，SWE 不擅自改默认。
 
+## 3b. Rust 内核准入（20261129-03，离线原型期）
+
+`rust_core/` 复用 §3 六条的同等标准：实测热点（p50 ≥10 ms）、接口稳定、
+保留 Python 基准、默认关闭且上电前 fail-closed、离线对拍/性能/故障注入、
+显式灰度后由用户决定是否改默认。
+
+- `rust_core/crates/rebot_rust_core`：L1 数值扩展（PyO3+NumPy+rayon），
+  wheel 模块名、`#[pymodule]` 与加载器统一为 `_rebot_rust_core`；
+  `rust_core/__init__.py` 惰性门面，`require_rust_core()` 校验
+  ABI/API 版本与所需导出能力。
+- `rust_core/crates/rebot_estop_guard`：`rebot-estop-guard` 二进制属 L2
+  离线 I/O 适配原型，仅由 L5 `scripts/checks/estop_offline_check.py
+  --rust-guard` 拉起；不接带电系统，不宣称进程死亡时可停臂。
+- 20261129-02 网格契约为当日变更、未满两周稳定期，Rust 后端在接口稳定
+  与 §3.1/任务书门禁满足前只做离线原型与回放，不接生产后端、不跑带电灰度。
+
 ## 4. 后端与开关矩阵
 
 | 开关 | 默认 | 备选/状态 | 责任任务书与门禁 |
 |---|---|---|---|
 | `robot.motion_smoothing.planner_backend` / CLI `--planner-backend` | `cpp` | C++ `IkPlannerCore` + `smooth_traj_core`（与 Python 参考保持逐位/`<1e-9` 一致，可通过 `--planner-backend python` 显式切回） | 20261124-01；20261125-04 T3 |
-| `robot.motion_smoothing.rt_backend` / CLI `--rt-backend` | `python` | `cpp`（`RtLoopCore` 500 Hz 实时环 + `RtMotionTrace`）已实现并接入 payload；支持 `--rt-backend cpp` 或 `--fast` 启用 | 20261124-01/02；20261125-04 T2/T5 |
+| `robot.motion_smoothing.rt_backend` / CLI `--rt-backend` | `python` | `cpp`（`RtLoopCore` 500 Hz 实时环 + `RtMotionTrace`）已实现并接入 payload；`main.py` 默认融合启动预设自动启用（`--legacy` 回退旧值），亦可 `--rt-backend cpp` / `--fast` 显式开启 | 20261124-01/02；20261125-04 T2/T5；20261128-01 |
 | `direct_outbound_phase_sync` | `true` | C++ 原生相移 PTP 已默认开启（消除 `j1_aim_direct` 去程 J1 粘滑） | 20261124-04；20261126-01 |
 | `direct_return_blended_arc` | `true` | C++ 先垂直脱桌再三合一融合回位已默认开启 | 20261124-04；20261126-01 |
-| `base_frame_grasp._USE_CPP_VISION` | `false` | C++ `vision_cloud_core`（`mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base`）由 `--cpp-vision` 或 `--fast` 开启；缺失/过旧时上电前 fail-closed | 20261125-02；20261125-04 T4 |
+| `base_frame_grasp._USE_CPP_VISION` | `false` | C++ `vision_cloud_core`（`mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base`）由 `--cpp-vision` / `--fast` 或 `main.py` 默认融合启动预设（`--legacy` 回退）开启；缺失/过旧时上电前 fail-closed | 20261125-02；20261125-04 T4；20261128-01 |
 | `payload.enabled` | `true`（配置化） | Python/C++ 模型必须在上电前 `g/rnea <1e-9` 对拍，不一致即拒绝上电 | 20261125-03；20261125-04 T2 |
-| `reobserve.side_mode` | `reobserve` | `j1_aim_direct` / `continuous_retarget` 为显式灰度（`--side-mode` 或 `--fast`）；`continuous_retarget` 要求双 C++ 后端，未收敛/门禁拒批/错峰无缝回退 S6+S7 | 20261126-01 |
+| `reobserve.side_mode` | `reobserve` | `j1_aim_direct` / `continuous_retarget` 为灰度（`--side-mode`、`--fast` 或 `main.py` 默认融合启动预设自动展开为 `continuous_retarget`，`--legacy` 回退）；`continuous_retarget` 要求双 C++ 后端，未收敛/门禁拒批/错峰无缝回退 S6+S7 | 20261126-01；20261128-01 |
+| `scene_3d.rust_backend` / CLI `--scene-3d-rust` | `false` | Rust 建图核（体素/EDT/成网/时序/邻域/反投影）；须 `--scene-3d`，与 `--no-estop`/`estop.enabled:false` 不兼容；离线原型期 `main.py` 显式启用即上电前 exit 2 | 20261129-03 |
+| `pick_and_place.closed_loop.rust_backend` / CLI `--place-rust` | `false` | Rust 放置表面栅格核；须 `--place`/`--auto-clear` 闭环，另拒 `--IK`/`--stop`/`--teach` 与急停关闭组合；离线原型期同样 fail-closed | 20261129-03 |
+| `estop.rust_guard.enabled` | `false` | `rebot-estop-guard` 离线热键代理原型；仅 `estop_offline_check.py --rust-guard` 可用，`main.py` 遇 true 一律上电前 exit 2 | 20261129-03 T3 |
 
 ## 5. 变更登记三件套
 

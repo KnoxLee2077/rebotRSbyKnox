@@ -13,18 +13,19 @@
 | 脚本 | 用途 |
 |---|---|
 | `main.py` | **[真机]** 普通视觉抓取主程序（YOLO + GraspNet 管线，`--side`/`--IK`/`--stop` 等）。 |
-| `collect_handeye_eih.py` | **[真机]** 眼在手上（EIH）手眼标定数据采集与求解（Gemini2 + reBotArm）。 |
+| `collect_handeye_eih.py` | **[真机]** 眼在手上（EIH）手眼标定数据采集与求解（本机 Gemini 305 + reBotArm；`orbbec_gemini2` 是兼容配置键）。 |
 | `grasp.py` | **[真机]** 视觉抓取 demo（GraspNet-baseline + YOLO，`--dry-run`/`--target-class`）。 |
 | `graspnet_camera_demo.py` | **[真机]** 相机实时 GraspNet 预览。 |
 | `object_detection.py` | **[真机]** 3D 目标检测预览。 |
 | `ordinary_grasp_pipeline.py` | **[真机]** 普通抓取流程测试。 |
 | `set.py` | **[真机]** 「把香蕉放进盒子」demo（YOLO）。 |
 
-## `calib/`（11 个，标定与真机测量）
+## `calib/`（12 个，标定与真机测量）
 
 | 脚本 | 用途 |
 |---|---|
 | `verify_handeye.py` | **[真机]** 手眼标定验证（scatter/table 两套位姿复核；H1 硬件验收项）。 |
+| `two_view_overlap.py` | **[真机][selftest]** 静止两视角原始 `FK(q) × T_hand_eye` 红青叠图体检（`--free-j1` / `--auto` / `--replay`，WebGL2 3D 查看器 + PNG + 错位定量报告）。 |
 | `calibrate_global_bridge.py` | **[真机]** 全局相机「放纸桥」外参标定（20261123-06 T3）。 |
 | `calibrate_global_intrinsics.py` | **[真机]** 全局相机内参标定（可选，20261123-06 T3）。 |
 | `tcp_touch_calib.py` | **[真机][selftest]** Layer-2 TCP 四点触碰标定（解算不用相机）。 |
@@ -36,7 +37,7 @@
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
 | `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
 
-## `analysis/`（15 个，离线分析/导出，不触硬件）
+## `analysis/`（19 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -55,6 +56,11 @@
 | `ik_reach_sweep.py` | `--IK` 候选的离线可达域扫描（无臂无相机）。 |
 | `reach_tilt_sweep.py` | `approach_mode='steepest'` 的可达×倾角离线扫描（G1）。 |
 | `continuous_obs_report.py` | **[selftest]** `--observe-log` + 500 Hz trace 离线延迟标定与 ±1.5 mm 门禁验收。 |
+| `vlm_grasp_advisor_eval.py` | **[selftest]** 20261128-02 VLM 6 维策略顾问离线试考：`--log-dir/--custom-dir` 批量推理、`--modes fast,deep` 延迟/JSON 合规率、`--with-ik` 真实选解对比。 |
+| `scene_3d_nbv.py` | 只读几何补看：`--demo` 合成、`--view1` 与可选 `--view2` 录包（要求未拉平的相机外参）。网页点物体后按 N，仅建议视角和显示第二帧在目标附近的新测点，不执行动作。 |
+| `scene_3d_nbv_live.py` | **[真机]** 实时补看核心（NbvHub / LiveNbv / run_embedded_request），**主入口是 `main.py --scene-3d` 的 8766 页**：点物体按 N → 首帧静止抓拍 → 72 个光学视角（左右 30~90°、近俯视~40° 斜视、26~38 cm）按“能看到的未观测体素数”排序（页面可选 俯视近看/斜视/侧绕，默认俯视），逐个试 5 档滚转过门禁（光轴倾角/底板下界/IK/关节位移/直线路径速度）→ 移动 → 第二帧 → 有界刚性 ICP 配准修正（≤15 mm/2°，修正后须复检 PASS）→ 叠加 → 回首帧原位；不碰夹爪。也可单独运行（默认 8775，`--no-motion` 只演算）。 |
+| `scene_3d_offline_viewer.py` | **[selftest]** 20261128-05 实时 3D 桌面建模离线快照回放（`--snapshot`）与 RViz WebGL2 查看器自检（`--selftest`）。 |
+| `place_path_shadow_audit.py` | **[selftest]** 20261130-01 放物路径离线影子审计：规划用三态体素、稀疏轨迹细分、双通道刚性/走廊判定、拉平录包拒签与 SDK 滤波边缘位移诊断（纯离线，不签真实 `right_tray` 通过）。 |
 
 ## `checks/`（37 个，纯离线校验）
 
@@ -65,7 +71,7 @@
 | 脚本 | 用途 |
 |---|---|
 | `attitude_feasibility_offline_check.py` | attitude_select 可行性 + 得分分布研究（S0）。 |
-| `estop_offline_check.py` | Ctrl+Space 急停全场景离线验证（假臂/假爪/假相机）。 |
+| `estop_offline_check.py` | Ctrl+Space 急停全场景离线验证（假臂/假爪/假相机）；`--rust-guard [--real-evdev]` 为 20261129-03 T3 Rust 守护离线原型场景（回环 UDP + 无硬件 EStop + 合成 evdev 注入）。 |
 | `fault_offline_check.py` | 20261110 22:00 真机故障回归（仅 fakes）。 |
 | `free_j1_offline_check.py` | Ready 位仅放 J1（`--free-j1`）的 mock-motor 验证。 |
 | `friction_ff_offline_check.py` | J1 摩擦前馈离线检查。 |

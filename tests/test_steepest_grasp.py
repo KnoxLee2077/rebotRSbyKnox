@@ -340,11 +340,17 @@ class ReobserveFlowTests(unittest.TestCase):
 
         self._old_est, self._old_c2b, self._old_wait = m.estimate_grasps, m._cam_to_base, m._wait_motion
         self._old_gf_est, self._old_gf_c2b = self.gf.estimate_grasps, self.gf._cam_to_base
+        self._old_wmi = getattr(self.gf._safe_exit_mod, "_wait_motion_impl", None)
         est = lambda *a, **kw: (calls.append(("estimate",)) or (second_grasps or []))
         c2b = lambda *a, **kw: np.eye(4)
         m.estimate_grasps = est
         m._cam_to_base = c2b
         m._wait_motion = lambda *a, **kw: calls.append(("wait",))
+        # scripts/main.py is exec'd as several importlib instances across the
+        # suite; whichever loaded last owns safe_exit._wait_motion_impl, so
+        # patching only scripts.main._wait_motion is order-dependent. Patch the
+        # delegation hook itself — grasp_flow._wait_motion routes through it.
+        self.gf._safe_exit_mod._wait_motion_impl = lambda *a, **kw: calls.append(("wait",))
         self.gf.estimate_grasps = est
         self.gf._cam_to_base = c2b
         return calls, ctrl, cam, model, driver
@@ -353,6 +359,7 @@ class ReobserveFlowTests(unittest.TestCase):
         self.m.estimate_grasps, self.m._cam_to_base, self.m._wait_motion = (
             self._old_est, self._old_c2b, self._old_wait)
         self.gf.estimate_grasps, self.gf._cam_to_base = self._old_gf_est, self._old_gf_c2b
+        self.gf._safe_exit_mod._wait_motion_impl = self._old_wmi
 
     def test_success_path_and_order(self):
         obj = np.array([0.4, -0.2, 0.03])

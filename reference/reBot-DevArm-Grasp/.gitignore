@@ -9,3 +9,5 @@ sdk/*
 models/
 *.npz
 *voice*
+rust_core/target/
+rust_core/bin/

@@ -35,6 +35,13 @@ _DEFAULT_REBOT_REPO = _CAMERAWS_ROOT / "sdk" / _REBOT_REPO_NAME
 
 GRIPPER_MAX_DISTANCE_M = 0.09
 DEFAULT_GRIPPER_KD_CLOSE = 0.5
+# 20261130-04 T1: optional gripper.<arm> motion overrides — every code
+# default is the legacy constant so an omitted/null field is bit-identical.
+DEFAULT_GRIPPER_MAX_RATE_RAD_S = 3.0
+DEFAULT_GRIPPER_KP_MOVE = 5.0
+DEFAULT_GRIPPER_KD_MOVE = 1.0
+DEFAULT_GRIPPER_ARRIVE_TOL_RAD = 0.12
+DEFAULT_GRIPPER_OPEN_VEL_FF = False
 
 
 def _parse_gripper_kd_close(raw: Any) -> float:
@@ -53,6 +60,37 @@ def _parse_gripper_kd_close(raw: Any) -> float:
             f"gripper.kd_close must be null or a finite number in [0.05, 5.0], got {raw!r}"
         )
     return f
+
+
+def _parse_gripper_float(raw: Any, name: str, default: float,
+                         lo: float, hi: float) -> float:
+    """Validate optional ``robot.gripper.<arm>.<name>`` float (20261130-04):
+    null/omitted -> ``default`` (legacy constant); a finite number in
+    [lo, hi] is honored. bool-as-number / non-numeric / NaN/Inf / out of
+    range raise ValueError before any motor is powered."""
+    if raw is None:
+        return float(default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            f"gripper.{name} must be null or a finite number in [{lo}, {hi}], got {raw!r}"
+        )
+    f = float(raw)
+    if not math.isfinite(f) or not (lo <= f <= hi):
+        raise ValueError(
+            f"gripper.{name} must be null or a finite number in [{lo}, {hi}], got {raw!r}"
+        )
+    return f
+
+
+def _parse_gripper_bool(raw: Any, name: str, default: bool) -> bool:
+    """Validate optional ``robot.gripper.<arm>.<name>`` switch (20261130-04):
+    null/omitted -> ``default``; only a real bool is accepted (0/1/"true"
+    refuse at power-up)."""
+    if raw is None:
+        return bool(default)
+    if not isinstance(raw, bool):
+        raise ValueError(f"gripper.{name} must be null or a bool, got {raw!r}")
+    return bool(raw)
 
 
 @dataclass(frozen=True)
@@ -194,9 +232,19 @@ class GraspDriver:
         self._open_lo = min(self._open_soft_limit, 0.0)
         self._open_hi = max(self._open_soft_limit, 0.0)
         self._hard_stop_angle = self._open_sign * 0.05
-        self._arrive_tol = 0.12
-        self._kp_move = 5.0
-        self._kd_move = 1.0
+        self._arrive_tol = _parse_gripper_float(
+            gcfg.get("arrive_tol_rad"), "arrive_tol_rad",
+            DEFAULT_GRIPPER_ARRIVE_TOL_RAD, 0.01, 0.30)
+        self._kp_move = _parse_gripper_float(
+            gcfg.get("kp_move"), "kp_move",
+            DEFAULT_GRIPPER_KP_MOVE, 1.0, 15.0)
+        self._kd_move = _parse_gripper_float(
+            gcfg.get("kd_move"), "kd_move",
+            DEFAULT_GRIPPER_KD_MOVE, 0.05, 5.0)
+        # 20261130-04 T1: _STATE_HOLDING keeps the legacy 5.0/1.0 gains —
+        # faster open-stroke tuning must never change the clamped-hold feel.
+        self._kp_hold = DEFAULT_GRIPPER_KP_MOVE
+        self._kd_hold = DEFAULT_GRIPPER_KD_MOVE
         self._kd_close = _parse_gripper_kd_close(gcfg.get("kd_close", None))
         self._stall_vel = 0.05
         self._startup_dist = 0.30
@@ -253,7 +301,12 @@ class GraspDriver:
         self._grip_wrap_fix = bool(gripper_wrap_fix)
         self._grip_offset = 0.0
         self._grip_locked: Optional[str] = None
-        self._grip_rate = abs(float(gcfg.get("max_rate_rad_s", 3.0)))   # position-target slew limit
+        self._grip_rate = _parse_gripper_float(
+            gcfg.get("max_rate_rad_s"), "max_rate_rad_s",
+            DEFAULT_GRIPPER_MAX_RATE_RAD_S, 0.5, 12.0)   # position-target slew limit
+        self._open_vel_ff = _parse_gripper_bool(
+            gcfg.get("open_vel_ff"), "open_vel_ff",
+            DEFAULT_GRIPPER_OPEN_VEL_FF)
         self._grip_cmd_pos: Optional[float] = None
         self._grip_win_lo = -0.15
         self._grip_win_hi = abs(self._angle_open) + 0.25
@@ -1487,9 +1540,18 @@ class GraspDriver:
         with self._state_lock:
             if self._state != self._STATE_POSITION:
                 self._grip_cmd_pos = None   # slew starts at the measured pos
-            self._target_pos = float(np.clip(target, self._open_lo, self._open_hi))
+            tgt = float(np.clip(target, self._open_lo, self._open_hi))
+            # 20261130-04 T1: a repeat open_gripper(wait=False) for the SAME
+            # already-reached target must not blink _position_reached — the
+            # 2 ms False window would stall wait_gripper_open needlessly.
+            same_arrived = (
+                self._state == self._STATE_POSITION
+                and abs(tgt - self._target_pos) < 1e-6
+                and self._position_reached
+            )
+            self._target_pos = tgt
             self._state = self._STATE_POSITION
-            self._position_reached = False
+            self._position_reached = bool(same_arrived)
             self._grasp_result = None
 
     def _wait_until(self, predicate, timeout: float) -> bool:
@@ -1522,11 +1584,22 @@ class GraspDriver:
                 cp = self._grip_cmd_pos
                 if cp is None:
                     cp = float(np.clip(pos_vel_torq[0], self._open_lo, self._open_hi)) if pos_vel_torq is not None else tgt
-                step = self._grip_rate * max(float(dt), 0.0)
-                cp = cp + float(np.clip(tgt - cp, -step, step)) if step > 0 else tgt
+                dt_eff = max(float(dt), 0.0)
+                step = self._grip_rate * dt_eff
+                delta = float(np.clip(tgt - cp, -step, step)) if step > 0 else (tgt - cp)
+                cp = cp + delta
+                # 20261130-04 T1 (open_vel_ff): MIT velocity feed-forward on
+                # the ramped position command kills the ~0.6 rad servo lag
+                # that stalled early arrivals; the tick the command lands on
+                # tgt (or dt==0, or feature off, or a bare __new__ test
+                # driver) vel_cmd drops back to 0.0 for a kd-braked stop.
+                vel_cmd = 0.0
+                if (bool(getattr(self, "_open_vel_ff", False))
+                        and dt_eff > 1e-6 and abs(tgt - cp) > 1e-6):
+                    vel_cmd = delta / dt_eff
                 self._grip_cmd_pos = cp
-                command = (cp, 0.0, self._kp_move, self._kd_move, 0.0)
-                if pos_vel_torq is not None and abs(pos_vel_torq[0] - target) < self._arrive_tol:
+                command = (cp, vel_cmd, self._kp_move, self._kd_move, 0.0)
+                if pos_vel_torq is not None and abs(pos_vel_torq[0] - tgt) < self._arrive_tol:
                     self._position_reached = True
 
             elif state == self._STATE_CLOSING:
@@ -1549,11 +1622,17 @@ class GraspDriver:
                         self._target_pos = pos   # latest RAW pos, not a filtered value
                         self._state = self._STATE_HOLDING
                         self._grasp_result = True
-                        command = (pos, 0.0, self._kp_move, self._kd_move, self._hold_torque)
+                        command = (pos, 0.0,
+                                   getattr(self, "_kp_hold", self._kp_move),
+                                   getattr(self, "_kd_hold", self._kd_move),
+                                   self._hold_torque)
 
             elif state == self._STATE_HOLDING:
                 self._grip_cmd_pos = None
-                command = (self._target_pos, 0.0, self._kp_move, self._kd_move, self._hold_torque)
+                command = (self._target_pos, 0.0,
+                           getattr(self, "_kp_hold", self._kp_move),
+                           getattr(self, "_kd_hold", self._kd_move),
+                           self._hold_torque)
             if self._grip_locked is not None:
                 command = (0.0, 0.0, 0.0, 0.3, 0.0)   # passive
 
@@ -1617,6 +1696,25 @@ class GraspDriver:
         if wait:
             self._wait_until(self._position_done, timeout)
             self._estop_check()
+
+    def wait_gripper_open(self, timeout: float = 3.0) -> bool:
+        """Block until the POSITION-state target is reached (or ``timeout``).
+
+        Companion to ``open_gripper(..., wait=False)`` (20261130-04 T2): the
+        caller dispatches the open early, flies the outbound leg in parallel,
+        then gates on this before visual servo / close. An already-arrived
+        (or non-position) state returns True in ~0 ms; ``False`` means the
+        wait timed out — the caller's close path stays protected regardless.
+        EStopAbort propagates (latched e-stop also breaks the wait loop).
+        """
+        self._ensure_running()
+        self._estop_check()
+        with self._state_lock:
+            if self._state != self._STATE_POSITION or self._position_reached:
+                return True
+        ok = bool(self._wait_until(self._position_done, timeout))
+        self._estop_check()
+        return ok
 
     def grasp(self, force: Optional[float] = None, timeout: float = 5.0) -> bool:
         self._ensure_running()

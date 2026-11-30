@@ -38,12 +38,85 @@ from reBotArm_control_py.dynamics import (  # noqa: E402
     compute_generalized_gravity, compute_inverse_dynamics)
 from reBotArm_control_py.kinematics import (  # noqa: E402
     load_robot_model, pad_q_for_model)
-from scripts.analysis.j1_friction_identify import (  # noqa: E402
-    FC_CMD_PEAK_FRAC, _dir_block, segment_slices)
 from utils.camera_utils import load_config  # noqa: E402
 from utils.motion_trace import (  # noqa: E402
-    STICK_V_NEAR_ZERO_RAD_S, load_trace, smoothed_velocity, stick_slip_events)
+    STICK_CMD_EPS_RAD_S, STICK_V_MOVING_RAD_S, STICK_V_NEAR_ZERO_RAD_S,
+    load_trace, smoothed_velocity, stick_slip_events)
 from utils.payload import apply_payload, parse_payload  # noqa: E402
+
+FC_CMD_PEAK_FRAC = 0.5
+VS_MIN_RUN_S = 0.20
+
+
+def segment_slices(n: int, marks: list[dict[str, Any]]) -> list[tuple[int, int, dict[str, Any]]]:
+    """Sort marks by tick and drop zero-length slices."""
+    idx = sorted(((int(m["tick"]), m) for m in marks if 0 <= int(m["tick"]) <= n),
+                 key=lambda x: x[0])
+    bounds = [(0, {"label": "pre", "meta": {}})] + idx if (not idx or idx[0][0] > 0) else idx
+    bounds = bounds + [(n, None)]
+    out = []
+    for (a, mk), (b, _nxt) in zip(bounds, bounds[1:]):
+        if mk is None or b - a < 16:
+            continue
+        out.append((a, b, mk))
+    return out
+
+
+def _continuous_min_speed(qd: np.ndarray, v_fd: np.ndarray,
+                          events: list[tuple[int, int]], dt: float, sign: float) -> Optional[float]:
+    stuck = np.zeros(len(qd), dtype=bool)
+    for a, b in events:
+        stuck[a:b] = True
+    want = np.sign(qd) == sign
+    moving = (want & (np.abs(v_fd) >= STICK_V_MOVING_RAD_S)
+              & (np.abs(qd) > STICK_CMD_EPS_RAD_S) & ~stuck)
+    need = max(2, int(round(VS_MIN_RUN_S / dt)))
+    best: Optional[float] = None
+    i, n = 0, len(moving)
+    while i < n:
+        if not moving[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and moving[j]:
+            j += 1
+        if j - i >= need:
+            m = float(np.min(np.abs(qd[i:j])))
+            best = m if best is None else min(best, m)
+        i = j
+    return best
+
+
+def _dir_block(qd: np.ndarray, tau: np.ndarray, v_fd: np.ndarray, tau_meas: np.ndarray,
+               events: list[tuple[int, int]], dt: float, sign: float,
+               peak: float) -> dict[str, Any]:
+    sel = (np.sign(qd) == sign) & (np.abs(qd) > FC_CMD_PEAK_FRAC * peak)
+    vals = np.abs(tau[sel])
+    vals = vals[np.isfinite(vals)]
+    tm = np.abs(tau_meas[sel]) if tau_meas is not None else np.array([])
+    tm = tm[np.isfinite(tm)] if tm.size else tm
+    peaks: list[float] = []
+    for a, b in events:
+        if b <= a:
+            continue
+        med = float(np.median(qd[a:b]))
+        if np.sign(med) != sign:
+            continue
+        piece = np.abs(tau[a:b])
+        piece = piece[np.isfinite(piece)]
+        if piece.size:
+            peaks.append(float(np.max(piece)))
+    return {
+        "fc_nm": float(np.median(vals)) if vals.size else None,
+        "n_fc": int(vals.size),
+        "fs_nm": float(np.median(peaks)) if peaks else None,
+        "fs_max_nm": float(np.max(peaks)) if peaks else None,
+        "n_fs": len(peaks),
+        "v_s_rad_s": _continuous_min_speed(qd, v_fd, events, dt, sign),
+        "tau_meas_median_nm": float(np.median(tm)) if tm.size else None,
+        "_fc_samples": vals,
+        "_fs_peaks": peaks,
+    }
 
 N_JOINTS = 6
 DEFAULT_LABELS = (

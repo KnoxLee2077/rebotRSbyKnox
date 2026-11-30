@@ -198,7 +198,7 @@ def main() -> int:
         {"x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0, "pitch": 1.2, "yaw": 0.0, "duration": 3.0},
     )
     cam_cfg = cfg.get("camera", {})
-    print(f"=== Camera: {cam_cfg.get('type')} ===")
+    print(f"=== Camera config key: {cam_cfg.get('type')} ===")
     cam = make_camera(cfg)
 
     last_results: list[Any] = []
@@ -225,6 +225,9 @@ def main() -> int:
         cam.open()
         cam.warm_up(15)
         K = cam.K.astype(np.float32)
+        device_name = getattr(cam, "device_name", None)
+        if isinstance(device_name, str) and device_name:
+            print(f"[Camera] SDK device: {device_name}")
 
         cam_type = str(cam_cfg.get("type", "")).lower()
         T_hand_eye, hand_eye_mode = load_hand_eye(PROJECT_ROOT, cam_type)

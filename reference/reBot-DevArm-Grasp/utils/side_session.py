@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import select
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -26,6 +26,7 @@ from utils.attitude_candidates import (
 )
 from utils.base_frame_grasp import (
     build_base_frame_grasp,
+    filter_grasps_within_reach,
     fingertip_floor_drop_m,
     j1_needed_rad,
     j1_reach_margin_rad,
@@ -34,6 +35,7 @@ from utils.base_frame_grasp import (
     observe_pose_for,
     palm_housing_floor_drop_m,
     plane_height_at,
+    reassociate_grasp_base_xy,
     select_grasp_within_reach,
     side_observe_pose_for,
 )
@@ -366,9 +368,10 @@ def validate_side_startup_gates(args: Any, cfg: dict[str, Any]) -> int:
     if not getattr(args, "side", False):
         return 0
     side_bias = 1.0 if args.side_bias is None else float(args.side_bias)
+    preset_name = str(getattr(args, "side_preset", None) or "prefer_side")
     grasp_cfg = (cfg.get("grasp_pipeline") or {}).get("grasp")
     try:
-        apply_side_preset(grasp_cfg, bias=side_bias)
+        apply_side_preset(grasp_cfg, bias=side_bias, preset=preset_name)
     except ValueError as exc:
         print(f"[Error] {exc}")
         return 2
@@ -384,7 +387,8 @@ def validate_side_startup_gates(args: Any, cfg: dict[str, Any]) -> int:
     if args.no_estop:
         print(
             "[Error] --side cannot be combined with --no-estop "
-            "(lateral approach requires the e-stop)"
+            "(lateral/fused mode requires e-stop; pass --legacy --no-estop "
+            "for legacy no-estop)"
         )
         return 2
     if (
@@ -428,7 +432,10 @@ def validate_side_startup_gates(args: Any, cfg: dict[str, Any]) -> int:
             "[Side] side_extra_clearance_m=null — 使用现有 "
             "finger/body_clearance_m 阈值；如需更大余量请量后填入 yaml"
         )
-    print(f"[Side] 横向偏好已开启 preset=prefer_side bias={side_bias:g}")
+    if preset_name == "prefer_side":
+        print(f"[Side] 横向偏好已开启 preset=prefer_side bias={side_bias:g}")
+    else:
+        print(f"[Fused] 多选IK已开启 preset={preset_name} (top/oblique/side 统一打分)")
     return 0
 
 
@@ -936,6 +943,8 @@ def run_attitude_select_for_frame(
     steepest_max_tilt: float,
     max_reach: float,
     side_env: Any,
+    vlm_advice: Any = None,
+    vlm_cfg: Any = None,
 ) -> Any:
     """Shared select_attitude_grasp call site for preplan/refine/legacy."""
     if cur_table_plane is not None:
@@ -943,7 +952,19 @@ def run_attitude_select_for_frame(
     else:
         tzf = lambda x, y: float(table_z_m)  # noqa: E731
     prefer_kw = {} if prefer_keys is None else {"prefer_variant_keys": list(prefer_keys)}
-    return select_fn(
+    # 20261128-02: per-G VLM soft bias — derives a temporary effective
+    # AttitudeConfig; the parsed shared att_cfg is never mutated, and any
+    # failure falls back to the untouched geometric config.
+    effective_att_cfg = att_cfg
+    if vlm_advice is not None and vlm_cfg is not None:
+        try:
+            from utils.grasp_vlm_advisor import apply_vlm_advice_to_att_cfg
+            effective_att_cfg = apply_vlm_advice_to_att_cfg(
+                att_cfg, vlm_advice, vlm_cfg)
+        except Exception as exc:
+            print(f"[VLM][WARN] advice->att_cfg failed ({exc}); 纯几何选解")
+            effective_att_cfg = att_cfg
+    g6, p6, inf = select_fn(
         cur_best,
         cur_depth,
         K,
@@ -952,7 +973,7 @@ def run_attitude_select_for_frame(
         ik_check=cur_ik_check,
         q_seed=cur_q_seed,
         kin=kinematics_for_fn(controller),
-        att_cfg=att_cfg,
+        att_cfg=effective_att_cfg,
         grasp_cfg=grasp_cfg,
         ik_cfg=grasp_cfg.get("ik_candidates") or {},
         failed_keys=tuple(att_failed_keys[-8:]),
@@ -978,6 +999,17 @@ def run_attitude_select_for_frame(
         side=side_env,
         **prefer_kw,
     )
+    # 20261128-02 audit block: the full 6-dim advice rides bf_info ->
+    # stop_record -> info.json (keep_upright/force_level/target_part feed
+    # the future place-side upright lock and gripper force control).
+    if vlm_advice is not None and isinstance(inf, dict):
+        try:
+            inf["vlm_advice"] = (vlm_advice.to_dict()
+                                 if hasattr(vlm_advice, "to_dict")
+                                 else dict(vlm_advice))
+        except Exception:
+            pass
+    return g6, p6, inf
 
 
 def run_side_confirm_prompt(
@@ -1231,8 +1263,10 @@ def _select_kw_from(
     steepest_max_tilt: float,
     max_reach: float,
     side_env: Any,
+    vlm_advice: Any = None,
+    vlm_cfg: Any = None,
 ) -> dict[str, Any]:
-    return {
+    out = {
         "select_fn": ops.select_attitude_grasp,
         "kinematics_for_fn": ops.kinematics_for,
         "controller": controller,
@@ -1249,7 +1283,10 @@ def _select_kw_from(
         "steepest_max_tilt": steepest_max_tilt,
         "max_reach": max_reach,
         "side_env": side_env,
+        "vlm_advice": vlm_advice,
+        "vlm_cfg": vlm_cfg,
     }
+    return out
 
 
 def run_direct_aim_stage(
@@ -1309,12 +1346,18 @@ def run_direct_aim_stage(
     dry_run: bool,
     args_log: bool,
     remount_free_j1_fn: Callable[[bool], None],
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
+    vlm_advice: Any = None,
+    vlm_cfg: Any = None,
 ) -> SideStageResult:
     """Phase-4 direct aim stage (`j1_aim_direct` / `continuous_retarget`)."""
     obj_est0 = (
         T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64)
         + T_cam2base[:3, 3]
     )
+    orig_target_xy = (float(obj_est0[0]), float(obj_est0[1]))
+    orig_target_cls = str(getattr(best, "class_name", "") or "")
     ik_margin = math.radians(float(att_cfg.ik_margin_deg))
     q1_lo = float(j1_limits[0]) + float(j1_margin_rad)
     q1_hi = float(j1_limits[1]) - float(j1_margin_rad)
@@ -1402,6 +1445,7 @@ def run_direct_aim_stage(
         aim_grasps = None
         T_aim = None
         aim_reach = None
+        aim_reassoc_m: Optional[float] = None
         if c_aim is not None and d_aim is not None:
             try:
                 aim_results = model.predict(
@@ -1417,10 +1461,34 @@ def run_direct_aim_stage(
                     ops.cam_to_base(T_hand_eye, grasp_driver, cfg)
                     if T_hand_eye is not None else None
                 )
-                aim_best, aim_reach, _ = select_grasp_within_reach(
-                    aim_grasps, T_aim, max_reach,
-                    j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
-                )
+                _excl_kw: dict[str, Any] = {}
+                if exclude_zones or exclude_classes:
+                    _excl_kw = {
+                        "exclude_zones": exclude_zones,
+                        "exclude_classes": exclude_classes,
+                    }
+                if T_aim is not None:
+                    kept_aim, _ = filter_grasps_within_reach(
+                        aim_grasps, T_aim, max_reach,
+                        j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+                        **_excl_kw,
+                    )
+                    aim_best, aim_reach, aim_reassoc_m = reassociate_grasp_base_xy(
+                        kept_aim, T_aim, orig_target_xy,
+                        class_name=orig_target_cls, max_dist_m=0.08,
+                    )
+                    if aim_best is None:
+                        print(
+                            f"[Side][J1-Aim][WARN] 原目标({orig_target_cls or '?'} "
+                            f"xy=({orig_target_xy[0]:.3f},{orig_target_xy[1]:.3f})) "
+                            "80mm 内未重关联到检测框，拒绝切换到其他物体"
+                        )
+                else:
+                    aim_best, aim_reach, _ = select_grasp_within_reach(
+                        aim_grasps, T_aim, max_reach,
+                        j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
+                        **_excl_kw,
+                    )
             except Exception as exc:
                 print(f"[Side][J1-Aim][WARN] 重拍重检测异常（{exc}）")
                 aim_best = None
@@ -1465,9 +1533,13 @@ def run_direct_aim_stage(
                 if (plane_fit is not None and not plane_corr["applied"])
                 else None
             )
+        _dxy_txt = (
+            f" | 重关联 Δxy={aim_reassoc_m * 1000.0:.1f}mm"
+            if aim_reassoc_m is not None else ""
+        )
         print(
             f"[Side][J1-Aim] J1 转 {float(j1_aim_rec.get('dq_deg') or 0.0):+.1f}"
-            "° -> 正对重拍成功"
+            f"° -> 正对重拍成功{_dxy_txt}"
         )
 
     reobserve_record = {
@@ -1483,7 +1555,7 @@ def run_direct_aim_stage(
         except TypeError:
             pass
         except Exception as exc:
-            print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 前同步开爪")
+            print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 阶段开爪")
 
     ik_check, q_seed = ops.ik_chain_for_plan(
         controller, ready_cfg, min_joint_margin_rad=ik_margin,
@@ -1495,6 +1567,7 @@ def run_direct_aim_stage(
         cfg=cfg, measure_mode=measure_mode, ready_cfg=ready_cfg,
         pregrasp_offset_m=pregrasp_offset_m, insertion_depth_m=insertion_depth_m,
         steepest_max_tilt=steepest_max_tilt, max_reach=max_reach, side_env=side_env,
+        vlm_advice=vlm_advice, vlm_cfg=vlm_cfg,
     )
     grasp6d, pre6d, bf_info = run_attitude_select_for_frame(
         best, snap_depth, T_cam2base, table_plane, ik_check, q_seed, **sel_kw,
@@ -1627,6 +1700,10 @@ def run_side_reobserve_preplan(
     dry_run: bool,
     args_log: bool,
     remount_free_j1_fn: Callable[[bool], None],
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
+    vlm_advice: Any = None,
+    vlm_cfg: Any = None,
 ) -> SideStageResult:
     """--side ready preplan + tilted observe + top-3 refine state machine."""
     obj_est = (
@@ -1665,6 +1742,7 @@ def run_side_reobserve_preplan(
         cfg=cfg, measure_mode=measure_mode, ready_cfg=ready_cfg,
         pregrasp_offset_m=pregrasp_offset_m, insertion_depth_m=insertion_depth_m,
         steepest_max_tilt=steepest_max_tilt, max_reach=max_reach, side_env=side_env,
+        vlm_advice=vlm_advice, vlm_cfg=vlm_cfg,
     )
     reobserve_record: Optional[dict[str, Any]] = None
     side_skip_confirm = False
@@ -1767,7 +1845,7 @@ def run_side_reobserve_preplan(
             except TypeError:
                 pass
             except Exception as exc:
-                print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 前同步开爪")
+                print(f"[Gripper][WARN] 预开爪跳过（{exc}），将在 pregrasp 阶段开爪")
         reobserve_record = ops.reobserve(
             controller, cam, model, grasp_driver, yolo_opts, K,
             depth_quantile, obj_est, best.class_name,
@@ -2553,6 +2631,8 @@ def run_legacy_select_stage(
     args_log: bool,
     stop_record: dict[str, Any],
     remount_free_j1_fn: Callable[[bool], None],
+    vlm_advice: Any = None,
+    vlm_cfg: Any = None,
 ) -> SideStageResult:
     """Non-preplan reobserve + attitude_select / build_base_frame_grasp path."""
     reobserve_record: Optional[dict[str, Any]] = None
@@ -2656,6 +2736,7 @@ def run_legacy_select_stage(
                 cfg=cfg, measure_mode=measure_mode, ready_cfg=ready_cfg,
                 pregrasp_offset_m=pregrasp_offset_m, insertion_depth_m=insertion_depth_m,
                 steepest_max_tilt=steepest_max_tilt, max_reach=max_reach, side_env=side_env,
+                vlm_advice=vlm_advice, vlm_cfg=vlm_cfg,
             ),
         )
         if grasp6d is None:
@@ -3008,6 +3089,8 @@ def execute_planned_grasp_stage(
     g_trace_start_mono: float,
     set_active_obs_recorder: Callable[[Any], None],
     remount_free_j1_fn: Callable[[bool], None],
+    skip_return_ready: bool = False,
+    remount_free_j1_on_done: bool = True,
 ) -> dict[str, Any]:
     """Post-selection confirm/continuous-obs/execution/trace tail for G."""
     _att_sel = prep["att_sel"]
@@ -3022,6 +3105,8 @@ def execute_planned_grasp_stage(
     if sv_bundle is not None:
         servo_dir_rel = sv_bundle.servo_dir_rel
     held_low: list = []
+    _remount_cb = remount_free_j1_fn if remount_free_j1_on_done else (lambda _nr: None)
+    _cls_name = str(getattr(best, "class_name", ""))
 
     (
         _confirm_abort, side_record, pre_close_photo,
@@ -3036,10 +3121,16 @@ def execute_planned_grasp_stage(
         grasp_driver=grasp_driver, ready_cfg=ready_cfg, j1lead_cfg=j1lead_cfg,
         estop=estop, window_name=window_name, display_scale=display_scale,
         need_ready=need_ready, last_display=last_display, frozen=frozen,
-        remount_free_j1_fn=remount_free_j1_fn,
+        remount_free_j1_fn=_remount_cb,
     )
     if _confirm_abort:
-        return {"should_break": False, "need_ready": need_ready, "frozen": frozen, "last_display": last_display}
+        return {
+            "should_break": False, "need_ready": need_ready,
+            "frozen": frozen, "last_display": last_display,
+            "grasp_ok": False, "holding_at_grasp": False,
+            "held_low": False, "class_name": _cls_name,
+            "estop_triggered": False, "aborted": True,
+        }
 
     ops.estop_ctx("G: --teach/--stop grasp" if args.stop else "G: normal grasp")
     _obs_sess = start_continuous_obs_session(
@@ -3064,12 +3155,31 @@ def execute_planned_grasp_stage(
         set_active_recorder=set_active_obs_recorder,
     )
     _obs_rec = _obs_sess.obs_rec
+    _eff_exec_report = (
+        exec_report if exec_report is not None else {}
+    ) if (side_record is not None or skip_return_ready) else None
+    _grasp_ok = False
+    _estop_hit = False
     try:
-        _retarget_ctx = build_retarget_ctx(
-            side_reobs_cfg=side_reobs_cfg, obs_rec=_obs_rec,
-            stop_flag=bool(args.stop), bf_info=bf_info, grasp6d=grasp6d,
-            eff_vs_cfg=eff_vs_cfg, grasp_cfg=grasp_cfg,
+        # 20261128-01: fused auto preset lets a TOP winner reuse the fast
+        # chain — joint-space PTP outbound (C++ phase-sync) + blended
+        # lift/return arc — while C² continuous retarget stays lateral-only.
+        _top_fast = bool(
+            att_scored and att_family == "top"
+            and getattr(att_cfg, "top_fast_exec", False)
+            and not args.stop
         )
+        _retarget_ctx = (
+            None if att_family == "top"
+            else build_retarget_ctx(
+                side_reobs_cfg=side_reobs_cfg, obs_rec=_obs_rec,
+                stop_flag=bool(args.stop), bf_info=bf_info, grasp6d=grasp6d,
+                eff_vs_cfg=eff_vs_cfg, grasp_cfg=grasp_cfg,
+            )
+        )
+        _exec_kw: dict[str, Any] = {}
+        if skip_return_ready:
+            _exec_kw["skip_return_ready"] = True
         _grasp_ok = ops.execute_grasp(
             controller, grasp_driver, grasp6d, pre6d, ready_cfg,
             dry_run=args.dry_run, table_z_m=table_z_m,
@@ -3087,12 +3197,17 @@ def execute_planned_grasp_stage(
                 not bool((reobserve_record or {}).get("moved_to_observe", False))
                 or bool(args.side)
             ),
-            pregrasp_joint_ptp=bool(att_scored and att_family in ("oblique", "side")),
-            descend_joint_ptp=bool(
-                att_scored and att_family in ("oblique", "side") and not args.stop
+            pregrasp_joint_ptp=bool(
+                att_scored and (att_family in ("oblique", "side") or _top_fast)
             ),
-            post_grasp_lift=bool(att_scored and ops.lift_after_grasp(att_cfg, att_family)),
-            exec_report=exec_report if side_record is not None else None,
+            descend_joint_ptp=bool(
+                att_scored and (att_family in ("oblique", "side") or _top_fast)
+                and not args.stop
+            ),
+            post_grasp_lift=bool(
+                att_scored and (ops.lift_after_grasp(att_cfg, att_family) or _top_fast)
+            ),
+            exec_report=_eff_exec_report,
             pre_close_photo=_obs_sess.pre_close_photo,
             descend_lin_vel_m_s=descend_lin_vel_m_s,
             to_pregrasp_lin_vel_m_s=to_pregrasp_lin_vel_m_s,
@@ -3126,6 +3241,7 @@ def execute_planned_grasp_stage(
                 servo_state["result"] is not None
                 and getattr(servo_state["result"], "land_adv_done", False)
             ),
+            **_exec_kw,
         )
         if att_scored and not args.stop and not args.dry_run and not _grasp_ok:
             _vk = str((_att_sel or {}).get("variant_key") or "")
@@ -3133,13 +3249,15 @@ def execute_planned_grasp_stage(
                 att_failed_keys.append(_vk)
                 print(f"[Attitude] 记录失败候选 {_vk}（下次 G 将按 failed_mode 惩罚）")
     except EStopAbort:
+        _estop_hit = True
+        _grasp_ok = False
         if _obs_rec is not None:
             _obs_rec.stop()
         stop_record["estop"] = None if estop is None else dict(estop.report)
-        if exec_report is not None:
-            exec_report["status"] = "estop"
-            exec_report["estop_triggered"] = True
-            exec_report["held_low"] = bool(held_low) or bool(exec_report.get("held_low"))
+        if _eff_exec_report is not None:
+            _eff_exec_report["status"] = "estop"
+            _eff_exec_report["estop_triggered"] = True
+            _eff_exec_report["held_low"] = bool(held_low) or bool(_eff_exec_report.get("held_low"))
         need_ready = not ops.estop_recover(estop, controller, cam, window_name, display_scale)
         if stop_record.get("time"):
             stop_record["estop"] = dict(estop.report)
@@ -3180,15 +3298,28 @@ def execute_planned_grasp_stage(
         if "visual_servo" in stop_record:
             side_record["visual_servo"] = stop_record["visual_servo"]
         ops.side_finish_record(
-            side_record, side_dir, exec_report=exec_report,
+            side_record, side_dir, exec_report=_eff_exec_report,
             trace_path=trace_rel, held_low=held_low, project_root=ops.project_root,
         )
+    _holding = bool((_eff_exec_report or {}).get("holding_at_grasp", False))
     if stop_record.get("quit"):
-        return {"should_break": True, "need_ready": need_ready, "frozen": frozen, "last_display": last_display}
+        return {
+            "should_break": True, "need_ready": need_ready,
+            "frozen": frozen, "last_display": last_display,
+            "grasp_ok": bool(_grasp_ok), "holding_at_grasp": _holding,
+            "held_low": bool(held_low), "class_name": _cls_name,
+            "estop_triggered": bool(_estop_hit),
+        }
     if held_low:
         need_ready = True
-    remount_free_j1_fn(need_ready)
-    return {"should_break": False, "need_ready": need_ready, "frozen": frozen, "last_display": last_display}
+    _remount_cb(need_ready)
+    return {
+        "should_break": False, "need_ready": need_ready,
+        "frozen": frozen, "last_display": last_display,
+        "grasp_ok": bool(_grasp_ok), "holding_at_grasp": _holding,
+        "held_low": bool(held_low), "class_name": _cls_name,
+        "estop_triggered": bool(_estop_hit),
+    }
 
 
 def parse_grasp_runtime_params(cfg: dict[str, Any]) -> dict[str, Any]:

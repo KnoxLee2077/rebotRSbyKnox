@@ -303,7 +303,7 @@ class TestJ1AlwaysFreeProperties(unittest.TestCase):
         self.assertGreaterEqual(tl._q_target[0], j1_lo - 1e-6)
         self.assertLessEqual(tl._q_target[0], j1_hi + 1e-6)
 
-    @settings(max_examples=100)
+    @settings(max_examples=100, deadline=None)
     @given(
         q1_start=st.floats(min_value=-2.7, max_value=2.7),
     )

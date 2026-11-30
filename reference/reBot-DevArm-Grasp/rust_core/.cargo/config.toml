@@ -1,0 +1,12 @@
+# No system C toolchain on this host: use the self-contained gcc-13 extracted
+# under /mnt/rebot/.rust/gcc (see rust_core/README.md).
+[target.x86_64-unknown-linux-gnu]
+linker = "/mnt/rebot/.rust/gcc/bin/cc"
+
+# cargo test builds pyo3 WITHOUT extension-module -> links libpython3.12.
+# Point pyo3's build script at the rebot env interpreter and make its lib
+# dir visible to the test binaries at runtime (wheel builds pass
+# --interpreter to maturin instead and are unaffected).
+[env]
+PYO3_PYTHON = "/home/knox/miniforge3/envs/rebot/bin/python"
+LD_LIBRARY_PATH = { value = "/home/knox/miniforge3/envs/rebot/lib", force = false }

@@ -1047,7 +1047,7 @@ class RetargetFixesRegressionTests(unittest.TestCase):
 
         import utils.base_frame_grasp as bfg
         self.assertFalse(bfg._USE_CPP_VISION)
-        a_default = main_mod.parse_args(["--side"])
+        a_default = main_mod.parse_args(["--legacy", "--side"])
         self.assertFalse(a_default.cpp_vision)
         a_explicit = main_mod.parse_args(["--side", "--cpp-vision"])
         self.assertTrue(a_explicit.cpp_vision)
@@ -1072,14 +1072,18 @@ class RetargetFixesRegressionTests(unittest.TestCase):
 
         a_log = main_mod.parse_args(["--side", "--fast", "--log"])
         self.assertTrue(a_log.log)
-        self.assertTrue(a_log.observe_log)
+        # 20261128-01: fused default no longer couples --log -> --observe-log
+        self.assertFalse(a_log.observe_log)
+        a_log_legacy = main_mod.parse_args(["--legacy", "--side", "--fast", "--log"])
+        self.assertTrue(a_log_legacy.log)
+        self.assertTrue(a_log_legacy.observe_log)
 
         a_ov = main_mod.parse_args(["--side", "--fast", "--cam-res", "1280x720@60", "--rt-backend", "python"])
         self.assertEqual(a_ov.cam_res, "1280x720@60")
         self.assertEqual(a_ov.rt_backend, "python")
 
         proc = subprocess.run(
-            [sys.executable, str(_DEVARM / "scripts" / "main.py"), "--fast", "--dry-run"],
+            [sys.executable, str(_DEVARM / "scripts" / "main.py"), "--legacy", "--fast", "--dry-run"],
             capture_output=True,
             text=True,
             timeout=15,

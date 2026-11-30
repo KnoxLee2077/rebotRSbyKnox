@@ -1,0 +1,1627 @@
+"""L4 Pick-and-Place execution, P-key tray teaching, dynamic refresh, and auto-clear loop.
+
+Task book 20261127-05 T2, T3, T4. Reuses L1 C++ trajectory planners via
+``grasp_flow._blended_lift_to_pose`` and ``_pregrasp_ptp``, L3 geometry/routing in
+``utils/place_plan.py``, and ``TeachLock`` / ``GraspDriver.open_gripper``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import cv2
+import numpy as np
+
+from utils import cpp_backend as _cppb
+from utils.base_frame_grasp import (
+    _points_m,
+    j1_needed_rad,
+    j1_reach_margin_rad,
+    make_controller_ik_check,
+)
+from utils.camera_utils import compose_cam_to_base_transform, hand_eye_compensation_matrix
+from utils.estop import EStopAbort, check_active as _estop_check, get_active as _estop_get
+from utils import global_cam_bridge as gcb
+from utils.global_cam_flow import _global_z_plane_m, predict_global_frame
+from utils.grasp_flow import (
+    _blended_lift_to_pose,
+    _move_ready_blended,
+    _move_ready_g,
+    _pregrasp_ptp,
+    _read_arm_joint_positions,
+    _scale_limit,
+    _trace_mark,
+    _wait_arm_still,
+    _wait_motion,
+    _wait_settle,
+    get_max_joint_jerk,
+    get_max_joint_vel,
+    rotate_j1_to_rad,
+)
+from utils.live_ui import _estop_ctx, _estop_recover
+from utils.place_plan import (
+    DropZone,
+    PlaceConfig,
+    PlaceGraspContext,
+    analyze_place_depth,
+    analyze_place_depth_multi_yaw,
+    build_place_poses,
+    compute_slot_xy,
+    detect_dynamic_trays_from_global,
+    detect_dynamic_trays_from_wrist,
+    extract_object_in_tcp_rotation,
+    grasp_tilt_from_pose6d,
+    retargeted_open_xy_from_pose6d,
+    resolve_zones_path,
+    route_drop_zone,
+    save_taught_zone,
+    select_best_place_plan,
+    solve_place_observe_candidates,
+)
+from utils.safe_exit import _feasible_lift6d, _lift_ik_check, _move_ready
+from utils.smooth_motion import plan_safe_duration
+from utils.teach_flow import (
+    _mount_free_j1,
+    _parse_teach_joints,
+    _stiffen_j1_and_update_ready,
+)
+from utils.teach_lock import TeachKinematics, TeachLock
+from utils.transforms import mat4_to_pose6d, pose6d_to_mat4
+
+
+@dataclass
+class PlaceSessionState:
+    place_cfg: PlaceConfig
+    active_zones: dict[str, DropZone] = field(default_factory=dict)
+    slot_counts: dict[str, int] = field(default_factory=dict)
+    forced_zone: Optional[str] = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.active_zones:
+            self.active_zones = dict(self.place_cfg.zones)
+        for name in self.active_zones:
+            self.slot_counts.setdefault(name, 0)
+
+    def active_exclude_zones(self) -> list[DropZone]:
+        return list(self.active_zones.values())
+
+    def active_exclude_classes(self) -> tuple[str, ...]:
+        if self.place_cfg.mode == "dynamic":
+            return tuple(self.place_cfg.dynamic_vision.tray_classes)
+        return ()
+
+
+def _ready_T(ready_cfg: dict[str, Any]) -> np.ndarray:
+    return pose6d_to_mat4(
+        float(ready_cfg.get("x", 0.25)),
+        float(ready_cfg.get("y", 0.0)),
+        float(ready_cfg.get("z", 0.35)),
+        float(ready_cfg.get("roll", 0.0)),
+        float(ready_cfg.get("pitch", 1.2)),
+        float(ready_cfg.get("yaw", 0.0)),
+    )
+
+
+def _safe_return_holding_to_ready(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    table_z_m: float,
+    j1lead_cfg: Any,
+    ops: Any,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Safely bring a held object from a low pose back to ready without releasing."""
+    blended_fn = getattr(ops, "blended_lift_to_pose", _blended_lift_to_pose)
+    move_ready_g_fn = getattr(ops, "move_ready_g", _move_ready_g)
+    wait_motion_fn = getattr(ops, "wait_motion", _wait_motion)
+    lift_ik_fn = getattr(ops, "lift_ik_check", _lift_ik_check)
+    feasible_lift_fn = getattr(ops, "feasible_lift6d", _feasible_lift6d)
+    mjv = get_max_joint_vel(cfg)
+    mjk = get_max_joint_jerk(cfg)
+
+    try:
+        dz = blended_fn(
+            controller, grasp_driver, _ready_T(ready_cfg),
+            max_joint_vel=mjv, table_z_m=table_z_m,
+            trace_tag="place_abort_return_blended",
+            log_prefix="[Place] 携物安全退回",
+        )
+        if dz is not None:
+            return True
+    except EStopAbort:
+        raise
+    except Exception:
+        pass
+
+    chk = lift_ik_fn(controller)
+    if chk is not None and grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose"):
+        cur6d = tuple(float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose()))
+        lift6d = feasible_lift_fn(
+            chk[0], chk[1], cur6d, float(grasp_cfg.get("pregrasp_offset_m", 0.08)),
+        )
+        if lift6d is None or not controller.move_to_traj(*lift6d, duration=0.8):
+            log("[Place][WARN] 低位携物直上抬升失败，保持当前构型不回 ready，不松爪")
+            return False
+        wait_motion_fn(controller, 0.8)
+
+    _trace_mark(grasp_driver, "place_abort_return_ready")
+    move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+    return True
+
+
+def _read_latest_wrist_frame(wrist_cam: Any) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Read one fresh color/depth pair, draining a queued camera backlog when supported."""
+    if wrist_cam is None:
+        return None, None
+    getter = getattr(wrist_cam, "get_latest_frame", None)
+    if not callable(getter):
+        getter = getattr(wrist_cam, "get_frame", None)
+    if not callable(getter):
+        return None, None
+    try:
+        return getter()
+    except TypeError:
+        # Some test doubles expose get_latest_frame without optional kwargs but
+        # may still raise internally; fall back to the plain frame API.
+        plain = getattr(wrist_cam, "get_frame", None)
+        return plain() if callable(plain) else (None, None)
+
+
+def _wait_observe_still(ops: Any, grasp_driver: Any, settle_s: float) -> None:
+    wait_still_fn = getattr(ops, "wait_arm_still", None) if ops is not None else None
+    if callable(wait_still_fn):
+        wait_still_fn(grasp_driver, settle_s, max_wait_s=0.60)
+    elif grasp_driver is not None:
+        _wait_arm_still(grasp_driver, settle_s, max_wait_s=0.60)
+    else:
+        _wait_settle(settle_s)
+
+
+def _motion_nominal_s(T_from: np.ndarray, T_to: np.ndarray, lin_vel: float, min_duration: float) -> float:
+    dist = float(np.linalg.norm(np.asarray(T_to[:3, 3]) - np.asarray(T_from[:3, 3])))
+    return max(float(min_duration), dist / max(1e-6, float(lin_vel)))
+
+
+def _execute_closed_loop_place_sequence(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    place_state: PlaceSessionState,
+    class_name: str,
+    *,
+    zone: DropZone,
+    slot_idx: int,
+    cur_cnt: int,
+    holding_at_grasp: bool,
+    table_z_m: float,
+    j1lead_cfg: Any,
+    ops: Any,
+    wrist_cam: Any,
+    K: np.ndarray,
+    T_hand_eye: np.ndarray,
+    wrist_image_shape: tuple[int, int],
+    grasp_context: PlaceGraspContext,
+    log: Callable[[str], None],
+    t0: float,
+) -> dict[str, Any]:
+    """Wrist-observed closed-loop placement sequence (L4 orchestration)."""
+    pcfg = place_state.place_cfg
+    cl = pcfg.closed_loop
+    estop_ctx_fn = getattr(ops, "estop_ctx", _estop_ctx)
+    blended_fn = getattr(ops, "blended_lift_to_pose", _blended_lift_to_pose)
+    ptp_fn = getattr(ops, "pregrasp_ptp", _pregrasp_ptp)
+    wait_motion_fn = getattr(ops, "wait_motion", _wait_motion)
+    wait_settle_fn = getattr(ops, "wait_settle", _wait_settle)
+    read_q_fn = getattr(ops, "read_arm_joint_positions", _read_arm_joint_positions)
+    move_ready_g_fn = getattr(ops, "move_ready_g", _move_ready_g)
+    mjv = get_max_joint_vel(cfg)
+    mjk = get_max_joint_jerk(cfg)
+
+    arm_state = "grasp_low" if holding_at_grasp else "ready"
+
+    def _abort(reason: str, *, stage: str) -> dict[str, Any]:
+        log(f"[Place][WARN] 闭环放置中止（{reason}, stage={stage}），不松爪，携物安全退回 ready")
+        ret_ok = True
+        if arm_state == "ready":
+            log("[Place] 已在 ready 安全位，保持当前构型不松爪")
+        elif arm_state == "observe_high":
+            try:
+                move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+            except EStopAbort:
+                raise
+            except Exception:
+                ret_ok = _safe_return_holding_to_ready(
+                    controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                    table_z_m, j1lead_cfg, ops, log=log,
+                )
+        else:
+            ret_ok = _safe_return_holding_to_ready(
+                controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                table_z_m, j1lead_cfg, ops, log=log,
+            )
+        return {
+            "ok": False, "reason": reason, "zone": zone.name, "slot_index": slot_idx,
+            "held_low": not ret_ok, "returned_ready": ret_ok, "closed_loop": True,
+        }
+
+    ops_ik_check = getattr(ops, "ik_check", None)
+    ik_check = ops_ik_check
+    if ik_check is None and hasattr(controller, "_model") and getattr(controller, "_running", False):
+        ik_check = make_controller_ik_check(controller)
+    cpp_planner = getattr(ops, "cpp_planner", None)
+    if (
+        cpp_planner is None
+        and ops_ik_check is None
+        and hasattr(controller, "_model")
+        and getattr(controller, "_running", False)
+        and _cppb.is_available()
+    ):
+        try:
+            margin_deg = max(
+                10.0,
+                float(((grasp_cfg or {}).get("ik_candidates") or {}).get("joint_limit_margin_deg") or 10.0),
+            )
+            margin_rad = math.radians(margin_deg)
+            cpp_planner = _cppb.build_planner(controller, margin_rad)
+        except Exception as exc:
+            log(f"[Place][WARN] C++ IkPlannerCore 裁判构建失败，回退 Python IK：{exc}")
+            cpp_planner = None
+    try:
+        q_now = read_q_fn(controller)
+    except Exception:
+        q_now = getattr(controller, "_q_target", None)
+
+    base_table_hint = (
+        float(grasp_context.live_table_z_m)
+        if (
+            grasp_context.live_table_z_m is not None
+            and math.isfinite(float(grasp_context.live_table_z_m))
+        )
+        else float(table_z_m)
+    )
+    surface_hint = (
+        float(zone.surface_z_m)
+        if zone.surface_z_m is not None
+        else base_table_hint + float(zone.tray_bottom_m)
+    )
+    grasp_tilt = grasp_context.grasp_tilt_deg
+    if grasp_tilt is None:
+        grasp_tilt = grasp_tilt_from_pose6d(grasp_context.final_grasp6d)
+    if grasp_tilt is None:
+        return _abort("missing_grasp_tilt", stage="context")
+    open_xy = retargeted_open_xy_from_pose6d(
+        grasp_context.final_grasp6d,
+        zone.xy_base_m,
+        yaw_offset_rad=zone.yaw_rad,
+    )
+    if (
+        grasp_context.grasp_z_m is None
+        or grasp_context.live_table_z_m is None
+        or not math.isfinite(float(grasp_context.grasp_z_m))
+        or not math.isfinite(float(grasp_context.live_table_z_m))
+    ):
+        return _abort("missing_grasp_height", stage="context")
+
+    q_grasp_ctx = grasp_context.q_grasp
+    if q_grasp_ctx is None and holding_at_grasp and q_now is not None:
+        q_arr = np.asarray(q_now, dtype=np.float64).reshape(-1)
+        if q_arr.size >= 6:
+            q_grasp_ctx = tuple(float(v) for v in q_arr[:6])
+
+    obs_candidates = solve_place_observe_candidates(
+        zone,
+        surface_z_m=surface_hint,
+        grasp_tilt_deg=grasp_tilt,
+        T_hand_eye=T_hand_eye,
+        K=np.asarray(K, dtype=np.float64),
+        image_shape=wrist_image_shape,
+        place_cfg=pcfg,
+        T_compensation=hand_eye_compensation_matrix(cfg),
+        open_xy_m=open_xy,
+        q_grasp=q_grasp_ctx,
+        final_grasp6d=grasp_context.final_grasp6d,
+        ik_check=ik_check,
+        cpp_planner=cpp_planner,
+    )
+    if not obs_candidates:
+        return _abort("observe_pose_unreachable", stage="observe_plan")
+
+    feasible_obs: list[tuple[Any, np.ndarray]] = []
+    for cand in obs_candidates[:80]:
+        if len(feasible_obs) >= 8:
+            break
+        qsol = cand.q_ik
+        if qsol is None:
+            qsol = ik_check(cand.T_tcp, q_now) if (ik_check is not None and q_now is not None) else np.zeros(6, dtype=np.float64)
+        if qsol is not None:
+            feasible_obs.append((cand, np.asarray(qsol, dtype=np.float64).reshape(-1)[:6]))
+    if not feasible_obs:
+        return _abort("observe_ik_failed", stage="observe_plan")
+
+    preferred_xy = compute_slot_xy(zone, slot_idx)
+
+    T_observe = None
+    q_observe = None
+    obs_sel = None
+    try:
+        estop_ctx_fn(f"Place: observe {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_observe_carry")
+        arrived = False
+        if holding_at_grasp and pcfg.direct_carry_from_grasp:
+            for idx, (cand, q_cand) in enumerate(feasible_obs):
+                dz_obs = blended_fn(
+                    controller, grasp_driver, cand.T_tcp,
+                    max_joint_vel=mjv, table_z_m=table_z_m,
+                    vel_scale=pcfg.carry_vel_scale,
+                    pregrasp_offset_m=max(0.055, float(zone.tray_wall_m) + 0.030),
+                    min_lift_m=max(0.050, float(zone.tray_wall_m) + 0.025),
+                    q_seed_fallback=q_cand,
+                    trace_tag="place_observe_carry_blended",
+                    log_prefix=f"[Place] 抓后直飞观察位 {zone.name}",
+                )
+                if dz_obs is not None:
+                    T_observe = cand.T_tcp
+                    q_observe = q_cand
+                    obs_sel = cand
+                    arrived = True
+                    log(f"[Place] 抓后直飞观察位命中候选 #{idx + 1}/{len(feasible_obs)}")
+                    break
+
+        if not arrived:
+            if arm_state == "grasp_low":
+                if not _safe_return_holding_to_ready(
+                    controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                    table_z_m, j1lead_cfg, ops, log=log,
+                ):
+                    return {
+                        "ok": False, "reason": "observe_carry_retreat_failed", "zone": zone.name,
+                        "slot_index": slot_idx, "held_low": True, "returned_ready": False,
+                        "closed_loop": True,
+                    }
+                arm_state = "ready"
+            carry_mjv = _scale_limit(mjv, pcfg.carry_vel_scale)
+            carry_mjk = _scale_limit(mjk, pcfg.carry_vel_scale)
+            curT = (
+                grasp_driver.get_tcp_pose()
+                if grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose")
+                else np.asarray(feasible_obs[0][0].T_tcp, dtype=np.float64)
+            )
+            for idx, (cand, q_cand) in enumerate(feasible_obs):
+                nom_obs = _motion_nominal_s(
+                    curT, cand.T_tcp, float(cl.transfer_lin_vel_m_s), float(cl.transfer_min_duration_s),
+                )
+                if ptp_fn(
+                    controller, grasp_driver, cand.T_tcp,
+                    nominal_s=nom_obs, max_joint_vel=carry_mjv, max_joint_jerk=carry_mjk,
+                    table_z_m=surface_hint, phase_sync=True,
+                    label=f"place-observe:{zone.name}",
+                ):
+                    T_observe = cand.T_tcp
+                    q_observe = q_cand
+                    obs_sel = cand
+                    arrived = True
+                    log(f"[Place] 退回 ready 后 PTP 观察位命中候选 #{idx + 1}/{len(feasible_obs)}")
+                    break
+            if not arrived:
+                for idx, (cand, q_cand) in enumerate(feasible_obs[:3]):
+                    dist = float(np.linalg.norm(cand.T_tcp[:3, 3] - curT[:3, 3]))
+                    nom_obs = _motion_nominal_s(
+                        curT, cand.T_tcp, float(cl.transfer_lin_vel_m_s), float(cl.transfer_min_duration_s),
+                    )
+                    dur = max(nom_obs, dist / float(cl.cartesian_min_lin_vel_m_s))
+                    if controller.move_to_traj(*mat4_to_pose6d(cand.T_tcp), duration=dur):
+                        wait_motion_fn(controller, dur)
+                        T_observe = cand.T_tcp
+                        q_observe = q_cand
+                        obs_sel = cand
+                        arrived = True
+                        log(f"[Place] 退回 ready 后 Cartesian 观察位命中候选 #{idx + 1}/{min(3, len(feasible_obs))}")
+                        break
+        if arrived:
+            arm_state = "observe_high"
+        else:
+            return _abort("observe_carry_failed", stage="observe_carry")
+
+        # The only deliberate full stop before release: measured-still + fresh frame.
+        _wait_observe_still(ops, grasp_driver, max(0.08, float(pcfg.pre_place_settle_s)))
+        _trace_mark(grasp_driver, "place_observe_snapshot")
+        color_bgr, depth_mm = _read_latest_wrist_frame(wrist_cam)
+        if depth_mm is None:
+            return _abort("observe_depth_invalid", stage="observe_capture")
+        T_tcp_actual = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64)
+        T_cam2base = compose_cam_to_base_transform(T_tcp_actual, np.asarray(T_hand_eye, dtype=np.float64), cfg)
+
+        att_cfg_raw = (grasp_cfg or {}).get("attitude_select") or {}
+        ik_cfg_raw = (grasp_cfg or {}).get("ik_candidates") or {}
+        finger_half = float(
+            att_cfg_raw.get("finger_half_thickness_m")
+            or ik_cfg_raw.get("finger_half_thickness_m")
+            or 0.008
+        )
+        decision = analyze_place_depth_multi_yaw(
+            depth_mm,
+            np.asarray(K, dtype=np.float64),
+            T_cam2base,
+            zone,
+            place_cfg=pcfg,
+            preferred_xy_m=preferred_xy,
+            surface_hint_z_m=surface_hint,
+            grasp_tilt_deg=grasp_tilt,
+            jaw_width_m=grasp_context.jaw_width_m,
+            object_length_m=grasp_context.object_length_m,
+            finger_half_thickness_m=finger_half,
+            open_xy_m=open_xy,
+        )
+        z_surf_txt = "None" if decision.z_surface_m is None else f"{decision.z_surface_m:+.4f}m"
+        log(
+            f"[Place][Obs] ok={decision.ok} reason={decision.reason} "
+            f"z_surface={z_surf_txt} plane_tilt={decision.plane_tilt_deg:.1f}° "
+            f"coverage={decision.coverage:.2f} occ={decision.occupied_frac:.2f} cand={len(decision.candidates)}"
+        )
+        if not decision.ok or not decision.candidates or decision.z_surface_m is None:
+            return _abort(decision.reason or "no_free_slot", stage="observe_decision")
+
+        try:
+            q_at_obs = read_q_fn(controller)
+        except Exception:
+            q_at_obs = q_observe
+        R_obj_in_tcp = extract_object_in_tcp_rotation(grasp_context.final_grasp6d)
+        plan, ref_stats = select_best_place_plan(
+            zone,
+            slot_idx,
+            decision,
+            table_z_m=table_z_m,
+            place_cfg=pcfg,
+            grasp_cfg=grasp_cfg,
+            grasp_context=grasp_context,
+            q_obs=q_at_obs,
+            cpp_planner=cpp_planner,
+            ik_check=ik_check,
+            T_hand_eye=T_hand_eye,
+            R_obj_in_tcp=R_obj_in_tcp,
+            open_xy_0=open_xy,
+        )
+        ref_reasons = ref_stats.get("reject_reasons") or {}
+        if plan is not None and plan.ok:
+            rm = plan.referee_metrics or {}
+            log(
+                f"[Place][Ref] checked={ref_stats.get('checked', 0)} ik_ok={ref_stats.get('ik_ok', 0)} "
+                f"kept={ref_stats.get('kept', 0)} win_yaw={math.degrees(plan.yaw_rad):+.0f}° "
+                f"score={plan.referee_score:+.3f} twist={float(rm.get('twist_rad', 0.0)):.2f}rad "
+                f"margin={float(rm.get('margin_deg', 0.0)):.1f}° clear={float(rm.get('table_clear_m', 0.0))*1000.0:.1f}mm"
+            )
+            chosen_xy = plan.slot_xy_m
+        else:
+            post_ik_keys = ("table_clearance", "margin_deg", "singular_sv")
+            post_ik_reasons = {k: v for k, v in ref_reasons.items() if k in post_ik_keys}
+            pick_from = post_ik_reasons or ref_reasons
+            top_reason = max(pick_from.items(), key=lambda kv: kv[1])[0] if pick_from else "place_ik_failed"
+            log(
+                f"[Place][Ref][WARN] checked={ref_stats.get('checked', 0)} ik_ok={ref_stats.get('ik_ok', 0)} "
+                f"kept={ref_stats.get('kept', 0)} reject_reasons={ref_reasons}"
+            )
+            return _abort(str(top_reason), stage="place_plan")
+
+        z_surf_local = float(plan.surface_z_m if plan.surface_z_m is not None else decision.z_surface_m)
+
+        # Observation -> pre-place: joint-space PTP preferred, with non-creeping fallback.
+        estop_ctx_fn(f"Place: transfer {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_transfer_pre")
+        T_cur = T_observe
+        nom_transfer = _motion_nominal_s(T_cur, plan.T_pre_place, float(cl.transfer_lin_vel_m_s), float(cl.transfer_min_duration_s))
+        transferred = bool(ptp_fn(
+            controller, grasp_driver, plan.T_pre_place,
+            nominal_s=nom_transfer, max_joint_vel=mjv, max_joint_jerk=mjk,
+            table_z_m=z_surf_local, phase_sync=True,
+            label=f"place-transfer:{zone.name}",
+        ))
+        if not transferred:
+            pre6d = mat4_to_pose6d(plan.T_pre_place)
+            dist = float(np.linalg.norm(plan.T_pre_place[:3, 3] - T_cur[:3, 3]))
+            dur = max(nom_transfer, dist / float(cl.cartesian_min_lin_vel_m_s))
+            if controller.move_to_traj(*pre6d, duration=dur):
+                wait_motion_fn(controller, dur)
+                transferred = True
+        if not transferred:
+            return _abort("place_transfer_failed", stage="transfer")
+        arm_state = "observe_high"
+
+        # Pre-place -> place: compact, straight-enough joint-space descent.
+        wait_settle_fn(float(pcfg.pre_place_settle_s))
+        estop_ctx_fn(f"Place: descend {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_descend")
+        dist_z = abs(float(plan.T_pre_place[2, 3]) - float(plan.T_place[2, 3]))
+        nom_desc = max(
+            float(pcfg.place_descend_min_duration_s),
+            float(cl.transfer_min_duration_s),
+            dist_z / max(float(pcfg.place_descend_lin_vel_m_s), float(cl.cartesian_min_lin_vel_m_s)),
+        )
+        descended = bool(ptp_fn(
+            controller, grasp_driver, plan.T_place,
+            nominal_s=nom_desc, max_joint_vel=mjv, max_joint_jerk=mjk,
+            max_line_dev_m=float(cl.descend_max_line_dev_m),
+            table_z_m=z_surf_local,
+            phase_sync=False, label=f"place-descend:{zone.name}",
+        ))
+        if not descended:
+            place6d = mat4_to_pose6d(plan.T_place)
+            dur = max(nom_desc, dist_z / float(cl.cartesian_min_lin_vel_m_s))
+            if controller.move_to_traj(*place6d, duration=dur):
+                wait_motion_fn(controller, dur)
+                descended = True
+        if not descended:
+            pre6d = mat4_to_pose6d(plan.T_pre_place)
+            if controller.move_to_traj(*pre6d, duration=max(0.5, nom_desc)):
+                wait_motion_fn(controller, max(0.5, nom_desc))
+                arm_state = "observe_high"
+            else:
+                arm_state = "place_low"
+            return _abort("place_descend_failed", stage="descend")
+        arm_state = "place_low"
+
+        wait_settle_fn(float(pcfg.place_settle_s))
+        estop_ctx_fn(f"Place: release {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_release")
+        grasp_driver.open_gripper()
+        wait_settle_fn(float(pcfg.release_settle_s))
+
+        if plan.T_retract is not None:
+            estop_ctx_fn(f"Place: retract {zone.name}#{slot_idx}")
+            _trace_mark(grasp_driver, "place_retract")
+            r6d = mat4_to_pose6d(plan.T_retract)
+            dist_r = float(np.linalg.norm(plan.T_retract[:3, 3] - plan.T_place[:3, 3]))
+            dur_r = max(0.30, dist_r / float(cl.cartesian_min_lin_vel_m_s))
+            if controller.move_to_traj(*r6d, duration=dur_r):
+                wait_motion_fn(controller, dur_r)
+            else:
+                log("[Place][WARN] 侧放退刀失败，尝试直接高位退出（物体已释放，不再夹取）")
+
+        estop_ctx_fn(f"Place: exit {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_exit")
+        T_ready = _ready_T(ready_cfg)
+        dz_exit = blended_fn(
+            controller, grasp_driver, T_ready,
+            max_joint_vel=mjv, table_z_m=z_surf_local,
+            vel_scale=pcfg.exit_vel_scale,
+            pregrasp_offset_m=max(0.055, float(zone.tray_wall_m) + float(pcfg.exit_clear_m)),
+            min_lift_m=max(0.050, float(zone.tray_wall_m) + 0.040),
+            fold_start_frac=0.85,
+            trace_tag="place_exit_blended",
+            log_prefix=f"[Place] 利落回位 {zone.name}",
+        )
+        if dz_exit is None:
+            exit6d = mat4_to_pose6d(plan.T_exit)
+            dist_x = float(np.linalg.norm(plan.T_exit[:3, 3] - plan.T_place[:3, 3]))
+            dur_x = max(0.5, dist_x / float(cl.cartesian_min_lin_vel_m_s))
+            if controller.move_to_traj(*exit6d, duration=dur_x):
+                wait_motion_fn(controller, dur_x)
+                move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+            else:
+                return {
+                    "ok": False, "reason": "place_exit_failed", "zone": zone.name,
+                    "slot_index": slot_idx, "held_low": False, "returned_ready": False,
+                    "closed_loop": True,
+                }
+
+        place_state.slot_counts[zone.name] = cur_cnt + 1
+        elapsed = time.monotonic() - t0
+        rec = {
+            "zone": zone.name,
+            "slot_index": slot_idx,
+            "slot_xy_m": [float(chosen_xy[0]), float(chosen_xy[1])],
+            "preferred_slot_xy_m": [float(preferred_xy[0]), float(preferred_xy[1])],
+            "tilt_deg": float(plan.tilt_deg),
+            "yaw_deg": round(math.degrees(float(plan.yaw_rad)), 2),
+            "aligned_primary": bool(plan.aligned_primary),
+            "class_name": str(class_name),
+            "z_surface_m": z_surf_local,
+            "plane_tilt_deg": round(float(decision.plane_tilt_deg), 2),
+            "coverage": float(decision.coverage),
+            "occupied_frac": float(decision.occupied_frac),
+            "observe_backoff_m": float(obs_sel.backoff_m),
+            "observe_tcp_z_m": float(obs_sel.tcp_z_m),
+            "referee_score": round(float(plan.referee_score), 4),
+            "referee_metrics": dict(plan.referee_metrics or {}),
+            "referee_stats": dict(ref_stats),
+            "elapsed_s": round(elapsed, 3),
+        }
+        place_state.history.append(rec)
+        log(
+            f"[Place] 闭环完成 {class_name!r} -> {zone.name}#{slot_idx} "
+            f"xy=({chosen_xy[0]:+.3f},{chosen_xy[1]:+.3f}) yaw={math.degrees(float(plan.yaw_rad)):+.0f}° "
+            f"zsurf={z_surf_local:+.3f} tilt={plan.tilt_deg:.0f}° ({elapsed:.2f} s)"
+        )
+        return {
+            "ok": True, "zone": zone.name, "slot_index": slot_idx,
+            "slot_xy_m": chosen_xy, "tilt_deg": plan.tilt_deg,
+            "yaw_deg": round(math.degrees(float(plan.yaw_rad)), 2),
+            "aligned_primary": bool(plan.aligned_primary),
+            "elapsed_s": elapsed, "held_low": False, "closed_loop": True,
+            "z_surface_m": z_surf_local,
+            "plane_tilt_deg": float(decision.plane_tilt_deg),
+            "coverage": float(decision.coverage),
+            "referee_score": float(plan.referee_score),
+            "referee_metrics": dict(plan.referee_metrics or {}),
+            "referee_stats": dict(ref_stats),
+        }
+    finally:
+        estop_ctx_fn("idle (live view)")
+
+
+def execute_place_sequence(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    place_state: PlaceSessionState,
+    class_name: str,
+    *,
+    holding_at_grasp: bool,
+    table_z_m: float,
+    j1lead_cfg: Any = None,
+    dry_run: bool = False,
+    ops: Any = None,
+    wrist_cam: Any = None,
+    K: Optional[np.ndarray] = None,
+    T_hand_eye: Optional[np.ndarray] = None,
+    wrist_image_shape: Optional[tuple[int, int]] = None,
+    grasp_context: Optional[PlaceGraspContext] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Execute Tier-1 Pick-and-Place transfer, controlled release, and tray exit.
+
+    Never opens the gripper on any planning, carry, or descent failure; safely
+    carries the held item back to ``ready`` instead.
+    """
+    t0 = time.monotonic()
+    pcfg = place_state.place_cfg
+    estop_ctx_fn = getattr(ops, "estop_ctx", _estop_ctx)
+    blended_fn = getattr(ops, "blended_lift_to_pose", _blended_lift_to_pose)
+    ptp_fn = getattr(ops, "pregrasp_ptp", _pregrasp_ptp)
+    move_ready_g_fn = getattr(ops, "move_ready_g", _move_ready_g)
+    rotate_j1_fn = getattr(ops, "rotate_j1_to_rad", rotate_j1_to_rad)
+    wait_motion_fn = getattr(ops, "wait_motion", _wait_motion)
+    wait_settle_fn = getattr(ops, "wait_settle", _wait_settle)
+    read_q_fn = getattr(ops, "read_arm_joint_positions", _read_arm_joint_positions)
+
+    zone = route_drop_zone(
+        class_name,
+        place_state.active_zones,
+        pcfg.default_zone,
+        forced_zone=place_state.forced_zone,
+    )
+    cap = max(1, int(zone.grid_shape[0]) * int(zone.grid_shape[1]))
+    cur_cnt = int(place_state.slot_counts.get(zone.name, 0))
+    if cur_cnt >= cap and pcfg.slot_overflow_policy == "stop":
+        log(f"[Place][WARN] 托盘 {zone.name} 已满 ({cur_cnt}/{cap})，携物退回 ready，按 U 手动松爪")
+        ret_ok = True
+        if holding_at_grasp and not dry_run:
+            ret_ok = _safe_return_holding_to_ready(
+                controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                table_z_m, j1lead_cfg, ops, log=log,
+            )
+        return {
+            "ok": False, "reason": "tray_full", "zone": zone.name,
+            "slot_index": cur_cnt, "held_low": not ret_ok, "returned_ready": ret_ok,
+        }
+
+    slot_idx = cur_cnt % cap
+    closed_inputs = (wrist_cam is not None, K is not None, T_hand_eye is not None, grasp_context is not None)
+    if pcfg.closed_loop.enabled and all(closed_inputs) and not dry_run:
+        img_shape = wrist_image_shape
+        if img_shape is None:
+            cam_cfg = (cfg or {}).get("camera") or {}
+            img_shape = (
+                int(cam_cfg.get("color_height", cam_cfg.get("depth_height", 720)) or 720),
+                int(cam_cfg.get("color_width", cam_cfg.get("depth_width", 1280)) or 1280),
+            )
+        return _execute_closed_loop_place_sequence(
+            controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+            place_state, class_name,
+            zone=zone, slot_idx=slot_idx, cur_cnt=cur_cnt,
+            holding_at_grasp=holding_at_grasp, table_z_m=table_z_m,
+            j1lead_cfg=j1lead_cfg, ops=ops,
+            wrist_cam=wrist_cam, K=np.asarray(K, dtype=np.float64),
+            T_hand_eye=np.asarray(T_hand_eye, dtype=np.float64),
+            wrist_image_shape=(int(img_shape[0]), int(img_shape[1])),
+            grasp_context=grasp_context, log=log, t0=t0,
+        )
+    if pcfg.closed_loop.enabled and any(closed_inputs) and not dry_run:
+        log("[Place][WARN] 闭环放置输入不完整（相机/K/手眼/抓取上下文），拒绝盲放")
+        ret_ok = True
+        if holding_at_grasp:
+            ret_ok = _safe_return_holding_to_ready(
+                controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                table_z_m, j1lead_cfg, ops, log=log,
+            )
+        return {
+            "ok": False, "reason": "missing_closed_loop_inputs", "zone": zone.name,
+            "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
+        }
+
+    ik_check = getattr(ops, "ik_check", None)
+    q_seed_base = None
+    if ik_check is None and hasattr(controller, "_model") and getattr(controller, "_running", False):
+        ik_check = make_controller_ik_check(controller)
+    if controller is not None:
+        try:
+            q_seed_base = read_q_fn(controller)
+        except Exception:
+            q_seed_base = getattr(controller, "_q_target", None)
+
+    plan = build_place_poses(
+        zone,
+        slot_idx,
+        table_z_m=table_z_m,
+        place_cfg=pcfg,
+        grasp_cfg=grasp_cfg,
+        ik_check=ik_check,
+        q_seed_base=q_seed_base,
+    )
+
+    if dry_run:
+        log(
+            f"[Place][dry-run] zone={zone.name} slot={slot_idx} "
+            f"xy=({plan.slot_xy_m[0]:+.3f},{plan.slot_xy_m[1]:+.3f}) "
+            f"z_pre={plan.T_pre_place[2, 3]:.3f} z_place={plan.T_place[2, 3]:.3f} "
+            f"tilt={plan.tilt_deg:.0f}deg ok={plan.ok} ({plan.reason})"
+        )
+        return {
+            "ok": bool(plan.ok), "dry_run": True, "zone": zone.name,
+            "slot_index": slot_idx, "slot_xy_m": plan.slot_xy_m,
+            "tilt_deg": plan.tilt_deg, "reason": plan.reason, "held_low": False,
+        }
+
+    if not plan.ok:
+        log(f"[Place][WARN] 托盘不可达（{plan.reason}），已携物退回 ready，按 U 手动松爪")
+        ret_ok = True
+        if holding_at_grasp:
+            ret_ok = _safe_return_holding_to_ready(
+                controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                table_z_m, j1lead_cfg, ops, log=log,
+            )
+        return {
+            "ok": False, "reason": plan.reason, "zone": zone.name,
+            "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
+        }
+
+    mjv = get_max_joint_vel(cfg)
+    mjk = get_max_joint_jerk(cfg)
+    pre6d = mat4_to_pose6d(plan.T_pre_place)
+    place6d = mat4_to_pose6d(plan.T_place)
+    exit6d = mat4_to_pose6d(plan.T_exit)
+
+    try:
+        # Step 1: carry to T_pre_place
+        estop_ctx_fn(f"Place: carry to {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_carry")
+        carried = False
+        if holding_at_grasp and pcfg.direct_carry_from_grasp:
+            dz_carry = blended_fn(
+                controller, grasp_driver, plan.T_pre_place,
+                max_joint_vel=mjv, table_z_m=table_z_m,
+                vel_scale=pcfg.carry_vel_scale,
+                pregrasp_offset_m=max(0.065, float(zone.tray_wall_m) + 0.035),
+                min_lift_m=max(0.055, float(zone.tray_wall_m) + 0.025),
+                q_seed_fallback=plan.q_pre_seed,
+                trace_tag="place_carry_blended",
+                log_prefix=f"[Place] 直飞托盘 {zone.name}",
+            )
+            carried = dz_carry is not None
+
+        if not carried:
+            if holding_at_grasp:
+                if not _safe_return_holding_to_ready(
+                    controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                    table_z_m, j1lead_cfg, ops, log=log,
+                ):
+                    return {
+                        "ok": False, "reason": "carry_retreat_failed", "zone": zone.name,
+                        "slot_index": slot_idx, "held_low": True, "returned_ready": False,
+                    }
+            carry_mjv = _scale_limit(mjv, pcfg.carry_vel_scale)
+            carry_mjk = _scale_limit(mjk, pcfg.carry_vel_scale)
+            dur_carry = 1.8
+            try:
+                if hasattr(controller, "_model") and grasp_driver is not None:
+                    q_now = read_q_fn(controller)
+                    T_now = grasp_driver.get_tcp_pose()
+                    sd, _ = plan_safe_duration(
+                        controller._model, q_now, T_now, plan.T_pre_place,
+                        nominal_s=1.8, max_joint_vel=carry_mjv,
+                    )
+                    if sd is not None:
+                        dur_carry = sd
+            except Exception:
+                pass
+            if ptp_fn(
+                controller, grasp_driver, plan.T_pre_place,
+                nominal_s=dur_carry, max_joint_vel=carry_mjv,
+                max_joint_jerk=carry_mjk, table_z_m=table_z_m,
+                phase_sync=True, label=f"place-carry:{zone.name}",
+            ):
+                carried = True
+            else:
+                if j1lead_cfg:
+                    rotate_j1_fn(
+                        controller, grasp_driver, j1_needed_rad(plan.slot_xy_m),
+                        j1lead_cfg, max_joint_jerk=mjk, label=f"[place-j1:{zone.name}]",
+                    )
+                if controller.move_to_traj(*pre6d, duration=dur_carry):
+                    wait_motion_fn(controller, dur_carry)
+                    carried = True
+
+        if not carried:
+            log(f"[Place][WARN] 移载至托盘 {zone.name} 失败，已携物退回 ready，按 U 手动松爪")
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+            return {
+                "ok": False, "reason": "carry_failed", "zone": zone.name,
+                "slot_index": slot_idx, "held_low": False, "returned_ready": True,
+            }
+
+        # Step 2: controlled vertical descend T_pre_place -> T_place
+        wait_settle_fn(pcfg.pre_place_settle_s)
+        estop_ctx_fn(f"Place: descend {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_descend")
+        dist_z = abs(float(plan.T_pre_place[2, 3]) - float(plan.T_place[2, 3]))
+        nom_desc = max(
+            float(pcfg.place_descend_min_duration_s),
+            dist_z / float(pcfg.place_descend_lin_vel_m_s),
+        )
+        descended = ptp_fn(
+            controller, grasp_driver, plan.T_place,
+            nominal_s=nom_desc, max_joint_vel=mjv, max_joint_jerk=mjk,
+            max_line_dev_m=float(pcfg.closed_loop.descend_max_line_dev_m),
+            table_z_m=float(table_z_m) + float(zone.tray_bottom_m),
+            phase_sync=False, label=f"place-descend:{zone.name}",
+        )
+        if not descended:
+            if controller.move_to_traj(*place6d, duration=nom_desc):
+                wait_motion_fn(controller, nom_desc)
+                descended = True
+
+        if not descended:
+            log(f"[Place][WARN] 下放至 {zone.name} 失败，不松爪，抬升退回 ready")
+            if controller.move_to_traj(*pre6d, duration=0.8):
+                wait_motion_fn(controller, 0.8)
+            ret_ok = _safe_return_holding_to_ready(
+                controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                table_z_m, j1lead_cfg, ops, log=log,
+            )
+            return {
+                "ok": False, "reason": "place_descend_failed", "zone": zone.name,
+                "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
+            }
+
+        wait_settle_fn(pcfg.place_settle_s)
+
+        # Step 3: release gripper
+        estop_ctx_fn(f"Place: release {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_release")
+        grasp_driver.open_gripper()
+        wait_settle_fn(pcfg.release_settle_s)
+
+        # Step 4: vertical exit above tray wall + blended return to ready
+        estop_ctx_fn(f"Place: exit {zone.name}#{slot_idx}")
+        _trace_mark(grasp_driver, "place_exit")
+        T_ready = _ready_T(ready_cfg)
+        dz_exit = blended_fn(
+            controller, grasp_driver, T_ready,
+            max_joint_vel=mjv, table_z_m=table_z_m,
+            vel_scale=pcfg.exit_vel_scale,
+            pregrasp_offset_m=max(float(zone.tray_wall_m) + float(pcfg.exit_clear_m), 0.085),
+            min_lift_m=max(float(zone.tray_wall_m) + 0.045, 0.065),
+            fold_start_frac=0.85,
+            trace_tag="place_exit_blended",
+            log_prefix=f"[Place] 越壁回位 {zone.name}",
+        )
+        if dz_exit is None:
+            if not controller.move_to_traj(*exit6d, duration=0.8):
+                log(f"[Place][WARN] 越壁抬升失败，保持当前构型")
+                return {
+                    "ok": False, "reason": "place_exit_failed", "zone": zone.name,
+                    "slot_index": slot_idx, "held_low": True, "returned_ready": False,
+                }
+            wait_motion_fn(controller, 0.8)
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+
+        place_state.slot_counts[zone.name] = cur_cnt + 1
+        elapsed = time.monotonic() - t0
+        rec = {
+            "zone": zone.name,
+            "slot_index": slot_idx,
+            "slot_xy_m": [float(plan.slot_xy_m[0]), float(plan.slot_xy_m[1])],
+            "tilt_deg": float(plan.tilt_deg),
+            "class_name": str(class_name),
+            "elapsed_s": round(elapsed, 3),
+        }
+        place_state.history.append(rec)
+        log(
+            f"[Place] 完成 {class_name!r} -> {zone.name}#{slot_idx} "
+            f"xy=({plan.slot_xy_m[0]:+.3f},{plan.slot_xy_m[1]:+.3f}) "
+            f"({elapsed:.2f} s)"
+        )
+        return {
+            "ok": True, "zone": zone.name, "slot_index": slot_idx,
+            "slot_xy_m": plan.slot_xy_m, "tilt_deg": plan.tilt_deg,
+            "elapsed_s": elapsed, "held_low": False,
+        }
+    finally:
+        estop_ctx_fn("idle (live view)")
+
+
+def _fallback_foreground_surface_z(
+    depth_mm: np.ndarray,
+    K: np.ndarray,
+    T_cam2base: np.ndarray,
+    zone_xy_m: tuple[float, float],
+    cl: Any,
+) -> Optional[tuple[float, int]]:
+    """Estimate local support Z from foreground visible points when ~31° cam misses ROI center."""
+    mm = np.asarray(depth_mm)
+    if mm.ndim != 2 or mm.size == 0:
+        return None
+    step = 2 if min(mm.shape) >= 240 else 1
+    sub_mm = mm[::step, ::step]
+    z_m = sub_mm.astype(np.float64) / 1000.0
+    valid = (z_m >= float(cl.min_depth_m)) & (z_m <= float(cl.max_depth_m))
+    vs_s, us_s = np.nonzero(valid)
+    if len(us_s) < 120:
+        return None
+    us = us_s.astype(np.float64) * float(step)
+    vs = vs_s.astype(np.float64) * float(step)
+    pts_cam = _points_m(us, vs, z_m[vs_s, us_s], np.asarray(K, dtype=np.float64))
+    T_cb = np.asarray(T_cam2base, dtype=np.float64)
+    pts_base = pts_cam @ T_cb[:3, :3].T + T_cb[:3, 3]
+    px, py = float(zone_xy_m[0]), float(zone_xy_m[1])
+    dxy = np.hypot(pts_base[:, 0] - px, pts_base[:, 1] - py)
+    r_base = np.hypot(pts_base[:, 0], pts_base[:, 1])
+    fg = (dxy <= 0.28) & (r_base >= 0.14) & (pts_base[:, 2] >= -0.10) & (pts_base[:, 2] <= 0.25)
+    if int(np.count_nonzero(fg)) < 120:
+        return None
+    p_fg = pts_base[fg]
+    zlo = float(np.percentile(p_fg[:, 2], float(cl.surface_percentile) * 100.0))
+    band = p_fg[p_fg[:, 2] <= zlo + 0.014]
+    if len(band) >= 40 and float(np.ptp(band[:, 0])) >= 0.04 and float(np.ptp(band[:, 1])) >= 0.04:
+        try:
+            A = np.column_stack([band[:, 0], band[:, 1], np.ones(len(band), dtype=np.float64)])
+            coef, *_ = np.linalg.lstsq(A, band[:, 2], rcond=None)
+            n = np.array([-float(coef[0]), -float(coef[1]), 1.0], dtype=np.float64)
+            n /= max(1e-9, float(np.linalg.norm(n)))
+            tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(n[2])))))
+            if tilt_deg <= float(cl.max_plane_tilt_deg):
+                z_pred = float(coef[0] * px + coef[1] * py + coef[2])
+                if -0.10 <= z_pred <= 0.25:
+                    return z_pred, int(len(band))
+        except Exception:
+            pass
+    z_band = float(np.median(band[:, 2] if len(band) >= 12 else p_fg[:, 2]))
+    return z_band, int(len(p_fg))
+
+
+def teach_drop_zone_key_p(
+    place_state: Optional[PlaceSessionState],
+    *,
+    wrist_cam: Any,
+    controller: Any,
+    grasp_driver: Any,
+    cfg: dict[str, Any],
+    ready_cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    j1lead_cfg: Any = None,
+    need_ready: bool,
+    j1_soft_active: bool,
+    j1_teach_session: Any,
+    q_ready_orig: Any,
+    ready_override_data: Optional[dict[str, Any]],
+    max_reach: float = 0.65,
+    j1_limits: tuple[float, float] = (-2.8, 2.8),
+    j1_margin_rad: float = 0.14,
+    window_name: str = "Main - Ordinary Grasp",
+    display_scale: float = 0.5,
+    project_root: Optional[Path] = None,
+    ops: Any = None,
+    K: Optional[np.ndarray] = None,
+    T_hand_eye: Optional[np.ndarray] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """P-key interactive drop-zone center/surface teaching with JSON persistence."""
+    out = {
+        "saved": False,
+        "zone": None,
+        "j1_soft_active": j1_soft_active,
+        "j1_teach_session": j1_teach_session,
+        "q_ready_orig": q_ready_orig,
+        "j1_soft_start_t": 0.0,
+        "ready_override_data": ready_override_data,
+    }
+    if place_state is None:
+        log("[P] 抓放模式未启用（请加 --place）")
+        return out
+    if need_ready:
+        log("[P] 机械臂不在待命位——先按 G 回 ready 再教示放置位")
+        return out
+    if controller is None or grasp_driver is None:
+        log("[P] 机械臂未连接——无法教示放置位")
+        return out
+
+    stiffen_fn = getattr(ops, "stiffen_j1_and_update_ready", _stiffen_j1_and_update_ready)
+    mount_fn = getattr(ops, "mount_free_j1", _mount_free_j1)
+    estop_ctx_fn = getattr(ops, "estop_ctx", _estop_ctx)
+    move_ready_g_fn = getattr(ops, "move_ready_g", _move_ready_g)
+    cv = getattr(ops, "cv2", cv2)
+
+    zone_names = list(place_state.active_zones.keys())
+    cur_name = place_state.forced_zone or place_state.place_cfg.default_zone
+    z_idx = zone_names.index(cur_name) if cur_name in zone_names else 0
+    teach_session: Optional[TeachLock] = None
+    table_z_m = float(grasp_cfg.get("table_z_m", 0.0))
+
+    try:
+        if j1_soft_active:
+            ovr, ok = stiffen_fn(
+                j1_teach_session, controller, grasp_driver, cfg, ready_cfg, q_ready_orig,
+            )
+            if ok:
+                ready_override_data = ovr
+            j1_soft_active = False
+            j1_teach_session = None
+
+        estop_ctx_fn("P: teach drop zone")
+        if hasattr(grasp_driver, "_model") and hasattr(grasp_driver, "_arm_group"):
+            from reBotArm_control_py.actuator import load_gravity_compensation_config
+            n = int(getattr(controller, "_n", 6))
+            kin = TeachKinematics.for_arm(grasp_driver._model, n)
+            lo = np.asarray(grasp_driver._model.lowerPositionLimit[:n], dtype=np.float64).copy()
+            hi = np.asarray(grasp_driver._model.upperPositionLimit[:n], dtype=np.float64).copy()
+            teach_session = TeachLock(
+                n_joints=n,
+                kin=kin,
+                hold_kp=np.asarray(grasp_driver._arm_group._mit_kp, dtype=np.float64),
+                hold_kd=np.asarray(grasp_driver._arm_group._mit_kd, dtype=np.float64),
+                params=load_gravity_compensation_config("velocity_lock"),
+                teach_mask=np.asarray(_parse_teach_joints("j1,j2,j3,j4,j5,j6"), dtype=bool),
+                joint_names=tuple(jc.name for jc in grasp_driver._arm_group._jcfgs),
+                joint_lo=lo,
+                joint_hi=hi,
+                joint_limits_rad=(lo, hi),
+                fingertip_beyond_tcp_m=float(grasp_cfg.get("fingertip_beyond_tcp_m", 0.0)),
+                jaw_half_span_m=float(grasp_cfg.get("finger_half_span_m", 0.04)),
+                table_z_fn=lambda _x, _y, _tz=table_z_m: _tz,
+                timeout_s=60.0,
+                log=log,
+            )
+            grasp_driver.attach_teach_lock(teach_session)
+            teach_session.request_begin()
+
+        wall_override_m: dict[str, float] = {}
+        wall_restore_m: dict[str, float] = {}
+        log(
+            f"[P] 拖动手臂将夹爪中心移至托盘 [{zone_names[z_idx]}] 上方："
+            "Tab=切换托盘  W=围墙/无墙  Enter=保存并回 ready  Esc=取消"
+        )
+        while True:
+            _estop_check()
+            if wrist_cam is not None:
+                c_bgr, _ = wrist_cam.get_frame()
+                if c_bgr is not None:
+                    vis = c_bgr.copy()
+                    z_cur = zone_names[z_idx]
+                    z_wall = wall_override_m.get(z_cur, float(place_state.active_zones[z_cur].tray_wall_m))
+                    cv.putText(
+                        vis,
+                        f"TEACH PLACE [{z_cur}] wall={z_wall * 1000.0:.0f}mm  Tab=switch W=wall/free Enter=save Esc=cancel",
+                        (10, 32), cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
+                    )
+                    if display_scale != 1.0:
+                        vis = cv.resize(vis, None, fx=display_scale, fy=display_scale,
+                                        interpolation=cv.INTER_AREA)
+                    cv.imshow(window_name, vis)
+            k = cv.waitKey(30) & 0xFF
+            if k == 9 and len(zone_names) > 1:
+                z_idx = (z_idx + 1) % len(zone_names)
+                log(f"[P] 切换教示托盘 -> {zone_names[z_idx]}")
+            elif k in (ord("w"), ord("W")):
+                z_cur = zone_names[z_idx]
+                cur_wall = wall_override_m.get(z_cur, float(place_state.active_zones[z_cur].tray_wall_m))
+                if cur_wall <= 1e-9:
+                    new_wall = float(wall_restore_m.get(z_cur, 0.035))
+                    wall_override_m[z_cur] = new_wall
+                    log(f"[P] {z_cur} 恢复围墙托盘 wall={new_wall * 1000.0:.0f}mm")
+                else:
+                    wall_restore_m[z_cur] = cur_wall
+                    wall_override_m[z_cur] = 0.0
+                    log(f"[P] {z_cur} 切换为无围墙平面放置区 wall=0mm")
+            elif k in (27, ord("q"), ord("Q")):
+                if teach_session is not None and teach_session.active:
+                    teach_session.request_abort("esc")
+                log("[P] 已取消托盘教示")
+                break
+            elif k in (13, 10):
+                if teach_session is not None and teach_session.active:
+                    ans = teach_session.request_finish()
+                    if ans == "not_locked":
+                        log("[P] 手臂仍在移动，请松手静止后再按 Enter")
+                        continue
+                    deadline = time.monotonic() + float(getattr(teach_session, "_transition_duration", 0.5)) + 1.5
+                    while teach_session.active and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    grasp_driver.attach_teach_lock(None)
+                    teach_session = None
+
+                T_tcp = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64)
+                px, py = float(T_tcp[0, 3]), float(T_tcp[1, 3])
+                reach = math.hypot(px, py)
+                margin = j1_reach_margin_rad((px, py), float(j1_limits[0]), float(j1_limits[1]))
+                if (max_reach > 0.0 and reach > max_reach) or reach < 0.12 or margin < j1_margin_rad:
+                    log(
+                        f"[P][WARN] 当前位置 xy=({px:+.3f},{py:+.3f}) r={reach:.3f}m "
+                        f"J1_margin={math.degrees(margin):.1f}° 超出可达范围，未保存"
+                    )
+                    break
+
+                zname = zone_names[z_idx]
+                old_z = place_state.active_zones[zname]
+                taught_wall_m = float(wall_override_m.get(zname, float(old_z.tray_wall_m)))
+                probe_z = replace(old_z, xy_base_m=(px, py), tray_wall_m=taught_wall_m, source="taught")
+                measured_surface_z = old_z.surface_z_m
+                if wrist_cam is not None and K is not None and T_hand_eye is not None:
+                    try:
+                        _cteach, dteach = _read_latest_wrist_frame(wrist_cam)
+                        if dteach is not None:
+                            K_arr = np.asarray(K, dtype=np.float64)
+                            T_cam2base_teach = compose_cam_to_base_transform(T_tcp, np.asarray(T_hand_eye, dtype=np.float64), cfg)
+                            dec = analyze_place_depth(
+                                dteach,
+                                K_arr,
+                                T_cam2base_teach,
+                                probe_z,
+                                place_cfg=place_state.place_cfg,
+                                preferred_xy_m=(px, py),
+                                surface_hint_z_m=None,
+                            )
+                            if dec.z_surface_m is not None and dec.coverage >= place_state.place_cfg.closed_loop.min_coverage:
+                                measured_surface_z = float(dec.z_surface_m)
+                                log(f"[P] 腕部深度示教表面高度 z_surface={measured_surface_z:+.4f}m coverage={dec.coverage:.2f}")
+                            else:
+                                fg = _fallback_foreground_surface_z(
+                                    dteach, K_arr, T_cam2base_teach, (px, py), place_state.place_cfg.closed_loop,
+                                )
+                                if fg is not None:
+                                    measured_surface_z = float(fg[0])
+                                    log(
+                                        f"[P] 正下方视场覆盖不足({dec.coverage:.2f})，启用前景桌面拟合 "
+                                        f"z_surface={measured_surface_z:+.4f}m pts={fg[1]}"
+                                    )
+                                else:
+                                    log(
+                                        "[P][WARN] 腕部深度表面高度不可信（前景桌面点不足，建议后退约 15 cm 再按 Enter 重试），"
+                                        "保留原 surface_z_m（未写死 0）"
+                                    )
+                    except Exception as exc:
+                        log(f"[P][WARN] 表面高度示教测量失败（{exc}），保留原 surface_z_m")
+                new_z = DropZone(
+                    name=old_z.name,
+                    xy_base_m=(px, py),
+                    tray_wall_m=taught_wall_m,
+                    tray_bottom_m=old_z.tray_bottom_m,
+                    exclude_radius_m=old_z.exclude_radius_m,
+                    exclude_half_xy_m=old_z.exclude_half_xy_m,
+                    grid_shape=old_z.grid_shape,
+                    slot_spacing_m=old_z.slot_spacing_m,
+                    yaw_rad=old_z.yaw_rad,
+                    match_keywords=old_z.match_keywords,
+                    source="taught",
+                    surface_z_m=measured_surface_z,
+                )
+                zones_path = resolve_zones_path(place_state.place_cfg.zones_file, project_root)
+                saved_to = save_taught_zone(zones_path, new_z)
+                place_state.active_zones[zname] = new_z
+                place_state.slot_counts[zname] = 0
+                out["saved"] = True
+                out["zone"] = zname
+                surf_txt = "None" if new_z.surface_z_m is None else f"{new_z.surface_z_m:+.4f}m"
+                log(
+                    f"[P] 放置区 [{zname}] 已更新 xy=({px:+.3f},{py:+.3f})m "
+                    f"wall={new_z.tray_wall_m * 1000.0:.0f}mm surface_z={surf_txt} -> {saved_to}"
+                )
+                break
+
+        if teach_session is not None:
+            deadline = time.monotonic() + 2.0
+            while teach_session.active and time.monotonic() < deadline:
+                time.sleep(0.01)
+            grasp_driver.attach_teach_lock(None)
+            teach_session = None
+
+        if not need_ready:
+            move_ready_g_fn(
+                controller, grasp_driver, ready_cfg, j1lead_cfg,
+                max_joint_jerk=get_max_joint_jerk(cfg),
+            )
+    finally:
+        if teach_session is not None and grasp_driver is not None:
+            grasp_driver.attach_teach_lock(None)
+        estop_ctx_fn("idle (live view)")
+        if not need_ready:
+            j1_teach_session, q_ready_orig, j1_soft_start_t = mount_fn(
+                controller, grasp_driver, grasp_cfg, log=log,
+            )
+            j1_soft_active = True
+            out["j1_soft_start_t"] = j1_soft_start_t
+
+    out.update(
+        j1_soft_active=j1_soft_active,
+        j1_teach_session=j1_teach_session,
+        q_ready_orig=q_ready_orig,
+        ready_override_data=ready_override_data,
+    )
+    return out
+
+
+def refresh_dynamic_drop_zones(
+    place_state: PlaceSessionState,
+    *,
+    global_cam_session: Any,
+    model: Any,
+    yolo_opts: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    j1_limits: tuple[float, float],
+    j1_margin_rad: float,
+    wrist_grasps: Optional[Sequence[Any]] = None,
+    T_cam2base: Optional[np.ndarray] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Refresh dynamic tray positions via global camera first, then wrist fallback."""
+    pcfg = place_state.place_cfg
+    dyn_zones: list[DropZone] = []
+
+    if (
+        global_cam_session is not None
+        and getattr(global_cam_session, "bridge", None) is not None
+        and getattr(global_cam_session, "intr", None) is not None
+        and model is not None
+    ):
+        g_bgr, _gts, _gerr = global_cam_session.cam.latest()
+        if g_bgr is not None:
+            g_intr = gcb.adapt_intrinsics_to_frame(global_cam_session.intr, g_bgr.shape[:2], log=log)
+            g_res = predict_global_frame(model, g_bgr, yolo_opts, global_cam_session.cfg, use_fp16=False)
+            z_plane = _global_z_plane_m(global_cam_session, grasp_cfg)
+            dyn_zones = detect_dynamic_trays_from_global(
+                g_res,
+                g_intr,
+                global_cam_session.bridge.T_global2base,
+                z_plane_m=z_plane,
+                place_cfg=pcfg,
+                j1_limits=j1_limits,
+                j1_margin_rad=j1_margin_rad,
+            )
+
+    if not dyn_zones and wrist_grasps and T_cam2base is not None:
+        dyn_zones = detect_dynamic_trays_from_wrist(
+            wrist_grasps,
+            T_cam2base,
+            place_cfg=pcfg,
+            j1_limits=j1_limits,
+            j1_margin_rad=j1_margin_rad,
+        )
+
+    if dyn_zones:
+        updated: list[str] = []
+        for dz in dyn_zones:
+            old = place_state.active_zones.get(dz.name)
+            if old is not None:
+                shift = math.hypot(dz.xy_base_m[0] - old.xy_base_m[0], dz.xy_base_m[1] - old.xy_base_m[1])
+                if shift > 0.06:
+                    place_state.slot_counts[dz.name] = 0
+                    log(f"[Place][Dyn] {dz.name} 漂移 {shift * 1000.0:.0f}mm > 60mm，槽位计数清零")
+            place_state.active_zones[dz.name] = dz
+            updated.append(dz.name)
+        return {"ok": True, "source": dyn_zones[0].source, "updated": updated}
+
+    if pcfg.dynamic_vision.fallback_static:
+        log("[Place][Dyn] 未检出视觉托盘，回退静态放置位")
+        return {"ok": True, "source": "fallback_static", "updated": []}
+    log("[Place][Dyn][WARN] 未检出视觉托盘且 fallback_static=false，拒绝盲放")
+    return {"ok": False, "source": "none", "updated": []}
+
+
+def run_auto_clear_loop(
+    *,
+    place_state: PlaceSessionState,
+    run_grasp_round: Callable[..., dict[str, Any]],
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    j1lead_cfg: Any = None,
+    estop: Any = None,
+    cam: Any = None,
+    window_name: str = "",
+    display_scale: float = 0.5,
+    global_cam_session: Any = None,
+    model: Any = None,
+    yolo_opts: Optional[dict[str, Any]] = None,
+    j1_limits: tuple[float, float] = (-2.8, 2.8),
+    j1_margin_rad: float = 0.14,
+    need_ready: bool = False,
+    j1_soft_active: bool = False,
+    j1_teach_session: Any = None,
+    q_ready_orig: Any = None,
+    ready_override_data: Optional[dict[str, Any]] = None,
+    dry_run: bool = False,
+    args_log: bool = False,
+    project_root: Optional[Path] = None,
+    ops: Any = None,
+    cv2_mod: Any = None,
+    wrist_K: Optional[np.ndarray] = None,
+    T_hand_eye: Optional[np.ndarray] = None,
+    wrist_image_shape: Optional[tuple[int, int]] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Tier-3 continuous Pick-and-Place auto-clear loop until desk empty / Esc / cap."""
+    pcfg = place_state.place_cfg
+    ac = pcfg.auto_clear
+    stiffen_fn = getattr(ops, "stiffen_j1_and_update_ready", _stiffen_j1_and_update_ready)
+    mount_fn = getattr(ops, "mount_free_j1", _mount_free_j1)
+    estop_recover_fn = getattr(ops, "estop_recover", _estop_recover)
+    cv = cv2_mod or (getattr(ops, "cv2", None) if ops is not None else None) or cv2
+
+    j1_soft_start_t = 0.0
+    if j1_soft_active:
+        ovr, ok = stiffen_fn(
+            j1_teach_session, controller, grasp_driver, cfg, ready_cfg, q_ready_orig,
+        )
+        if ok:
+            ready_override_data = ovr
+        j1_soft_active = False
+        j1_teach_session = None
+
+    if need_ready:
+        log("[AutoClear] 机械臂不在 ready 位，先按 G 回 ready 再试")
+        return {
+            "stop_reason": "need_ready", "cycles": 0, "placed": 0, "elapsed_s": 0.0,
+            "records": [], "need_ready": True, "j1_soft_active": False,
+            "j1_teach_session": None, "q_ready_orig": q_ready_orig,
+            "j1_soft_start_t": j1_soft_start_t, "ready_override_data": ready_override_data,
+        }
+
+    t_start = time.monotonic()
+    cycles = 0
+    placed = 0
+    consec_fail = 0
+    records: list[dict[str, Any]] = []
+    stop_reason = "completed"
+    held_low_any = False
+
+    def _check_cancel() -> bool:
+        nonlocal stop_reason
+        if estop is not None and getattr(estop, "latched", False):
+            stop_reason = "estop"
+            return True
+        if cv is not None and hasattr(cv, "waitKey"):
+            try:
+                k = cv.waitKey(1) & 0xFF
+                if k in (27, ord("q"), ord("Q")):
+                    stop_reason = "operator_cancel"
+                    return True
+            except Exception:
+                pass
+        return False
+
+    try:
+        if pcfg.mode == "dynamic" and model is not None:
+            dyn0 = refresh_dynamic_drop_zones(
+                place_state,
+                global_cam_session=global_cam_session,
+                model=model,
+                yolo_opts=yolo_opts or {},
+                grasp_cfg=grasp_cfg,
+                j1_limits=j1_limits,
+                j1_margin_rad=j1_margin_rad,
+                log=log,
+            )
+            if not dyn0.get("ok"):
+                stop_reason = "no_dynamic_tray"
+                return {
+                    "stop_reason": stop_reason, "cycles": 0, "placed": 0,
+                    "elapsed_s": time.monotonic() - t_start, "records": records,
+                    "need_ready": need_ready, "j1_soft_active": j1_soft_active,
+                    "j1_teach_session": j1_teach_session, "q_ready_orig": q_ready_orig,
+                    "j1_soft_start_t": j1_soft_start_t, "ready_override_data": ready_override_data,
+                }
+
+        log(f"[AutoClear] 启动连续清桌（mode={pcfg.mode}, max_cycles={ac.max_cycles}）——按 Esc/Q/Ctrl+Space 随时中止")
+        while True:
+            if _check_cancel():
+                break
+            if cycles >= int(ac.max_cycles):
+                stop_reason = "max_cycles"
+                break
+            if consec_fail >= int(ac.max_consecutive_failures):
+                stop_reason = "max_consecutive_failures"
+                break
+
+            if cycles > 0 and pcfg.mode == "dynamic" and pcfg.dynamic_vision.refresh_each_cycle and model is not None:
+                dyn_r = refresh_dynamic_drop_zones(
+                    place_state,
+                    global_cam_session=global_cam_session,
+                    model=model,
+                    yolo_opts=yolo_opts or {},
+                    grasp_cfg=grasp_cfg,
+                    j1_limits=j1_limits,
+                    j1_margin_rad=j1_margin_rad,
+                    log=log,
+                )
+                if not dyn_r.get("ok"):
+                    stop_reason = "no_dynamic_tray"
+                    break
+
+            cycles += 1
+            gres = run_grasp_round(skip_return_ready=not dry_run, remount_free_j1_on_done=False)
+            need_ready = bool(gres.get("need_ready", need_ready))
+            if gres.get("ready_override_data") is not None:
+                ready_override_data = gres["ready_override_data"]
+            st = str(gres.get("status", ""))
+
+            if st == "quit":
+                stop_reason = "operator_quit"
+                break
+            if st == "estop" or gres.get("estop_triggered"):
+                stop_reason = "estop"
+                records.append({"cycle": cycles, "stage": "grasp", "status": "estop"})
+                break
+            if st == "no_target":
+                stop_reason = "desk_cleared"
+                log(
+                    f"[AutoClear] 桌面已清空！共成功抓放 {placed}/{cycles - 1} 件，"
+                    f"总耗时 {time.monotonic() - t_start:.1f} s"
+                )
+                break
+            if gres.get("held_low"):
+                held_low_any = True
+                need_ready = True
+                stop_reason = "held_low"
+                records.append({"cycle": cycles, "stage": "grasp", "status": "held_low"})
+                break
+
+            if dry_run and st in ("found", "ok", "dry_run"):
+                pres = execute_place_sequence(
+                    controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
+                    place_state, str(gres.get("class_name", "")),
+                    holding_at_grasp=False,
+                    table_z_m=float(gres.get("table_z_m", grasp_cfg.get("table_z_m", 0.0))),
+                    j1lead_cfg=j1lead_cfg, dry_run=True, ops=ops, log=log,
+                )
+                records.append({"cycle": cycles, "stage": "dry_run", "status": "ok" if pres["ok"] else "failed"})
+                if pres["ok"]:
+                    placed += 1
+                stop_reason = "dry_run"
+                break
+
+            if not gres.get("grasp_ok"):
+                consec_fail += 1
+                log(
+                    f"[AutoClear][WARN] 第 {cycles} 轮抓取未成功 (status={st})，"
+                    f"连续失败 {consec_fail}/{ac.max_consecutive_failures}"
+                )
+                records.append({"cycle": cycles, "stage": "grasp", "status": st or "failed"})
+                continue
+
+            try:
+                pres = execute_place_sequence(
+                    controller,
+                    grasp_driver,
+                    ready_cfg,
+                    cfg,
+                    grasp_cfg,
+                    place_state,
+                    str(gres.get("class_name", "")),
+                    holding_at_grasp=bool(gres.get("holding_at_grasp", False)),
+                    table_z_m=float(gres.get("table_z_m", grasp_cfg.get("table_z_m", 0.0))),
+                    j1lead_cfg=j1lead_cfg,
+                    dry_run=dry_run,
+                    ops=ops,
+                    wrist_cam=cam,
+                    K=wrist_K,
+                    T_hand_eye=T_hand_eye,
+                    wrist_image_shape=wrist_image_shape,
+                    grasp_context=gres.get("place_grasp_context"),
+                    log=log,
+                )
+            except EStopAbort:
+                need_ready = not estop_recover_fn(
+                    estop, controller, cam, window_name, display_scale,
+                )
+                stop_reason = "estop"
+                records.append({"cycle": cycles, "stage": "place", "status": "estop"})
+                break
+
+            if not pres.get("ok"):
+                consec_fail += 1
+                if pres.get("held_low"):
+                    held_low_any = True
+                    need_ready = True
+                stop_reason = f"place_failed:{pres.get('reason', 'unknown')}"
+                records.append({
+                    "cycle": cycles, "stage": "place", "status": "failed",
+                    "reason": pres.get("reason"),
+                })
+                log(f"[AutoClear][WARN] 放置失败（{pres.get('reason')}），中止连续清桌以保障安全")
+                break
+
+            placed += 1
+            consec_fail = 0
+            records.append({
+                "cycle": cycles,
+                "stage": "done",
+                "status": "ok",
+                "class_name": str(gres.get("class_name", "")),
+                "zone": pres.get("zone"),
+                "slot_index": pres.get("slot_index"),
+                "elapsed_s": pres.get("elapsed_s"),
+            })
+
+            deadline = time.monotonic() + float(ac.inter_cycle_settle_s)
+            while time.monotonic() < deadline:
+                if _check_cancel():
+                    break
+                time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+            if stop_reason in ("estop", "operator_cancel"):
+                break
+    finally:
+        elapsed_total = time.monotonic() - t_start
+        if args_log:
+            try:
+                base_dir = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+                out_dir = base_dir / "Log" / "place"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                log_path = out_dir / f"{stamp}_auto_clear.json"
+                log_path.write_text(
+                    json.dumps({
+                        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "stop_reason": stop_reason,
+                        "cycles": cycles,
+                        "placed": placed,
+                        "elapsed_s": round(elapsed_total, 3),
+                        "slot_counts": dict(place_state.slot_counts),
+                        "records": records,
+                    }, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                log(f"[AutoClear][Log] 汇总日志已保存 -> {log_path}")
+            except Exception as exc:
+                log(f"[AutoClear][WARN] 汇总日志写入失败（{exc}）")
+        if not need_ready and not held_low_any and controller is not None and grasp_driver is not None:
+            j1_teach_session, q_ready_orig, j1_soft_start_t = mount_fn(
+                controller, grasp_driver, grasp_cfg, log=log,
+            )
+            j1_soft_active = True
+
+    return {
+        "stop_reason": stop_reason,
+        "cycles": cycles,
+        "placed": placed,
+        "elapsed_s": time.monotonic() - t_start,
+        "records": records,
+        "need_ready": need_ready,
+        "j1_soft_active": j1_soft_active,
+        "j1_teach_session": j1_teach_session,
+        "q_ready_orig": q_ready_orig,
+        "j1_soft_start_t": j1_soft_start_t,
+        "ready_override_data": ready_override_data,
+    }

@@ -395,12 +395,9 @@ class OneshotSideIsolationTests(unittest.TestCase):
         run_top_wrap_retry = bool(vs_cfg.enabled and not att_non_top)
         self.assertTrue(run_s6_servo)
         self.assertFalse(run_top_wrap_retry)
-        # P4 decoupling: an iterative top-level mode must NOT switch the
-        # --side S6 off — eff_vs_cfg forces oneshot for non-top.
-        vs_iter = parse_servo_config({**vs_raw, "mode": "iterative"})
-        self.assertTrue(bool(
-            vs_iter.enabled
-            and (not att_non_top or vs_iter.oneshot_non_top)))
+        # 20261130-03 T1: legacy iterative mode is rejected fail-closed.
+        with self.assertRaises(ServoConfigError):
+            parse_servo_config({**vs_raw, "mode": "iterative"})
         # top family keeps the full legacy stack
         att_top = bool(True and not servo_allowed(att_cfg, "top"))
         self.assertFalse(att_top)

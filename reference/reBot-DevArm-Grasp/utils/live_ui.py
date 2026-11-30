@@ -761,12 +761,6 @@ def prepare_live_startup(
     validate_side_gates_fn: Callable[[Any, dict[str, Any]], int],
 ) -> Optional[dict[str, Any]]:
     """Validate CLI flags, backends, --side gates, workspace, and open wrist camera object."""
-    if args.ik and (args.stop or args.teach):
-        print("[Error] --IK cannot be combined with --stop/--teach")
-        return None
-    if args.side and args.ik:
-        print("[Error] --side cannot be combined with --IK (--IK has its own flow)")
-        return None
     if args.side_bias is not None and not args.side:
         print("[Error] --side-bias only applies together with --side")
         return None
@@ -778,6 +772,12 @@ def prepare_live_startup(
         return None
     if args.teach:
         args.stop = True
+    eff_place = bool(getattr(args, "place", False) or getattr(args, "auto_clear", False))
+    if getattr(args, "auto_clear", False) and hasattr(args, "place"):
+        args.place = True
+    if eff_place and (args.stop or args.teach):
+        print("[Error] --place / --auto-clear cannot be combined with --stop or --teach")
+        return None
     try:
         teach_mask = ops.parse_teach_joints(args.teach_joints)
     except ValueError as exc:
@@ -787,6 +787,79 @@ def prepare_live_startup(
     cfg = ops.load_config(ops.project_root / args.config)
     mt = cfg.setdefault("robot", {}).setdefault("motion_trace", {})
     mt["enabled"] = bool(args.log or args.observe_log)
+
+    # 20261130-03 T3: wire scene_3d.rust_backend and pick_and_place.closed_loop.rust_backend
+    # (opt-in, default false, fail-closed on missing wheel/ABI/exports or --no-estop).
+    # estop.rust_guard.enabled remains permanently reserved for the L5 offline checker.
+    if getattr(args, "scene_3d_rust", False):
+        if not (bool(getattr(args, "scene_3d", False)) or bool((cfg.get("scene_3d") or {}).get("enabled", False))):
+            print("[Error] --scene-3d-rust only applies together with --scene-3d")
+            return None
+        cfg.setdefault("scene_3d", {})["rust_backend"] = True
+    if getattr(args, "place_rust", False):
+        if not eff_place:
+            print("[Error] --place-rust only applies together with --place or --auto-clear")
+            return None
+        _pp_mut = cfg.setdefault("pick_and_place", {})
+        if isinstance(_pp_mut, dict):
+            _pp_mut.setdefault("closed_loop", {})["rust_backend"] = True
+
+    _s3d_sec = cfg.get("scene_3d") or {}
+    _pp_sec = cfg.get("pick_and_place") or {}
+    _pp_cl = (_pp_sec.get("closed_loop") or {}) if isinstance(_pp_sec, dict) else {}
+    _estop_sec = cfg.get("estop") or {}
+    _estop_rg = (_estop_sec.get("rust_guard") or {}) if isinstance(_estop_sec, dict) else {}
+    _rust_specs = (
+        ("scene_3d.rust_backend", _s3d_sec, "rust_backend"),
+        ("pick_and_place.closed_loop.rust_backend", _pp_cl, "rust_backend"),
+        ("estop.rust_guard.enabled", _estop_rg, "enabled"),
+    )
+    rust_bad = []
+    rust_enabled = []
+    rust_guard_on = False
+    for _name, _sec, _key in _rust_specs:
+        if isinstance(_sec, dict) and _key in _sec:
+            _val = _sec[_key]
+            if not isinstance(_val, bool):
+                rust_bad.append(f"{_name}={_val!r}")
+            elif _val:
+                if _name == "estop.rust_guard.enabled":
+                    rust_guard_on = True
+                else:
+                    rust_enabled.append(_name)
+    if rust_bad:
+        print(
+            "[Error] Rust flag(s) must be booleans (true/false): "
+            f"{', '.join(rust_bad)}."
+        )
+        return None
+    if rust_guard_on:
+        print(
+            "[Error] estop.rust_guard.enabled is reserved for offline L5 checks "
+            "(scripts/checks/estop_offline_check.py --rust-guard) and must stay false."
+        )
+        return None
+    if rust_enabled:
+        estop_off = bool(getattr(args, "no_estop", False)) or (
+            isinstance(_estop_sec, dict) and _estop_sec.get("enabled") is False
+        )
+        if estop_off:
+            print(
+                f"[Error] Rust backend(s) {', '.join(rust_enabled)} cannot run with "
+                "--no-estop or estop.enabled=false."
+            )
+            return None
+        try:
+            from rust_core import require_rust_core  # noqa: PLC0415
+
+            _rc = require_rust_core()
+            print(
+                f"[Rust] active={', '.join(rust_enabled)} "
+                f"core={getattr(_rc, '__version__', '?')} abi={getattr(_rc, '__abi__', '?')}"
+            )
+        except Exception as exc:
+            print(f"[Error] Rust backend requested ({', '.join(rust_enabled)}) but rust_core unavailable: {exc}")
+            return None
 
     try:
         from utils import cpp_backend as _cppb
@@ -819,6 +892,30 @@ def prepare_live_startup(
         )
 
     if validate_side_gates_fn(args, cfg) != 0:
+        return None
+
+    raw_pp = dict(cfg.get("pick_and_place") or {})
+    place_mode_arg = getattr(args, "place_mode", None)
+    forced_zone = getattr(args, "place_zone", None)
+    if eff_place:
+        raw_pp["enabled"] = True
+    if place_mode_arg is not None:
+        raw_pp["mode"] = str(place_mode_arg)
+    if forced_zone is not None:
+        raw_pp["default_zone"] = str(forced_zone)
+    if eff_place or place_mode_arg is not None or forced_zone is not None:
+        cfg["pick_and_place"] = raw_pp
+    try:
+        from utils.place_plan import parse_place_config
+        place_cfg = parse_place_config(cfg, project_root=ops.project_root)
+    except ValueError as exc:
+        print(f"[Error] {exc}")
+        return None
+    if forced_zone is not None and str(forced_zone) not in place_cfg.zones:
+        print(
+            f"[Error] --place-zone={forced_zone!r} unknown; "
+            f"available zones: {sorted(place_cfg.zones)}"
+        )
         return None
 
     try:
@@ -878,7 +975,7 @@ def prepare_live_startup(
                 f"[Cam] 分辨率已改为 {_cw}x{_ch}@{_cfps}，cam.open() 后将按真实内参 K "
                 "在内存中自动换算 S6 finger_gap_px"
             )
-    print(f"=== Camera: {cam_cfg.get('type')} ===")
+    print(f"=== Camera config key: {cam_cfg.get('type')} ===")
     cam = ops.make_camera(cfg)
     if args.cam_align is not None and hasattr(cam, "set_align_mode"):
         cam.set_align_mode(args.cam_align)
@@ -896,6 +993,58 @@ def prepare_live_startup(
                 "融合可能拒切并回退 S6/S7"
             )
 
+    # 20261128-02 VLM advisor: parse ALWAYS (illegal config fails closed
+    # before power); --vlm activates the client + one non-blocking health
+    # probe. require_server_on_startup=true + unreachable -> refuse power.
+    vlm_cfg = None
+    vlm_client = None
+    try:
+        from utils.grasp_vlm_advisor import (
+            OllamaGraspAdvisorClient, parse_vlm_advisor_config)
+        vlm_cfg = parse_vlm_advisor_config(cfg)
+    except Exception as exc:
+        print(f"[Error] vlm_advisor 配置非法: {exc}")
+        return None
+    if getattr(args, "vlm", False) and vlm_cfg is not None:
+        _vmode = getattr(args, "vlm_mode", None)
+        if _vmode:
+            vlm_cfg.mode = str(_vmode)
+        vlm_client = OllamaGraspAdvisorClient(vlm_cfg)
+        _vok, _vmsg = vlm_client.health_check()
+        if _vok:
+            print(f"[VLM] advisor online: {_vmsg} (mode={vlm_cfg.mode})")
+        elif vlm_cfg.require_server_on_startup:
+            print(f"[Error] --vlm 本地 VLM 服务不可达（{_vmsg}）"
+                  " 且 require_server_on_startup=true，拒绝上电")
+            return None
+        else:
+            print(f"[VLM][WARN] 本地服务未连通（{_vmsg}），"
+                  "将自动退回纯几何选解")
+
+    # 20261128-05 Rev.1 scene_3d: always validate BEFORE motor power (fail-closed).
+    scene_3d_cfg = None
+    try:
+        from utils.scene_3d import parse_scene_3d_config
+        scene_3d_cfg = parse_scene_3d_config(cfg)
+    except Exception as exc:
+        print(f"[Error] scene_3d 配置非法: {exc}")
+        return None
+    # 20261129-02: opt-in Orbbec SDK native depth filter chain (Spatial +
+    # Temporal + HoleFilling) BEFORE cam.open() in main(); runtime hot-toggle
+    # stays available through the 3D viewer. Default off -> bitwise unchanged.
+    _s3d_on = bool(getattr(args, "scene_3d", False)) or bool(
+        scene_3d_cfg is not None and scene_3d_cfg.enabled
+    )
+    _s3d_sdk = bool(getattr(scene_3d_cfg, "sdk_depth_filters", False)) or bool(
+        (cfg.get("camera") or {}).get("depth_filters", False)
+    )
+    if _s3d_on and _s3d_sdk and hasattr(cam, "set_depth_filters"):
+        try:
+            cam.set_depth_filters(True)
+            print("[Scene3D] 奥比 SDK 三联深度滤波已预设（cam.open() 时挂载 "
+                  "SpatialAdvancedFilter+TemporalFilter+HoleFillingFilter）")
+        except Exception as exc:
+            print(f"[Scene3D][WARN] SDK 深度滤波挂载失败（降级原始深度）: {exc}")
     return {
         "cfg": cfg,
         "teach_mask": teach_mask,
@@ -907,7 +1056,50 @@ def prepare_live_startup(
         "ready_cfg": ready_cfg,
         "cam_cfg": cam_cfg,
         "cam": cam,
+        "place_cfg": place_cfg,
+        "vlm_cfg": vlm_cfg,
+        "vlm_client": vlm_client,
+        "scene_3d_cfg": scene_3d_cfg,
     }
+
+
+def draw_vlm_hud(disp: np.ndarray, vlm_state_txt: str,
+                 cv2_mod: Any = None) -> None:
+    """ASCII-only VLM status strip for the preview window (Chinese thought
+    is printed to the terminal instead — putText would mojibake it)."""
+    cv = cv2_mod if cv2_mod is not None else cv2
+    if disp is None or not vlm_state_txt:
+        return
+    txt = str(vlm_state_txt).encode("ascii", "replace").decode("ascii")
+    try:
+        cv.putText(disp, txt, (10, max(18, int(disp.shape[0]) - 36)),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+    except Exception:
+        pass
+
+
+def draw_vlm_target_overlay(disp: np.ndarray,
+                            bbox_xyxy: Optional[tuple[int, int, int, int]],
+                            label: str = "TARGET",
+                            cv2_mod: Any = None) -> None:
+    """Highlight the VLM semantically locked candidate box in cyan-yellow."""
+    cv = cv2_mod if cv2_mod is not None else cv2
+    if disp is None or bbox_xyxy is None or len(bbox_xyxy) < 4:
+        return
+    try:
+        h, w = int(disp.shape[0]), int(disp.shape[1])
+        x1 = max(0, min(w - 1, int(bbox_xyxy[0])))
+        y1 = max(0, min(h - 1, int(bbox_xyxy[1])))
+        x2 = max(0, min(w - 1, int(bbox_xyxy[2])))
+        y2 = max(0, min(h - 1, int(bbox_xyxy[3])))
+        if x2 <= x1 or y2 <= y1:
+            return
+        cv.rectangle(disp, (x1, y1), (x2, y2), (255, 255, 0), 3)
+        txt = str(label or "TARGET").encode("ascii", "replace").decode("ascii")
+        cv.putText(disp, txt, (x1, max(18, y1 - 8)),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2, cv.LINE_AA)
+    except Exception:
+        pass
 
 
 def inspect_opened_camera(
@@ -918,6 +1110,9 @@ def inspect_opened_camera(
 ) -> Optional[np.ndarray]:
     """Validate color/depth alignment dimensions and scale S6 anchors by actual K."""
     K = cam.K.astype(np.float32)
+    device_name = getattr(cam, "device_name", None)
+    if isinstance(device_name, str) and device_name:
+        print(f"[Camera] SDK device: {device_name}")
     meta0 = getattr(cam, "last_frame_meta", None) or {}
     c_shape = meta0.get("color_shape")
     d_shape = meta0.get("depth_shape")

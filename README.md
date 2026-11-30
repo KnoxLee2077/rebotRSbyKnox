@@ -5,6 +5,11 @@ reBot Arm B601-RS（散件组装）项目仓库。**主开发线在 `reference/r
 上游快照按 `provenance/upstream-lock.json` 逐字节校验；本机适配全部登记在
 `scripts/verify_sources.py` 的 `ALLOWED_LOCAL_MODS` 与其头部新文件目录里。
 
+本机腕部相机是 **Orbbec Gemini 305**。`orbbec_gemini2` 是沿用的驱动、配置键和
+标定目录名，不是硬件型号。运行时以 SDK 报告的设备名为准。该驱动的 `K` 来自当前
+彩色流的 SDK `rgb_intrinsic`，`intrinsics.npz` 仅用于读取畸变系数 `D`，手眼外参仍
+从主项目的 `config/calibration/orbbec_gemini2/hand_eye.npz` 读取。
+
 ## 布局
 
 | 目录 | 内容 |

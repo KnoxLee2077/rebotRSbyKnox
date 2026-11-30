@@ -505,8 +505,16 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
   const pinocchio::SE3 T_cur(fk(qa));
   Eigen::VectorXd q_lift;
   double dz_lift = 0.0;
+  const bool sing_guard =
+      cfg.max_lift_j2_inc_deg > 0.0 || cfg.max_lift_j3_inc_deg > 0.0;
   const double probe = std::max(cfg.pregrasp_offset_m, 0.065);
-  for (double dz = probe; dz >= cfg.min_lift_m - 1e-9;
+  const double probe_floor =
+      sing_guard
+          ? std::min(cfg.min_lift_m, std::max(0.020, cfg.sing_min_lift_m))
+          : cfg.min_lift_m;
+  Eigen::VectorXd fallback_q;
+  double fallback_dz = 0.0;
+  for (double dz = probe; dz >= probe_floor - 1e-9;
        dz -= cfg.lift_probe_step_m) {
     // Chained-seed walk in ~10 mm steps: keeps the IK on the same branch
     // and J1 near qa[0] — a cold solve at the full height can wander to a
@@ -525,11 +533,29 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
       q_c = *sol_i;
     }
     if (ok) {
+      q_c[0] = qa[0];  // J1 stays locked through the pure-vertical leg
+      if (fallback_q.size() != n) {
+        fallback_q = q_c;
+        fallback_dz = dz;
+      }
+      if (sing_guard) {
+        const double d_j2 = (q_c[1] - qa[1]) * kRad2Deg;
+        const double d_j3 = (q_c[2] - qa[2]) * kRad2Deg;
+        const bool sing_ok =
+            (cfg.max_lift_j2_inc_deg <= 0.0 ||
+             d_j2 <= cfg.max_lift_j2_inc_deg) &&
+            (cfg.max_lift_j3_inc_deg <= 0.0 ||
+             d_j3 <= cfg.max_lift_j3_inc_deg);
+        if (!sing_ok) continue;
+      }
       q_lift = q_c;
-      q_lift[0] = qa[0];  // J1 stays locked through the pure-vertical leg
       dz_lift = dz;
       break;
     }
+  }
+  if (q_lift.size() != n && fallback_q.size() == n) {
+    q_lift = fallback_q;
+    dz_lift = fallback_dz;
   }
   if (q_lift.size() != n) {
     res.reason = "lift_ik:" + reason;
@@ -586,95 +612,195 @@ LiftReturnResult IkPlannerCore::planBlendedLiftReturn(
                      std::sqrt(kS5AccPeak * d_j1 / cfg.j1_phase_acc_cap)});
   }
 
-  const double t_arm0 = cfg.fold_start_frac * T_lift;
-  auto calc_t_j10 = [&](double T_f) {
-    return std::max(T_lift, t_arm0 + T_f - T_j1);
+  auto calc_t_j10 = [&](double T_l, double T_f) {
+    const double t_arm0_l = cfg.fold_start_frac * T_l;
+    return std::max(T_l, t_arm0_l + T_f - T_j1);
   };
 
-  auto gen = [&](double T_f, Eigen::MatrixXd& Q, Eigen::MatrixXd& V,
-                 Eigen::MatrixXd& A) {
-    const double t_j10 = calc_t_j10(T_f);
-    const double T_total = std::max({T_lift, t_arm0 + T_f, t_j10 + T_j1});
+  auto calc_total_dur = [&](double T_l, double T_f) {
+    const double t_arm0_l = cfg.fold_start_frac * T_l;
+    const double t_j10_l = calc_t_j10(T_l, T_f);
+    return std::max({T_l, t_arm0_l + T_f, t_j10_l + T_j1});
+  };
+
+  auto gen = [&](double T_l, double T_f, Eigen::MatrixXd& Q,
+                 Eigen::MatrixXd& V, Eigen::MatrixXd& A) {
+    const double t_arm0_l = cfg.fold_start_frac * T_l;
+    const double t_j10_l = calc_t_j10(T_l, T_f);
+    const double T_total = calc_total_dur(T_l, T_f);
     const int rows = int(std::ceil(T_total / cfg.dt)) + 1;
     Q.resize(rows, n);
     V.resize(rows, n);
     A.resize(rows, n);
     for (int k = 0; k < rows; ++k) {
       const double t = std::min(k * cfg.dt, T_total);
-      const double ul = std::clamp(t / T_lift, 0.0, 1.0);
-      const double uf = std::clamp((t - t_arm0) / T_f, 0.0, 1.0);
-      const double uj = std::clamp((t - t_j10) / T_j1, 0.0, 1.0);
+      const double ul = std::clamp(t / T_l, 0.0, 1.0);
+      const double uf = std::clamp((t - t_arm0_l) / T_f, 0.0, 1.0);
+      const double uj = std::clamp((t - t_j10_l) / T_j1, 0.0, 1.0);
       for (int j = 0; j < n; ++j) {
         Q(k, j) = qa[j] + dq_lift[j] * s5(ul) + dq_fold[j] * s5(uf) +
                   dq_j1[j] * s5(uj);
-        V(k, j) = dq_lift[j] * s5d(ul) / T_lift +
+        V(k, j) = dq_lift[j] * s5d(ul) / T_l +
                   dq_fold[j] * s5d(uf) / T_f + dq_j1[j] * s5d(uj) / T_j1;
-        A(k, j) = dq_lift[j] * s5dd(ul) / (T_lift * T_lift) +
+        A(k, j) = dq_lift[j] * s5dd(ul) / (T_l * T_l) +
                   dq_fold[j] * s5dd(uf) / (T_f * T_f) +
                   dq_j1[j] * s5dd(uj) / (T_j1 * T_j1);
       }
     }
   };
 
-  // Step 3a — stretch T_fold a few times so the overlap peaks stay inside
-  // the velocity/acceleration caps before the gates even run.
-  Eigen::MatrixXd Q, V, A;
-  for (int it = 0;; ++it) {
-    gen(T_fold, Q, V, A);
+  auto caps_ok = [&](const Eigen::MatrixXd& V, const Eigen::MatrixXd& A) {
     bool capped = A.cwiseAbs().maxCoeff() <= cfg.max_acc;
     for (int j = 0; capped && j < n; ++j)
       capped = V.col(j).cwiseAbs().maxCoeff() <= cfg.max_vel[j];
-    if (capped || it >= cfg.fold_stretch_iters) break;
-    T_fold *= cfg.fold_stretch_factor;
+    return capped;
+  };
+
+  // Step 3a (20261128-04 T1): fast-path nominal paths identically when
+  // (T_lift0, T_fold0) already passes caps_ok; otherwise race incumbent
+  // T_fold-only stretch (Cand A) against fine 1.10x directed lift/fold
+  // window stretch (Cand B) and pick the shorter total duration, with the
+  // runner-up kept as a Gate 1/2/3 fallback.
+  struct StretchCand {
+    double T_l = 0.0;
+    double T_f = 0.0;
+    double T_total = 0.0;
+    bool capped = false;
+    Eigen::MatrixXd Q, V, A;
+  };
+  auto eval_cand = [&](StretchCand& c) {
+    c.T_total = calc_total_dur(c.T_l, c.T_f);
+    gen(c.T_l, c.T_f, c.Q, c.V, c.A);
+    c.capped = caps_ok(c.V, c.A);
+  };
+
+  StretchCand cand0;
+  cand0.T_l = T_lift;
+  cand0.T_f = T_fold;
+  eval_cand(cand0);
+
+  StretchCand primary;
+  StretchCand secondary;
+  bool has_secondary = false;
+  if (cand0.capped) {
+    primary = std::move(cand0);
+  } else {
+    StretchCand cand_a = cand0;
+    for (int it = 1; it <= cfg.fold_stretch_iters; ++it) {
+      cand_a.T_f *= cfg.fold_stretch_factor;
+      eval_cand(cand_a);
+      if (cand_a.capped) break;
+    }
+
+    const int budget_b = (cfg.overlap_stretch_iters > 0)
+                             ? std::max(cfg.overlap_stretch_iters, 12)
+                             : 0;
+    StretchCand cand_b = std::move(cand0);
+    constexpr double kDirectedStretchFactor = 1.10;
+    for (int it = 0; !cand_b.capped && it < budget_b; ++it) {
+      Eigen::Index r_a = 0, c_a = 0;
+      const double a_pk = cand_b.A.cwiseAbs().maxCoeff(&r_a, &c_a);
+      bool lift_window_peak =
+          a_pk > cfg.max_acc && double(r_a) * cfg.dt <= cand_b.T_l + 1e-6;
+      for (int j = 0; !lift_window_peak && j < n; ++j) {
+        Eigen::Index r_v = 0, c_v = 0;
+        const double v_pk = cand_b.V.col(j).cwiseAbs().maxCoeff(&r_v, &c_v);
+        if (v_pk > cfg.max_vel[j] &&
+            double(r_v) * cfg.dt <= cand_b.T_l + 1e-6) {
+          lift_window_peak = true;
+        }
+      }
+      if (lift_window_peak) {
+        cand_b.T_l *= kDirectedStretchFactor;
+      } else {
+        cand_b.T_f *= kDirectedStretchFactor;
+      }
+      eval_cand(cand_b);
+    }
+
+    const bool pick_b =
+        cand_b.capped &&
+        (!cand_a.capped || cand_b.T_total < cand_a.T_total - 1e-9);
+    if (pick_b) {
+      primary = std::move(cand_b);
+      if (cand_a.capped) {
+        secondary = std::move(cand_a);
+        has_secondary = true;
+      }
+    } else {
+      primary = std::move(cand_a);
+      if (cand_b.capped) {
+        secondary = std::move(cand_b);
+        has_secondary = true;
+      }
+    }
   }
 
-  const double t_j10 = calc_t_j10(T_fold);
-  res.t_lift = T_lift;
-  res.t_arm0 = t_arm0;
-  res.t_fold = T_fold;
-  res.t_j10 = t_j10;
-  res.t_j1 = T_j1;
-  res.duration_s = std::max({T_lift, t_arm0 + T_fold, t_j10 + T_j1});
-
-  // Step 3b — three hard gates (Neon #2).
-  // Gate 1: pure-vertical lift — every early sample keeps horizontal drift
-  // <= drift_xy_m and never dips below z(0) - dip_z_m.
-  {
+  // Step 3b — three hard gates (Neon #2), with fallback to the other
+  // capped candidate if the shorter one is unexpectedly rejected.
+  auto eval_gates = [&](const StretchCand& cand,
+                        std::string& gate_reason) -> bool {
     const Eigen::Vector3d p0 = T_cur.translation();
     const double gate_z = std::min(0.050, cfg.drift_frac * dz_lift);
-    for (Eigen::Index r = 0; r < Q.rows(); ++r) {
-      const Eigen::Vector3d p = fk(Q.row(r)).block<3, 1>(0, 3);
+    for (Eigen::Index r = 0; r < cand.Q.rows(); ++r) {
+      const Eigen::Vector3d p = fk(cand.Q.row(r)).block<3, 1>(0, 3);
       const double dz = p[2] - p0[2];
       if (dz < gate_z) {
         const double dxy = std::hypot(p[0] - p0[0], p[1] - p0[1]);
         if (dxy > cfg.drift_xy_m) {
-          res.reason = "lift drift " + std::to_string(dxy * 1000.0) +
-                       " mm > " +
-                       std::to_string(cfg.drift_xy_m * 1000.0) + " mm";
-          return res;
+          gate_reason = "lift drift " + std::to_string(dxy * 1000.0) +
+                        " mm > " +
+                        std::to_string(cfg.drift_xy_m * 1000.0) + " mm";
+          return false;
         }
         if (dz < -cfg.dip_z_m) {
-          res.reason = "lift dips " + std::to_string(-dz * 1000.0) +
-                       " mm below start";
-          return res;
+          gate_reason = "lift dips " + std::to_string(-dz * 1000.0) +
+                        " mm below start";
+          return false;
         }
       }
     }
-  }
-  if (!gate_limits(Q, V, A, qa, model_.lowerPositionLimit.head(n),
-                   model_.upperPositionLimit.head(n), cfg.max_vel,
-                   cfg.max_acc, cfg.max_step_rad, reason)) {
-    res.reason = reason;
+    if (!gate_limits(cand.Q, cand.V, cand.A, qa,
+                     model_.lowerPositionLimit.head(n),
+                     model_.upperPositionLimit.head(n), cfg.max_vel,
+                     cfg.max_acc, cfg.max_step_rad, gate_reason)) {
+      return false;
+    }
+    if (!gate_clearance(*this, cand.Q, cfg.table, gate_reason)) {
+      return false;
+    }
+    return true;
+  };
+  auto set_timing = [&](const StretchCand& c) {
+    res.t_lift = c.T_l;
+    res.t_arm0 = cfg.fold_start_frac * c.T_l;
+    res.t_fold = c.T_f;
+    res.t_j10 = calc_t_j10(c.T_l, c.T_f);
+    res.t_j1 = T_j1;
+    res.duration_s = c.T_total;
+  };
+  auto commit_cand = [&](StretchCand& c) {
+    set_timing(c);
+    res.ok = true;
+    res.Q = std::move(c.Q);
+    res.V = std::move(c.V);
+    res.A = std::move(c.A);
+  };
+
+  std::string gate_reason;
+  if (eval_gates(primary, gate_reason)) {
+    commit_cand(primary);
     return res;
   }
-  if (!gate_clearance(*this, Q, cfg.table, reason)) {
-    res.reason = reason;
-    return res;
+  if (has_secondary) {
+    std::string fb_reason;
+    if (eval_gates(secondary, fb_reason)) {
+      commit_cand(secondary);
+      return res;
+    }
   }
-  res.ok = true;
-  res.Q = std::move(Q);
-  res.V = std::move(V);
-  res.A = std::move(A);
+  set_timing(primary);
+  res.reason = gate_reason;
   return res;
 }
 

@@ -287,7 +287,3 @@ def install_rt_state_proxies(arm: Any, arm_group: Any, controller: Any,
         "arm_group_class": type(arm_group).__name__,
         "channels": list(shared.channel_names()),
     }
-
-
-def proxies_installed(*objs: Any) -> bool:
-    return all("_rt_shared" in getattr(o, "__dict__", {}) for o in objs)

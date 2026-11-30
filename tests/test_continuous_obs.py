@@ -25,13 +25,17 @@ if str(DEVARM) not in sys.path:
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from drivers.camera import make_camera  # noqa: E402
 from drivers.camera.orbbec_gemini2 import OrbbecGemini2  # noqa: E402
 from utils import base_frame_grasp as bfg  # noqa: E402
 from utils.continuous_obs import ContinuousObsRecorder, measure_object_obs  # noqa: E402
+from utils.live_ui import inspect_opened_camera  # noqa: E402
 from scripts.analysis import continuous_obs_report as obs_rep  # noqa: E402
 
 
-def _make_fake_pyorbbecsdk(*, hw_d2c_supported: bool = True) -> types.ModuleType:
+def _make_fake_pyorbbecsdk(
+    *, hw_d2c_supported: bool = True, device_name: str | None = None,
+) -> types.ModuleType:
     mod = types.ModuleType("pyorbbecsdk")
 
     class _Fmt:
@@ -205,6 +209,13 @@ def _make_fake_pyorbbecsdk(*, hw_d2c_supported: bool = True) -> types.ModuleType
         def get_camera_param(self) -> _CamParam:
             return _CamParam()
 
+        def get_device(self) -> types.SimpleNamespace:
+            if device_name is None:
+                raise RuntimeError("device metadata unavailable")
+            return types.SimpleNamespace(
+                get_device_info=lambda: types.SimpleNamespace(get_name=lambda: device_name),
+            )
+
     class _Context:
         def set_logger_severity(self, _sev: Any) -> None:
             pass
@@ -230,6 +241,7 @@ class TestOrbbecAlignAndMeta(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"pyorbbecsdk": fake_sdk}):
             cam = OrbbecGemini2(1280, 720, 30)
             cam.open()
+            self.assertIsNone(cam.device_name)
             self.assertEqual(cam.active_align_mode, "sw")
             self.assertFalse(fake_sdk.Pipeline.last_instance.sync_enabled)
             color, depth = cam.get_frame()
@@ -244,6 +256,34 @@ class TestOrbbecAlignAndMeta(unittest.TestCase):
             self.assertIsNotNone(meta["color_sys_ts_us"])
             cam.close()
             self.assertIsNone(cam.last_frame_meta)
+
+    def test_sdk_device_name_and_active_intrinsics(self) -> None:
+        fake_sdk = _make_fake_pyorbbecsdk(device_name="Gemini 305")
+        cam_cfg = {"type": "orbbec_gemini2", "color_width": 848, "color_height": 480, "fps": 60}
+        cfg = {"camera": cam_cfg}
+        args = types.SimpleNamespace(cam_align=None, cam_res=None, cam_sync=False, observe_log=False)
+        expected_K = np.array([[600., 0., 424.], [0., 600., 240.], [0., 0., 1.]])
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            calib = project / "config" / "calibration" / "orbbec_gemini2"
+            calib.mkdir(parents=True)
+            np.savez(calib / "intrinsics.npz", camera_matrix=np.eye(3), dist_coeffs=[42., 0., 0., 0., 0.])
+            with (
+                mock.patch.dict(sys.modules, {"pyorbbecsdk": fake_sdk}),
+                mock.patch("drivers.camera.__file__", str(project / "drivers/camera/__init__.py")),
+            ):
+                cam = make_camera(cfg)
+                self.assertIsNone(cam.device_name)
+                with mock.patch("builtins.print") as log, cam:
+                    self.assertEqual(cam.device_name, "Gemini 305")
+                    np.testing.assert_array_equal(cam.K, expected_K)
+                    np.testing.assert_array_equal(cam.D, np.zeros((1, 5)))
+                    np.testing.assert_array_equal(
+                        inspect_opened_camera(cam, cam_cfg, cfg, args), expected_K.astype(np.float32),
+                    )
+                    log.assert_any_call("[Gemini 305] Invalid k1=42.00; using zero distortion")
+                    log.assert_any_call("[Camera] SDK device: Gemini 305")
+                self.assertIsNone(cam.device_name)
 
     def test_hw_mode_fail_closed_and_auto_fallback_and_sync(self) -> None:
         fake_no_hw = _make_fake_pyorbbecsdk(hw_d2c_supported=False)
@@ -287,6 +327,69 @@ class TestOrbbecAlignAndMeta(unittest.TestCase):
                 self.assertIsNotNone(c)
                 self.assertIsNotNone(d)
                 self.assertGreater(cam.last_frame_meta["drained_stale"], 0)
+                cam.close()
+
+    def test_sdk_distortion_opt_in_and_safe_fallback(self) -> None:
+        # 20261130-02 T3/T7: 默认 sdk_distortion=False 不读 SDK 畸变（现役
+        # D=0 外参兼容）；opt-in 后取 (1,8) rational；MagicMock/全零/越界
+        # 一律安全回退到 file/zero 路径，不影响 Invalid k1 契约。
+        class _Dist:
+            def __init__(self, **kw: float) -> None:
+                for name in ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"):
+                    setattr(self, name, float(kw.get(name, 0.0)))
+
+        rational = _Dist(k1=0.12, k2=-0.03, p1=0.001, p2=-0.001, k3=0.004,
+                         k4=0.001, k5=-0.002, k6=0.0005)
+
+        def _with_dist(dist_obj):
+            fake = _make_fake_pyorbbecsdk()
+            orig = fake.Pipeline.get_camera_param
+
+            def _gcp(self_p):
+                p = orig(self_p)
+                p.rgb_distortion = dist_obj
+                return p
+            fake.Pipeline.get_camera_param = _gcp
+            return fake
+
+        # 1) 默认关闭：SDK 畸变存在也不读，仍走 zero 路径
+        fake = _with_dist(rational)
+        with mock.patch.dict(sys.modules, {"pyorbbecsdk": fake}):
+            cam = OrbbecGemini2(848, 480, 60)
+            cam.open()
+            np.testing.assert_array_equal(cam.D, np.zeros((1, 5)))
+            self.assertEqual(cam._distortion_source, "zero")
+            cam.close()
+
+        # 2) opt-in：拿到 SDK (1,8) rational 畸变
+        fake = _with_dist(rational)
+        with mock.patch.dict(sys.modules, {"pyorbbecsdk": fake}):
+            cam = OrbbecGemini2(848, 480, 60)
+            cam.set_sdk_distortion(True)
+            cam.open()
+            self.assertEqual(cam.D.shape, (1, 8))
+            np.testing.assert_allclose(
+                cam.D, [[0.12, -0.03, 0.001, -0.001, 0.004, 0.001, -0.002, 0.0005]])
+            self.assertEqual(cam._distortion_source, "sdk")
+            cam.close()
+
+        # 3) ctor opt-in 等价路径
+        fake = _with_dist(rational)
+        with mock.patch.dict(sys.modules, {"pyorbbecsdk": fake}):
+            cam = OrbbecGemini2(848, 480, 60, sdk_distortion=True)
+            cam.open()
+            self.assertEqual(cam.D.shape, (1, 8))
+            self.assertEqual(cam._distortion_source, "sdk")
+            cam.close()
+
+        # 4) MagicMock / 全零 / 越界 -> 安全回退 zero
+        for bad in (mock.MagicMock(), _Dist(), _Dist(k1=42.0)):
+            fake = _with_dist(bad)
+            with mock.patch.dict(sys.modules, {"pyorbbecsdk": fake}):
+                cam = OrbbecGemini2(848, 480, 60, sdk_distortion=True)
+                cam.open()
+                np.testing.assert_array_equal(cam.D, np.zeros((1, 5)))
+                self.assertEqual(cam._distortion_source, "zero")
                 cam.close()
 
 
@@ -518,12 +621,20 @@ class TestContinuousObsReport(unittest.TestCase):
             self.assertIn("PASS", cp.stdout)
 
         from scripts import main as main_mod
-        with mock.patch.object(sys, "argv", ["main.py"]):
+        # 20261128-01: --legacy restores the old bare-invocation baseline
+        with mock.patch.object(sys, "argv", ["main.py", "--legacy"]):
             a_def = main_mod.parse_args()
             self.assertFalse(a_def.observe_log)
             self.assertIsNone(a_def.cam_align)
             self.assertIsNone(a_def.cam_res)
             self.assertFalse(a_def.cam_sync)
+            self.assertFalse(a_def.side)
+        # fused default keeps --log decoupled from --observe-log
+        with mock.patch.object(sys, "argv", ["main.py"]):
+            a_fused = main_mod.parse_args()
+            self.assertFalse(a_fused.observe_log)
+            self.assertTrue(a_fused.side)
+            self.assertEqual(a_fused.side_preset, "auto")
 
         with mock.patch.object(
             sys, "argv",

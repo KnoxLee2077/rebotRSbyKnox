@@ -641,6 +641,163 @@ class IkPlannerCoreSmoothTrajTests(unittest.TestCase):
         self.assertFalse(r_bad["ok"])
         self.assertTrue(r_bad["reason"])
 
+    @staticmethod
+    def _default_ready_T():
+        from utils.transforms import pose6d_to_mat4
+        return pose6d_to_mat4(0.271892, -0.126785, 0.3,
+                              0.0, 0.7, -0.4363323130)
+
+    def _production_lift_cfg(self, **kw):
+        c = self._lift_cfg(
+            max_vel=np.array([0.9, 0.9, 0.9, 1.5, 1.5, 1.5]) * 1.75,
+            t_lift_min_s=0.48)
+        c.update(kw)
+        return c
+
+    def _early_drift_m(self, qa, Q, dz_lift):
+        p0 = self._fk_T(qa)[:3, 3]
+        drift = 0.0
+        drift_thr = min(0.050, 0.78 * float(dz_lift))
+        for row in Q:
+            p = self._fk_T(row)[:3, 3]
+            if p[2] - p0[2] >= drift_thr:
+                break
+            drift = max(drift, float(np.hypot(*(p[:2] - p0[:2]))))
+        return drift
+
+    def _link3_max_drop_m(self, qa, Q):
+        fid3 = self.model.getFrameId("link3")
+
+        def z3(q6):
+            qq = np.zeros(self.model.nq)
+            qq[: self.n] = q6
+            self.pin.forwardKinematics(self.model, self.data, qq)
+            self.pin.updateFramePlacements(self.model, self.data)
+            return float(self.data.oMf[fid3].translation[2])
+
+        z0 = z3(np.asarray(qa, dtype=np.float64))
+        return max(z0 - z3(row) for row in Q)
+
+    def test_blended_lift_return_175348_coupled_stretch_and_sing_guard(self):
+        """20261128-03: frozen 175348 far/steep grasp. The coupled stretch
+        turns the former acc>4.0 hard failure into a valid blended return;
+        the opt-in singularity guard then shortens 65 mm -> 45 mm and keeps
+        the elbow slump out of the narrow-bandwidth corner."""
+        qa = np.deg2rad([37.1, 145.2, 125.8, -39.3, 16.5, 25.0])
+        T_ready = self._default_ready_T()
+
+        r = self.core.plan_blended_lift_return(
+            T_ready, qa, qa, self._production_lift_cfg())
+        self.assertTrue(r["ok"], r["reason"])
+        self.assertGreaterEqual(float(r["dz_lift_m"]), 0.065 - 1e-9)
+        Q = np.asarray(r["Q"]); V = np.asarray(r["V"]); A = np.asarray(r["A"])
+        self.assertLessEqual(float(np.abs(A).max()), 4.05)
+        self.assertLessEqual(
+            self._early_drift_m(qa, Q, float(r["dz_lift_m"])), 0.006)
+        self.assertGreater(float(np.abs(V).max(axis=1)[2:-2].min()), 1e-6,
+                           "mid-path stop detected")
+
+        cfg_sg = self._production_lift_cfg(
+            max_lift_j2_inc_deg=2.0, max_lift_j3_inc_deg=15.0,
+            sing_min_lift_m=0.035)
+        r_sg = self.core.plan_blended_lift_return(T_ready, qa, qa, cfg_sg)
+        self.assertTrue(r_sg["ok"], r_sg["reason"])
+        self.assertGreaterEqual(float(r_sg["dz_lift_m"]), 0.035 - 1e-9)
+        self.assertLessEqual(float(r_sg["dz_lift_m"]), 0.050 + 1e-9)
+        q_lift = np.asarray(r_sg["q_lift"], dtype=np.float64)
+        self.assertLessEqual(math.degrees(q_lift[1] - qa[1]), 2.0 + 1e-9)
+        self.assertLessEqual(math.degrees(q_lift[2] - qa[2]), 15.0 + 1e-9)
+        Q_sg = np.asarray(r_sg["Q"]); V_sg = np.asarray(r_sg["V"])
+        A_sg = np.asarray(r_sg["A"])
+        self.assertLessEqual(float(np.abs(A_sg).max()), 4.05)
+        self.assertLessEqual(
+            self._early_drift_m(qa, Q_sg, float(r_sg["dz_lift_m"])), 0.006)
+        self.assertLess(self._link3_max_drop_m(qa, Q_sg), 0.008,
+                        "elbow slump exceeds 8 mm")
+        self.assertGreater(float(np.abs(V_sg).max(axis=1)[2:-2].min()), 1e-6,
+                           "mid-path stop detected")
+
+    def test_blended_lift_return_far_steep_diagonal_recovery(self):
+        """Five formerly acc-capped far/steep diagonal points. With the
+        overlap budget explicitly zeroed they still reproduce the legacy
+        failure; the default coupled-stretch budget recovers all five."""
+        cases = [
+            ("r050_t20", [22.0006, 128.0363, 104.0586,
+                          -46.6154, 4.9463, 13.7548]),
+            ("r058_t30", [22.6321, 139.6744, 118.6212,
+                          -39.8231, 7.5488, 13.2687]),
+            ("r060_t35", [22.9847, 139.8218, 115.6664,
+                          -31.8459, 8.8648, 12.8697]),
+            ("r062_t35", [22.8668, 147.3690, 129.2100,
+                          -37.8271, 8.7989, 12.7708]),
+            ("r064_t40", [23.1724, 147.8061, 126.3722,
+                          -29.6470, 10.0627, 12.2090]),
+        ]
+        T_ready = self._default_ready_T()
+        for label, q_deg in cases:
+            with self.subTest(label=label):
+                qa = np.deg2rad(q_deg)
+                r_old = self.core.plan_blended_lift_return(
+                    T_ready, qa, qa,
+                    self._production_lift_cfg(overlap_stretch_iters=0))
+                self.assertFalse(r_old["ok"])
+                self.assertIn("acc", r_old["reason"])
+                r = self.core.plan_blended_lift_return(
+                    T_ready, qa, qa, self._production_lift_cfg())
+                self.assertTrue(r["ok"], r["reason"])
+                Q = np.asarray(r["Q"]); A = np.asarray(r["A"])
+                self.assertLessEqual(float(np.abs(A).max()), 4.05)
+                self.assertLessEqual(
+                    self._early_drift_m(qa, Q, float(r["dz_lift_m"])), 0.006)
+
+    def test_blended_lift_return_sing_guard_validation_fail_closed(self):
+        qa = np.deg2rad([37.1, 145.2, 125.8, -39.3, 16.5, 25.0])
+        T_ready = self._default_ready_T()
+        bad_cfgs = [
+            {"max_lift_j2_inc_deg": -0.1},
+            {"max_lift_j3_inc_deg": -0.1},
+            {"max_lift_j2_inc_deg": float("nan")},
+            {"max_lift_j3_inc_deg": float("inf")},
+            {"sing_min_lift_m": 0.01},
+            {"sing_min_lift_m": float("nan")},
+            {"overlap_stretch_iters": -1},
+            {"max_lift_j2_inc_deg": True},
+        ]
+        for bad in bad_cfgs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.core.plan_blended_lift_return(
+                        T_ready, qa, qa, self._production_lift_cfg(**bad))
+
+    def test_blended_lift_return_targeted_stretch_faster(self):
+        """20261128-04 T1: directed lift/fold stretch eliminates the +0.90 s
+        T_fold-only regression on r060_t35 (guard=ON) and trims 175348
+        below 2.45 s while preserving all kinematics/drift gates."""
+        T_ready = self._default_ready_T()
+        cases = [
+            ("r060_t35_guard", [22.9847, 139.8218, 115.6664,
+                                -31.8459, 8.8648, 12.8697], 2.30),
+            ("175348_guard", [37.1, 145.2, 125.8,
+                              -39.3, 16.5, 25.0], 2.45),
+        ]
+        for label, q_deg, max_dur_s in cases:
+            with self.subTest(label=label):
+                qa = np.deg2rad(q_deg)
+                cfg = self._production_lift_cfg(
+                    max_lift_j2_inc_deg=2.0,
+                    max_lift_j3_inc_deg=15.0,
+                    sing_min_lift_m=0.035,
+                )
+                r = self.core.plan_blended_lift_return(T_ready, qa, qa, cfg)
+                self.assertTrue(r["ok"], r["reason"])
+                self.assertLessEqual(float(r["duration_s"]), max_dur_s,
+                                     f"{label} dur={r['duration_s']:.3f}s")
+                Q = np.asarray(r["Q"])
+                A = np.asarray(r["A"])
+                self.assertLessEqual(float(np.abs(A).max()), 4.05)
+                self.assertLessEqual(
+                    self._early_drift_m(qa, Q, float(r["dz_lift_m"])), 0.006)
+
 
 if __name__ == "__main__":
     unittest.main()

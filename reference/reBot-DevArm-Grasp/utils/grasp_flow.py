@@ -544,6 +544,12 @@ def parse_j1lead_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[dict[st
             if jl.get(k) is None:
                 raise ValueError(
                     f"grasp_pipeline.grasp.j1_lead.enabled is true but {k} is null")
+    if "joint_fold_when_small_j1" in jl:
+        v_fold = jl["joint_fold_when_small_j1"]
+        if not isinstance(v_fold, (bool, np.bool_)):
+            raise ValueError(
+                "grasp_pipeline.grasp.j1_lead.joint_fold_when_small_j1 "
+                f"must be bool, got {v_fold!r}")
     for k in ("j1_jerk_scale", "j1_acc_cap", "fold_vel_scale"):
         v = jl.get(k)
         if v is not None:
@@ -668,6 +674,18 @@ def parse_side_reobserve_cfg(
             None if reobs.get("direct_return_lift_min_s") is None
             else _num("direct_return_lift_min_s", 0.65, 0.25, hi=2.0)
         ),
+        # 20261128-03: far/steep return singularity guard — default off keeps
+        # every legacy lift height byte-identical; explicit place-flow
+        # min_lift_m callers are isolated in _blended_lift_to_pose below.
+        "direct_return_sing_guard_enabled": _bool("direct_return_sing_guard_enabled"),
+        "direct_return_max_lift_j2_inc_deg": _num(
+            "direct_return_max_lift_j2_inc_deg", 2.0, 0.0,
+            lo_incl=False, hi=20.0),
+        "direct_return_max_lift_j3_inc_deg": _num(
+            "direct_return_max_lift_j3_inc_deg", 15.0, 0.0,
+            lo_incl=False, hi=45.0),
+        "direct_return_sing_min_lift_m": _num(
+            "direct_return_sing_min_lift_m", 0.035, 0.030, hi=0.065),
         "direct_descend_line_dev_m": _line_dev(),
         # 20261126-01 continuous_retarget gray gates (defaults inert unless
         # side_mode is explicitly switched on).
@@ -1648,21 +1666,29 @@ def _pregrasp_ptp(
     return True
 
 
-def _move_ready_blended(
+def _blended_lift_to_pose(
     controller: Any,
     grasp_driver: Any,
-    ready_cfg: dict[str, Any],
+    T_goal: np.ndarray,
     *,
     max_joint_vel: Any = 0.9,
     table_z_m: Optional[float] = None,
+    vel_scale: Optional[float] = None,
+    pregrasp_offset_m: Optional[float] = None,
+    min_lift_m: Optional[float] = None,
+    t_lift_min_s: Optional[float] = None,
+    fold_start_frac: Optional[float] = None,
+    q_seed_fallback: Optional[np.ndarray] = None,
+    trace_tag: str = "return_blended_arc",
+    log_prefix: str = "[Blended] 回程三合一",
 ) -> Optional[float]:
-    """20261124-04 T5/T1-B: one native ``plan_blended_lift_return`` call —
-    pure vertical lift >=50 mm (J1 locked at qa[0], commanded-start FK) then
-    a zero-dwell fold+J1 blended arc to ready — streamed as closed-form
-    (Q,V,A) under the standard watchdog. Returns the actual lift dz on
-    success, ``None`` on ANY failure (missing .so / non-affine table /
-    IK unsolved / gate reject / abort); the caller then runs the
-    incumbent post_grasp_lift + _move_ready_g."""
+    """Native C++ ``plan_blended_lift_return`` to an arbitrary 4x4 target pose.
+
+    Locks J1 through a pure-vertical lift (>=55..85 mm), then folds the arm
+    and blends J1 overhead into ``T_goal`` with zero dwell. Returns actual
+    lift dz on success, or ``None`` on any failure/gate rejection so the
+    caller can fall back cleanly.
+    """
     if not (hasattr(controller, "_model") and getattr(controller, "_running", False)):
         return None
     n = int(getattr(controller, "_n", 6))
@@ -1675,40 +1701,64 @@ def _move_ready_blended(
         return None
     try:
         qa = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
-        q_seed = np.asarray(_read_arm_joint_positions(controller),
-                            dtype=np.float64)[:n]
+        if q_seed_fallback is not None:
+            q_seed = np.asarray(q_seed_fallback, dtype=np.float64)[:n]
+        else:
+            q_seed = np.asarray(_read_arm_joint_positions(controller),
+                                dtype=np.float64)[:n]
         if q_seed.shape[0] < n:
             q_seed = qa
-        from utils.transforms import pose6d_to_mat4
-        T_ready = pose6d_to_mat4(
-            float(ready_cfg.get("x", 0.25)), float(ready_cfg.get("y", 0.0)),
-            float(ready_cfg.get("z", 0.35)), float(ready_cfg.get("roll", 0.0)),
-            float(ready_cfg.get("pitch", 1.2)), float(ready_cfg.get("yaw", 0.0)))
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
         mcfg = ((gcfg.get("ik_candidates") or {}).get("motion") or {})
         reobs = (gcfg.get("reobserve") or {})
-        ret_scale = float(reobs.get("direct_return_vel_scale") or 1.0)
+        ret_scale = (
+            float(vel_scale)
+            if vel_scale is not None
+            else float(reobs.get("direct_return_vel_scale") or 1.0)
+        )
         base_caps = (_as_joint_vel_limits(max_joint_vel, n)
                      if not isinstance(max_joint_vel, (int, float, np.integer, np.floating))
                      else np.full(n, float(max_joint_vel)))
         scaled_caps = base_caps * ret_scale
         max_step = math.radians(float(mcfg.get("max_joint_step_deg", 1.0)))
         eff_max_step = max(max_step, float(np.max(scaled_caps)) * 0.01 * 1.05)
+        pre_off = (
+            float(pregrasp_offset_m)
+            if pregrasp_offset_m is not None
+            else float(gcfg.get("pregrasp_offset_m", 0.062))
+        )
         lcfg = _cpp_traj_cfg(
             bun,
-            pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.062)),
+            pregrasp_offset_m=pre_off,
             max_vel=scaled_caps,
             max_acc=float(mcfg.get("max_joint_acc", 4.0)),
             max_step_rad=eff_max_step)
-        ret_lift_min = reobs.get("direct_return_lift_min_s")
-        if ret_lift_min is not None:
-            lcfg["t_lift_min_s"] = float(ret_lift_min)
-        res = bun["core"].plan_blended_lift_return(T_ready, qa, q_seed, lcfg)
+        if min_lift_m is None and bool(
+                reobs.get("direct_return_sing_guard_enabled", False)):
+            lcfg["max_lift_j2_inc_deg"] = float(
+                reobs.get("direct_return_max_lift_j2_inc_deg", 2.0))
+            lcfg["max_lift_j3_inc_deg"] = float(
+                reobs.get("direct_return_max_lift_j3_inc_deg", 15.0))
+            lcfg["sing_min_lift_m"] = float(
+                reobs.get("direct_return_sing_min_lift_m", 0.035))
+        if min_lift_m is not None:
+            lcfg["min_lift_m"] = float(min_lift_m)
+        if fold_start_frac is not None:
+            lcfg["fold_start_frac"] = float(fold_start_frac)
+        eff_lift_min = (
+            t_lift_min_s
+            if t_lift_min_s is not None
+            else reobs.get("direct_return_lift_min_s")
+        )
+        if eff_lift_min is not None:
+            lcfg["t_lift_min_s"] = float(eff_lift_min)
+        res = bun["core"].plan_blended_lift_return(
+            np.asarray(T_goal, dtype=np.float64), qa, q_seed, lcfg)
     except Exception as exc:
-        print(f"[Blended] C++ 规划异常（{exc}）——回退原链")
+        print(f"{log_prefix} C++ 规划异常（{exc}）——回退原链")
         return None
     if not res.get("ok"):
-        print(f"[Blended] C++ 规划失败（{res.get('reason')}）——回退原链")
+        print(f"{log_prefix} C++ 规划失败（{res.get('reason')}）——回退原链")
         return None
     es = _estop_get()
     mon = ((cfg.get("estop") or {}).get("monitor") or {})
@@ -1719,21 +1769,21 @@ def _move_ready_blended(
                         track_hold_s, stream)
     stop_s = float((((cfg.get("robot") or {}).get("motion_smoothing") or {})
                     .get("stop_decel_s", 0.15)))
-    _trace_mark(grasp_driver, "return_blended_arc")
+    _trace_mark(grasp_driver, trace_tag)
     try:
         reason = _run_path(
             controller, grasp_driver,
             np.asarray(res["Q"], dtype=np.float64), wd, stop_s,
-            "[Blended] 回程三合一",
+            log_prefix,
             V=np.asarray(res["V"], dtype=np.float64),
             A=np.asarray(res["A"], dtype=np.float64))
     except EStopAbort:
         raise
     except Exception as exc:
-        print(f"[Blended] 执行异常（{exc}）——回退原链")
+        print(f"{log_prefix} 执行异常（{exc}）——回退原链")
         return None
     if reason is not None:
-        print(f"[Blended] 中止（{reason}）——回退原链")
+        print(f"{log_prefix} 中止（{reason}）——回退原链")
         return None
     if es is not None:
         try:
@@ -1742,9 +1792,82 @@ def _move_ready_blended(
         except Exception:
             pass
     _dz = float(res.get("dz_lift_m", 0.0))
-    print(f"[Blended] 垂直起拔 {_dz * 1000.0:.0f} mm "
-          f"+ 融合回位 {float(res.get('duration_s', 0.0)):.2f} s 完成")
+    print(f"{log_prefix} 垂直起拔 {_dz * 1000.0:.0f} mm "
+          f"+ 融合轨迹 {float(res.get('duration_s', 0.0)):.2f} s 完成")
     return _dz
+
+
+def _move_ready_blended(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    *,
+    max_joint_vel: Any = 0.9,
+    table_z_m: Optional[float] = None,
+) -> Optional[float]:
+    """20261124-04 T5/T1-B: one native ``plan_blended_lift_return`` call to ready."""
+    from utils.transforms import pose6d_to_mat4
+    T_ready = pose6d_to_mat4(
+        float(ready_cfg.get("x", 0.25)), float(ready_cfg.get("y", 0.0)),
+        float(ready_cfg.get("z", 0.35)), float(ready_cfg.get("roll", 0.0)),
+        float(ready_cfg.get("pitch", 1.2)), float(ready_cfg.get("yaw", 0.0)))
+    return _blended_lift_to_pose(
+        controller, grasp_driver, T_ready,
+        max_joint_vel=max_joint_vel, table_z_m=table_z_m,
+        trace_tag="return_blended_arc", log_prefix="[Blended] 回程三合一",
+    )
+
+
+def _select_non_singular_lift6d(
+    ik_check: Any,
+    q_now: np.ndarray,
+    cur6d: tuple[float, ...],
+    max_lift_m: float,
+    *,
+    min_lift_m: float,
+    max_j2_inc_deg: float,
+    max_j3_inc_deg: float,
+    step_m: float = 0.01,
+) -> Optional[tuple[float, ...]]:
+    """Pick the highest straight-up lift whose J2/J3 excursion stays outside
+    the far-reach elbow-slump band. The original feasible lift is the final
+    fallback — never report infeasible merely because every height slumps."""
+    q_now = np.asarray(q_now, dtype=np.float64).reshape(-1)
+    lift6d = _feasible_lift6d(ik_check, q_now, cur6d, max_lift_m)
+    if lift6d is None:
+        return None
+
+    def _q_lift(pose6d: tuple[float, ...]) -> Optional[np.ndarray]:
+        q = ik_check(pose6d_to_mat4(*pose6d), q_now)
+        if q is None:
+            return None
+        q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
+        return q_arr if q_arr.shape[0] >= 3 else None
+
+    def _sing_ok(q_lift: np.ndarray) -> bool:
+        d_j2 = math.degrees(float(q_lift[1] - q_now[1]))
+        d_j3 = math.degrees(float(q_lift[2] - q_now[2]))
+        return ((max_j2_inc_deg <= 0.0 or d_j2 <= max_j2_inc_deg)
+                and (max_j3_inc_deg <= 0.0 or d_j3 <= max_j3_inc_deg))
+
+    q0 = _q_lift(lift6d)
+    if q0 is not None and _sing_ok(q0):
+        return lift6d
+    probes: list[float] = []
+    dz = float(max_lift_m) - float(step_m)
+    while dz >= float(min_lift_m) - 1e-9:
+        probes.append(round(dz, 6))
+        dz -= float(step_m)
+    if (float(min_lift_m) < float(max_lift_m) - 1e-9
+            and (not probes or abs(probes[-1] - float(min_lift_m)) > 1e-9)):
+        probes.append(round(float(min_lift_m), 6))
+    for probe_dz in probes:
+        cand = (cur6d[0], cur6d[1], cur6d[2] + probe_dz,
+                cur6d[3], cur6d[4], cur6d[5])
+        q_c = _q_lift(cand)
+        if q_c is not None and _sing_ok(q_c):
+            return cand
+    return lift6d
 
 
 def _move_ready_g(controller: Any, grasp_driver: Any, ready_cfg: dict[str, Any],
@@ -1817,8 +1940,13 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
         return False
     q_ready = np.asarray(q_goal, dtype=np.float64)[:n]
     dq1 = float(q_ready[0] - qa[0])
-    if abs(dq1) < math.radians(min_delta_deg):
-        return False
+    small_j1 = abs(dq1) < math.radians(min_delta_deg)
+    adq_all = float(np.max(np.abs(q_ready - qa)))
+    if small_j1:
+        if not bool(jl.get("joint_fold_when_small_j1", False)):
+            return False
+        if adq_all <= 1e-6:
+            return False
 
     cfg = _j1lead_full_cfg()
     mcfg = ((((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
@@ -1879,16 +2007,12 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
         return _run_path(controller, grasp_driver,
                          np.asarray(Q, dtype=np.float64), wd, stop_s, label)
 
-    # Leg 1: J1 held at qa[0], J2..J6 fold to q_ready[1:] — reach and
-    # overturning stiction come down BEFORE J1 swings.
-    qb_fold = qa.copy()
-    qb_fold[1:] = q_ready[1:]
-    adq_fold = float(np.max(np.abs(qb_fold[1:] - qa[1:])))
-    if adq_fold > 1e-6:
+    def _run_fold_leg(q_from: np.ndarray, q_to: np.ndarray, adq: float,
+                      label: str, fail_prefix: str) -> Optional[bool]:
         fold_scale = jl.get("fold_vel_scale")
         fold_vel = max_vel * float(fold_scale) if fold_scale is not None else max_vel
-        T1 = max(1.875 * adq_fold / max(fold_vel, 1e-6),
-                 math.sqrt(5.77 * adq_fold / max(max_acc, 1e-6)))
+        t_leg = max(1.875 * adq / max(fold_vel, 1e-6),
+                    math.sqrt(5.77 * adq / max(max_acc, 1e-6)))
         # 2026-11-23 Phase-2 T2: ready-fold gets the same global jerk floor
         # (measured 133 deg/s^2 on J2 pre-fix); lengthen-only, never cuts.
         fold_jerk = max_joint_jerk
@@ -1898,13 +2022,44 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
                 fold_jerk = float(max_joint_jerk) * 3.5
             else:
                 fold_jerk = np.asarray(max_joint_jerk, dtype=np.float64) * 3.5
-        T1 = _apply_jerk_floor(T1, qa, qb_fold, fold_jerk, "ready-fold")
-        reason = _checked_leg(
-            qa, qb_fold, T1, "[ready-fold]",
-            leg_max_vel=(max(max_vel, fold_vel * 1.05) if fold_scale is not None else None),
-            leg_max_step=(max(max_step, fold_vel * 0.01 * 1.05) if fold_scale is not None else None))
-        if reason is not None:
-            print(f"[J1-lead] 收臂段 {reason}——走原回位")
+        t_leg = _apply_jerk_floor(
+            t_leg, q_from, q_to, fold_jerk, label.strip("[]"))
+        fail_reason = _checked_leg(
+            q_from, q_to, t_leg, label,
+            leg_max_vel=(max(max_vel, fold_vel * 1.05)
+                         if fold_scale is not None else None),
+            leg_max_step=(max(max_step, fold_vel * 0.01 * 1.05)
+                          if fold_scale is not None else None))
+        if fail_reason is not None:
+            print(f"[J1-lead] {fail_prefix} {fail_reason}——走原回位")
+            return False
+        return None
+
+    def _mark_rest_pose() -> None:
+        th = getattr(controller, "_send_thread", None)
+        if es is not None and not (th is not None and th.is_alive()):
+            es.mark_rest(controller._q_target)  # rest = ready pose, same as safe_exit
+
+    if small_j1:
+        if _run_fold_leg(
+            qa, q_ready, adq_all, "[ready-direct-joint]", "小ΔJ1直回段"
+        ) is False:
+            return False
+        _mark_rest_pose()
+        print(
+            f"[J1-lead] 小ΔJ1单段关节快回完成：|ΔJ1|={math.degrees(abs(dq1)):.1f}°"
+            f"<{min_delta_deg:.1f}°，max|Δq|={math.degrees(adq_all):.1f}°")
+        return True
+
+    # Leg 1: J1 held at qa[0], J2..J6 fold to q_ready[1:] — reach and
+    # overturning stiction come down BEFORE J1 swings.
+    qb_fold = qa.copy()
+    qb_fold[1:] = q_ready[1:]
+    adq_fold = float(np.max(np.abs(qb_fold[1:] - qa[1:])))
+    if adq_fold > 1e-6:
+        if _run_fold_leg(
+            qa, qb_fold, adq_fold, "[ready-fold]", "收臂段"
+        ) is False:
             return False
     else:
         qb_fold = qa.copy()
@@ -1936,9 +2091,7 @@ def _move_ready_staged(controller: Any, grasp_driver: Any,
         print(f"[J1-lead] J1 回转段 {reason}——走原回位")
         return False
 
-    th = getattr(controller, "_send_thread", None)
-    if es is not None and not (th is not None and th.is_alive()):
-        es.mark_rest(controller._q_target)  # rest = ready pose, same as safe_exit
+    _mark_rest_pose()
     print(f"[J1-lead] 两段式回位完成：先收 J2..J6，再 J1 "
           f"{math.degrees(qa[0]):+.1f}→{math.degrees(q_ready[0]):+.1f}°")
     return True
@@ -2159,8 +2312,17 @@ def _attempt_close(
                         if (side_descend_min_duration_s is not None
                             and float(side_descend_min_duration_s) > 0.0)
                         else descend_min_duration_s)
-            ptp_dur = max(float(dur_grasp), float(descend_nominal_s(
-                pre6d, grasp6d, _ptp_vel, _ptp_min)))
+            if side_descend_lin_vel_m_s is not None \
+                    or side_descend_min_duration_s is not None:
+                # 20261130-04 T4: an explicitly configured side_descend_* pair
+                # sizes the joint-PTP nominal by itself — the unscaled
+                # Cartesian dur_grasp (plan_safe_duration may have stretched
+                # it for the Cartesian fallback) must not drag the PTP leg
+                # back out. Both None keeps the incumbent dur_grasp value.
+                ptp_dur = float(descend_nominal_s(
+                    pre6d, grasp6d, _ptp_vel, _ptp_min))
+            else:
+                ptp_dur = float(dur_grasp)
             # 20261124-04 T5 (Muse #3): strict 0.003 m guard unless an explicit
             # configured value AND a >65 mm push-in — the >65 mm straight push
             # is where the wider envelope was gray-verified offline.
@@ -2765,6 +2927,56 @@ def _retry_grasp(
             print(f"[Retry][WARN] 写入 retry_log.json 失败: {exc}")
 
 
+def _start_open_gripper(
+    grasp_driver: Any,
+    jaw_open_m: Optional[float] = None,
+    *,
+    async_open: bool = True,
+) -> bool:
+    """20261130-04 T2: dispatch the gripper open; True means ``wait=False``
+    was accepted and a later ``_wait_gripper_open`` gate is REQUIRED.
+
+    Degrade ladder keeps every legacy fake driver working:
+    jaw set -> open_gripper(distance_m=..., wait=False), then without
+    wait, then the bare full-open call; jaw unset -> open_gripper(wait=False)
+    then open_gripper(). A synchronous fallback returns False (no gate
+    needed — the call itself already blocked).
+    """
+    if grasp_driver is None:
+        return False
+    if async_open:
+        try:
+            if jaw_open_m is not None:
+                grasp_driver.open_gripper(distance_m=float(jaw_open_m), wait=False)
+            else:
+                grasp_driver.open_gripper(wait=False)
+            return True
+        except TypeError:
+            pass
+    if jaw_open_m is not None:
+        try:
+            grasp_driver.open_gripper(distance_m=float(jaw_open_m))
+            return False
+        except TypeError:
+            pass
+    grasp_driver.open_gripper()
+    return False
+
+
+def _wait_gripper_open(grasp_driver: Any, *, timeout: float = 3.0) -> None:
+    """20261130-04 T2: gate on GraspDriver.wait_gripper_open when present.
+    EStopAbort propagates; a False verdict only warns — the close path and
+    the clamped-egress guards still protect the attempt. Fake drivers
+    without the method skip silently (their open call was synchronous)."""
+    if grasp_driver is None:
+        return
+    fn = getattr(grasp_driver, "wait_gripper_open", None)
+    if callable(fn):
+        ok = fn(timeout=timeout)
+        if ok is False:
+            print("[Gripper][WARN] 异步开爪超时未达目标容差，继续受闭爪与门禁保护")
+
+
 def _execute_grasp(
     controller: RebotArmEndPose,
     grasp_driver: GraspDriver,
@@ -2844,6 +3056,7 @@ def _execute_grasp(
     side_descend_vel_scale: float = 1.0,
     side_descend_jerk_scale: float = 1.0,
     retarget_ctx: Optional[dict[str, Any]] = None,
+    skip_return_ready: bool = False,
 ) -> bool:
     xg, yg, zg, rxg, ryg, rzg = grasp6d
     xp, yp, zp, rxp, ryp, rzp = pre6d
@@ -2951,17 +3164,13 @@ def _execute_grasp(
     pre_move6d = (xp_l, yp_l, zp_l, rxp, ryp, rzp)
 
     print("[Grasp] Open gripper")
-    if jaw_open_m is not None:
-        # --side T3: actual measured jaw travel (candidate jaw_width_m +
-        # calibrated margin via plan_jaw_opening), not the synthetic
-        # fixed full-open. Fake drivers without the kwarg degrade to the
-        # legacy full-open call.
-        try:
-            grasp_driver.open_gripper(distance_m=float(jaw_open_m))
-        except TypeError:
-            grasp_driver.open_gripper()
-    else:
-        grasp_driver.open_gripper()
+    # 20261130-04 T2: dispatch the open WITHOUT blocking — the ~0.68 s
+    # ramp now rides inside the 1.35~1.52 s to_pregrasp leg instead of
+    # freezing the arm for ~1.95 s. Two gates below still guarantee the
+    # fingers are fully open before the servo measures finger_gap_px and
+    # before _attempt_close descends/closes.
+    _async_open_pending = _start_open_gripper(
+        grasp_driver, jaw_open_m, async_open=True)
 
     print("[Grasp] Move to pregrasp")
     _trace_mark(grasp_driver, "to_pregrasp")
@@ -3176,6 +3385,13 @@ def _execute_grasp(
             grasp_driver, pregrasp_settle_s,
             max_wait_s=max(float(pregrasp_settle_s), 0.60))
 
+    # 20261130-04 T2 gate 1: the async open must be complete BEFORE the
+    # visual servo measures finger_gap_px — wait here (usually ~0 ms since
+    # the ramp rode inside the to_pregrasp leg).
+    if _async_open_pending:
+        _wait_gripper_open(grasp_driver)
+        _async_open_pending = False
+
     # G3 / wrist visual servo at the pregrasp pose.
     if pregrasp_adjust_hook is not None and not _retarget_applied:
         _trace_mark(grasp_driver, "visual_servo")
@@ -3258,6 +3474,11 @@ def _execute_grasp(
                 _push_pre6d = (xp_l, yp_l, zp_l, rxp, ryp, rzp)
         except Exception:
             pass
+    # 20261130-04 T2 gate 2 (last): covers no-servo / skipped-servo /
+    # C² retarget branches — fingers fully open before descend + close.
+    if _async_open_pending:
+        _wait_gripper_open(grasp_driver)
+        _async_open_pending = False
     attempt_res = _attempt_close(
         controller,
         grasp_driver,
@@ -3334,10 +3555,22 @@ def _execute_grasp(
             rep["held_low"] = bool(held)
         return False
 
-    if post_grasp_lift and direct_return_blended_arc and bool(attempt_res["ok"]):
+    if skip_return_ready and bool(attempt_res["ok"]) and not held:
+        # 20261127-05 T2: Pick-and-Place direct carry — stay holding at the
+        # grasp pose so place_flow can fly directly to T_pre_place via
+        # planBlendedLiftReturn without an unnecessary stop at ready.
+        if rep is not None:
+            rep["holding_at_grasp"] = True
+            rep["held_low"] = False
+        return True
+
+    if post_grasp_lift and direct_return_blended_arc:
         # 20261124-04 T5/T1-B: one native call replaces the 3-stop
         # lift -> halt -> fold -> halt -> J1 chain. Any failure returns
         # None and the incumbent block below runs byte-identical.
+        # 20261130-04 T3: empty_grasp (ok=False) rides the same blended arc —
+        # 与下方 if post_grasp_lift 分支对齐；skip_return_ready 的 ok 门禁
+        # 严格不动（抓空绝不进放置链）。
         _blended_dz: Optional[float] = None
         try:
             _blended_dz = _move_ready_blended(
@@ -3372,6 +3605,20 @@ def _execute_grasp(
             if rep is not None:
                 rep["held_low"] = True
             return bool(attempt_res["ok"])
+        reobs_full = (((_j1lead_full_cfg().get("grasp_pipeline") or {})
+                        .get("grasp") or {}).get("reobserve") or {})
+        if bool(reobs_full.get("direct_return_sing_guard_enabled", False)):
+            q_now_arr = np.asarray(chk[1], dtype=np.float64).reshape(-1)
+            if q_now_arr.shape[0] >= 3 and np.any(np.abs(q_now_arr) > 1e-9):
+                lift6d = _select_non_singular_lift6d(
+                    chk[0], q_now_arr, cur6d, pregrasp_offset_m,
+                    min_lift_m=float(reobs_full.get(
+                        "direct_return_sing_min_lift_m", 0.035)),
+                    max_j2_inc_deg=float(reobs_full.get(
+                        "direct_return_max_lift_j2_inc_deg", 2.0)),
+                    max_j3_inc_deg=float(reobs_full.get(
+                        "direct_return_max_lift_j3_inc_deg", 15.0)),
+                ) or lift6d
         dur_lift = 0.80
         try:
             q_now = _read_arm_joint_positions(controller)

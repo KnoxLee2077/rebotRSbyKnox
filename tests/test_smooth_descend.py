@@ -955,5 +955,132 @@ class SideDescendAndJawTests(unittest.TestCase):
         np.testing.assert_allclose(calls_default[0]["max_joint_jerk"], base_jerk)
 
 
+# ---------------------------------------------------------------------------
+# 8. 20261130-04 T2/T4: async gripper open gates + unclamped PTP nominal
+# ---------------------------------------------------------------------------
+
+class _DrvAsync:
+    """Driver with the real wait=False / wait_gripper_open signature —
+    records the event order so the async-open gates can be verified."""
+
+    def __init__(self, events):
+        self.events = events
+        self.open_calls = []
+
+    def open_gripper(self, distance_m=None, wait=True):
+        self.open_calls.append({"distance_m": distance_m, "wait": wait})
+        self.events.append("open_async" if wait is False else "open_sync")
+
+    def wait_gripper_open(self, timeout=3.0):
+        self.events.append("wait_open")
+        return True
+
+    def grasp(self):
+        self.events.append("close")
+        return True
+
+    def rest_gripper(self):
+        pass
+
+    def get_tcp_pose(self):
+        return pose6d_to_mat4(*PRE6D)
+
+
+class AsyncOpenGateTests(unittest.TestCase):
+    """The outbound open is dispatched with wait=False so the arm starts
+    flying immediately; two gates still guarantee full-open before the
+    servo's finger_gap_px measurement and before descend+close."""
+
+    def test_async_open_dispatched_then_gated_before_servo(self):
+        events = []
+        ctrl = _Ctrl()
+        drv = _DrvAsync(events)
+        orig_move = ctrl.move_to_traj
+        ctrl.move_to_traj = lambda *a, **k: events.append("move") or orig_move(*a, **k)
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(gf, "_move_ready_g", return_value=None), \
+                mock.patch.object(gf, "_wait_settle"):
+            ok = _execute_grasp(
+                ctrl, drv, GRASP6D, PRE6D, ready_cfg={}, dry_run=False,
+                jaw_open_m=0.052,
+                pregrasp_adjust_hook=lambda *a, **kw: events.append("servo") or None)
+        self.assertTrue(ok)
+        self.assertEqual(drv.open_calls,
+                         [{"distance_m": 0.052, "wait": False}])
+        self.assertEqual(
+            events,
+            ["open_async", "move", "wait_open", "servo", "move", "close"],
+            "open must dispatch before the pregrasp leg and gate before "
+            "the servo; nothing blocks the arm while the jaw opens")
+
+    def test_async_open_gate_before_close_without_servo(self):
+        """No servo hook -> gate 2 (right before _attempt_close) still
+        guarantees the fingers are fully open before descend+close."""
+        events = []
+        ctrl = _Ctrl()
+        drv = _DrvAsync(events)
+        orig_move = ctrl.move_to_traj
+        ctrl.move_to_traj = lambda *a, **k: events.append("move") or orig_move(*a, **k)
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(gf, "_move_ready_g", return_value=None), \
+                mock.patch.object(gf, "_wait_settle"):
+            ok = _execute_grasp(
+                ctrl, drv, GRASP6D, PRE6D, ready_cfg={}, dry_run=False)
+        self.assertTrue(ok)
+        self.assertEqual(events[-1], "close")
+        self.assertIn("wait_open", events)
+        self.assertLess(events.index("wait_open"), events.index("close"))
+
+    def test_legacy_driver_without_async_signature_degrades(self):
+        """A bare driver whose open_gripper takes no kwargs gets the sync
+        fallback calls and never errors on the missing wait_gripper_open."""
+        ctrl = _Ctrl()
+        drv = _DrvBare()
+        opened = []
+        drv.open_gripper = lambda: opened.append("full")
+        drv.get_tcp_pose = lambda: pose6d_to_mat4(*PRE6D)
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(gf, "_move_ready_g", return_value=None), \
+                mock.patch.object(gf, "_wait_settle"):
+            ok = _execute_grasp(
+                ctrl, drv, GRASP6D, PRE6D, ready_cfg={}, dry_run=False,
+                jaw_open_m=0.052)
+        self.assertTrue(ok)
+        self.assertEqual(opened, ["full"])
+
+    def test_side_descend_ptp_nominal_not_dragged_by_dur_grasp(self):
+        """Explicit side_descend_* sizes the joint-PTP nominal by itself:
+        a Cartesian dur_grasp stretched by plan_safe_duration must not
+        inflate the PTP leg (T4)."""
+        ctrl = _Ctrl()
+        drv = _DrvBare()
+        calls = []
+        # A slow global dur_grasp (e.g. plan_safe_duration extension)
+        # would poison the old max(dur_grasp, nominal) chain.
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(
+                    gf, "_pregrasp_ptp",
+                    side_effect=lambda *a, **k: calls.append(k) or True), \
+                mock.patch.object(
+                    gf, "_read_arm_joint_positions",
+                    return_value=np.zeros(6)), \
+                mock.patch.object(
+                    gf, "make_controller_ik_check", return_value=mock.Mock()), \
+                mock.patch.object(
+                    gf, "plan_safe_duration", return_value=(3.20, {})):
+            ctrl._model = object()
+            ctrl._running = True
+            res = _attempt_close(
+                ctrl, drv, GRASP6D, pre6d=PRE6D, ready_cfg={},
+                descend_lin_vel_m_s=0.068, descend_joint_ptp=True,
+                side_descend_lin_vel_m_s=0.14,
+                side_descend_min_duration_s=0.45)
+        self.assertEqual(res["status"], "holding")
+        expected = descend_nominal_s(PRE6D, GRASP6D, 0.14, 0.45)
+        self.assertAlmostEqual(calls[0].get("nominal_s"), expected, places=9)
+        self.assertLess(calls[0].get("nominal_s"), 3.20,
+                        "stretched Cartesian dur_grasp must not inflate the PTP leg")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,11 @@ from reBotArm_control_py.actuator import RebotArm
 from reBotArm_control_py.controllers import RebotArmEndPose
 from utils.base_frame_grasp import fit_table_plane_base, make_controller_ik_check
 from utils.camera_utils import compose_cam_to_base_transform, load_config
-from utils.handeye_verify import marker_scatter_stats
+from utils.handeye_verify import (
+    enable_aruco_subpix,
+    marker_scatter_stats,
+    rgb_vs_depth_normal_angle_deg,
+)
 from utils.safe_exit import dump_motion_trace, safe_exit, wait_teach_handover
 from utils.transforms import pose6d_to_mat4
 from scripts.collect_handeye_eih import (
@@ -244,10 +248,22 @@ def _connect(cfg):
         monitor_config=(cfg.get("estop") or {}).get("monitor"),
         trace_config=robot_cfg.get("motion_trace"),
         friction_ff=robot_cfg.get("friction_ff"),
+        inertia_ff=robot_cfg.get("inertia_ff"),
+        payload=robot_cfg.get("payload"),
         deep_check_config=robot_cfg.get("deep_check"),
     )
     grasp_driver.start()
     return rebotarm, controller, grasp_driver
+
+
+def _fresh_frame(cam, drain: int = 3):
+    """Drain stale FIFO frames and return one fresh (bgr, depth) pair."""
+    read_fn = getattr(cam, "get_latest_frame", None)
+    if not callable(read_fn):
+        read_fn = cam.get_frame
+    for _ in range(max(0, int(drain))):
+        read_fn()
+    return read_fn()
 
 
 def _print_estop_udp(hk) -> None:
@@ -283,8 +299,8 @@ def _shutdown(grasp_driver, controller, rebotarm, cfg, out_dir) -> str:
 
 
 def check_table(cam, T_hand_eye, grasp_driver, cfg):
-    """RANSAC the table in the CURRENT frame; report tilt + z at reaches."""
-    _, depth = cam.get_frame()
+    """RANSAC the table in the CURRENT frame; report tilt + z at reaches + RGB-vs-Depth check."""
+    bgr, depth = _fresh_frame(cam, drain=3)
     if depth is None:
         print("[Table] No depth frame")
         return None
@@ -302,6 +318,21 @@ def check_table(cam, T_hand_eye, grasp_driver, cfg):
         x, y = reach / 2**0.5, -reach / 2**0.5  # workspace azimuth -45 deg
         z = -(n[0] * x + n[1] * y + plane["d"]) / n[2]
         print(f"        table z @ reach {reach:.1f} m: {z * 1000:+.1f} mm")
+    if bgr is not None and hasattr(cam, "detect_aruco"):
+        try:
+            pose = cam.detect_aruco(bgr)
+        except Exception:
+            pose = None
+        if pose is not None:
+            T_mb = T_cam2base @ pose.T_marker2cam
+            aruco_tilt = math.degrees(math.acos(float(np.clip(abs(float(T_mb[2, 2])), -1.0, 1.0))))
+            print(f"[Table] ArUco 基座系法向倾角 = {aruco_tilt:.2f} deg")
+            rvd = rgb_vs_depth_normal_angle_deg(pose.T_marker2cam, depth, cam.K)
+            if rvd is not None:
+                print(
+                    f"[RGB-vs-Depth] 相机系 ArUco 法向 vs Depth 桌面法向夹角 = "
+                    f"{rvd['angle_deg']:.2f} deg (面偏移 {rvd['plane_offset_mm']:.1f} mm)"
+                )
     print("[Table] ACCEPT: tilt < 0.5 deg (or matches the H0 spirit-level "
           "reading), reach z spread <= 3 mm")
     return plane
@@ -354,7 +385,7 @@ def check_scatter(cam, T_hand_eye, grasp_driver, controller, cfg, manual, on_fir
             pose = None
             deadline = time.time() + 2.5
             while time.time() < deadline and pose is None:
-                bgr, _ = cam.get_frame()
+                bgr, _ = _fresh_frame(cam, drain=3)
                 if bgr is not None:
                     pose = cam.detect_aruco(bgr)
                 else:
@@ -415,11 +446,18 @@ def main() -> int:
         dict_id=aruco_cfg.get("dict_id", 0),
         target_marker_id=aruco_cfg.get("target_marker_id"),
     )
+    enable_aruco_subpix(cam)
 
     rebotarm = controller = grasp_driver = None
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out_dir = root / "Log" / "handeye" / stamp
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Log/handeye NTFS MFT record corrupt (EINVAL, 2026-11-29); fall back
+        # to a sibling dir until chkdsk repairs the volume.
+        out_dir = root / "Log" / "handeye_fallback" / stamp
+        out_dir.mkdir(parents=True, exist_ok=True)
     done_exit = False
     try:
         rebotarm, controller, grasp_driver = _connect(cfg)

@@ -22,15 +22,19 @@ LAYER_MODULES = {
         "safe_exit", "estop", "teach_lock", "gripper_contact"},
     3: {"arm_planner", "ik_candidates", "ik_plan", "ik_session",
         "attitude_candidates", "side_gates", "lift_path", "base_frame_grasp",
-        "visual_servo", "global_cam_bridge", "handeye_verify", "continuous_obs"},
-    4: {"grasp_flow", "teach_flow", "grasp_retry", "touch_test", "side_session",
-        "live_ui", "global_cam_flow"},
+        "place_plan", "visual_servo", "global_cam_bridge", "handeye_verify",
+        "continuous_obs", "grasp_vlm_advisor", "scene_3d",
+        "scene_3d_nbv_core"},
+    4: {"grasp_flow", "place_flow", "teach_flow", "grasp_retry", "touch_test",
+        "side_session", "live_ui", "global_cam_flow", "vlm_chat_ui",
+        "scene_3d_ui", "scene_3d_nbv_flow"},
 }
 MODULE_LAYER = {m: layer for layer, mods in LAYER_MODULES.items() for m in mods}
 # Non-utils destinations named in the architecture table.
 EXTERNAL_LAYER = {
     "grasp_driver": 2,       # drivers/robot/grasp_driver.py
     "cpp_core": 1,           # cpp_core/** Python/C++ numerical kernel
+    "rust_core": 1,          # rust_core/** L1 Rust kernels + lazy facade (20261129-03)
     "drivers.camera": 0,     # drivers/camera/**
 }
 
@@ -72,6 +76,8 @@ def _norm_module(module: str | None) -> str | None:
         return "grasp_driver"
     if module == "cpp_core" or module.startswith("cpp_core."):
         return "cpp_core"
+    if module == "rust_core" or module.startswith("rust_core."):
+        return "rust_core"
     if module == "drivers.camera" or module.startswith("drivers.camera."):
         return "drivers.camera"
     parts = module.split(".")
@@ -164,6 +170,43 @@ class LayeringTests(unittest.TestCase):
         # low-level dependency. External pseudo-modules above are whitelisted.
         unknown = sorted((s, d) for s, d in collect_edges() if _layer(d) == 99)
         self.assertEqual([], unknown)
+
+    def test_rust_core_facade_stays_l1(self) -> None:
+        # 20261129-03: the lazy facade rust_core/__init__.py is L1 — every
+        # import edge it declares must resolve to layer <= 1 (stdlib imports
+        # normalize to None and produce no edge; the native extension is
+        # loaded dynamically via importlib, never via a static import).
+        facade = DEVARM / "rust_core" / "__init__.py"
+        self.assertTrue(facade.is_file(), "rust_core/__init__.py facade missing")
+        edges = _edges_from_file(facade, "rust_core")
+        bad = sorted((s, d) for s, d in edges if _layer(d) > 1)
+        self.assertEqual([], bad, "L1 facade must not import L2+ modules")
+        # L3 -> L1 collection and L1 -> L2 rejection rules.
+        self.assertEqual("rust_core", _norm_module("rust_core"))
+        self.assertEqual("rust_core", _norm_module("rust_core._rebot_rust_core"))
+        self.assertEqual(1, _layer("rust_core"))
+        self.assertLess(_layer("rust_core"), _layer("scene_3d"))
+        self.assertLess(_layer("rust_core"), _layer("place_plan"))
+
+    def test_runtime_scripts_never_import_l5(self) -> None:
+        # 20261130-03 T2: root runtime scripts (L4) must never import L5
+        # scripts.analysis / scripts.checks (only collect_handeye_eih's
+        # existing calib helper import is whitelisted).
+        calib_whitelist = {("collect_handeye_eih.py", "scripts.calib.verify_handeye")}
+        bad: list[tuple[str, str]] = []
+        for path in sorted((DEVARM / "scripts").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                mods: list[str] = []
+                if isinstance(node, ast.Import):
+                    mods = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods = [node.module]
+                for mod in mods:
+                    if mod.startswith(("scripts.analysis", "scripts.checks", "scripts.calib")):
+                        if (path.name, mod) not in calib_whitelist:
+                            bad.append((path.name, mod))
+        self.assertEqual([], sorted(bad), "L4 runtime script must not import L5 modules")
 
 
 if __name__ == "__main__":

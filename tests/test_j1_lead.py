@@ -626,6 +626,79 @@ class J1LeadMoveReadyTests(unittest.TestCase):
                 grasp_flow._move_ready_g(self.ctrl, self.drv, self.ready_cfg, JL)
         mr.assert_not_called()
 
+    def test_staged_small_j1_direct_joint_fold_and_legacy_compat(self):
+        from utils import estop as _estop_mod
+
+        q_small_j1 = self.q_ready.copy()
+        q_small_j1[0] += np.radians(1.5)   # |ΔJ1| < 3.0 deg
+        q_small_j1[1] += np.radians(40.0)  # large J2 fold
+        q_goal = np.asarray(
+            grasp_flow.make_controller_ik_check(self.ctrl)(
+                self.T_ready, q_small_j1),
+            dtype=np.float64,
+        )
+
+        # 1) Default / explicit False keeps legacy fallback to _move_ready.
+        for extra in ({}, {"joint_fold_when_small_j1": False}):
+            ctrl_off = FakeController(q_small_j1)
+            jl_off = {**JL, **extra}
+            with mock.patch.object(grasp_flow, "_run_path") as rp, \
+                    mock.patch.object(grasp_flow, "_exit_clearance_planner",
+                                      return_value=object()), \
+                    mock.patch.object(grasp_flow, "_move_ready",
+                                      return_value=None) as mr:
+                grasp_flow._move_ready_g(ctrl_off, self.drv, self.ready_cfg, jl_off)
+            rp.assert_not_called()
+            mr.assert_called_once_with(ctrl_off, self.ready_cfg)
+
+        # 2) Enabled: single direct joint leg -> verify_traj + clearance + mark_rest.
+        ctrl_on = FakeController(q_small_j1)
+        jl_on = {**JL, "fold_vel_scale": 1.50, "joint_fold_when_small_j1": True}
+        captured_Q = []
+        captured_labels = []
+        es = mock.Mock()
+        es.lo = None
+        es.hi = None
+        es.latched = False
+
+        def fake_rp(controller, grasp_driver, Q, wd, stop_s, label):
+            captured_Q.append(np.asarray(Q, dtype=np.float64).copy())
+            captured_labels.append(label)
+            return None
+
+        with mock.patch.object(grasp_flow, "_run_path", side_effect=fake_rp), \
+                mock.patch("utils.estop.verify_traj",
+                           wraps=_estop_mod.verify_traj) as vt, \
+                mock.patch.object(grasp_flow, "_exit_clearance_planner",
+                                  return_value=object()), \
+                mock.patch.object(grasp_flow, "_home_leg_clearance",
+                                  return_value=None) as clr, \
+                mock.patch.object(grasp_flow, "_estop_get", return_value=es), \
+                mock.patch.object(grasp_flow, "_move_ready",
+                                  return_value=None) as mr:
+            grasp_flow._move_ready_g(ctrl_on, self.drv, self.ready_cfg, jl_on)
+
+        mr.assert_not_called()
+        self.assertEqual(captured_labels, ["[ready-direct-joint]"])
+        self.assertEqual(len(captured_Q), 1)
+        np.testing.assert_allclose(captured_Q[0][0], q_small_j1, atol=1e-9)
+        np.testing.assert_allclose(captured_Q[0][-1], q_goal, atol=1e-9)
+        vt.assert_called_once()
+        clr.assert_called_once()
+        es.mark_rest.assert_called_once()
+
+        # 3) Startup validator rejects non-bool joint_fold_when_small_j1 fail-closed.
+        for bad in ("true", 1, 0, 1.0, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    grasp_flow.parse_j1lead_config({
+                        "j1_lead": {**JL, "joint_fold_when_small_j1": bad}
+                    })
+        parsed = grasp_flow.parse_j1lead_config({
+            "j1_lead": {**JL, "joint_fold_when_small_j1": True}
+        })
+        self.assertIs(parsed["joint_fold_when_small_j1"], True)
+
 
 class J1LeadReobserveTests(unittest.TestCase):
     """_reobserve runs _j1_lead before the observe move_to_traj when

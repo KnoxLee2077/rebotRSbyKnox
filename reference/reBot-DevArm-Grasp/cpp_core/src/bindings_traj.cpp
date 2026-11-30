@@ -4,6 +4,8 @@
 // IkPlannerCore type because pybind11 class_ cannot span translation units.
 #include "bindings_common.hpp"
 
+#include <cmath>
+
 using rebot::IkPlannerCore;
 using rebot_bindings_detail::to_se3;
 
@@ -104,6 +106,33 @@ void register_traj(py::module_& m) {
             num("drift_xy_m", c.drift_xy_m);
             num("dip_z_m", c.dip_z_m);
             num("drift_frac", c.drift_frac);
+            auto guarded_num = [&](const char* k, double& dst) {
+              if (!d.contains(k)) return;
+              py::object obj = d[k];
+              if (py::isinstance<py::bool_>(obj))
+                throw py::value_error(std::string(k) + " must be a number");
+              dst = py::cast<double>(obj);
+            };
+            if (d.contains("overlap_stretch_iters")) {
+              py::object obj = d["overlap_stretch_iters"];
+              if (py::isinstance<py::bool_>(obj))
+                throw py::value_error("overlap_stretch_iters must be an int");
+              c.overlap_stretch_iters = py::cast<int>(obj);
+            }
+            guarded_num("max_lift_j2_inc_deg", c.max_lift_j2_inc_deg);
+            guarded_num("max_lift_j3_inc_deg", c.max_lift_j3_inc_deg);
+            guarded_num("sing_min_lift_m", c.sing_min_lift_m);
+            if (c.overlap_stretch_iters < 0)
+              throw py::value_error("overlap_stretch_iters must be >= 0");
+            if (!std::isfinite(c.max_lift_j2_inc_deg) ||
+                c.max_lift_j2_inc_deg < 0.0)
+              throw py::value_error("max_lift_j2_inc_deg must be finite and >= 0");
+            if (!std::isfinite(c.max_lift_j3_inc_deg) ||
+                c.max_lift_j3_inc_deg < 0.0)
+              throw py::value_error("max_lift_j3_inc_deg must be finite and >= 0");
+            if (!std::isfinite(c.sing_min_lift_m) ||
+                c.sing_min_lift_m < 0.020)
+              throw py::value_error("sing_min_lift_m must be finite and >= 0.020");
             if (d.contains("check_clearance"))
               t.check_clearance = py::cast<bool>(d["check_clearance"]);
             const Eigen::Vector3d tz =

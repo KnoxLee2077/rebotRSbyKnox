@@ -8,6 +8,7 @@ main.py motion functions.
 
     python scripts/checks/estop_offline_check.py            # all scenarios
     python scripts/checks/estop_offline_check.py --only ik  # subset (normal|startup|teach|ik|exit|same)
+    python scripts/checks/estop_offline_check.py --rust-guard [--real-evdev]  # 20261129-03 T3 Stage B
 """
 from __future__ import annotations
 
@@ -17,7 +18,10 @@ import importlib.util
 import json
 import math
 import os
+import select
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -388,6 +392,9 @@ def analyse(r, trig, t_release, name, q_rest=None):
 
 
 def pr(res):
+    if res.get("trigger_timeout"):
+        print(f"\n### {res['scenario']}  [trigger timeout — analysis skipped]")
+        return
     print(f"\n### {res['scenario']}  [{res['source']} during '{res['context']}']")
     print(f"  freeze: latency {res['latency_ms']:.1f} ms, command jump {res['freeze_jump_deg']:.4f} deg, "
           f"v@trigger {res['v_at_trigger']:.2f} rad/s -> ramp {res['ramp_ms']:.0f} ms / {res['ramp_travel_deg']:.2f} deg")
@@ -662,75 +669,6 @@ def sc_teach():
     stop_rig(r)
 
 
-def ik_inputs():
-    spec = importlib.util.spec_from_file_location("ikchk", ROOT / "scripts/checks/ik_offline_check.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    d = ROOT / "Log/stop/20261110-191655_orange_rectangular_block"
-    if not (d / "info.json").is_file():
-        return None  # fixture purged 2026-11-16; callers skip
-    info, g, depth = m.load_log(d)
-    color = cv2.imread(str(d / "snapshot.png"))
-    return info, g, depth, color
-
-
-def sc_ik_all():
-    from utils.ik_session import run_ik_session
-    inp = ik_inputs()
-    if inp is None:
-        print("### --IK: SKIP (Log/stop/20261110-191655 fixture purged 2026-11-16)")
-        return
-    info, g, depth, color = inp
-    gcfg = dict(CFG["grasp_pipeline"]["grasp"])
-    # These cases e-stop during the automatic demo. The product yaml may
-    # skip that demo; force it on so the mid-demo trigger still fires.
-    _ik = dict(gcfg.get("ik_candidates") or {})
-    _ik["demo_enabled"] = True
-    gcfg["ik_candidates"] = _ik
-    cases = [
-        ("--IK: mid demo #2", lambda r: "DEMO #2" in r.es.context and "to_demo_pose" in r.es.context, 2.5, [], "udp"),
-        ("--IK: mid approach of candidate 2", lambda r: "approach" in r.es.context, 2.0, ["2"], "evdev"),
-        ("--IK: after close, during the lift of candidate 3", lambda r: "lift" in r.es.context, 1.0, ["3"], "udp"),
-    ]
-    for name, cond, delay, keys, via in cases:
-        r = ready_rig()
-        q_rest = q_of(r).copy()
-        r.arm.obj_pos = 1.2
-        _KEYQ.clear()
-        r.es.sent_log = []
-        tr = trig_when(r, lambda: cond(r), delay, via, timeout=200)
-        ses_keys = list(keys)
-        import utils.ik_session as IS
-        orig_show = IS.IKSession._show
-
-        def show(self, lines, live, _o=orig_show):
-            k = _o(self, lines, live)
-            if any("to grasp" in str(l) or "to pick" in str(l) for l in lines):
-                # selection prompt: pick the scripted candidate once, else cancel
-                return ord(ses_keys.pop(0)) if ses_keys else 27
-            return k
-        IS.IKSession._show = show
-        try:
-            run_ik_session(cam=FakeCam(color, depth), controller=r.ctrl, grasp_driver=r.gd, window_name="sim",
-                           display_scale=0.5, best=g, snap_color=color, snap_depth=depth, snap_display=color,
-                           K=np.asarray(info["K"]), T_cam2base=np.asarray(info["T_cam2base"]),
-                           T_hand_eye=np.asarray(info["T_hand_eye"]), table_z_m=float(gcfg.get("table_z_m", 0.0)),
-                           table_plane=None, grasp_cfg=gcfg, ready_cfg=READY, dry_run=False,
-                           project_root=Path(tempfile.mkdtemp(prefix="estop_ik_")))
-            print(f"!! {name}: session ended without e-stop (context {r.es.context})")
-        except ES.EStopAbort:
-            pass
-        finally:
-            IS.IKSession._show = orig_show
-        if not r.es.latched:
-            stop_rig(r)
-            continue
-        t_rel = recover(r, FakeCam(color, depth))
-        res = analyse(r, tr, t_rel, name, q_rest)
-        pr(res); ALL.append(res)
-        stop_rig(r)
-
-
 def sc_exit():
     """Full main() on fakes: startup, idle e-stop in live view, Q → shutdown,
     Ctrl+Space during the shutdown homing → retrace to ready, no power-off
@@ -755,13 +693,29 @@ def sc_exit():
         c["estop"] = {**(c.get("estop") or {}), "gnome_shortcut": "never", "backends": ["udp", "evdev"]}
         return c
     M.load_config = lc
-    sys.argv = ["main.py"]
+    # 20261129-03: fake rig has no C++ RT plumbing (_cm) — pin the supported
+    # python backend explicitly instead of inheriting the fused cpp default.
+    sys.argv = ["main.py", "--legacy", "--rt-backend", "python"]
     marks = {}
     t0 = time.monotonic()
     _KEYQ.clear()
+    DEADLINE = t0 + 300.0   # bounded sync: never let a scripted wait hang forever
 
     def driver():
-        while ES.get_active() is None or "idle" not in ES.get_active().context:
+        try:
+            _driver_body()
+        except BaseException as exc:  # daemon thread: record, never vanish silently
+            import traceback
+            marks["driver_error"] = "".join(traceback.format_exception(exc))[-2000:]
+
+    def _driver_body():
+        # wait for the LIVE-VIEW idle context specifically — the initial
+        # context is also "idle", and firing then lands the trigger inside the
+        # startup move (different retrace end_kind, shutdown ctx may never set)
+        while ES.get_active() is None or "idle (live view)" not in ES.get_active().context:
+            if time.monotonic() > DEADLINE:
+                marks["timeout"] = "wait-idle"
+                return
             time.sleep(0.05)
         es = ES.get_active()
         es.sent_log = []
@@ -769,29 +723,36 @@ def sc_exit():
         marks["idle_trig"] = time.perf_counter()
         ES.send_udp_trigger(int(es.cfg["udp_port"]), "sim idle")
         while es.latched or "idle" not in es.context:
+            if time.monotonic() > DEADLINE:
+                marks["timeout"] = "wait-idle-event"
+                return
             time.sleep(0.05)
+        # report["events"] is stamped at release finalize — give it a bounded
+        # beat so the snapshot reflects the completed event, not a mid-write dict
+        t_rep = time.monotonic()
+        while not es.report.get("events") and time.monotonic() - t_rep < 3.0:
+            time.sleep(0.02)
         marks["idle_report"] = dict(es.report)
         time.sleep(0.5)
         _KEYQ.append((0.0, ord("q")))
         t_q = time.monotonic()
-        while "shutdown" not in es.context or arm_holder["arm"].arm.cmd is None:
+        while "shutdown" not in es.context:
+            if time.monotonic() > DEADLINE:
+                marks["timeout"] = "wait-shutdown"
+                return
             # a stray waitKey() inside the recover path can eat the scripted
             # key — keep re-arming until the shutdown phase actually starts
             if not _KEYQ and time.monotonic() - t_q > 0.5:
                 _KEYQ.append((0.0, ord("q")))
                 t_q = time.monotonic()
             time.sleep(0.01)
-        # wait until safe_home is streaming (vlim override set by guarded safe_home)
-        ctrl_seen = None
-        while True:
-            c = getattr(es, "_ctrl_ref", None)
-            time.sleep(0.01)
-            a = arm_holder["arm"]
-            q = a.arm.cmd[0]
-            if marks.get("q_ready") is None:
-                marks["q_ready"] = q.copy()
-            if float(np.max(np.abs(q - marks["q_ready"]))) > math.radians(10):
-                break
+        # fire the shutdown trigger a fixed beat into the homing stream —
+        # arm.cmd presence/10 deg heuristics race short fake homings; the
+        # verified rest fold streams for ~3 s so 1.0 s lands mid-motion.
+        a = arm_holder["arm"]
+        if a.arm.cmd is not None:
+            marks["q_ready"] = a.arm.cmd[0].copy()
+        time.sleep(1.0)
         es.sent_log = []
         marks["home_trig"] = time.perf_counter()
         ES.send_udp_trigger(int(es.cfg["udp_port"]), "sim shutdown")
@@ -804,7 +765,17 @@ def sc_exit():
         builtins.input = old_in
     a = arm_holder["arm"]
     es = ES.get_active()
+    # 20261129-03: both scripted e-stop events must actually have landed —
+    # a timeout or a report captured before the latch is a scenario failure,
+    # not a pass. Assert rather than print-and-continue.
+    assert "timeout" not in marks, f"sc_exit driver timed out: {marks.get('timeout')}"
+    assert "driver_error" not in marks, f"sc_exit driver crashed:\n{marks.get('driver_error')}"
+    assert "idle_trig" in marks and "idle_report" in marks, \
+        f"sc_exit: idle e-stop event never landed (marks={sorted(marks)})"
+    assert "home_trig" in marks, \
+        f"sc_exit: shutdown e-stop event never landed (marks={sorted(marks)})"
     ir = marks.get("idle_report", {})
+    assert ir.get("events"), "sc_exit: idle report captured before any e-stop event"
     print(f"\n### main() end-to-end: idle e-stop in live view -> plan {ir.get('plan')} end={ir.get('end_kind')} "
           f"events={[e['event'] for e in ir.get('events', [])]}")
     rep = es.report
@@ -908,6 +879,178 @@ def sc_same():
           f"max diff {math.degrees(float(np.max(np.abs(outs[0][:k] - outs[1][:k])))):.6f} deg, ends {outs[0][-1].tolist()} / {outs[1][-1].tolist()}")
 
 
+# ---- 20261129-03 T3: rebot-estop-guard offline scenario (Stage B) ----------
+GUARD_BIN_CANDIDATES = (
+    ROOT / "rust_core" / "bin" / "rebot-estop-guard",
+    ROOT / "rust_core" / "target" / "release" / "rebot-estop-guard",
+)
+GUARD_UDP_MSG = b"REBOT_ESTOP:Ctrl+Space(rust-evdev)"
+_KEY_LEFTCTRL, _KEY_RIGHTCTRL, _KEY_SPACE = 29, 97, 57
+_EV_KEY = 0x01
+
+
+def _guard_bin() -> Path:
+    for p in GUARD_BIN_CANDIDATES:
+        if p.is_file():
+            return p
+    raise RuntimeError("rebot-estop-guard binary missing — build rust_core first")
+
+
+def _ev_inject(code: int, value: int) -> bytes:
+    # linux input_event: "llHHi" little-endian, EV_KEY type=1 (same as tests/).
+    return struct.pack("<qqHHi", 0, 0, _EV_KEY, code, value)
+
+
+def sc_rust_guard(real_evdev: bool = False) -> None:
+    """Stage B offline check: the Rust guard forwards ONE chord per press to a
+    loopback UdpTrigger wired to a no-hardware EStop; heartbeat loss only
+    diagnoses — no UDP retry, no signals, child reaped by this checker.
+
+    --real-evdev drops --inject so the guard scans real /dev/input keyboards
+    (manual Stage B run; skipped cleanly when no usable device/permission)."""
+    es = ES.EStop({**(CFG.get("estop") or {}), "udp_port": 0}, n=6,
+                  joint_lo=np.full(6, -1.0), joint_hi=np.full(6, 1.0),
+                  log_root=Path(tempfile.mkdtemp(prefix="estop_guard_")))
+    es.sent_log = []
+    triggers: list[str] = []
+
+    def on_udp(src: str) -> None:
+        triggers.append(src)
+        es.trigger(src)
+
+    # free loopback port for the test UdpTrigger (never the production 47811)
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    udp = ES.UdpTrigger(on_udp, port)
+    udp.start()
+
+    parent, child = socket.socketpair()
+    tmp = tempfile.TemporaryDirectory()
+    fifo = os.path.join(tmp.name, "inject.fifo")
+    os.mkfifo(fifo)
+    args = [str(_guard_bin()), "--udp-host", "127.0.0.1", "--udp-port", str(port),
+            "--hb-fd", str(child.fileno()), "--heartbeat-ms", "50",
+            "--scan-interval-ms", "100"]
+    if not real_evdev:
+        args += ["--inject", fifo]
+    proc = subprocess.Popen(args, pass_fds=(child.fileno(),),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child.close()
+    reader = parent.makefile("rb")
+    parent.settimeout(5.0)
+
+    def read_line(timeout: float = 5.0) -> str:
+        fd = parent.fileno()
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            raise TimeoutError("guard heartbeat line timeout")
+        line = reader.readline()
+        if not line:
+            raise EOFError("guard closed heartbeat")
+        return line.decode("ascii", "replace").strip()
+
+    try:
+        # versioned, timed handshake before any chord is accepted
+        line = read_line()
+        assert line.startswith("GUARD_READY v"), f"bad handshake: {line!r}"
+        hb = read_line(timeout=3.0)
+        assert hb.startswith("HB "), f"expected heartbeat, got {hb!r}"
+
+        def inject(ev: bytes) -> None:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(fd, ev)
+            finally:
+                os.close(fd)
+
+        def drain_udp(timeout: float = 0.8) -> list[bytes]:
+            sock_msgs: list[bytes] = []
+            end = time.monotonic() + timeout
+            # the UdpTrigger consumed the datagrams; count via `triggers`.
+            while time.monotonic() < end:
+                time.sleep(0.05)
+            return sock_msgs
+
+        if not real_evdev:
+            # one physical press (incl. autorepeat) -> exactly one forward
+            inject(_ev_inject(_KEY_LEFTCTRL, 1) + _ev_inject(_KEY_SPACE, 1)
+                   + _ev_inject(_KEY_SPACE, 2) + _ev_inject(_KEY_SPACE, 2)
+                   + _ev_inject(_KEY_SPACE, 0) + _ev_inject(_KEY_LEFTCTRL, 0))
+            t_end = time.monotonic() + 3.0
+            while len(triggers) < 1 and time.monotonic() < t_end:
+                time.sleep(0.02)
+            assert len(triggers) == 1, f"expected 1 chord forward, got {triggers}"
+            assert triggers[0] == "Ctrl+Space(rust-evdev)", triggers
+            # autorepeat inside the press must not produce a second datagram
+            time.sleep(0.4)
+            assert len(triggers) == 1, f"autorepeat re-forwarded: {triggers}"
+            inject(_ev_inject(_KEY_RIGHTCTRL, 1) + _ev_inject(_KEY_SPACE, 1)
+                   + _ev_inject(_KEY_SPACE, 0) + _ev_inject(_KEY_RIGHTCTRL, 0))
+            t_end = time.monotonic() + 3.0
+            while len(triggers) < 2 and time.monotonic() < t_end:
+                time.sleep(0.02)
+            assert len(triggers) == 2, f"second press did not forward: {triggers}"
+            # space without ctrl -> nothing
+            inject(_ev_inject(_KEY_SPACE, 1) + _ev_inject(_KEY_SPACE, 0))
+            time.sleep(0.5)
+            assert len(triggers) == 2, f"bare space forwarded: {triggers}"
+            # heartbeat loss: closing the parent end must stop the child with
+            # rc 0, no extra UDP, no signals — bounded wait + reap here only.
+            reader.close()
+            parent.close()
+            rc = proc.wait(timeout=5.0)
+            assert rc == 0, f"guard exit code {rc}"
+            time.sleep(0.3)
+            assert len(triggers) == 2, "UDP forwarded after heartbeat loss"
+            print(f"### rust-guard: 2 presses -> 2 forwards, source={triggers[0]!r}, "
+                  f"clean exit rc={rc}, EStop state={es.state}")
+        else:
+            # real-evdev Stage B: no injection; operator presses Ctrl+Space.
+            # Wait bounded for the first forward; heartbeat still monitored.
+            print("### rust-guard --real-evdev: press Ctrl+Space on a real keyboard "
+                  "(bounded 60 s wait)")
+            t_end = time.monotonic() + 60.0
+            while not triggers and time.monotonic() < t_end:
+                line = ""
+                try:
+                    line = read_line(timeout=0.5)
+                except (TimeoutError, EOFError):
+                    pass
+                if "DIAG" in line:
+                    print(f"   guard diag: {line}")
+            assert triggers, "no chord received within 60 s (--real-evdev)"
+            assert triggers[0] == "Ctrl+Space(rust-evdev)", triggers
+            print(f"### rust-guard --real-evdev: chord forwarded once, source={triggers[0]!r}")
+            reader.close()
+            parent.close()
+            rc = proc.wait(timeout=5.0)
+    finally:
+        try:
+            udp.stop()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            reader.close()
+        except Exception:
+            pass
+        try:
+            parent.close()
+        except Exception:
+            pass
+        tmp.cleanup()
+
+
 def sc_golden():
     """plan_retrace regression: the recorded golden (pre-S-curve estop.py)
     must reproduce bit-identically — _time_segment's default min-jerk
@@ -936,8 +1079,18 @@ def sc_golden():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--rust-guard", action="store_true",
+                    help="20261129-03 T3 Stage B: run the rebot-estop-guard "
+                         "offline scenario (loopback UdpTrigger + no-hardware "
+                         "EStop + synthetic evdev inject; no CAN/motors)")
+    ap.add_argument("--real-evdev", action="store_true",
+                    help="with --rust-guard: scan real /dev/input keyboards "
+                         "instead of FIFO injection (manual Stage B only)")
     a = ap.parse_args()
-    sel = set(a.only or ["same", "startup", "normal", "side", "teach", "ik", "exit"])
+    if a.rust_guard:
+        sc_rust_guard(real_evdev=a.real_evdev)
+        return 0
+    sel = set(a.only or ["same", "startup", "normal", "side", "teach", "exit"])
     if "golden" in sel:
         sc_golden()
     if "same" in sel:
@@ -950,8 +1103,6 @@ def main():
         sc_side()
     if "teach" in sel:
         sc_teach()
-    if "ik" in sel:
-        sc_ik_all()
     if "exit" in sel:
         sc_exit()
     if ALL:

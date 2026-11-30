@@ -18,6 +18,15 @@ ALLOWED_LOCAL_MODS = {
         #   FULL_FRAME_REQUIRE aggregate mode, get_latest_frame() non-blocking
         #   backlog drain, and per-frame last_frame_meta without changing
         #   the default get_frame() return contract.
+        # + 20261129-02: 默认关闭的 set_depth_filters(enabled, names) 接入
+        #   奥比 SDK 原生 C++ 三联深度滤波（SpatialAdvancedFilter+TemporalFilter+
+        #   HoleFillingFilter，迁移自 backup/pre-purge-20261107:rs_cam_view.py），
+        #   支持 open() 前预设与运行期热切，单帧异常静默降级原始深度。
+        # + 2026-11-29: Report the SDK device name, not the legacy Gemini 2 class name.
+        # + 20261130-02 T3: 可选 SDK 出厂 8 参 rational 畸变
+        #   （sdk_distortion 构造参数 / set_sdk_distortion，默认关闭保持
+        #   现役 D=0 外参兼容；MagicMock/非实数/全零/越界值安全回退
+        #   file/zero 路径，仅 --sdk-distortion Stage A 重标显式启用）。
         "drivers/camera/orbbec_gemini2.py",
         # 2026-11-24 cpp_core task book (20261124-01): pybind11==3.1.0 pin
         # for _rebot_cpp_core (released >7 days; torch's bundled copy is
@@ -215,6 +224,53 @@ ALLOWED_LOCAL_MODS = {
         # + 20261127-03 T2: global_camera 新增 infer_imgsz(1280)/conf_threshold(0.25)/
         #   preview_dual_view(true)/preview_infer_hz(4.0)，仅在 --global-cam 或
         #   global_camera.enabled=true 时驱动双屏全局高分辨/低阈值实时推理与预览。
+        # + 20261127-05 T5: 新增 pick_and_place（默认 enabled:false，Static/Dynamic
+        #   双档托盘坐标、限速/抬升/安全门槛及 AutoClear 连续清桌配置；禁用时零影响）。
+        # + 20261127-05 闭环复训: pick_and_place.closed_loop 腕部 RGB-D 观察/
+        #   5mm 高度图/表面高度先验容差/张爪侧向净空/65° 倾角跟随/0.012m
+        #   下放弦偏与 anti-creep 速度下限；仍默认 enabled:false。
+        # + 20261127-06 闭环放稳升级: pick_and_place.closed_loop 新增抗噪 0.75
+        #   分位/局部倾斜平面拟合/12mm 稳健极差/多 yaw 扫描(0°/90°+30°..150°)
+        #   与 C++ IkPlannerCore 裁判权重阈值（pick_and_place.enabled 仍 false）。
+        # + 20261128-01: attitude_select 新增 top_fast_exec:false（默认关，
+        #   仅 presets.auto 融合态内存开启，使 top 胜者复用关节 PTP 去程与
+        #   C++ 融合弧回位）与 presets.auto 九权重块（tilt_pref 0.6 偏竖抓 +
+        #   opening_pen 0.90 + radial_align -0.25）；mode/presets 既有项不动。
+        # + 20261128-02: 新增根级 vlm_advisor 配置块（默认 enabled:false，
+        #   仅 --vlm 开启；fast/deep 双模型、num_ctx=2048、超时/置信度/
+        #   idle 稳定/缓存 TTL 参数；不动 yolo.custom_classes 与既有抓取
+        #   /放置生产默认）。
+        # + 20261128-03: reobserve 新增 direct_return_sing_guard_enabled:false
+        #   及 J2/J3 起拔增量/奇异缩短下界三项（默认关=逐位旧行为；仅在普通
+        #   回 ready 且未显式传入 place_flow 越壁 min_lift_m 时注入 C++）。
+        # + 20261128-04: j1_lead 新增 joint_fold_when_small_j1:false（默认关
+        #   保持旧 <min_delta_deg 行为；仅用于灰度堵死小 ΔJ1 回退慢笛卡尔）。
+        # + 20261128-05 Rev.1: 新增根级 scene_3d 配置块（默认 enabled:false，
+        #   仅显式传入 --scene-3d 时启动只读 3D 建模与 127.0.0.1:8766 WebGL2 查看器；
+        #   不动既有抓取/控制默认参数）。
+        # + 20261129-02: scene_3d 段追加 sdk_depth_filters/mesh_*/edge_filter_mode/
+        #   neighbor_*/hide_unconfirmed_tracks/log_* 字段（默认滤波与网格开、
+        #   录包关、watershed_split 改 false 防过切；全部 fail-closed 校验）。
+        # + 20261129-03: scene_3d.rust_backend / pick_and_place.closed_loop.
+        #   rust_backend / estop.rust_guard.enabled —— 全部默认 false；Rust
+        #   感知核为离线原型（L1 rust_core/），estop.rust_guard 仅供
+        #   estop_offline_check.py --rust-guard，main.py 遇 true 上电前 exit 2。
+        # + 20261129-03: .gitignore 追加 rust_core/target/ 与 rust_core/bin/
+        #   （Rust 构建产物与守护二进制副本不入库；源码与 Cargo.lock 入库）。
+        ".gitignore",
+        # + 2026-11-29: Label the legacy Orbbec config key without changing its value.
+        # + 2026-11-30: calibration.hand_eye_joint_offset_deg [0,0,0,0,0,0]
+        #   视觉软零偏开关（默认全0不生效；非法值上电前 fail-closed），
+        #   仅供 two_view_overlap 视觉坐标链 FK(q6+offset)@T_hand_eye 使用。
+        # + 20261130-04 T1: robot.gripper.rs angle_open 4.8->5.0（对齐官方
+        #   软限 4.90 rad 全开，Stage A 点动 >=5.00 rad 无遇阻为硬门禁）并新增
+        #   max_rate_rad_s:7.5/kp_move:8.0/kd_move:0.35/arrive_tol_rad:0.05/
+        #   open_vel_ff:true（GraspDriver 全部可选，省略/null 回退旧常量）；
+        #   T3: reobserve.direct_return_sing_guard_enabled 与
+        #   j1_lead.joint_fold_when_small_j1 false->true（灰度转正；
+        #   parse_* 代码默认仍 false）。
+        # + 20261130-02 T4: 追认上述两开关生产默认 true（与 20261130-04
+        #   T3 同一改动；03/04 并行落笔，台账以 04 为准）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -222,6 +278,25 @@ ALLOWED_LOCAL_MODS = {
         # + 20261125-01: main() lazy import now
         #   scripts.calib.verify_handeye (scripts/ three-way reorg;
         #   verify_handeye.py moved to scripts/calib/)
+        # + 20261129: Log/handeye NTFS MFT record corrupt (stat/mkdir EINVAL);
+        #   out_dir falls back to Log/handeye_fallback/<stamp> until chkdsk fixes it.
+        # + 20261129-b: enable_aruco_subpix, get_latest_frame() + 3-frame drain +
+        #   dq<=0.10 deg capture bracket + multi-marker rejection, raw samples.npz
+        #   (corners/images/q6), solve_and_refine_hand_eye (multi-solver + outlier
+        #   rejection + GN pixel refinement + residual write-gate), RGB-vs-Depth
+        #   normal check, and offline --reprocess [--apply].
+        # + 2026-11-29: Show the SDK model separately from the calibration lookup key.
+        # + 2026-11-30: --joint-offset-calib 单轴解耦+正反往返+Depth 桌面联合
+        #   体检模式（J1..J4，TrajectoryRunner+min-jerk，限位/最低Z/estop 门禁，
+        #   axis_tag/sweep_dir/plane_* 入 samples.npz），--merge-samples 联合
+        #   既有 wide 数据，--reprocess-joint-offset 离线重算；候选结果只写
+        #   会话目录（joint_offset_candidate.json / hand_eye_joint_offset.npz），
+        #   绝不覆写生产 hand_eye.npz，默认关闭。
+        # + 20261130-02 T2/T3: --sdk-distortion 透传 OrbbecGemini2 SDK
+        #   畸变（Stage A 重标用）；plane_* 深度桌面字段持久化进
+        #   samples.npz；diagnose_handeye_zero_offset 只读零偏体检写入
+        #   summary["zero_offset_diag"]（board_z 超阈与 J3/J4 反向伪抵消
+        #   中文预警，不改 T_result、不阻断标定）。
         "scripts/collect_handeye_eih.py",
         # tabletop Z protection fix + 0.5x preview window scaling
         # + --stop: hold open gripper at grasp pose, log FK error (far-range miss diagnosis)
@@ -463,10 +538,42 @@ ALLOWED_LOCAL_MODS = {
         # + 20261127-03 T2/T3: 全局相机 CUDA 预热、_LiveInferWorker 单线程串行
         #   global_runner 接入、主窗 compose_dual_live_preview 双路实时拼接、
         #   try_global_blindspot_resnap 透传 args_log=bool(args.log)（默认单屏零改动）。
+        # + 20261127-05 T4/T5: 新增 --place / --place-mode / --place-zone / --auto-clear
+        #   CLI 入口，抽取 _run_single_grasp_round 共享主循环并挂载 G 抓放 / P 教示 /
+        #   A 自动清桌；未启用 --place/--auto-clear 时与原行为逐位等价。
+        # + 20261127-05 闭环复训: G/A 抓放透传腕部 K/T_hand_eye/帧尺寸及
+        #   PlaceGraspContext(final_grasp6d/倾角/抓起相对高度/物体尺寸)，缺输入
+        #   fail-closed 不盲放；ops monkeypatch 契约保留。
+        # + 20261128-01: 默认融合启动预设 —— 裸跑 main.py 自动挂载
+        #   --side presets.auto 多选 IK（top/oblique/side 统一打分）+
+        #   双 C++ 极速链（continuous_retarget + rt/planner=cpp +
+        #   848x480@60 hw + cam-sync + cpp-vision），显式 --side 走
+        #   prefer_side；新增 --legacy 逃生开关逐位回退旧纵向基线，
+        #   --IK 保持独立；--log 不再联动 --observe-log；未显式 --side
+        #   时 --side-bias 上电前 argparse exit 2。
+        # + 20261128-02: 新增 --vlm/--vlm-mode CLI（--vlm-mode 需 --vlm、
+        #   --vlm 与 --IK/--teach 互斥，均 parser.error exit 2）；预览帧
+        #   喂 VlmAdvisorWorker、_enter/_leave_motion_ui 挂 quiesce/resume、
+        #   G 键 get_cached/request_sync 取 6 维建议注入 _stage_base、
+        #   V 键开关/重想、退出 close()；未传 --vlm 时逐位不变。
+        # + 20261128-05 Rev.1: 新增 --scene-3d / --scene-3d-port CLI 与
+        #   与 --chat-ui 端口冲突 fail-closed 检查；上电前启动 Scene3DWorker +
+        #   Scene3DServer（只读投喂预览 RGB-D/关节/T_cam2base），运动期
+        #   quiesce(clear_temporal=True) 防拖影，退出 close()；未传时逐位不变。
+        # + 20261129-02: 新增 --scene-3d-log（必须与 --scene-3d 联用否则
+        #   parser.error exit 2）开启 Log/scene3d/<stamp>/ 诊断录包；
+        #   Scene3DWorker 挂载 on_sdk_filter_toggle 回调供 3D UI 热切
+        #   奥比 SDK 三联滤波；启动日志打印滤波生效列表与录包目录。
+        # + 20261130 实时补看：--scene-3d 且有手眼、非 --dry-run 时 8766 页挂
+        #   NbvHub（POST 带随机 token + Host/Origin 校验）；主循环空闲取请求 →
+        #   刚化 J1 → 首帧静止抓拍 → 门禁（倾角/底板下界/IK/关节位移/直线路径）
+        #   → move_to_traj 去程 → 第二帧 → 回首帧原位；不碰夹爪；EStopAbort 走
+        #   _estop_recover，未回原位则 need_ready=True。未传 --scene-3d 时逐位不变。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
         "scripts/grasp.py",
+        # + 2026-11-29: Show the SDK model separately from the calibration lookup key.
         "scripts/set.py",
         # 2026-11-14 j1-always-free: 共享 _update_ready_cfg_for_j1 与 _j1_pre_rotate
         # + 2026-11-14 safe-exit round 2: S1 any exception -> _wait_operator_poweroff;
@@ -601,6 +708,15 @@ ALLOWED_LOCAL_MODS = {
         #   兜底（fail-closed）。
         # + 2026-11-26: 新增可选校验参数 gripper.kd_close（默认 null=0.5 逐位不变）调节闭爪空行程阻尼。
         # + 2026-11-26 P2: _compute_inertia_extra 速度限幅改为跟随 motion_smoothing.vel_ff_max（默认回退 1.5，与 RtLoopCore::inertia_extra 双端一致）。
+        # + 20261130-04 T1/T2: gripper.<arm> 五项可选提速参数
+        #   max_rate_rad_s/kp_move/kd_move/arrive_tol_rad/open_vel_ff
+        #   （_parse_gripper_float/_parse_gripper_bool fail-closed 校验，省略
+        #   逐位回退旧常量；_kp_hold/_kd_hold 隔离 _STATE_HOLDING 5.0/1.0
+        #   夹持手感）；_STATE_POSITION 斜坡段可选速度前馈（到顶当拍 vel=0
+        #   零过冲制动）与夹取后 tgt 到位判定；_set_position_target 同目标
+        #   已到位不重置；新增 wait_gripper_open() 异步开爪等待门禁
+        #   （EStopAbort 透传，超时返回 False）。四道防失零护栏与
+        #   _send_gripper_mit 出口硬夹逐位不动。
         "drivers/robot/grasp_driver.py",
     },
     "reBotArm_control_py": {
@@ -1384,6 +1500,41 @@ ALLOWED_LOCAL_MODS = {
 #   compose_dual_live_preview、save_global_lookat_log、_draw_bridge_preview_pane
 #   缺帧提示，及 try_global_blindspot_resnap 逐框 [GlobalCam][Det] 与 --log 留档。
 #   tests/test_global_cam_bridge.py — 追加 5 项离线回归单测。
+#
+#   20261127-05（三档抓放闭环 Pick-and-Place 与连续自动清桌，0 新增 C++）:
+#   reBot-DevArm-Grasp/utils/place_plan.py — L3 放置区/槽位规划、exclude_zones
+#   桌面屏蔽与动态视觉托盘坐标解算；闭环复训增腕部观察位搜索、单帧 RGB-D
+#   5mm 高度图/表面提取/障碍与张爪侧向净空决策、65° 倾角跟随及轻放高度；
+#   20261127-06 扩展抗噪 0.75 分位、两遍局部倾斜平面拟合、去孤立毛刺稳健极差、
+#   多 yaw 扫描、extract_object_in_tcp_rotation 与 C++ IkPlannerCore 联合裁判
+#   (select_best_place_plan) 及 q_grasp 观察位路径优化。
+#   reBot-DevArm-Grasp/utils/place_flow.py — L4 抓放执行、P 键托盘教示、
+#   动态托盘刷新与 AutoClear 连续清桌状态机；闭环复训增抓后直飞 place_observe、
+#   稳拍决策、关节 PTP 转移/0.012m 弦偏下放、侧放退刀与全程 fail-closed 不松爪；
+#   20261127-06 接入多 yaw、C++ IkPlannerCore 裁判与 P 键前景桌面拟合回退。
+#   tests/test_pick_and_place.py — 放置解析/legacy/AutoClear + 合成 RGB-D
+#   自遮挡、垫高表面、占槽改选、侧向净空、满区拒放、65° 倾角、运动红线及
+#   20261127-06 抗噪倾斜平面/多 yaw/真 URDF+C++ 裁判/真实实测深度回放回归。
+#   reBot-DevArm-Grasp/utils/grasp_flow.py — 抽取共享 _blended_lift_to_pose 并为
+#   _execute_grasp 新增 skip_return_ready（默认 False）。
+#   reBot-DevArm-Grasp/utils/side_session.py — 透传 exclude_zones/exclude_classes
+#   与 skip_return_ready/remount_free_j1_on_done。
+#   reBot-DevArm-Grasp/utils/global_cam_bridge.py / global_cam_flow.py /
+#   base_frame_grasp.py / live_ui.py — 放置区屏蔽、双屏标注与启动校验。
+#
+#   20261129-03（第一档 Rust 重构离线原型，0 C++ 改动）:
+#   reBot-DevArm-Grasp/rust_core/ — 新增 L1 PyO3 数值扩展
+#   (_rebot_rust_core: scene3d/place_grid 内核) + 惰性门面 + L2 离线守护
+#   二进制 rebot-estop-guard；不入上游锁定清单，target//bin/ 由 .gitignore 排除。
+#   reBot-DevArm-Grasp/utils/live_ui.py — prepare_live_startup 在上电前
+#   fail-closed 拒绝 scene_3d.rust_backend / closed_loop.rust_backend /
+#   estop.rust_guard.enabled 任何 true（离线原型未接生产分发）。
+#   reBot-DevArm-Grasp/scripts/checks/estop_offline_check.py — sc_exit 固定
+#   --legacy --rt-backend python 并加有界等待+事件断言；新增 --rust-guard
+#   [--real-evdev] Stage B 离线场景（回环 UdpTrigger+无硬件 EStop+FIFO 注入）。
+#   reBot-DevArm-Grasp/config/default.yaml + .gitignore — 见 ALLOWED_LOCAL_MODS
+#   内 20261129-03 注释；tests/test_layering.py / docs/ARCHITECTURE.md /
+#   scripts/README.md 同步登记。
 #
 
 

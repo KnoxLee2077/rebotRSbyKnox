@@ -461,6 +461,10 @@ def compose_dual_live_preview(
     max_reach: float,
     j1_limits: tuple[float, float],
     j1_margin_rad: float,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
+    drop_zones: Sequence[Any] = (),
+    zone_counts: Optional[dict[str, int]] = None,
     cv2_mod: Any = None,
 ) -> np.ndarray:
     """Stack wrist preview (left) with annotated global preview (right)."""
@@ -486,6 +490,8 @@ def compose_dual_live_preview(
             j1_margin_rad=float(j1_margin_rad),
             reach_slack_m=slack_m,
             mask_y_quantile=mask_q,
+            exclude_zones=exclude_zones,
+            exclude_classes=exclude_classes,
         )
     elif g_bgr is not None:
         raw_boxes = _raw_boxes_from_results(last_global_results)
@@ -503,6 +509,8 @@ def compose_dual_live_preview(
         fps_value=float(getattr(session.cam, "fps", 0.0) or 0.0),
         err_text=g_err,
         raw_boxes=raw_boxes,
+        drop_zones=drop_zones,
+        zone_counts=zone_counts,
         cv2_mod=cv,
     )
     target_h = max(1, int(wrist_display.shape[0]))
@@ -592,6 +600,10 @@ def try_global_blindspot_resnap(
     ready_override_data: Optional[dict[str, Any]],
     ops: Any,
     args_log: bool = False,
+    exclude_zones: Sequence[Any] = (),
+    exclude_classes: Sequence[str] = (),
+    drop_zones: Sequence[Any] = (),
+    zone_counts: Optional[dict[str, int]] = None,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """Turn J1 toward a blind-spot target seen by global cam, then re-snap wrist."""
@@ -623,6 +635,8 @@ def try_global_blindspot_resnap(
                     min_reach_m=float(session.cfg.get("min_reach_m", 0.12)),
                     reach_slack_m=_slack,
                     fps_value=float(getattr(session.cam, "fps", 0.0) or 0.0),
+                    drop_zones=drop_zones,
+                    zone_counts=zone_counts,
                     cv2_mod=getattr(ops, "cv2", cv2),
                 )
                 log_root = (
@@ -682,6 +696,12 @@ def try_global_blindspot_resnap(
     _slack = float(session.cfg.get("lookat_reach_slack_m", 0.06))
     _mask_q = float(session.cfg.get("mask_y_quantile", 0.80))
     _min_reach = float(session.cfg.get("min_reach_m", 0.12))
+    _excl_kw: dict[str, Any] = {}
+    if exclude_zones or exclude_classes:
+        _excl_kw = {
+            "exclude_zones": exclude_zones,
+            "exclude_classes": exclude_classes,
+        }
     try:
         _gtgt, _gstats = gcb.select_global_lookat_target(
             _gres,
@@ -695,6 +715,7 @@ def try_global_blindspot_resnap(
             reach_slack_m=_slack,
             mask_y_quantile=_mask_q,
             evals_out=_evals,
+            **_excl_kw,
         )
     except TypeError:
         _gtgt, _gstats = gcb.select_global_lookat_target(
@@ -722,6 +743,7 @@ def try_global_blindspot_resnap(
                 min_reach_m=_min_reach,
                 reach_slack_m=_slack,
                 mask_y_quantile=_mask_q,
+                **_excl_kw,
             )
         except Exception:
             _evals = []
@@ -845,6 +867,7 @@ def try_global_blindspot_resnap(
         max_reach,
         j1_limits=j1_limits,
         j1_margin_rad=j1_margin_rad,
+        **_excl_kw,
     )
     if best is None:
         log("[GlobalCam] 转向后腕部仍无有效抓取 —— 重挂 J1 柔顺")

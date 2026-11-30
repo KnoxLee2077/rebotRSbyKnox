@@ -94,6 +94,10 @@ struct LiftReturnConfig {
   double dip_z_m = 0.0005;           // no sample may dip below z(0) - this
   double drift_frac = 0.78;          // gate window: min(50mm, frac*dz_lift)
   TableGateCtx table;
+  int overlap_stretch_iters = 8;     // Step 3a coupled T_lift+T_fold stretch budget
+  double max_lift_j2_inc_deg = 0.0;  // <=0 off; lift dJ2 anti-slump cap
+  double max_lift_j3_inc_deg = 0.0;  // <=0 off; lift dJ3 anti-singularity cap
+  double sing_min_lift_m = 0.035;    // singularity-shortened lift floor (>=0.020 m)
 };
 
 struct LiftReturnResult {

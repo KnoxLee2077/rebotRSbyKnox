@@ -17,12 +17,9 @@ from reBotArm_control_py.controllers import RebotArmEndPose
 from utils.base_frame_grasp import (
     build_base_frame_grasp,
     centroid_to_base_xy,
-    check_ik_templates_j1,
-    get_branch_tol_deg,
     get_end_margin_deg,
     measure_top_surface_base,
     plane_height_at,
-    select_grasp_within_reach,
 )
 from utils.ordinary_grasp import estimate_grasps
 from utils.teach_lock import TeachKinematics, TeachLock
@@ -765,137 +762,6 @@ def _stop_inspection(
             grasp_driver.attach_teach_lock(None)
 
     return retreat6d
-
-
-def run_ik_retry_loop(
-    *,
-    ops: Any,
-    cam: Any,
-    controller: Any,
-    grasp_driver: Any,
-    model: Any,
-    yolo_opts: dict[str, Any],
-    K: Any,
-    depth_quantile: float,
-    best: Any,
-    snap_color: Any,
-    snap_depth: Any,
-    snap_display: Any,
-    snap_grasps: Any,
-    T_cam2base: Any,
-    T_hand_eye: Any,
-    table_z_m: float,
-    table_plane: Any,
-    grasp_cfg: dict[str, Any],
-    ready_cfg: dict[str, Any],
-    cfg: dict[str, Any],
-    max_reach: float,
-    j1_limits: tuple[float, float],
-    j1_margin_rad: float,
-    estop: Any,
-    window_name: str,
-    display_scale: float,
-    dry_run: bool,
-    need_ready: bool,
-    frozen: bool,
-    last_display: Any,
-) -> tuple[bool, bool, bool, Any]:
-    """--IK candidate planning + interactive 1/2/3 execution and empty-grasp retry."""
-    from utils.ik_candidates import load_templates as _load_ik_templates
-    from utils.ik_session import run_ik_session
-
-    ik_cfg_cur = grasp_cfg.get("ik_candidates") or {}
-    ik_templates = _load_ik_templates(ik_cfg_cur)
-    branch_tol_deg = get_branch_tol_deg(cfg)
-    max_retries = int(ik_cfg_cur.get("max_retries", 1))
-    retry = {"failed": [], "of": None, "n": 0}
-    ik_res: dict[str, Any] = {}
-    project_root = getattr(ops, "project_root", Path(__file__).resolve().parent.parent)
-    while True:
-        p_ik = (
-            T_cam2base[:3, :3] @ np.asarray(best.position, dtype=np.float64)
-            + T_cam2base[:3, 3]
-        )
-        check_ik_templates_j1(ik_templates, (p_ik[0], p_ik[1]), branch_tol_deg)
-        ops.estop_ctx("--IK session")
-        try:
-            ik_res = run_ik_session(
-                cam=cam, controller=controller, grasp_driver=grasp_driver,
-                window_name=window_name, display_scale=display_scale,
-                best=best, snap_color=snap_color, snap_depth=snap_depth,
-                snap_display=snap_display, K=K, T_cam2base=T_cam2base,
-                T_hand_eye=T_hand_eye, table_z_m=table_z_m,
-                table_plane=table_plane, grasp_cfg=grasp_cfg,
-                ready_cfg=ready_cfg, dry_run=dry_run, project_root=project_root,
-                failed_variants=retry["failed"], retry_of=retry["of"],
-            )
-        except EStopAbort:
-            need_ready = not ops.estop_recover(
-                estop, controller, cam, window_name, display_scale,
-            )
-            ik_res = {}
-            retry = {"failed": [], "of": None, "n": 0}
-            frozen = False
-            last_display = None
-        ops.estop_ctx("idle (live view)")
-        if not ik_res.get("retry") or dry_run:
-            break
-        if retry["n"] >= max_retries:
-            print("[IK] empty grasp — max_retries reached; arm stays at ready")
-            break
-        retry["failed"] = list(ik_res.get("failed_variants") or retry["failed"])
-        retry["of"] = ik_res.get("log_dir") or retry["of"]
-        print(
-            f"[IK] empty grasp — retry {retry['n'] + 1}/{max_retries}: "
-            f"new snapshot, penalising {retry['failed']}"
-        )
-        snap_color, snap_depth = cam.get_frame()
-        if snap_color is None or snap_depth is None:
-            print("[IK] retry: frame capture failed — staying at ready")
-            break
-        snap_results = model.predict(
-            snap_color, verbose=False,
-            device=yolo_opts.get("device", "cpu"),
-            conf=float(yolo_opts.get("conf", 0.25)),
-            iou=float(yolo_opts.get("iou", 0.45)),
-        )
-        snap_grasps = ops.estimate_grasps(
-            snap_results, snap_depth, K, depth_quantile=depth_quantile,
-        )
-        if T_hand_eye is not None:
-            T_cam2base = ops.cam_to_base(T_hand_eye, grasp_driver, cfg)
-        best, _best_reach_m, _dropped_reach = select_grasp_within_reach(
-            snap_grasps, T_cam2base, max_reach,
-            j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
-        )
-        if best is None:
-            print("[IK] retry: no valid grasp in the new snapshot — staying at ready")
-            break
-        ops.print_best_grasp(best)
-        plane_fit = None
-        plane_corr = None
-        if grasp_cfg.get("plane_correction"):
-            T_cam2base, plane_fit, plane_corr = ops.fit_plane_and_correct(
-                snap_depth, K, T_cam2base, snap_grasps, table_z_m, grasp_cfg,
-            )
-            if plane_corr["applied"]:
-                print(
-                    f"[G] Plane correction: rot {plane_corr['rot_deg']:.2f}deg  "
-                    f"dz {plane_corr['dz_m']*1000:+.1f}mm"
-                )
-        table_plane = (
-            plane_fit
-            if (plane_fit is not None and not (plane_corr or {}).get("applied"))
-            else None
-        )
-        snap_display = ops.render_display(
-            snap_color, snap_grasps, best, "RETRY",
-            T_cam2base=T_cam2base, j1_limits=j1_limits, j1_margin_rad=j1_margin_rad,
-        )
-        last_display = snap_display
-        ops.show_scaled(snap_display)
-        retry["n"] += 1
-    return bool(ik_res.get("quit")), need_ready, frozen, last_display
 
 
 def prepare_stop_inspection_hook(

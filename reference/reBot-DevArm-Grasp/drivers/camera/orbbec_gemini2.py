@@ -1,12 +1,14 @@
-"""Orbbec Gemini 2 camera driver.
+"""Orbbec RGB-D driver used by the wrist-mounted Gemini 305 on this rig.
 
-OrbbecGemini2:
+OrbbecGemini2 is the legacy class name.
   open() / close(): manage the pyorbbecsdk pipeline.
   get_frame(): return aligned BGR and depth-mm frames.
-  K / D: camera matrix and distortion coefficients.
+  K: color intrinsics from the active SDK stream.
+  D: local distortion coefficients, with a zero fallback.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 import numpy as np
@@ -17,6 +19,12 @@ from typing import Any, Optional, Tuple
 from .base import CameraDriver, CameraFrameError
 
 _VALID_ALIGN_MODES = ("sw", "hw", "auto")
+
+# 20261129-02: Orbbec SDK native C++ depth post-processing chain, ported from
+# backup/pre-purge-20261107:scripts/rs_cam_view.py (FILTER_NAMES L36,
+# _depth_filters L74-L84, per-frame process L344-L348). Default OFF: callers
+# must opt in via depth_filters=True or set_depth_filters(True).
+DEFAULT_DEPTH_FILTER_NAMES = ("SpatialAdvancedFilter", "TemporalFilter", "HoleFillingFilter")
 
 
 def _frame_ts(frame: Any, attr: str) -> Optional[int]:
@@ -42,7 +50,7 @@ def _profile_summary(profile: Any) -> Optional[tuple[int, int, int, str]]:
 
 
 class OrbbecGemini2(CameraDriver):
-    """Orbbec Gemini 2 / 305 RGB-D camera driver."""
+    """Orbbec SDK RGB-D driver (legacy class name kept for compatibility)."""
 
     def __init__(
         self,
@@ -52,6 +60,8 @@ class OrbbecGemini2(CameraDriver):
         calib_dir: Optional[str] = None,
         align_mode: str = "sw",
         frame_sync: bool = False,
+        depth_filters: bool = False,
+        sdk_distortion: bool = False,
     ) -> None:
         self._w = width
         self._h = height
@@ -61,9 +71,19 @@ class OrbbecGemini2(CameraDriver):
         self._align_mode: str = "sw"
         self.set_align_mode(align_mode)
         self._frame_sync: bool = bool(frame_sync)
+        # 20261130-02 T3: 默认关。现役 hand_eye.npz 在 D=0 下标定，开启会
+        # 与 ArUco PnP（drivers/camera/base.py 用 self.D）失配；仅在
+        # collect_handeye_eih.py --sdk-distortion（Stage A 重标）显式启用。
+        self._sdk_distortion: bool = bool(sdk_distortion)
+        self._distortion_source: str = "zero"  # "sdk" | "file" | "zero"
+        self._depth_filters_enabled: bool = bool(depth_filters)
+        self._depth_filter_names: tuple = tuple(DEFAULT_DEPTH_FILTER_NAMES)
+        self._depth_filters: list = []
+        self._depth_filters_active: list = []
         self._active_align_mode: str = self._align_mode
         self._actual_color_profile: Optional[tuple[int, int, int, str]] = None
         self._actual_depth_profile: Optional[tuple[int, int, int, str]] = None
+        self._device_name: Optional[str] = None
         self.last_frame_meta: Optional[dict[str, Any]] = None
 
         self._pipeline = None
@@ -86,6 +106,125 @@ class OrbbecGemini2(CameraDriver):
         """Enable or disable SDK color/depth frame synchronization before open()."""
         self._frame_sync = bool(enabled)
 
+    def set_sdk_distortion(self, enabled: bool) -> None:
+        """Opt-in the SDK factory 8-param rational distortion before open().
+
+        Default OFF keeps the existing intrinsics.npz / zero-distortion path
+        (current hand_eye.npz was calibrated under D=0)."""
+        self._sdk_distortion = bool(enabled)
+
+    @staticmethod
+    def _extract_sdk_distortion(cam_param: Any) -> Optional[np.ndarray]:
+        """OBCameraParam.rgb_distortion -> OpenCV D row, or None when unusable.
+
+        Strict real-number validation keeps MagicMock / bool / non-finite
+        values out; all-zero -> None; 8-param rational requires sane bounds.
+        """
+        dist = getattr(cam_param, "rgb_distortion", None)
+        if dist is None:
+            return None
+        vals: list[float] = []
+        for name in ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"):
+            v = getattr(dist, name, None)
+            if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+                return None
+            fv = float(v)
+            if not math.isfinite(fv):
+                return None
+            vals.append(fv)
+        k1, k2, p1, p2, k3, k4, k5, k6 = vals
+        if all(v == 0.0 for v in vals):
+            return None
+        if any(v != 0.0 for v in (k4, k5, k6)):
+            if max(abs(v) for v in (k1, k2, k3, k4, k5, k6)) <= 200.0 and max(abs(p1), abs(p2)) <= 1.0:
+                return np.array([[k1, k2, p1, p2, k3, k4, k5, k6]], dtype=np.float64)
+            return None
+        if abs(k1) <= 5.0:
+            return np.array([[k1, k2, p1, p2, k3]], dtype=np.float64)
+        return None
+
+    def set_depth_filters(
+        self,
+        enabled: bool,
+        names: Optional[Any] = None,
+    ) -> list:
+        """Opt-in/out the Orbbec SDK native depth filter chain.
+
+        Safe to call before ``open()`` (stored and applied on start) or after
+        the pipeline is running (lazy hot-toggle on the live depth sensor).
+        Returns the list of currently mounted filter names; unsupported or
+        failing filters are skipped silently so the raw depth stream keeps
+        flowing.
+        """
+        self._depth_filters_enabled = bool(enabled)
+        if names is not None:
+            if isinstance(names, str):
+                names = (names,)
+            self._depth_filter_names = tuple(str(n) for n in names)
+        if not self._depth_filters_enabled:
+            for flt in list(self._depth_filters):
+                try:
+                    flt.enable(False)
+                except Exception:
+                    pass
+            self._depth_filters_active = []
+            return []
+        if self._pipeline is not None and not self._depth_filters:
+            self._init_depth_filters()
+        elif self._depth_filters:
+            filters_snap = list(self._depth_filters)
+            active_names: list[str] = []
+            for flt in filters_snap:
+                try:
+                    flt.enable(True)
+                    active_names.append(str(flt.get_name()))
+                except Exception:
+                    pass
+            if active_names:
+                self._depth_filters_active = active_names
+        return list(self._depth_filters_active)
+
+    def _init_depth_filters(self) -> list:
+        """Mount recommended SDK depth filters in ``_depth_filter_names`` order."""
+        if self._pipeline is None:
+            self._depth_filters = []
+            self._depth_filters_active = []
+            return []
+        try:
+            from pyorbbecsdk import OBSensorType
+            sensor = self._pipeline.get_device().get_sensor(OBSensorType.DEPTH_SENSOR)
+            recommended = sensor.get_recommended_filters()
+        except Exception:
+            self._depth_filters = []
+            self._depth_filters_active = []
+            return []
+        order = {n: i for i, n in enumerate(self._depth_filter_names)}
+        chosen = []
+        for flt in recommended or []:
+            try:
+                name = str(flt.get_name())
+            except Exception:
+                continue
+            if name in order:
+                chosen.append((order[name], flt, name))
+        chosen.sort(key=lambda item: item[0])
+        new_filters: list = []
+        new_active: list[str] = []
+        for _ord, flt, name in chosen:
+            try:
+                flt.enable(True)
+                new_filters.append(flt)
+                new_active.append(name)
+            except Exception:
+                continue
+        self._depth_filters = new_filters
+        self._depth_filters_active = new_active
+        return list(new_active)
+
+    @property
+    def depth_filters_active(self) -> list[str]:
+        return list(self._depth_filters_active) if self._depth_filters_enabled else []
+
     @property
     def active_align_mode(self) -> str:
         return self._active_align_mode
@@ -97,6 +236,11 @@ class OrbbecGemini2(CameraDriver):
     @property
     def actual_depth_profile(self) -> Optional[tuple[int, int, int, str]]:
         return self._actual_depth_profile
+
+    @property
+    def device_name(self) -> Optional[str]:
+        """Name reported by the current SDK device, if available."""
+        return self._device_name
 
     # Lifecycle
 
@@ -163,6 +307,7 @@ class OrbbecGemini2(CameraDriver):
 
     def open(self) -> None:
         """Open the camera pipeline."""
+        self._device_name = None
         # Import first so native load errors stay visible.
         try:
             from pyorbbecsdk import (
@@ -264,22 +409,48 @@ class OrbbecGemini2(CameraDriver):
             self._reset_frame_failures()
 
             # Intrinsics from SDK
-            intr = self._pipeline.get_camera_param().rgb_intrinsic
+            cam_param = self._pipeline.get_camera_param()
+            intr = cam_param.rgb_intrinsic
             self._K = np.array([
                 [intr.fx, 0,       intr.cx],
                 [0,       intr.fy, intr.cy],
                 [0,       0,       1      ],
             ], dtype=np.float64)
 
-            # Distortion
-            self._D = self._load_distortion()
+            try:
+                name = self._pipeline.get_device().get_device_info().get_name()
+                if isinstance(name, str):
+                    self._device_name = name.strip() or None
+            except Exception:
+                # Optional SDK metadata must not prevent camera startup.
+                pass
+
+            # Distortion: SDK factory coefficients only when explicitly opted
+            # in; otherwise the unchanged intrinsics.npz / zero path.
+            self._D = None
+            if self._sdk_distortion:
+                try:
+                    self._D = self._extract_sdk_distortion(cam_param)
+                except Exception:
+                    self._D = None
+            if self._D is not None:
+                self._distortion_source = "sdk"
+            else:
+                self._D = self._load_distortion()
+                self._distortion_source = "file" if np.count_nonzero(self._D) else "zero"
+
+            if self._depth_filters_enabled:
+                self._init_depth_filters()
 
         finally:
             os.dup2(saved, 2)
             os.close(saved)
 
     def close(self) -> None:
+        self._device_name = None
         self.last_frame_meta = None
+        self._depth_filters = []
+        self._depth_filters_active = []
         if self._pipeline is not None:
             try:
                 self._pipeline.stop()
@@ -320,6 +491,18 @@ class OrbbecGemini2(CameraDriver):
 
         depth_mm = None
         df = frames.get_depth_frame()
+        filters = list(self._depth_filters) if self._depth_filters_enabled else []
+        if df is not None and filters:
+            for flt in filters:
+                try:
+                    out = flt.process(df)
+                except Exception:
+                    break  # fail-safe: keep last good frame, never stall stream
+                if out is not None:
+                    try:
+                        df = out.as_depth_frame()
+                    except Exception:
+                        break
         if df is not None:
             dw, dh = df.get_width(), df.get_height()
             depth_raw = np.frombuffer(df.get_data(), dtype=np.uint16).reshape(dh, dw)
@@ -353,6 +536,8 @@ class OrbbecGemini2(CameraDriver):
             "color_shape": None if color_bgr is None else [int(color_bgr.shape[0]), int(color_bgr.shape[1])],
             "depth_shape": None if depth_mm is None else [int(depth_mm.shape[0]), int(depth_mm.shape[1])],
             "depth_scale_mm": float(self._depth_scale_mm),
+            "depth_filters_enabled": bool(self._depth_filters_enabled),
+            "depth_filters_active": list(self._depth_filters_active),
         }
 
         if color_bgr is None or depth_mm is None:
@@ -461,7 +646,7 @@ class OrbbecGemini2(CameraDriver):
                     data = np.load(str(npz_path))
                     D = data["dist_coeffs"].flatten()
                     if abs(D[0]) > 5.0:
-                        print(f"[OrbbecGemini2] Invalid k1={D[0]:.2f}; using zero distortion")
+                        print(f"[{self._device_name or 'Orbbec'}] Invalid k1={D[0]:.2f}; using zero distortion")
                         return np.zeros((1, 5), dtype=np.float64)
                     return D.reshape(1, -1)
                 except Exception:

@@ -18,6 +18,158 @@ except ImportError:  # pragma: no cover - flat import when run from utils/
     from ik_geometry import FingerGeom
 
 
+# Camera-bracket geometry provenance is deliberately split: the first box is
+# the STEP-file bracket-only AABB; the second is a provisional bracket+camera+
+# USB-plug union estimate and must be re-measured before production use.
+STEP_BRACKET_ONLY_LINK6: dict[str, tuple[float, ...]] = {
+    "size_m": (0.1144, 0.0480, 0.0629),
+    "xyz_m": (0.0816, 0.0, 0.0364),
+    "rpy": (0.0, 0.0, 0.0),
+}
+PROVISIONAL_CAM_BRACKET_BOX_LINK6: dict[str, tuple[float, ...]] = {
+    "size_m": (0.118, 0.100, 0.096),
+    "xyz_m": (0.082, 0.0, 0.052),
+    "rpy": (0.0, 0.0, 0.0),
+}
+
+
+def _eef_position(robot: Any, q: np.ndarray) -> Optional[np.ndarray]:
+    """Best-effort TCP position for either ArmPlanner or rs_kinematics RobotModel."""
+    try:
+        if hasattr(robot, "fk"):
+            return np.asarray(robot.fk(q), dtype=np.float64)[:3, 3]
+        if hasattr(robot, "placement"):
+            return np.asarray(robot.placement(q, "gripper_end").translation, dtype=np.float64)
+    except Exception:
+        return None
+    return None
+
+
+def densify_joint_traj(q_traj: np.ndarray, *, step_deg: float = 2.0,
+                       max_eef_step_m: Optional[float] = None,
+                       robot: Any = None, max_subdiv: int = 64) -> np.ndarray:
+    """Linearly subdivide a joint path so adjacent samples satisfy step budgets.
+
+    ``step_deg`` bounds the maximum per-segment joint increment. When ``robot``
+    and ``max_eef_step_m`` are supplied, the endpoint TCP displacement is also
+    bounded. ``max_subdiv`` is the per-input-segment subdivision cap; endpoints
+    are preserved exactly.
+    """
+    pts = np.asarray(q_traj, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts.reshape(1, -1)
+    if pts.ndim != 2 or pts.shape[0] == 0 or not np.all(np.isfinite(pts)):
+        raise ValueError("q_traj must be a finite (N, nq) array")
+    if len(pts) < 2:
+        return pts.copy()
+    step_rad = math.radians(float(step_deg))
+    if not math.isfinite(step_rad) or step_rad <= 0.0:
+        raise ValueError(f"step_deg must be positive, got {step_deg}")
+    if max_eef_step_m is not None:
+        max_eef_step_m = float(max_eef_step_m)
+        if not math.isfinite(max_eef_step_m) or max_eef_step_m <= 0.0:
+            raise ValueError(f"max_eef_step_m must be positive, got {max_eef_step_m}")
+        if robot is None:
+            raise ValueError("max_eef_step_m requires robot")
+    max_subdiv = max(1, int(max_subdiv))
+    out = [pts[0].copy()]
+    for i in range(len(pts) - 1):
+        qa, qb = pts[i], pts[i + 1]
+        dq = float(np.max(np.abs(qb - qa)))
+        n = int(math.ceil(dq / step_rad)) if dq > 0.0 else 1
+        if max_eef_step_m is not None:
+            pa = _eef_position(robot, qa)
+            pb = _eef_position(robot, qb)
+            if pa is not None and pb is not None:
+                dist = float(np.linalg.norm(pb - pa))
+                n = max(n, int(math.ceil(dist / max_eef_step_m)) if dist > 0.0 else 1)
+        n = min(max_subdiv, max(1, n))
+        seg = [qa + (qb - qa) * (float(k) / float(n)) for k in range(n + 1)]
+        if max_eef_step_m is not None and len(seg) > 1:
+            for _ in range(8):
+                pos = [_eef_position(robot, q) for q in seg]
+                bad = [k for k in range(len(seg) - 1)
+                       if pos[k] is not None and pos[k + 1] is not None
+                       and float(np.linalg.norm(pos[k + 1] - pos[k])) > max_eef_step_m + 1e-12]
+                if not bad or len(seg) - 1 >= max_subdiv or len(seg) - 1 + len(bad) > max_subdiv:
+                    break
+                refined = [seg[0]]
+                for k in range(len(seg) - 1):
+                    if k in bad:
+                        refined.append(seg[k] + (seg[k + 1] - seg[k]) * 0.5)
+                    refined.append(seg[k + 1])
+                seg = refined
+        out.extend(row.copy() for row in seg[1:])
+    return np.asarray(out, dtype=np.float64)
+
+
+def attach_held_object_box(cm: Any, robot: Any, size_m: Sequence[float],
+                           T_obj_in_gripper: Optional[np.ndarray] = None, *,
+                           tcp_offset_m: Sequence[float] = (0.0, 0.0, 0.0),
+                           rpy: Sequence[float] = (0.0, 0.0, 0.0),
+                           exempt_geom_names: Sequence[str] = ("gripper_left_0", "gripper_right_0")) -> int:
+    """Attach a held-object box at gripper_end with narrow contact exemptions.
+
+    ``T_obj_in_gripper`` is the measured object-box pose in the gripper_end
+    frame (alternatively ``tcp_offset_m`` + ``rpy``). Only the explicit finger
+    contact geometries in ``exempt_geom_names`` are allowed to touch it;
+    gripper_end, the camera bracket and every arm link remain active so a high
+    or shifted object cannot silently pass through the hand/wrist.
+    """
+    import pinocchio as pin
+    from pinocchio import hppfcl
+
+    size = np.asarray(size_m, dtype=np.float64)
+    if size.shape != (3,) or np.any(size <= 0) or not np.all(np.isfinite(size)):
+        raise ValueError(f"held object needs positive finite size_m[3], got {size_m}")
+    if T_obj_in_gripper is not None:
+        T_local = np.asarray(T_obj_in_gripper, dtype=np.float64)
+        if T_local.shape != (4, 4) or not np.all(np.isfinite(T_local)):
+            raise ValueError("T_obj_in_gripper must be a finite 4x4 matrix")
+        R_obj = np.asarray(T_local[:3, :3], dtype=np.float64)
+        p_obj = np.asarray(T_local[:3, 3], dtype=np.float64)
+    else:
+        p_obj = np.asarray(tcp_offset_m, dtype=np.float64)
+        rpy_arr = np.asarray(rpy, dtype=np.float64)
+        if p_obj.shape != (3,) or rpy_arr.shape != (3,) or \
+                not np.all(np.isfinite(p_obj)) or not np.all(np.isfinite(rpy_arr)):
+            raise ValueError("tcp_offset_m and rpy must be finite length-3 vectors")
+        R_obj = pin.rpy.rpyToMatrix(*rpy_arr)
+    frame = robot.model.frames[robot.fid["gripper_end"]]
+    jid = int(frame.parentJoint)
+    if robot.model.names[jid] != "joint6":
+        raise ValueError(f"gripper_end parent joint must be joint6, got {robot.model.names[jid]}")
+    # GeometryObject.placement is expressed in the parent-joint frame. The URDF
+    # fixed joint joint6->gripper_end must therefore pre-compose the measured
+    # gripper-frame object transform.
+    placement = frame.placement * pin.SE3(R_obj, p_obj)
+    existing = {go.name for go in cm.geom.geometryObjects}
+    name = "held_object"
+    if name in existing:
+        suffix = 2
+        while f"held_object_{suffix}" in existing:
+            suffix += 1
+        name = f"held_object_{suffix}"
+    go = pin.GeometryObject(name, jid, robot.fid["gripper_end"], placement,
+                            hppfcl.Box(*size))
+    oid = int(cm.geom.addGeometryObject(go))
+    exempt = tuple(str(v) for v in exempt_geom_names)
+    disabled = list(cm.disabled_pairs)
+    keep = []
+    for k in range(int(cm.geom.ngeoms) - 1):
+        idx = len(cm.geom.collisionPairs)
+        cm.geom.addCollisionPair(pin.CollisionPair(int(k), oid))
+        other = str(cm.geom.geometryObjects[k].name)
+        if other in exempt:
+            disabled.append(((other, name), "explicit held-object finger contact surface"))
+        else:
+            keep.append(idx)
+    cm.disabled_pairs = tuple(disabled)
+    cm.active = np.concatenate([cm.active, np.asarray(keep, dtype=np.int64)])
+    cm.gdata = pin.GeometryData(cm.geom)
+    return oid
+
+
 # ---------------------------------------------------------------------------
 # Planner (private pinocchio model)
 # ---------------------------------------------------------------------------
@@ -304,33 +456,44 @@ class ArmPlanner:
     def _attach_bracket(self, spec: dict[str, Any]) -> None:
         """Camera-bracket box on link6 (upstream URDF is provenance-locked,
         so the geometry is added programmatically). spec: {size_m:[x,y,z],
-        xyz_m:[..], rpy:[..]} in the link6 frame. Pairs follow the same
-        auditable rule as CollisionModel: adjacent revolute / fixed-joint
-        bodies are excluded, everything else is monitored."""
+        xyz_m:[..], rpy:[..]} in the link6 frame. hppfcl.Box takes FULL edge
+        lengths. The rigidly mounted bracket excludes same-joint and adjacent-
+        joint structural-contact pairs; every other pair stays monitored."""
         pin, cm, robot = self.pin, self._cm, self._col_robot
         from pinocchio import hppfcl
         size = np.asarray(spec.get("size_m"), dtype=np.float64)
         xyz = np.asarray(spec.get("xyz_m"), dtype=np.float64)
         rpy = np.asarray(spec.get("rpy", [0.0, 0.0, 0.0]), dtype=np.float64)
-        if size.shape != (3,) or xyz.shape != (3,) or np.any(size <= 0):
+        if size.shape != (3,) or xyz.shape != (3,) or rpy.shape != (3,) or np.any(size <= 0):
             raise ValueError(f"camera_bracket needs positive size_m[3]+xyz_m[3], got {spec}")
-        jid = robot.model.getJointId("link6")
+        if not (np.all(np.isfinite(size)) and np.all(np.isfinite(xyz)) and np.all(np.isfinite(rpy))):
+            raise ValueError(f"camera_bracket spec must be finite, got {spec}")
+        frame = robot.model.frames[robot.fid["link6"]]
+        jid = int(frame.parentJoint)
+        if robot.model.names[jid] != "joint6":
+            raise ValueError(f"link6 parent joint must be joint6, got {robot.model.names[jid]}")
         go = pin.GeometryObject("camera_bracket", jid, robot.fid["link6"],
                                 pin.SE3(pin.rpy.rpyToMatrix(*rpy), xyz),
-                                hppfcl.Box(*(size / 2.0)))
-        oid = cm.geom.addGeometryObject(go)
+                                hppfcl.Box(*size))
+        oid = int(cm.geom.addGeometryObject(go))
         parents = list(robot.model.parents)
         nq_per = [robot.model.joints[j].nq for j in range(len(robot.model.joints))]
         disabled = list(cm.disabled_pairs)
         keep = []
-        for k in range(cm.geom.ngeoms - 1):
-            pair = pin.CollisionPair(int(k), int(oid))
+        for k in range(int(cm.geom.ngeoms) - 1):
+            pair = pin.CollisionPair(int(k), oid)
             idx = len(cm.geom.collisionPairs)
             cm.geom.addCollisionPair(pair)
-            ja = cm.geom.geometryObjects[k].parentJoint
+            ja = int(cm.geom.geometryObjects[k].parentJoint)
             jb = jid
-            if parents[jb] == ja or parents[ja] == jb:
-                child = jb if parents[jb] == ja else ja
+            if ja == jb:
+                reason = "same joint as rigidly mounted camera_bracket (structural)"
+                disabled.append(((cm.geom.geometryObjects[k].name, "camera_bracket"), reason))
+            elif abs(ja - jb) <= 1 or parents[jb] == ja or parents[ja] == jb:
+                if parents[jb] == ja or parents[ja] == jb:
+                    child = jb if parents[jb] == ja else ja
+                else:
+                    child = max(ja, jb)
                 reason = (f"fixed joint '{robot.model.names[child]}' (rigid)"
                           if nq_per[child] == 0
                           else f"adjacent links sharing '{robot.model.names[child]}'")
@@ -339,6 +502,26 @@ class ArmPlanner:
                 keep.append(idx)
         cm.disabled_pairs = tuple(disabled)
         cm.active = np.concatenate([cm.active, np.asarray(keep, dtype=np.int64)])
+        cm.gdata = pin.GeometryData(cm.geom)
+
+    def attach_held_object_box(self, cm: Any, robot: Any, size_m: Sequence[float],
+                               T_obj_in_gripper: Optional[np.ndarray] = None, *,
+                               tcp_offset_m: Sequence[float] = (0.0, 0.0, 0.0),
+                               rpy: Sequence[float] = (0.0, 0.0, 0.0),
+                               exempt_geom_names: Sequence[str] = ("gripper_left_0", "gripper_right_0")) -> int:
+        """Attach a held-object box at gripper_end with narrow contact exemptions.
+
+        ``T_obj_in_gripper`` is the measured object-box pose in the gripper_end
+        frame (alternatively ``tcp_offset_m`` + ``rpy``). Only the explicit
+        finger contact geometries in ``exempt_geom_names`` are allowed to touch
+        it; gripper_end, the camera bracket and every arm link remain active so
+        a high or shifted object cannot silently pass through the hand/wrist.
+        Returns the new geometry object id.
+        """
+        return attach_held_object_box(
+            cm, robot, size_m, T_obj_in_gripper,
+            tcp_offset_m=tcp_offset_m, rpy=rpy, exempt_geom_names=exempt_geom_names,
+        )
 
     def _collision_check_q(self, q: np.ndarray, scene: Any,
                            block_mode: str = "none") -> list[str]:
@@ -382,24 +565,45 @@ class ArmPlanner:
 
     def check_collision_traj(self, pts: np.ndarray, scene: Any,
                              block_mode: str = "none",
-                             step_deg: Optional[float] = None) -> tuple[bool, dict[str, Any]]:
-        """Mesh-collision gate over a generated trajectory. Samples every
-        config within ~step_deg joint change of the previous checked one;
-        both endpoints always checked. Returns (ok, info)."""
+                             step_deg: Optional[float] = None,
+                             *, fail_on_unchecked: bool = False,
+                             interpolate: bool = False) -> tuple[bool, dict[str, Any]]:
+        """Mesh-collision gate over a generated trajectory.
+
+        Backward-compatible default: sample every config within ~step_deg of
+        the previous checked one (endpoints always included) and record, but do
+        not reject, an unavailable model. ``interpolate=True`` first densifies
+        the path and then checks every densified sample, closing the sparse-
+        endpoint gap; ``fail_on_unchecked=True`` makes disabled/missing/
+        incomplete collision geometry an explicit failure instead of an
+        unchecked pass."""
         info: dict[str, Any] = {"checked": 0, "hits": []}
         if not self._col_enabled:
             info["skipped"] = "collision check disabled"
-            return True, info
+            info["unchecked"] = True
+            return (False, info) if fail_on_unchecked else (True, info)
         if not self._ensure_collision_model():
             info["skipped"] = self._col_error
             info["unchecked"] = True
-            return True, info   # fail-open is a recorded event, not a pass
+            return (False, info) if fail_on_unchecked else (True, info)
+        if fail_on_unchecked and getattr(self._cm, "missing_geometry", ()):
+            info["skipped"] = "incomplete collision geometry: " + "; ".join(self._cm.missing_geometry)
+            info["unchecked"] = True
+            return False, info
         pts = np.asarray(pts, dtype=np.float64)
-        step = math.radians(self._col_step_deg if step_deg is None else step_deg)
-        idxs = [0]
-        for i in range(1, len(pts)):
-            if float(np.max(np.abs(pts[i] - pts[idxs[-1]]))) >= step or i == len(pts) - 1:
-                idxs.append(i)
+        if pts.ndim != 2 or len(pts) == 0 or not np.all(np.isfinite(pts)):
+            raise ValueError("collision trajectory must be a finite (N, nq) array")
+        step_deg_val = self._col_step_deg if step_deg is None else float(step_deg)
+        if interpolate:
+            pts = densify_joint_traj(pts, step_deg=step_deg_val)
+            info["densified"] = int(len(pts))
+            idxs = list(range(len(pts)))
+        else:
+            idxs = [0]
+            step = math.radians(step_deg_val)
+            for i in range(1, len(pts)):
+                if float(np.max(np.abs(pts[i] - pts[idxs[-1]]))) >= step or i == len(pts) - 1:
+                    idxs.append(i)
         info["checked"] = len(idxs)
         for i in idxs:
             hits = self._collision_check_q(pts[i], scene, block_mode)

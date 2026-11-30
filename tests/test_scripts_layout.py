@@ -25,30 +25,27 @@ CALIB = {
     "cam_gil_probe.py", "estop_hotkey.py", "gemini305_hw_probe.py",
     "measure_gripper_limit.py", "sdo_latency_probe.py",
     "table_span_measure.py", "tcp_touch_calib.py", "tcp_touch_marker.py",
-    "verify_handeye.py",
+    "two_view_overlap.py", "verify_handeye.py",
 }
 ANALYSIS = {
-    "continuous_obs_report.py", "friction_identify.py", "ik_center_compare.py",
-    "ik_dataset_export.py", "ik_reach_sweep.py", "j1_friction_identify.py",
+    "continuous_obs_report.py", "friction_identify.py",
     "motion_trace_report.py", "offline_candidate_check.py", "payload_gravity_fit.py",
-    "phase4_direct_gate_audit.py", "profile_cpp_candidates.py", "reach_tilt_sweep.py",
-    "teach_bias_analysis.py", "teach_report.py", "z_track_stats.py",
+    "phase4_direct_gate_audit.py", "place_path_shadow_audit.py",
+    "profile_cpp_candidates.py", "reach_tilt_sweep.py",
+    "scene_3d_nbv.py", "scene_3d_nbv_live.py", "scene_3d_offline_viewer.py", "teach_bias_analysis.py", "teach_report.py",
+    "vlm_grasp_advisor_eval.py", "z_track_stats.py",
 }
 CHECKS = {
     "attitude_feasibility_offline_check.py", "estop_offline_check.py",
-    "fault_offline_check.py", "free_j1_offline_check.py",
+    "fault_offline_check.py",
     "friction_ff_offline_check.py", "friction_identify_offline_check.py",
     "grasp_retry_offline_check.py",
     "gripper_contact_offline_check.py", "handeye_offline_check.py",
-    "ik_approach_offline_check.py", "ik_center_source_offline_check.py",
-    "ik_collision_offline_check.py", "ik_dataset_offline_check.py",
-    "ik_multi_offline_check.py", "ik_offline_check.py",
-    "ik_orient_offline_check.py", "ik_score_offline_check.py",
-    "ik_session_rank_offline_check.py", "ik_staging_offline_check.py",
-    "ik_steepest_offline_check.py", "ik_sweep_offline_check.py",
-    "j1_flip_offline_check.py", "j1_friction_offline_check.py",
-    "j1_lead_replay_offline_check.py", "j1_stick_replay_offline_check.py",
-    "motion_trace_offline_check.py", "motion_view_offline_check.py",
+    "ik_multi_offline_check.py",
+    "ik_steepest_offline_check.py",
+    "j1_flip_offline_check.py",
+    "j1_lead_replay_offline_check.py",
+    "motion_trace_offline_check.py",
     "q_release_offline_check.py", "reach_safety_offline_check.py",
     "rs_kin_offline_check.py", "safe_rest_offline_check.py",
     "smooth_offline_check.py", "smooth_timing_offline_check.py",
@@ -151,8 +148,8 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 11, "analysis": 15,
-                              "checks": 37}[d])
+                             {"calib": 12, "analysis": 16,
+                              "checks": 23}[d])
 
     def test_all_moved_compile(self):
         for p in self.moved_files:

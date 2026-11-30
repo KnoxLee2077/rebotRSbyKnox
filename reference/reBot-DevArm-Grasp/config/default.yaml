@@ -1,5 +1,5 @@
 camera:
-  type: "orbbec_gemini2"
+  type: "orbbec_gemini2"       # Legacy driver/calibration key; this rig uses Orbbec Gemini 305.
   serial: null
   color_width: 1280
   color_height: 720
@@ -35,7 +35,13 @@ calibration:
   hand_eye_compensation_m:
     x: 0.00
     y: 0.0
-    z: -0.01
+    z: 0.0
+  # 2026-11-30 视觉软零偏（纯软件，默认全 0 = 不生效）：
+  # two_view_overlap 等视觉坐标链用 FK(q6+offset)@T_hand_eye 重算叠图；
+  # |deg|>15 或长度!=6 时上电前 fail-closed。绝不写电机零点、不接入电机控制。
+  # 候选值由 scripts/collect_handeye_eih.py --joint-offset-calib 产出，
+  # 经审阅后才可手工填入；生产 hand_eye.npz 不受影响。
+  hand_eye_joint_offset_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 detection:
   conf_threshold: 0.5
@@ -160,12 +166,14 @@ robot:
     rs:
       # Re-zeroed at the closed stop and jogged open with
       # measure_gripper_limit.py: fingers travelled freely to +4.59 rad
-      # (no end-stop seen; tool hard cap 4.8). 4.8 -> full-open command
-      # 0.98*4.8 = 4.70 rad — ~0.11 rad past the verified-free travel, below
-      # official 5.0 (cmd 4.9); watch end-stop torque on first opens.
+      # (no end-stop seen; tool hard cap 4.8). 5.0 -> full-open command
+      # 0.98*5.0 = 4.90 rad — aligned with official RS open=5.0
+      # (rebotarm_hardware.yaml). 20261130-04 Stage A 硬门禁：必须先经
+      # measure_gripper_limit.py --hard-cap 5.2 点动确认 >=5.00 rad 无遇阻，
+      # 否则立即下调到 p_stop - 0.05。
       # The old 2.255 was measured in a drifted encoder frame and opened
       # only about half.
-      angle_open: 4.8
+      angle_open: 5.0
       counterclockwise: false
       tau_max: 1.5
       close_torque: 1.5
@@ -173,6 +181,18 @@ robot:
       # 4.69->1.6 rad 行程 1.24-1.37s -> ~0.58-0.65s）；vel=0 静态捏力仍受 close_torque=1.5 / tau_max=1.5 锁死，null/省略=0.5。
       kd_close: 0.22
       default_force: 0.30
+      # 20261130-04 T1 开爪提速（全部可选，省略/null 回退 GraspDriver 硬编码
+      # 旧常量，dm 臂逐位不变）：斜坡限速 3.0 -> 7.5 rad/s（全开 4.90 rad
+      # 需 ~0.65s，完全没入 to_pregrasp ~1.35s 行进窗）；kp 5.0 -> 8.0 +
+      # kd 1.0 -> 0.35 降低拖滞（摩擦静差 ~0.095/kp -> ~0.012 rad）；
+      # open_vel_ff 斜坡段下发行程匹配速度前馈消除 ~0.60 rad 拖滞，到顶当拍
+      # 归零做零过冲阻尼制动；arrive_tol 0.12 -> 0.05 杜绝 ~4.78 rad 早放行
+      # （实达 ~4.89-4.90 rad）。_STATE_HOLDING 仍锁死 kp=5.0/kd=1.0 不变。
+      max_rate_rad_s: 7.5
+      kp_move: 8.0
+      kd_move: 0.35
+      arrive_tol_rad: 0.05
+      open_vel_ff: true
       # See dm contact comment — same detector; 标定开启 shadow/on 时再
       # 填入实测参数（默认值同 dm，由 GraspDriver 硬编码兜底）。
       contact: { mode: "off" }
@@ -393,6 +413,7 @@ grasp_pipeline:
                                    # 0.005 时误杀 8.6-9.3mm 的可行横抓候选
       side_confirm: false           # 非 top 胜出后自动由门禁/急停接管执行（2026-11-26 按操作员要求免 Enter 确认；改回 true 恢复人工确认）
       side_fallback: "top"          # 无可行横向候选时：top=退回竖直(WARN) | reject=本次G不抓
+      top_fast_exec: false          # 默认关；融合 auto 模式在内存中开启，使 top 胜者也复用关节 PTP 去程与 C++ 融合弧回位
       # 2026-11-21 --side 任务书 T2-C：开启 60°~80° 参数化横向扫描。
       # steepest 只覆盖 0~40°、模板在 70~71°，41°~69° 完全空白；param 候选
       # prior_q=None -> _branch_gate 直接跳过，不受 45° 枷锁。heading 偏移
@@ -479,6 +500,18 @@ grasp_pipeline:
           radial_align: -0.25       # 2026-11-21 任务书 T2-D：顺径向进刀优先
                                     #（顺径向时推进段 J1 几乎不动，避开粘滑；
                                     #横切进刀 J1 变化大）。负权按 tilt_pref 同约定
+        auto:
+          # 20261128-01 默认融合多选IK权重：日常桌面空旷/矮块优先稳健 top；
+          # 当 top 限位/奇异度/间隙变差或窄边横向余量明显更优时自动选 side。
+          tilt_pref: 0.6
+          wrist_twist: 0.3
+          branch: 0.2
+          path: 0.2
+          margin_pen: 0.3
+          sing_pen: 0.3
+          clear_pen: 0.2
+          opening_pen: 0.90
+          radial_align: -0.25
     # Fingertip extension along +tool_x beyond the gripper_end TCP; raises the
     # z floor so the LOWEST fingertip stays above the table while tilted.
     # 这个值由操作员实测后填入，填入之前，规划和检查都假设指尖就在 TCP 上。
@@ -567,6 +600,10 @@ grasp_pipeline:
       direct_return_blended_arc: true    # 2026-11-26 开启：C++ 先垂直脱桌 65mm 再三合一融合回位（5.1~5.8s -> ~2.4~3.3s）
       direct_return_vel_scale: 1.75     # 2026-11-27：1.55->1.75 对齐去程已验证限速（J1-J3 1.575, J4-J6 2.625 < 2.7）
       direct_return_lift_min_s: 0.48    # 2026-11-27：垂直起拔最短时长（0.65->0.48，受 C++ acc<=4.0/drift<=6mm 门禁兜底）
+      direct_return_sing_guard_enabled: true    # 20261130-04 T3 开启：远距陡倾角回程防奇异塌肘起拔择短（20261128-03 灰度转正；代码默认仍 false）
+      direct_return_max_lift_j2_inc_deg: 2.0    # 起拔段允许的 J2 向前下压上限 (deg)
+      direct_return_max_lift_j3_inc_deg: 15.0   # 起拔段允许的 J3 伸直增量上限 (deg)
+      direct_return_sing_min_lift_m: 0.035      # 奇异缩短起拔下界 (m, 硬下限>=0.030m；不覆盖 place_flow 显式 min_lift_m)
       direct_descend_line_dev_m: 0.004   # 2026-11-26 开启：覆盖 76mm 直推 3.23~3.62mm 实测偏差，避免 S7 退回慢速笛卡尔（<=65mm 仍守 3.0mm）
       retarget_min_rem_s: 0.050         # 2026-11-27：0.080->0.050（>lead_s 30ms，多留 +2 帧最近距 60Hz 视角压低 too_late）
       retarget_t2_min_s: 0.45           # 2026-11-27：C² 热切换推入段最短时长 0.55->0.45s
@@ -583,6 +620,7 @@ grasp_pipeline:
     j1_lead:
       enabled: true         # 开启：reobserve/pregrasp/return_ready 先解耦 J1，压制慢段粘滑
       min_delta_deg: 3.0    # |q1_goal - q1_now| 低于此角度不做 lead
+      joint_fold_when_small_j1: true   # 20261130-04 T3 开启：小 |ΔJ1| 时仍走单段关节快回 ready，堵死融合弧偶发回退跌回 2.9~4.1s 慢笛卡尔（20261128-04 灰度转正；代码默认仍 false）
       j1_vel_rad_s: 1.80    # 2026-11-26：紧凑 Ready 安全天花板（I1=0.0745 kg·m², ζ=0.741；<vel_ff_max 2.7）
       j1_jerk_scale: 7.5    # 2026-11-26：J1 单轴急动度倍乘（5.6→42.0 rad/s³）
       j1_acc_cap: 3.9       # 2026-11-26：单轴 J1 加速度上限 rad/s²（留 0.10 余量严守 <4.0 硬门禁）
@@ -814,6 +852,10 @@ graspnet:
 estop:
   enabled: true
   backends: [evdev, gnome, udp]   # evdev needs /dev/input access (input group)
+  # 20261129-03 T3: rust_guard 离线原型开关，默认关闭；main.py 遇 true 一律
+  # 上电前 exit 2，仅 scripts/checks/estop_offline_check.py --rust-guard 使用。
+  rust_guard:
+    enabled: false
   gnome_shortcut: auto            # auto = temporary GNOME <Control>space shortcut only if evdev is unavailable
   udp_port: 47811                 # scripts/estop_hotkey.py --send
   window_key: e                   # in the OpenCV window (only while a loop polls it)
@@ -843,3 +885,202 @@ estop:
     track_hold_s: 0.25            # ... sustained this long
     limit_overshoot_deg: 4.0      # trip only if measured beyond the URDF limit by more than this AND running further out
     active_tail_s: 0.6            # stay armed this long after a motion ends
+
+# Pick-and-Place 放置闭环与连续清桌配置（20261127-05；默认关闭，零影响既有 G 抓取）
+pick_and_place:
+  enabled: false                  # 仅显式设为 true 或传入 --place / --auto-clear 时激活
+  mode: "static"                  # "static"（静态/P 键示教） | "dynamic"（动态视觉托盘）
+  zones_file: "config/place_zones.json"
+  default_zone: "right_tray"
+  zones:
+    left_tray:
+      xy_base_m: [0.30, 0.22]
+      tray_wall_m: 0.035
+      tray_bottom_m: 0.005
+      exclude_radius_m: 0.13
+      grid_shape: [2, 2]
+      slot_spacing_m: 0.055
+      yaw_rad: 0.0
+      match_keywords: ["red", "orange"]
+    right_tray:
+      xy_base_m: [0.30, -0.22]
+      tray_wall_m: 0.035
+      tray_bottom_m: 0.005
+      exclude_radius_m: 0.13
+      grid_shape: [2, 2]
+      slot_spacing_m: 0.055
+      yaw_rad: 0.0
+      match_keywords: []
+  direct_carry_from_grasp: true   # 抓后由 C++ plan_blended_lift_return 一步直飞 T_pre_place
+  place_tilt_sweep_deg: [0.0, 15.0, 25.0]
+  object_height_m: 0.035
+  release_height_m: 0.022
+  pre_clear_m: 0.090
+  exit_clear_m: 0.060
+  place_descend_lin_vel_m_s: 0.12
+  place_descend_min_duration_s: 0.50
+  pre_place_settle_s: 0.08
+  place_settle_s: 0.08
+  release_settle_s: 0.12
+  carry_vel_scale: 1.35
+  exit_vel_scale: 1.50
+  # 腕部 RGB-D 闭环放置（仅在 enabled:true / --place / --auto-clear 后生效）；
+  # 无围墙平面区示例：zones 中自定义 zone 并将 tray_wall_m 设为 0.0，P 键可示教 xy 与 surface_z_m。
+  closed_loop:
+    enabled: true
+    rust_backend: false              # 20261129-03 T2: Rust 放置栅格核，默认关闭（离线原型，接口稳定期未满）
+    roi_radius_m: 0.11               # 22 cm 直径无围墙观察/决策 ROI
+    grid_resolution_m: 0.005
+    min_depth_m: 0.22                # 近距爪/手持物自遮挡硬剔除
+    max_depth_m: 0.65
+    self_occlusion_depth_m: 0.32
+    self_occlusion_center_px_720: [687.0, 532.0]
+    self_occlusion_half_xy_px_720: [115.0, 90.0]
+    observe_target_v_range_px_720: [300.0, 400.0]
+    min_center_held_v_sep_px: 150.0
+    observe_distance_range_m: [0.38, 0.45]
+    observe_backoff_range_m: [0.14, 0.18]
+    observe_z_range_m: [0.20, 0.26]
+    observe_tilt_backtrack_deg: 8.0
+    place_tilt_backtrack_deg: 10.0      # 放置 IK 仅在抓取倾角附近有界退避；严禁跳回 15° 竖放
+    surface_percentile: 0.20
+    min_coverage: 0.35
+    surface_hint_max_dev_m: 0.025        # 粗 table_z 先验允许鼠标垫/垫高误差；满区高台不得被当成桌面
+    taught_surface_hint_max_dev_m: 0.015 # P 键已示教 surface_z_m 时使用更严绝对高度校验
+    obstacle_height_m: 0.010
+    flatness_max_range_m: 0.012          # 适应实测 848x480 立体视觉微纹并配合分位去噪极差
+    cell_height_quantile: 0.75
+    fit_local_plane: true
+    max_plane_tilt_deg: 12.0
+    primary_yaw_offsets_deg: [0.0, 90.0]
+    extra_yaw_offsets_deg: [30.0, 60.0, 120.0, 150.0]
+    referee_min_margin_deg: 8.0
+    referee_min_sv: 0.03
+    referee_min_table_clear_m: 0.003
+    w_visual: 1.0
+    w_align: 0.15
+    w_twist: 0.60
+    w_margin: 0.40
+    w_sing: 0.30
+    w_path: 0.35
+    object_margin_m: 0.008
+    open_side_clearance_m: 0.012
+    retreat_clearance_m: 0.018
+    release_extra_clearance_m: 0.0035
+    z_rel_min_m: 0.012
+    z_rel_max_m: 0.060
+    wallfree_pre_clear_m: 0.060
+    descend_max_line_dev_m: 0.012
+    transfer_lin_vel_m_s: 0.12
+    transfer_min_duration_s: 0.50
+    cartesian_min_lin_vel_m_s: 0.10
+    retract_min_tilt_deg: 40.0
+    retract_distance_m: 0.030
+  slot_overflow_policy: "wrap"    # "wrap" | "stop"
+  dynamic_vision:
+    tray_classes: ["tray", "plastic tray", "box", "blue tray", "gray tray"]
+    tray_routing:
+      blue: "left_tray"
+      gray: "right_tray"
+    min_area_px: 12000.0
+    min_reach_m: 0.20
+    max_reach_m: 0.55
+    refresh_each_cycle: true
+    fallback_static: true
+  auto_clear:
+    max_cycles: 12
+    max_consecutive_failures: 2
+    inter_cycle_settle_s: 0.25
+
+# VLM 抓取策略顾问（20261128-02；utils/grasp_vlm_advisor.py）。默认关闭，
+# 仅显式传入 --vlm 时激活；未传 --vlm 时全流程与打分逐位不变。
+# 运行期 Ollama 不可达/超时/JSON 非法/置信度不足 -> 无感退回纯几何选解。
+# 与 --IK / --teach 互斥（上电前 exit 2）。
+vlm_advisor:
+  enabled: false                  # 仅显式传入 --vlm 时激活，默认逐位不变
+  base_url: "http://127.0.0.1:11434"
+  mode: "fast"                    # fast (qwen3-vl:4b-instruct) | deep (qwen3-vl:4b)
+  fast_model: "qwen3-vl:4b-instruct"
+  deep_model: "qwen3-vl:4b"
+  num_ctx: 2048
+  max_image_side_px: 448
+  crop_expand_ratio: 1.8
+  jpeg_quality: 85
+  timeout_s: 2.8
+  min_confidence: 0.60
+  idle_stable_s: 0.40
+  cache_pos_tol_m: 0.015
+  cache_ttl_s: 15.0
+  keep_alive: "10m"
+  fast_num_predict: 180
+  deep_num_predict: 1024
+  require_server_on_startup: false
+
+# 实时 3D 桌面视觉建模与浏览器 RViz 查看器（20261128-05 Rev.1；utils/scene_3d.py + scene_3d_ui.py）。
+# 默认关闭，仅显式传入 --scene-3d 时启动只读建模与本地 WebGL2 查看器，零改动既有抓取/控制链。
+scene_3d:
+  enabled: false
+  rust_backend: false              # 20261129-03 T1: Rust 建图核，默认关闭（离线原型，20261129-02 网格契约未满两周稳定期）
+  host: "127.0.0.1"
+  port: 8766
+  target_hz: 8.0                    # 后台建图最大刷新率 (Hz)，避免抢占主预览线程
+  depth_stride: 2                   # 848x480 下采样步长（2 -> 424x240，~2mm 间距、4x 提速）
+  min_depth_m: 0.14                 # 低于 Gemini 305 近距盲区剔除（用于前景建图）
+  max_depth_m: 0.95                 # 超过桌面有效深度剔除
+  temporal_window: 5                # 静止多帧时序中值帧数（1 = 关闭时序滤波）
+  temporal_reset_dq_deg: 0.30       # 关节变化超阈值自动清空时序缓冲防拖影
+  flying_pixel_filter: true         # 复用 base_frame_grasp.flying_pixels 剔除边缘飞点
+  # 奥比 SDK 原生 C++ 三联深度滤波（20261129-02；迁移自 backup/pre-purge-20261107:scripts/rs_cam_view.py）
+  sdk_depth_filters: true           # SpatialAdvancedFilter+TemporalFilter+HoleFillingFilter，仅 --scene-3d 生效，可 UI 热切
+  # 真实 RGB-D 有序三角表面网格（20261129-02；零捏造假物体，纯 NumPy ~9ms@stride3）
+  mesh_enabled: true                # 有序深度直建真实 3D 三角表面网格
+  mesh_stride: 3                    # 表面网格步长（3->283x160 约5万面/9.4ms；UI 可切 2/3/4）
+  mesh_tear_mm: 22.0                # 深度断崖绝对撕裂阈值 (mm)，防物体与背景拉丝
+  mesh_tear_rel: 0.045              # 深度断崖相对撕裂阈值 (4.5% * z)
+  mesh_shade_mode: "rgb_height"     # 默认着色: rgb_height(RGB+离桌高度叠加) | rgb(纯真实RGB) | height(纯高度伪彩)
+  edge_filter_mode: "neighbor_support"  # neighbor_support(8邻域保棱边) | range(旧flying_pixels) | off
+  neighbor_tol_mm: 12.0             # 8邻域支持绝对容差 (mm)
+  neighbor_rel_tol: 0.025           # 8邻域支持相对容差 (2.5% * z)
+  neighbor_min_count: 3             # 至少 3/8 同面邻居保留（消除方块黑沟）
+  hide_unconfirmed_tracks: true     # 实时连续流默认隐藏未确认闪烁噪点（单帧离线自动显示）
+  # 诊断录包（20261129-02 --scene-3d-log / UI 开始录制；写 Log/scene3d/<stamp>/）
+  log_enabled: false                # 默认关闭诊断录包；传 --scene-3d-log 或 UI 点击开启
+  log_dir: "Log/scene3d"            # 相对 DevArm-Grasp 根路径
+  log_keyframe_interval_s: 2.0      # 周期性关键帧最小间隔 (s)
+  log_max_keyframes: 60             # 单次会话关键帧硬上限
+  # 精确夹爪自遮挡（复用 backup/pre-purge-20261107:scripts/vision/selfref.py）
+  self_mask_enabled: true           # 开启底边连通域自遮挡（只扣自家夹爪，不伤两侧近桌）
+  self_mask_max_z_m: 0.180          # 距镜头 <180mm 且贴底边判为自家夹爪（在 min_depth_m 截断前提取）
+  self_mask_dilate_px: 5            # 夹爪掩码膨胀像素（吞掉边缘飞点光晕）
+  gripper_mask_bottom_frac: 0.0     # 备用固定底边裁切比例（默认 0.0 关闭；可按需调 0.20 对比）
+  # 两遍去物桌面拉平与 MAD 噪声自检（复用 table_segmentation.py + base_frame_grasp.py）
+  plane_correction_enabled: true    # 自动拟合桌面并校正 T_cam2base 消 4~5° 倾斜
+  plane_refit_exclude_objects: true # 第二遍排除明显高出初拟平面的物体点后再重拟桌面
+  plane_max_tilt_deg: 8.0           # 覆盖实测 4.0~4.6° 桌面倾斜，留余量且防误拟合竖墙
+  plane_refit_every_n: 5            # 静止位每 N 帧重拟合一次平面（动后首帧必重拟合）
+  plane_inlier_tol_m: 0.005         # RANSAC 桌面内点容差 5mm
+  plane_min_inliers: 1500           # stride=2 下 424x240 约 30k 桌面点，1500 留足裕度
+  plane_max_sigma_mm: 8.0           # 桌面 MAD 残差上限（超则降级并告警，实测 ready 约 2.1mm）
+  height_resid_mult: 3.0            # 实体动态起报高度 = max(object_min_height_m, 3*plane_sigma)
+  # 5 帧中值+MAD 空桌差分基线与漂移失效（复用 selfref.py）
+  ref_frames: 5                     # 空桌标定采样帧数（中值 + 1.4826*MAD）
+  ref_diff_min_m: 0.009             # 空桌差分最小高差 9mm
+  ref_diff_sigma_mult: 3.0          # 逐格噪声自适应倍率 max(9mm, 3*sigma)
+  ref_invalid_normal_deg: 6.0       # 桌平面法向漂移 >6° 自动作废旧空桌基线
+  ref_invalid_offset_m: 0.025       # 桌平面截距漂移 >25mm 自动作废旧空桌基线
+  # 3D 体素、ESDF 与无监督物体切分/追踪（复用 table_segmentation.py + depth_metrics.py + tracking.py）
+  workspace_x_m: [0.18, 0.74]       # 3D 建模工作区 X 范围 (base_link, m)
+  workspace_y_m: [-0.46, 0.28]      # 3D 建模工作区 Y 范围 (base_link, m)
+  workspace_z_m: [-0.01, 0.35]      # 3D 建模工作区 Z 范围 (m)
+  voxel_size_m: 0.008               # 体素分辨率 (m)：0.008=8mm 默认实时，支持 UI 切 0.005/0.010
+  voxel_min_points: 2               # 单个占据体素最少包含的有效点数（过滤单点飘尘）
+  object_min_height_m: 0.013        # 高于地基超过 13mm 视为桌面实体（跨过立体波纹噪底）
+  object_min_voxels: 14             # 过滤未标空桌基线时的拼桌缝与零星碎块
+  track_enabled: true               # 跨帧 IoU+质心稳定追踪（输出稳定 O01/O02 编号）
+  top_clip_margin_px: 16            # 物体像素触及画面顶边 <=16px 时标 TOP_CLIPPED
+  transparent_depth_gap_m: 0.025    # RGB 底边接地距比深度最近点近 >25mm 触发透明柱体护栏
+  esdf_slice_z_m: 0.060             # 默认 ESDF 水平热力切片高度 (m)
+  max_render_points: 24000          # 推送前端最大彩色点云数（超则均匀抽稀保 60FPS）
+  camera_box_tcp:                   # Gemini 305 + 支架初始防撞包络盒（TCP 系，可在 3D UI 实时微调）
+    size_m: [0.045, 0.098, 0.042]   # [沿tool_x厚, 沿tool_y宽, 沿tool_z高] 含支架与保护余量
+    center_offset_from_cam_m: [-0.008, 0.0, 0.004]  # 相对 T_hand_eye 光心的盒心偏置 (m)
