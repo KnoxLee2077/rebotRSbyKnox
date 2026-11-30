@@ -7,9 +7,10 @@
 //! (cv2.boxFilter), percentile/median of known heights and all decision logic
 //! stay in Python. Parity: f64 within 1e-9, bool/index exact.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
+use rayon::prelude::*;
 
 /// np.percentile(method='linear') on a mutable copy: sort ascending (NaN last,
 /// mirroring np.sort), virtual index vi = q*(n-1)/100, lerp a+(b-a)*g.
@@ -611,6 +612,306 @@ fn median_known_3x3(h_res: &[f64], known: &[bool], nu: usize, nv: usize) -> Vec<
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// place_evaluate_yaws_batch — _evaluate_surface_yaw numeric core (20261130-03 T4)
+// ---------------------------------------------------------------------------
+//
+// Per yaw mask pair this reproduces cv2.filter2D correlation on constant-padded
+// f32 maps (BORDER_CONSTANT), cv2.dilate/erode with the strict-kernel bounding
+// box anchor on a replicate-padded f64 height map, the 5%/95% patch range trim
+// (f64 -> f32 -> f64 cast preserved) and the row-major per-cell score sort —
+// bitwise identical to the Python reference.
+
+pub(crate) struct YawCands {
+    pub rows: Vec<i32>,
+    pub cols: Vec<i32>,
+    pub scores: Vec<f64>,
+    pub roughs: Vec<f64>,
+    pub z_locals: Vec<f64>,
+    pub vis: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_yaw_core(
+    inside: &[bool],
+    blocked_strict: &[f32],
+    obstacle_only: &[f32],
+    h_res_smooth: &[f64],
+    xy: &[f64], // (nv, nu, 2)
+    nu: usize,
+    nv: usize,
+    strict_mask: &[f32], // (k, k)
+    soft_mask: &[f32],   // (k, k)
+    flat_thr: f64,
+    pref_xy: (f64, f64),
+    center_xy: (f64, f64),
+    plane_n: [f64; 3],
+    plane_d: f64,
+) -> YawCands {
+    let k = (strict_mask.len() as f64).sqrt() as usize;
+    let r_box = (k - 1) / 2;
+    let pw = nu + 2 * r_box;
+
+    // nz footprint of strict_mask (>0.5) in row-major order
+    let mut nz: Vec<(usize, usize)> = Vec::new();
+    for i in 0..k {
+        for j in 0..k {
+            if strict_mask[i * k + j] > 0.5 {
+                nz.push((i, j));
+            }
+        }
+    }
+    // strict_mask[r_box, r_box] == 1.0 fixup is done by the caller.
+
+    // strict_pad: constant 1.0 border; soft_pad: constant 0.0 border
+    let mut strict_pad = vec![1.0f32; (nv + 2 * r_box) * pw];
+    let mut soft_pad = vec![0.0f32; (nv + 2 * r_box) * pw];
+    for r in 0..nv {
+        for c in 0..nu {
+            strict_pad[(r + r_box) * pw + (c + r_box)] = blocked_strict[r * nu + c];
+            soft_pad[(r + r_box) * pw + (c + r_box)] = obstacle_only[r * nu + c];
+        }
+    }
+    // h_pad: replicate border (f64)
+    let mut h_pad = vec![0.0f64; (nv + 2 * r_box) * pw];
+    for r in 0..(nv + 2 * r_box) {
+        let rs = r.saturating_sub(r_box).min(nv - 1);
+        for c in 0..pw {
+            let cs = c.saturating_sub(r_box).min(nu - 1);
+            h_pad[r * pw + c] = h_res_smooth[rs * nu + cs];
+        }
+    }
+
+    // correlation sums + morphological range
+    let mut strict_sum = vec![0.0f32; nv * nu];
+    let mut soft_sum = vec![0.0f32; nv * nu];
+    let mut local_max = vec![f64::NEG_INFINITY; nv * nu];
+    let mut local_min = vec![f64::INFINITY; nv * nu];
+    for r in 0..nv {
+        for c in 0..nu {
+            let mut ss = 0.0f32;
+            let mut sf = 0.0f32;
+            for ki in 0..k {
+                for kj in 0..k {
+                    ss += strict_mask[ki * k + kj] * strict_pad[(r + ki) * pw + (c + kj)];
+                    sf += soft_mask[ki * k + kj] * soft_pad[(r + ki) * pw + (c + kj)];
+                }
+            }
+            strict_sum[r * nu + c] = ss;
+            soft_sum[r * nu + c] = sf;
+            let mut mx = f64::NEG_INFINITY;
+            let mut mn = f64::INFINITY;
+            for &(ki, kj) in &nz {
+                let v = h_pad[(r + ki) * pw + (c + kj)];
+                if v > mx {
+                    mx = v;
+                }
+                if v < mn {
+                    mn = v;
+                }
+            }
+            local_max[r * nu + c] = mx;
+            local_min[r * nu + c] = mn;
+        }
+    }
+    let mut local_range: Vec<f64> = (0..nv * nu)
+        .map(|i| local_max[i] - local_min[i])
+        .collect();
+
+    let mut geom_ok = vec![false; nv * nu];
+    for i in 0..nv * nu {
+        geom_ok[i] = inside[i] && strict_sum[i] < 0.5 && soft_sum[i] < 0.5;
+    }
+
+    // need_trim -> 5%/95% patch range (f64 -> f32 -> f64)
+    let need_trim: Vec<usize> = (0..nv * nu)
+        .filter(|&i| geom_ok[i] && local_range[i] > flat_thr)
+        .collect();
+    if !need_trim.is_empty() && nz.len() >= 4 {
+        let mut vals = vec![0.0f64; nz.len()];
+        for &i in &need_trim {
+            let (r, c) = (i / nu, i % nu);
+            for (t, &(ki, kj)) in nz.iter().enumerate() {
+                vals[t] = h_pad[(r + ki) * pw + (c + kj)];
+            }
+            let q_lo = percentile_linear(&vals, 5.0);
+            let q_hi = percentile_linear(&vals, 95.0);
+            local_range[i] = ((q_hi - q_lo) as f32) as f64;
+        }
+    }
+
+    let (px, py) = pref_xy;
+    let (cx0, cy0) = center_xy;
+    let den = if plane_n[2] > 1e-9 { plane_n[2] } else { 1e-9 };
+    let mut cand_rows: Vec<i32> = Vec::new();
+    let mut cand_cols: Vec<i32> = Vec::new();
+    let mut cand_scores: Vec<f64> = Vec::new();
+    let mut cand_roughs: Vec<f64> = Vec::new();
+    let mut cand_zs: Vec<f64> = Vec::new();
+    let mut cand_vis: Vec<f64> = Vec::new();
+    for r in 0..nv {
+        for c in 0..nu {
+            let i = r * nu + c;
+            if !(geom_ok[i] && local_range[i] <= flat_thr) {
+                continue;
+            }
+            let wx = xy[i * 2];
+            let wy = xy[i * 2 + 1];
+            let dpref = (wx - px).hypot(wy - py);
+            let dcen = (wx - cx0).hypot(wy - cy0);
+            let rough = local_range[i];
+            let cost = 2.0 * dpref + 0.45 * dcen + 12.0 * rough;
+            cand_rows.push(r as i32);
+            cand_cols.push(c as i32);
+            cand_scores.push(cost);
+            cand_roughs.push(rough);
+            cand_zs.push(-(plane_n[0] * wx + plane_n[1] * wy + plane_d) / den);
+            cand_vis.push(1.0 / (1.0 + 3.0 * cost));
+        }
+    }
+    // stable sort by score (matches Python list.sort on equal keys)
+    let mut ord: Vec<usize> = (0..cand_scores.len()).collect();
+    ord.sort_by(|&a, &b| {
+        cand_scores[a]
+            .partial_cmp(&cand_scores[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    YawCands {
+        rows: ord.iter().map(|&i| cand_rows[i]).collect(),
+        cols: ord.iter().map(|&i| cand_cols[i]).collect(),
+        scores: ord.iter().map(|&i| cand_scores[i]).collect(),
+        roughs: ord.iter().map(|&i| cand_roughs[i]).collect(),
+        z_locals: ord.iter().map(|&i| cand_zs[i]).collect(),
+        vis: ord.iter().map(|&i| cand_vis[i]).collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    inside, blocked_strict, obstacle_only, h_res_smooth, xy,
+    strict_masks, soft_masks, flat_thr, pref_xy, center_xy, plane_n, plane_d
+))]
+pub(crate) fn place_evaluate_yaws_batch(
+    py: Python<'_>,
+    inside: PyReadonlyArray2<'_, bool>,
+    blocked_strict: PyReadonlyArray2<'_, f32>,
+    obstacle_only: PyReadonlyArray2<'_, f32>,
+    h_res_smooth: PyReadonlyArray2<'_, f64>,
+    xy: PyReadonlyArray3<'_, f64>,
+    strict_masks: PyReadonlyArray3<'_, f32>,
+    soft_masks: PyReadonlyArray3<'_, f32>,
+    flat_thr: f64,
+    pref_xy: (f64, f64),
+    center_xy: (f64, f64),
+    plane_n: (f64, f64, f64),
+    plane_d: f64,
+) -> PyResult<Py<PyAny>> {
+    let ia = inside.as_array();
+    let (nv, nu) = (ia.shape()[0], ia.shape()[1]);
+    if nv == 0 || nu == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "inside must be non-empty",
+        ));
+    }
+    for (name, arr) in [
+        ("blocked_strict", blocked_strict.as_array().shape().to_vec()),
+        ("obstacle_only", obstacle_only.as_array().shape().to_vec()),
+        ("h_res_smooth", h_res_smooth.as_array().shape().to_vec()),
+    ] {
+        if arr != [nv, nu] {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} shape must match inside ({nv}, {nu})"
+            )));
+        }
+    }
+    if xy.as_array().shape() != [nv, nu, 2] {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "xy must have shape (nv, nu, 2)",
+        ));
+    }
+    let sma = strict_masks.as_array();
+    let soa = soft_masks.as_array();
+    let n_yaw = sma.shape()[0];
+    if n_yaw == 0 || sma.shape() != soa.shape() || sma.shape()[1] != sma.shape()[2] || sma.shape()[1] % 2 == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "strict_masks/soft_masks must share shape (n_yaw, k, k) with odd k",
+        ));
+    }
+    let ksz = sma.shape()[1];
+    if !flat_thr.is_finite() || flat_thr < 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "flat_thr must be finite and >= 0",
+        ));
+    }
+    for v in [pref_xy.0, pref_xy.1, center_xy.0, center_xy.1, plane_n.0, plane_n.1, plane_n.2, plane_d] {
+        if !v.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "pref_xy/center_xy/plane params must be finite",
+            ));
+        }
+    }
+
+    let ia_s = ia.as_standard_layout();
+    let inside_v: Vec<bool> = ia_s.iter().copied().collect();
+    let bs_a = blocked_strict.as_array();
+    let bs_s = bs_a.as_standard_layout();
+    let bs_v: Vec<f32> = bs_s.iter().copied().collect();
+    let ob_a = obstacle_only.as_array();
+    let ob_s = ob_a.as_standard_layout();
+    let ob_v: Vec<f32> = ob_s.iter().copied().collect();
+    let hs_a = h_res_smooth.as_array();
+    let hs_s = hs_a.as_standard_layout();
+    let hs_v: Vec<f64> = hs_s.iter().copied().collect();
+    let xy_a = xy.as_array();
+    let xy_s = xy_a.as_standard_layout();
+    let xy_v: Vec<f64> = xy_s.iter().copied().collect();
+    let sm_s = sma.as_standard_layout();
+    let sm_v: Vec<f32> = sm_s.iter().copied().collect();
+    let so_s = soa.as_standard_layout();
+    let so_v: Vec<f32> = so_s.iter().copied().collect();
+
+    let results: Vec<YawCands> = py.detach(|| {
+        crate::scene3d::pool().install(|| {
+            (0..n_yaw)
+                .into_par_iter()
+                .map(|j| {
+                    let off = j * ksz * ksz;
+                    eval_yaw_core(
+                        &inside_v,
+                        &bs_v,
+                        &ob_v,
+                        &hs_v,
+                        &xy_v,
+                        nu,
+                        nv,
+                        &sm_v[off..off + ksz * ksz],
+                        &so_v[off..off + ksz * ksz],
+                        flat_thr,
+                        pref_xy,
+                        center_xy,
+                        [plane_n.0, plane_n.1, plane_n.2],
+                        plane_d,
+                    )
+                })
+                .collect()
+        })
+    });
+
+    let out = PyList::empty(py);
+    for c in results {
+        let d = PyDict::new(py);
+        d.set_item("rows", PyArray1::from_vec(py, c.rows))?;
+        d.set_item("cols", PyArray1::from_vec(py, c.cols))?;
+        d.set_item("scores", PyArray1::from_vec(py, c.scores))?;
+        d.set_item("roughs", PyArray1::from_vec(py, c.roughs))?;
+        d.set_item("z_locals", PyArray1::from_vec(py, c.z_locals))?;
+        d.set_item("vis", PyArray1::from_vec(py, c.vis))?;
+        out.append(d)?;
+    }
+    Ok(out.into())
 }
 
 #[cfg(test)]

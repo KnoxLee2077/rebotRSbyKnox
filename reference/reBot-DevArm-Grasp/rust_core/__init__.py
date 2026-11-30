@@ -22,6 +22,11 @@ _REQUIRED_EXPORTS = (
     "build_mesh_packed",
     "place_grid_build",
     "place_grid_finish",
+    "place_evaluate_yaws_batch",
+    "build_planning_tristate_grid_core",
+    "obb_grid_counts_batch",
+    "trimmed_icp_rigid",
+    "nbv_visibility_gain_batch",
 )
 
 _mod: Optional[Any] = None

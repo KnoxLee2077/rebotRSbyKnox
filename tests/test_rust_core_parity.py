@@ -924,5 +924,239 @@ class RealSnapshotReplay(unittest.TestCase):
             self.assertAlmostEqual(float(rs2["occupied_frac"]), tail["occupied_frac"], places=12)
 
 
+def _tristate_fixture(seed: int = 5) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Depth/K/T fixture: flat table + raised box -> free + occ + shadow voxels."""
+    rng = np.random.default_rng(seed)
+    h, w = 90, 120
+    mm = np.full((h, w), 700.0, dtype=np.float32)
+    mm[30:60, 40:70] = 500.0 + rng.normal(0, 1.5, (30, 30)).astype(np.float32)
+    mm[40:50, 55:65] = 380.0   # raised box -> occ + shadow voxels
+    K = np.array([[500.0, 0.0, 60.0], [0.0, 500.0, 45.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T = np.array([
+        [1.0, 0.0, 0.0, 0.45],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.55],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    return mm, K, T
+
+
+class TriStateGridAndObbParity(unittest.TestCase):
+    """T4: tristate voxel grid + batched OBB corridor audit vs numpy reference."""
+
+    def test_tristate_grid_rust_backend_bit_exact(self) -> None:
+        from utils.place_plan import build_planning_tristate_grid  # noqa: PLC0415
+
+        _rust()
+        mm, K, T = _tristate_fixture()
+        g_py = build_planning_tristate_grid(
+            mm, K, T, voxel_size_m=0.012, inflation_m=0.010, rust_backend=False)
+        g_rs = build_planning_tristate_grid(
+            mm, K, T, voxel_size_m=0.012, inflation_m=0.010, rust_backend=True)
+        self.assertGreater(int(np.count_nonzero(g_py.grid == 1)), 0, "fixture must produce FREE voxels")
+        self.assertGreater(int(np.count_nonzero(g_py.grid == 2)), 0, "fixture must produce OCC voxels")
+        np.testing.assert_array_equal(g_rs.grid, g_py.grid, err_msg="tristate grid")
+        np.testing.assert_array_equal(g_rs.occ_raw, g_py.occ_raw, err_msg="occ_raw")
+        np.testing.assert_allclose(g_rs.origin_m, g_py.origin_m, atol=0, rtol=0)
+        self.assertEqual(g_rs.stats, g_py.stats)
+
+    def test_obb_counts_batch_parity(self) -> None:
+        from utils.place_plan import _obb_grid_counts, build_planning_tristate_grid  # noqa: PLC0415
+
+        m = _rust()
+        mm, K, T = _tristate_fixture()
+        g_py = build_planning_tristate_grid(
+            mm, K, T, voxel_size_m=0.012, inflation_m=0.010, rust_backend=False)
+        keys = ("free", "occ", "shadow", "unseen", "out", "intersecting")
+        ang = 0.4
+        rz = np.array([
+            [np.cos(ang), -np.sin(ang), 0.0],
+            [np.sin(ang), np.cos(ang), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        items = [
+            (np.eye(3), np.array([0.45, 0.0, 0.10]), np.array([0.06, 0.04, 0.05])),
+            (rz, np.array([0.40, -0.05, 0.20]), np.array([0.05, 0.03, 0.08])),
+            (np.eye(3), np.array([0.90, 0.0, 0.60]), np.array([0.05, 0.05, 0.05])),  # fully out
+        ]
+        rs = m.obb_grid_counts_batch(
+            np.ascontiguousarray(g_py.grid),
+            tuple(float(v) for v in g_py.origin_m),
+            float(g_py.voxel_size_m),
+            np.ascontiguousarray(np.stack([it[0] for it in items])),
+            np.ascontiguousarray(np.stack([it[1] for it in items])),
+            np.ascontiguousarray(np.stack([it[2] for it in items])),
+        )
+        for i, (R, c, s) in enumerate(items):
+            py = _obb_grid_counts(g_py, R, c, s)
+            row = [int(v) for v in rs[i]]
+            exp = [py[k] for k in keys]
+            self.assertEqual(row, exp, f"obb item {i}: rust {row} vs python {exp}")
+
+
+class PlaceEvalYawsParity(unittest.TestCase):
+    """T4: place_evaluate_yaws_batch vs _evaluate_surface_yaw cell loop."""
+
+    def test_yaw_eval_rust_vs_python(self) -> None:
+        from utils.place_plan import (  # noqa: PLC0415
+            DropZone,
+            _evaluate_surface_yaw,
+            _prepare_place_surface_cloud,
+            parse_place_config,
+        )
+
+        _rust()
+        place_py = parse_place_config({})
+        place_rs = parse_place_config({"pick_and_place": {"closed_loop": {"rust_backend": True}}})
+        zone = DropZone(name="test", xy_base_m=(0.45, 0.0), exclude_radius_m=0.12)
+        rng = np.random.default_rng(31)
+        depth = np.full((120, 160), 550.0, dtype=np.float32)
+        depth[50:70, 70:90] = 480.0   # raised blob -> obstacle cells
+        depth += rng.normal(0, 1.0, depth.shape).astype(np.float32)
+        K_p = np.array([[600.0, 0.0, 80.0], [0.0, 600.0, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T_p = np.array([
+            [1.0, 0.0, 0.0, 0.45],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.55],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        surf, dec = _prepare_place_surface_cloud(depth, K_p, T_p, zone, place_cfg=place_py)
+        self.assertTrue(dec.ok, f"fixture prepare failed: {dec.reason}")
+        for yaw_deg, aligned in ((0.0, True), (15.0, False), (-30.0, False), (45.0, False)):
+            yaw = np.radians(yaw_deg)
+            c_py, big_py = _evaluate_surface_yaw(
+                surf, yaw_offset_rad=yaw, aligned_primary=aligned, place_cfg=place_py)
+            c_rs, big_rs = _evaluate_surface_yaw(
+                surf, yaw_offset_rad=yaw, aligned_primary=aligned, place_cfg=place_rs)
+            self.assertEqual(big_rs, big_py, f"too_big mismatch yaw={yaw_deg}")
+            key = lambda c: (round(c.xy_m[0], 9), round(c.xy_m[1], 9))  # noqa: E731
+            py_map = {key(c): c for c in c_py}
+            rs_map = {key(c): c for c in c_rs}
+            self.assertEqual(set(py_map), set(rs_map),
+                             f"candidate set mismatch yaw={yaw_deg}: py={len(py_map)} rs={len(rs_map)}")
+            for k, cp in py_map.items():
+                cr = rs_map[k]
+                self.assertAlmostEqual(cr.score, cp.score, places=9, msg=f"score @{k} yaw={yaw_deg}")
+                self.assertAlmostEqual(cr.flatness_range_m, cp.flatness_range_m, places=9, msg=f"rough @{k}")
+                self.assertAlmostEqual(cr.z_surface_local_m, cp.z_surface_local_m, places=9, msg=f"z @{k}")
+                self.assertAlmostEqual(cr.visual_score, cp.visual_score, places=9, msg=f"vis @{k}")
+                self.assertEqual(cr.yaw_rad, cp.yaw_rad)
+                self.assertEqual(cr.aligned_primary, cp.aligned_primary)
+
+
+class TrimmedIcpParity(unittest.TestCase):
+    """T4: trimmed_icp_rigid vs _estimate_trimmed_shift_mm + bidirectional refine loop."""
+
+    def test_translation_median_icp(self) -> None:
+        from utils.scene_3d_nbv_core import _estimate_trimmed_shift_mm  # noqa: PLC0415
+
+        _rust()
+        rng = np.random.default_rng(13)
+        base = rng.uniform([0.35, -0.12, 0.02], [0.55, 0.12, 0.15], (1500, 3))
+        shift = np.array([0.012, -0.008, 0.005])
+        pts2 = base + shift + rng.normal(0, 0.0008, base.shape)
+        pts1 = base + rng.normal(0, 0.0008, base.shape)
+        r_py = _estimate_trimmed_shift_mm(pts1, pts2, use_rust=False)
+        r_rs = _estimate_trimmed_shift_mm(pts1, pts2, use_rust=True)
+        self.assertIsNotNone(r_py)
+        self.assertEqual(r_rs, r_py, "trimmed translation ICP dict mismatch")
+
+    def test_bidirectional_trimmed_mean_icp(self) -> None:
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+        from utils.scene_3d_nbv_core import REFINE_GATES_M, _trimmed_mean_75  # noqa: PLC0415
+
+        m = _rust()
+        rng = np.random.default_rng(17)
+        base = rng.uniform([0.36, -0.10, 0.02], [0.52, 0.10, 0.12], (2000, 3))
+        shift = np.array([-0.010, 0.006, -0.004])
+        p2 = base + shift + rng.normal(0, 0.001, base.shape)
+        p1 = base + rng.normal(0, 0.001, base.shape)
+
+        # Python reference: refine_second_view's bidirectional trimmed-mean loop.
+        tree1 = cKDTree(p1)
+        t_loc = np.zeros(3, dtype=np.float64)
+        aborted_py = False
+        n_pairs_py = 0
+        for gate in REFINE_GATES_M:
+            for _ in range(30):
+                q2 = p2 + t_loc
+                d12, idx2 = tree1.query(q2, distance_upper_bound=gate)
+                m12 = np.isfinite(d12) & (idx2 < len(p1))
+                tree_q = cKDTree(q2)
+                d21, idx1 = tree_q.query(p1, distance_upper_bound=gate)
+                m21 = np.isfinite(d21) & (idx1 < len(q2))
+                n_pairs_py = min(int(m12.sum()), int(m21.sum()))
+                if n_pairs_py < 30:
+                    aborted_py = True
+                    break
+                step = 0.5 * (
+                    _trimmed_mean_75(p1[idx2[m12]] - q2[m12])
+                    + _trimmed_mean_75(p1[m21] - q2[idx1[m21]])
+                )
+                t_loc = t_loc + step
+                if float(np.linalg.norm(step)) < 1e-5:
+                    break
+            if aborted_py:
+                break
+
+        rs = m.trimmed_icp_rigid(
+            np.ascontiguousarray(p1), np.ascontiguousarray(p2),
+            [float(g) for g in REFINE_GATES_M], max_iters=30,
+            bidirectional=True, step_mode="trimmed_mean_75",
+            trim_pct=80.0, trim_floor_m=1e-4, min_pairs=30,
+            eps_m=1e-5, translation_only=True,
+        )
+        self.assertEqual(bool(rs["aborted"]), aborted_py)
+        np.testing.assert_allclose(np.asarray(rs["shift_xyz_m"]), t_loc, atol=1e-9, rtol=0,
+                                   err_msg="bidirectional ICP shift")
+
+
+class NbvVisibilityGainParity(unittest.TestCase):
+    """T4: nbv_visibility_gain_batch vs _hint_rays ray-cast loop."""
+
+    def test_hint_rays_batch_counts(self) -> None:
+        from types import SimpleNamespace  # noqa: PLC0415
+        from utils.place_plan import OCC, UNKNOWN_SHADOW, build_planning_tristate_grid  # noqa: PLC0415
+        from utils.scene_3d import Scene3DConfig  # noqa: PLC0415
+        from utils.scene_3d_nbv_core import _hint_rays, _orbit_pose  # noqa: PLC0415
+        import math  # noqa: PLC0415
+
+        m = _rust()
+        mm, K, T = _tristate_fixture()
+        cfg = Scene3DConfig()
+        g = build_planning_tristate_grid(
+            mm, K, T, voxel_size_m=0.012, inflation_m=0.0,
+            min_depth_m=cfg.min_depth_m, max_depth_m=cfg.max_depth_m,
+            rust_backend=False)
+        shadow = g.origin_m + (np.argwhere(g.grid == UNKNOWN_SHADOW) + 0.5) * g.voxel_size_m
+        self.assertGreater(len(shadow), 0, "fixture must produce shadow voxels")
+        view = SimpleNamespace(K=K, depth_mm=mm, T_cam2base_raw=T)
+        aim = np.array([0.45, 0.0, 0.08])
+        yaw = math.atan2(view.T_cam2base_raw[1, 3] - aim[1], view.T_cam2base_raw[0, 3] - aim[0])
+        poses = [
+            _orbit_pose(aim, yaw, 0.32),
+            _orbit_pose(aim, yaw - math.radians(40.0), 0.32),
+            _orbit_pose(aim, yaw + math.radians(40.0), 0.32),
+        ]
+        h, w = mm.shape
+        counts = m.nbv_visibility_gain_batch(
+            np.ascontiguousarray(g.grid),
+            np.ascontiguousarray(g.bounds_m),
+            float(g.voxel_size_m),
+            np.ascontiguousarray(shadow),
+            np.ascontiguousarray(K),
+            np.ascontiguousarray(np.stack(poses)),
+            (int(h), int(w)),
+            int(cfg.top_clip_margin_px),
+            float(cfg.min_depth_m),
+            float(cfg.max_depth_m),
+            0.32,
+            int(OCC),
+        )
+        for i, pose in enumerate(poses):
+            py = _hint_rays(g, view, pose, shadow, cfg)
+            self.assertEqual(int(counts[i]), int(py), f"pose {i}: rust={counts[i]} python={py}")
+
+
 if __name__ == "__main__":
     unittest.main()

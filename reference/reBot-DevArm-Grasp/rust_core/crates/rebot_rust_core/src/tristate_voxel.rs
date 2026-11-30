@@ -2,7 +2,7 @@
 //! and batched OBB corridor intersection counts (task book 20261130-03 T4).
 
 use crate::scene3d::{edt_3d, extract_k_t, pool, validate_bounds};
-use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
+use numpy::{ndarray::Array2, PyArray1, PyArray2, PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
@@ -439,8 +439,9 @@ pub(crate) fn obb_grid_counts_batch(
     });
 
     let flat: Vec<i64> = rows.into_iter().flat_map(|r| r.into_iter()).collect();
-    let arr = PyArray1::from_vec(py, flat).reshape([n, 6])?;
-    Ok(arr.into())
+    let a2 = Array2::from_shape_vec((n, 6), flat)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("obb counts reshape failed"))?;
+    Ok(PyArray2::from_owned_array(py, a2).unbind())
 }
 
 #[cfg(test)]
@@ -449,7 +450,10 @@ mod tests {
 
     #[test]
     fn tristate_and_obb_single_box_consistent() {
-        let k = [500.0, 0.0, 4.0, 0.0, 500.0, 4.0, 0.0, 0.0, 1.0];
+        // fx/fy = 8 keeps the workspace cone inside the 8x8 image so that
+        // free/shadow carving actually engages (fx=500 would project every
+        // workspace voxel outside the frame and produce zero free voxels).
+        let k = [8.0, 0.0, 4.0, 0.0, 8.0, 4.0, 0.0, 0.0, 1.0];
         let t_cb = [
             1.0, 0.0, 0.0, 0.40,
             0.0, -1.0, 0.0, 0.0,

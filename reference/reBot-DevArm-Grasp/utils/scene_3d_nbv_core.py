@@ -408,12 +408,30 @@ def _estimate_trimmed_shift_mm(
     max_pts: int = 6000,
     max_dist_m: float = 0.045,
     iters: int = 15,
+    use_rust: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Trimmed translation ICP estimating shift needed on View 2 to align View 1."""
     p1 = _uniform_downsample(np.asarray(pts1, dtype=np.float64), max_pts)
     p2 = _uniform_downsample(np.asarray(pts2, dtype=np.float64), max_pts)
     if len(p1) < 40 or len(p2) < 40:
         return None
+    if use_rust:
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        out = require_rust_core().trimmed_icp_rigid(
+            np.ascontiguousarray(p1), np.ascontiguousarray(p2),
+            [float(max_dist_m)], max_iters=int(iters),
+            bidirectional=False, step_mode="median",
+            trim_pct=80.0, trim_floor_m=1e-4, min_pairs=30,
+            eps_m=1e-5, translation_only=True,
+        )
+        shift_r = np.asarray(out["shift_xyz_m"], dtype=np.float64)
+        post_m = out["post_median_3d_m"]
+        return {
+            "shift_xyz_mm": [round(float(v * 1000.0), 2) for v in shift_r],
+            "shift_norm_mm": round(float(np.linalg.norm(shift_r) * 1000.0), 2),
+            "post_median_3d_mm": round(float(post_m) * 1000.0, 2) if post_m is not None else None,
+        }
     tree1 = cKDTree(p1)
     shift = np.zeros(3, dtype=np.float64)
     for _ in range(iters):
@@ -454,6 +472,7 @@ def evaluate_two_view_overlap(
     view2: CapturedView,
     *,
     workspace_xy: Optional[tuple[tuple[float, float], tuple[float, float]]] = None,
+    rust_backend: bool = False,
 ) -> dict[str, Any]:
     """Compute quantitative static alignment diagnostics & clear pass/warn/fail verdict."""
     T1 = view1.T_cam2base_raw
@@ -520,7 +539,7 @@ def evaluate_two_view_overlap(
     scene_stats = _symmetric_nn_stats(view1.pts_all, view2.pts_all)
     icp_est = None
     if fg_stats.get("n_overlap", 0) >= 60:
-        icp_est = _estimate_trimmed_shift_mm(view1.pts_fg, view2.pts_fg)
+        icp_est = _estimate_trimmed_shift_mm(view1.pts_fg, view2.pts_fg, use_rust=rust_backend)
 
     has_fg = int(fg_stats.get("n_overlap", 0)) >= 80
     if not has_fg:
@@ -1241,7 +1260,7 @@ def _alignment(a: CapturedView, b: Optional[CapturedView], cfg: Scene3DConfig) -
         return "UNQUALIFIED"
     if np.linalg.norm(a.T_cam2base_raw[:3, 3] - b.T_cam2base_raw[:3, 3]) < 0.040:
         return "INSUFFICIENT_BASELINE"
-    report = evaluate_two_view_overlap(a, b)
+    report = evaluate_two_view_overlap(a, b, rust_backend=bool(getattr(cfg, "rust_backend", False)))
     if report["verdict_code"] == "PASS":
         plane = report["plane_consistency"]
         if plane["table_z_max_diff_mm"] is None or plane["normal_angle_deg"] is None:
@@ -1261,6 +1280,7 @@ def _first_grid(view: CapturedView, cfg: Scene3DConfig) -> PlanningTriStateGrid:
         workspace_x_m=cfg.workspace_x_m, workspace_y_m=cfg.workspace_y_m,
         workspace_z_m=cfg.workspace_z_m, voxel_size_m=cfg.voxel_size_m,
         min_depth_m=cfg.min_depth_m, max_depth_m=cfg.max_depth_m,
+        rust_backend=bool(getattr(cfg, "rust_backend", False)),
     )
 
 
@@ -1413,6 +1433,34 @@ def _suggest(
     if not len(shadow) or np.linalg.norm(radial) < grid.voxel_size_m:
         return None
     yaw = math.atan2(radial[1], radial[0])
+    if bool(getattr(cfg, "rust_backend", False)):
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        poses = [_orbit_pose(aim, yaw, _DISTANCE_M)]
+        for sign in (-1, 1):
+            poses.append(_orbit_pose(aim, yaw + sign * math.radians(_DELTA_AZIMUTH_DEG), _DISTANCE_M))
+        h, w = a.depth_mm.shape
+        counts = require_rust_core().nbv_visibility_gain_batch(
+            np.ascontiguousarray(grid.states),
+            np.ascontiguousarray(grid.bounds_m),
+            float(grid.voxel_size_m),
+            np.ascontiguousarray(shadow),
+            np.ascontiguousarray(a.K),
+            np.ascontiguousarray(np.stack(poses)),
+            (int(h), int(w)),
+            int(cfg.top_clip_margin_px),
+            float(cfg.min_depth_m),
+            float(cfg.max_depth_m),
+            float(_DISTANCE_M),
+            int(OCC),
+        )
+        best_rays = int(counts[0])
+        best = None
+        for side, pose, rays in (("left", poses[1], int(counts[1])), ("right", poses[2], int(counts[2]))):
+            if rays > best_rays:
+                best_rays = rays
+                best = {"side": side, "rays": rays, "camera_xyz_m": pose[:3, 3].tolist(), "aim_xyz_m": aim.tolist()}
+        return best
     best_rays = _hint_rays(grid, a, _orbit_pose(aim, yaw, _DISTANCE_M), shadow, cfg)
     best = None
     for side, sign in (("left", -1), ("right", 1)):
@@ -1655,28 +1703,45 @@ def refine_second_view(
     p1 = p1[np.linspace(0, len(p1) - 1, min(len(p1), 12000)).astype(int)]
     p2 = p2[np.linspace(0, len(p2) - 1, min(len(p2), 6000)).astype(int)]
 
-    tree1 = cKDTree(p1)
     t_loc = np.zeros(3, dtype=np.float64)
     min_pairs = 30
-    for gate in REFINE_GATES_M:
-        for _ in range(30):
-            q2 = p2 + t_loc
-            d12, idx2 = tree1.query(q2, distance_upper_bound=gate)
-            m12 = np.isfinite(d12) & (idx2 < len(p1))
-            tree_q = cKDTree(q2)
-            d21, idx1 = tree_q.query(p1, distance_upper_bound=gate)
-            m21 = np.isfinite(d21) & (idx1 < len(q2))
-            if int(m12.sum()) < min_pairs or int(m21.sum()) < min_pairs:
-                info["reason"] = (
-                    f"重叠点不足（{min(int(m12.sum()), int(m21.sum()))} 对 @ {gate * 1000:.0f} mm）")
-                return view2, info
-            step = 0.5 * (
-                _trimmed_mean_75(p1[idx2[m12]] - q2[m12])
-                + _trimmed_mean_75(p1[m21] - q2[idx1[m21]])
-            )
-            t_loc = t_loc + step
-            if float(np.linalg.norm(step)) < 1e-5:
-                break
+    if bool(getattr(cfg, "rust_backend", False)):
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        out = require_rust_core().trimmed_icp_rigid(
+            np.ascontiguousarray(p1), np.ascontiguousarray(p2),
+            [float(g) for g in REFINE_GATES_M], max_iters=30,
+            bidirectional=True, step_mode="trimmed_mean_75",
+            trim_pct=80.0, trim_floor_m=1e-4, min_pairs=min_pairs,
+            eps_m=1e-5, translation_only=True,
+        )
+        t_loc = np.asarray(out["shift_xyz_m"], dtype=np.float64)
+        if bool(out["aborted"]):
+            gate = REFINE_GATES_M[min(int(out["aborted_gate"]), len(REFINE_GATES_M) - 1)]
+            info["reason"] = (
+                f"重叠点不足（{int(out['n_pairs'])} 对 @ {gate * 1000:.0f} mm）")
+            return view2, info
+    else:
+        tree1 = cKDTree(p1)
+        for gate in REFINE_GATES_M:
+            for _ in range(30):
+                q2 = p2 + t_loc
+                d12, idx2 = tree1.query(q2, distance_upper_bound=gate)
+                m12 = np.isfinite(d12) & (idx2 < len(p1))
+                tree_q = cKDTree(q2)
+                d21, idx1 = tree_q.query(p1, distance_upper_bound=gate)
+                m21 = np.isfinite(d21) & (idx1 < len(q2))
+                if int(m12.sum()) < min_pairs or int(m21.sum()) < min_pairs:
+                    info["reason"] = (
+                        f"重叠点不足（{min(int(m12.sum()), int(m21.sum()))} 对 @ {gate * 1000:.0f} mm）")
+                    return view2, info
+                step = 0.5 * (
+                    _trimmed_mean_75(p1[idx2[m12]] - q2[m12])
+                    + _trimmed_mean_75(p1[m21] - q2[idx1[m21]])
+                )
+                t_loc = t_loc + step
+                if float(np.linalg.norm(step)) < 1e-5:
+                    break
 
     shift = float(np.linalg.norm(t_loc))
     info["shift_mm"] = round(shift * 1000, 2)

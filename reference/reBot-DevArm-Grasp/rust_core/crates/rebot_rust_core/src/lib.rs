@@ -4,6 +4,7 @@
 
 pub(crate) mod place_grid;
 pub(crate) mod scene3d;
+pub(crate) mod tristate_voxel;
 
 use pyo3::prelude::*;
 
@@ -21,5 +22,10 @@ fn _rebot_rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scene3d::build_mesh_packed, m)?)?;
     m.add_function(wrap_pyfunction!(place_grid::place_grid_build, m)?)?;
     m.add_function(wrap_pyfunction!(place_grid::place_grid_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(place_grid::place_evaluate_yaws_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(tristate_voxel::build_planning_tristate_grid_core, m)?)?;
+    m.add_function(wrap_pyfunction!(tristate_voxel::obb_grid_counts_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(scene3d::trimmed_icp_rigid, m)?)?;
+    m.add_function(wrap_pyfunction!(scene3d::nbv_visibility_gain_batch, m)?)?;
     Ok(())
 }

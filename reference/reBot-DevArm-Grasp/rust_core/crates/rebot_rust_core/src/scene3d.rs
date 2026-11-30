@@ -11,9 +11,9 @@ use rayon::prelude::*;
 use std::sync::OnceLock;
 
 pub const ABI_VERSION: u32 = 1;
-pub const API_VERSION: &str = "rebot_rust_core/0.1.0";
+pub const API_VERSION: &str = "rebot_rust_core/0.2.0";
 
-fn pool() -> &'static rayon::ThreadPool {
+pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("REBOT_RUST_THREADS")
@@ -108,10 +108,8 @@ pub(crate) fn extract_k_t(
             "K must have shape (3, 3)",
         ));
     }
-    let k_s = ka
-        .as_slice()
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("K not contiguous"))?
-        .to_vec();
+    let k_std = ka.as_standard_layout();
+    let k_s: Vec<f64> = k_std.iter().copied().collect();
     if !k_s.iter().all(|v| v.is_finite()) || k_s[0].abs() <= 1e-12 || k_s[4].abs() <= 1e-12 {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "K must be finite with non-zero fx/fy",
@@ -123,9 +121,9 @@ pub(crate) fn extract_k_t(
             "T must have shape (4, 4)",
         ));
     }
-    let t_s = ta
-        .as_slice()
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("T not contiguous"))?;
+    let t_std = ta.as_standard_layout();
+    let t_s: Vec<f64> = t_std.iter().copied().collect();
+    let t_s = t_s.as_slice();
     if !t_s.iter().all(|v| v.is_finite()) {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "T must be finite",
@@ -164,9 +162,9 @@ pub(crate) fn neighbor_support_filter(
         let s = mm.shape();
         (s[0], s[1])
     };
-    let mm_v = mm.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("mm must be C-contiguous")
-    })?.to_vec();
+    let mm_a = mm.as_array();
+    let mm_std = mm_a.as_standard_layout();
+    let mm_v: Vec<f32> = mm_std.iter().copied().collect();
     let va = valid.as_array();
     let (vh, vw) = (va.shape()[0], va.shape()[1]);
     if vh != h || vw != w {
@@ -174,9 +172,8 @@ pub(crate) fn neighbor_support_filter(
             "valid shape must match mm",
         ));
     }
-    let valid_v = va.as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("valid must be C-contiguous")
-    })?.to_vec();
+    let va_std = va.as_standard_layout();
+    let valid_v: Vec<bool> = va_std.iter().copied().collect();
     let out = py.detach(|| {
         neighbor_support_filter_core(&mm_v, &valid_v, h, w, tol_mm, rel_tol, min_count)
     });
@@ -249,9 +246,9 @@ impl TemporalMedian {
     {
         let s = mm.shape();
         let (h, w) = (s[0], s[1]);
-        let src = mm.as_array().as_slice().ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err("mm must be C-contiguous")
-        })?.to_vec();
+        let mm_a = mm.as_array();
+        let mm_std = mm_a.as_standard_layout();
+        let src: Vec<f32> = mm_std.iter().copied().collect();
         if self.h == 0 {
             let total = self
                 .cap
@@ -373,15 +370,15 @@ pub(crate) fn backproject_pixels(
     k: PyReadonlyArray2<'_, f64>,
     t_cam2base: PyReadonlyArray2<'_, f64>,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    let vs_v = vs.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("vs not contiguous")
-    })?.to_vec();
-    let us_v = us.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("us not contiguous")
-    })?.to_vec();
-    let z_v = z_m.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("z_m not contiguous")
-    })?.to_vec();
+    let vs_a = vs.as_array();
+    let vs_std = vs_a.as_standard_layout();
+    let vs_v: Vec<f64> = vs_std.iter().copied().collect();
+    let us_a = us.as_array();
+    let us_std = us_a.as_standard_layout();
+    let us_v: Vec<f64> = us_std.iter().copied().collect();
+    let z_a = z_m.as_array();
+    let z_std = z_a.as_standard_layout();
+    let z_v: Vec<f64> = z_std.iter().copied().collect();
     let n = vs_v.len();
     if us_v.len() != n || z_v.len() != n {
         return Err(pyo3::exceptions::PyValueError::new_err("length mismatch"));
@@ -456,7 +453,7 @@ fn edt_line(in_: &[f64], out: &mut [f64], v: &mut [i64], z: &mut [f64]) {
 }
 
 /// Exact squared 3D EDT to nearest `true` site, then sqrt (voxel units).
-fn edt_3d(obstacle: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<f64> {
+pub(crate) fn edt_3d(obstacle: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<f64> {
     let total = nx * ny * nz;
     let mut d2 = vec![f64::INFINITY; total];
     let mut d3 = vec![f64::INFINITY; total];
@@ -582,23 +579,20 @@ pub(crate) fn build_voxel_esdf_core(
         ));
     }
     let n_pts = pw_shape[0];
-    let pts_w = pw.as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("pts_fg_world not contiguous")
-    })?.to_vec();
+    let pw_std = pw.as_standard_layout();
+    let pts_w: Vec<f64> = pw_std.iter().copied().collect();
     let pr = pts_fg_rgb.as_array();
     if pr.shape() != [n_pts, 3] {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "pts_fg_rgb must have shape (N, 3) matching pts_fg_world",
         ));
     }
-    let pts_rgb = pr.as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("pts_fg_rgb not contiguous")
-    })?.to_vec();
+    let pr_std = pr.as_standard_layout();
+    let pts_rgb: Vec<f32> = pr_std.iter().copied().collect();
     let mm_a = med_mm.as_array();
     let (h_img, w_img) = (mm_a.shape()[0], mm_a.shape()[1]);
-    let med = mm_a.as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("med_mm not contiguous")
-    })?.to_vec();
+    let mm_std = mm_a.as_standard_layout();
+    let med: Vec<f32> = mm_std.iter().copied().collect();
     let (k_s, t4) = extract_k_t(k, t_corr)?;
 
     if !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
@@ -1537,6 +1531,818 @@ pub(crate) fn build_mesh_packed(
         dict.set_item("build_ms", out.build_ms)?;
     }
     Ok((PyBytes::new(py, &out.packet).into(), dict.into()))
+}
+
+// ---------------------------------------------------------------------------
+// trimmed_icp_rigid — unified bounded-NN trimmed ICP (20261130-03 T4)
+// ---------------------------------------------------------------------------
+//
+// Exact L2 nearest neighbour within a distance gate via a uniform spatial
+// hash (cell >= max gate => ±1 ring covers every in-gate point). Mirrors both
+// scene_3d_nbv_core._estimate_trimmed_shift_mm (forward, per-axis median step,
+// distance-percentile trim) and refine_second_view (bidirectional, symmetric
+// 75% trimmed-mean step, abort on underlap). Parity: f64 < 1e-9, masks exact.
+
+pub(crate) struct GridNN {
+    pts: Vec<f64>,
+    cell: f64,
+    origin: [f64; 3],
+    dims: [usize; 3],
+    cells: Vec<Vec<usize>>,
+}
+
+impl GridNN {
+    pub(crate) fn build(pts: Vec<f64>, cell: f64) -> Self {
+        let n = pts.len() / 3;
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for i in 0..n {
+            for d in 0..3 {
+                let v = pts[i * 3 + d];
+                if v < mn[d] {
+                    mn[d] = v;
+                }
+                if v > mx[d] {
+                    mx[d] = v;
+                }
+            }
+        }
+        if n == 0 {
+            mn = [0.0; 3];
+            mx = [0.0; 3];
+        }
+        let cell = if cell.is_finite() && cell > 0.0 { cell } else { 1.0 };
+        let mut dims = [0usize; 3];
+        for d in 0..3 {
+            dims[d] = (((mx[d] - mn[d]) / cell).floor() as usize) + 1;
+        }
+        let total = dims[0] * dims[1] * dims[2];
+        let mut cells: Vec<Vec<usize>> = (0..total).map(|_| Vec::new()).collect();
+        for i in 0..n {
+            let mut ic = [0usize; 3];
+            for d in 0..3 {
+                let c = ((pts[i * 3 + d] - mn[d]) / cell).floor() as i64;
+                ic[d] = c.clamp(0, dims[d] as i64 - 1) as usize;
+            }
+            cells[(ic[0] * dims[1] + ic[1]) * dims[2] + ic[2]].push(i);
+        }
+        GridNN { pts, cell, origin: mn, dims, cells }
+    }
+
+    /// Exact nearest neighbour within `gate`. Returns (dist, idx) or (INF, MAX).
+    pub(crate) fn query(&self, q: [f64; 3], gate: f64) -> (f64, usize) {
+        let mut ic0 = [0i64; 3];
+        for d in 0..3 {
+            ic0[d] = ((q[d] - self.origin[d]) / self.cell).floor() as i64;
+        }
+        let g2 = gate * gate;
+        let mut best = f64::INFINITY;
+        let mut best_i = usize::MAX;
+        for dx in -1i64..=1 {
+            let ix = ic0[0] + dx;
+            if ix < 0 || ix >= self.dims[0] as i64 {
+                continue;
+            }
+            for dy in -1i64..=1 {
+                let iy = ic0[1] + dy;
+                if iy < 0 || iy >= self.dims[1] as i64 {
+                    continue;
+                }
+                for dz in -1i64..=1 {
+                    let iz = ic0[2] + dz;
+                    if iz < 0 || iz >= self.dims[2] as i64 {
+                        continue;
+                    }
+                    let ci = (ix as usize * self.dims[1] + iy as usize) * self.dims[2] + iz as usize;
+                    for &i in &self.cells[ci] {
+                        let ddx = self.pts[i * 3] - q[0];
+                        let ddy = self.pts[i * 3 + 1] - q[1];
+                        let ddz = self.pts[i * 3 + 2] - q[2];
+                        let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                        if d2 < best || (d2 == best && i < best_i) {
+                            best = d2;
+                            best_i = i;
+                        }
+                    }
+                }
+            }
+        }
+        if best <= g2 {
+            (best.sqrt(), best_i)
+        } else {
+            (f64::INFINITY, usize::MAX)
+        }
+    }
+}
+
+fn nn_batch(tree: &GridNN, qs: &[f64], gate: f64) -> (Vec<f64>, Vec<usize>) {
+    let n = qs.len() / 3;
+    let mut d = vec![f64::INFINITY; n];
+    let mut idx = vec![usize::MAX; n];
+    for i in 0..n {
+        let (di, ii) = tree.query([qs[i * 3], qs[i * 3 + 1], qs[i * 3 + 2]], gate);
+        d[i] = di;
+        idx[i] = ii;
+    }
+    (d, idx)
+}
+
+fn median_axis(diffs: &[f64]) -> [f64; 3] {
+    // np.median on an (N,3) array along axis=0; N==0 -> NaN (numpy semantics).
+    let n = diffs.len() / 3;
+    let mut out = [f64::NAN; 3];
+    for a in 0..3 {
+        let mut col: Vec<f64> = (0..n).map(|i| diffs[i * 3 + a]).collect();
+        col.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        if n == 0 {
+            out[a] = f64::NAN;
+        } else if n % 2 == 1 {
+            out[a] = col[n / 2];
+        } else {
+            out[a] = 0.5 * (col[n / 2 - 1] + col[n / 2]);
+        }
+    }
+    out
+}
+
+fn quantile_axis(col: &[f64], q: f64) -> f64 {
+    // np.quantile linear interpolation on a sorted copy.
+    if col.is_empty() {
+        return f64::NAN;
+    }
+    let mut s = col.to_vec();
+    s.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let n = s.len();
+    let vi = q * (n as f64 - 1.0);
+    let lo = (vi.floor() as usize).min(n - 1);
+    let hi = (lo + 1).min(n - 1);
+    let g = vi - lo as f64;
+    s[lo] + (s[hi] - s[lo]) * g
+}
+
+fn trimmed_mean_75(diffs: &[f64]) -> [f64; 3] {
+    // _trimmed_mean_75: per-axis symmetric 75% trimmed mean (12.5%/87.5% clip);
+    // <8 rows -> plain mean; empty selection -> median.
+    let n = diffs.len() / 3;
+    let mut out = [0.0f64; 3];
+    if n == 0 {
+        return out;
+    }
+    if n < 8 {
+        for a in 0..3 {
+            let mut s = 0.0;
+            for i in 0..n {
+                s += diffs[i * 3 + a];
+            }
+            out[a] = s / n as f64;
+        }
+        return out;
+    }
+    for a in 0..3 {
+        let col: Vec<f64> = (0..n).map(|i| diffs[i * 3 + a]).collect();
+        let lo_q = quantile_axis(&col, 0.125);
+        let hi_q = quantile_axis(&col, 0.875);
+        let sel: Vec<f64> = col.iter().copied().filter(|&v| v >= lo_q && v <= hi_q).collect();
+        out[a] = if sel.is_empty() {
+            median_axis(&col_to_flat(&col, n, a))[a]
+        } else {
+            sel.iter().sum::<f64>() / sel.len() as f64
+        };
+    }
+    out
+}
+
+#[inline]
+fn col_to_flat(col: &[f64], _n: usize, _a: usize) -> Vec<f64> {
+    // helper: rebuild a flat (N,3)-shaped slice for median_axis of a column —
+    // only used on the degenerate empty-selection path; wrap scalar in 3 cols.
+    let mut v = vec![0.0f64; col.len() * 3];
+    for (i, &x) in col.iter().enumerate() {
+        v[i * 3] = x;
+    }
+    v
+}
+
+fn percentile_dist(dists: &[f64], q: f64) -> f64 {
+    quantile_axis(dists, q / 100.0)
+}
+
+/// Jacobi eigendecomposition of a symmetric 4x4 (Horn quaternion matrix).
+/// Returns eigenvector of the LARGEST eigenvalue as [w, x, y, z].
+fn jacobi_largest_eigenvec4(m: &[[f64; 4]; 4]) -> [f64; 4] {
+    let mut a = *m;
+    let mut v = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        v[i][i] = 1.0;
+    }
+    for _ in 0..100 {
+        // largest off-diagonal
+        let (mut p, mut q, mut mx) = (0usize, 1usize, 0.0f64);
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                if a[i][j].abs() > mx {
+                    mx = a[i][j].abs();
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if mx < 1e-15 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let theta = 0.5 * (aqq - app) / apq;
+        let t = if theta >= 0.0 {
+            1.0 / (theta + (1.0 + theta * theta).sqrt())
+        } else {
+            1.0 / (theta - (1.0 + theta * theta).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        for i in 0..4 {
+            let aip = a[i][p];
+            let aiq = a[i][q];
+            a[i][p] = c * aip - s * aiq;
+            a[i][q] = s * aip + c * aiq;
+        }
+        for j in 0..4 {
+            let apj = a[p][j];
+            let aqj = a[q][j];
+            a[p][j] = c * apj - s * aqj;
+            a[q][j] = s * apj + c * aqj;
+        }
+        for i in 0..4 {
+            let vip = v[i][p];
+            let viq = v[i][q];
+            v[i][p] = c * vip - s * viq;
+            v[i][q] = s * vip + c * viq;
+        }
+    }
+    let (mut bi, mut bv) = (0usize, a[0][0]);
+    for i in 1..4 {
+        if a[i][i] > bv {
+            bv = a[i][i];
+            bi = i;
+        }
+    }
+    let mut q4 = [v[0][bi], v[1][bi], v[2][bi], v[3][bi]];
+    let n = (q4[0] * q4[0] + q4[1] * q4[1] + q4[2] * q4[2] + q4[3] * q4[3]).sqrt();
+    if n > 0.0 {
+        for x in q4.iter_mut() {
+            *x /= n;
+        }
+    }
+    q4
+}
+
+/// Horn absolute orientation: best rotation mapping b -> a on centred pairs.
+/// Returns 3x3 row-major rotation (identity on degenerate input).
+fn horn_rotation(a_flat: &[f64], b_flat: &[f64]) -> [f64; 9] {
+    let n = a_flat.len() / 3;
+    if n == 0 || b_flat.len() / 3 != n {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let mut ca = [0.0f64; 3];
+    let mut cb = [0.0f64; 3];
+    for i in 0..n {
+        for d in 0..3 {
+            ca[d] += a_flat[i * 3 + d];
+            cb[d] += b_flat[i * 3 + d];
+        }
+    }
+    for d in 0..3 {
+        ca[d] /= n as f64;
+        cb[d] /= n as f64;
+    }
+    // M = Σ a' b'^T  (row-major 3x3)
+    let mut m = [[0.0f64; 3]; 3];
+    for i in 0..n {
+        let av = [a_flat[i * 3] - ca[0], a_flat[i * 3 + 1] - ca[1], a_flat[i * 3 + 2] - ca[2]];
+        let bv = [b_flat[i * 3] - cb[0], b_flat[i * 3 + 1] - cb[1], b_flat[i * 3 + 2] - cb[2]];
+        for r in 0..3 {
+            for c in 0..3 {
+                m[r][c] += av[r] * bv[c];
+            }
+        }
+    }
+    let (sxx, sxy, sxz) = (m[0][0], m[0][1], m[0][2]);
+    let (syx, syy, syz) = (m[1][0], m[1][1], m[1][2]);
+    let (szx, szy, szz) = (m[2][0], m[2][1], m[2][2]);
+    let tr = sxx + syy + szz;
+    let nm = [
+        [tr, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+    ];
+    let q = jacobi_largest_eigenvec4(&nm);
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    // rotation mapping b -> a (Horn): quaternion (w, x, y, z)
+    [
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+pub(crate) struct IcpResult {
+    pub shift: [f64; 3],
+    pub rot: [f64; 9],
+    pub iters: usize,
+    pub converged: bool,
+    pub aborted: bool,
+    pub aborted_gate: usize,
+    pub n_pairs: usize,
+    pub post_median_m: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trimmed_icp_core(
+    p1: &[f64],
+    p2: &[f64],
+    gates: &[f64],
+    max_iters: usize,
+    bidirectional: bool,
+    step_mode: &str,
+    trim_pct: f64,
+    trim_floor_m: f64,
+    min_pairs: usize,
+    eps: f64,
+    translation_only: bool,
+) -> IcpResult {
+    let n2 = p2.len() / 3;
+    let cell = gates.iter().cloned().fold(0.0f64, f64::max).max(1e-6);
+    let tree1 = GridNN::build(p1.to_vec(), cell);
+    let mut t = [0.0f64; 3];
+    let mut r_acc = [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut iters = 0usize;
+    let mut converged = false;
+    let mut aborted = false;
+    let mut aborted_gate = 0usize;
+    let mut n_pairs = 0usize;
+    let last_gate = *gates.last().unwrap_or(&cell);
+
+    'outer: for (gi, &gate) in gates.iter().enumerate() {
+        for _ in 0..max_iters {
+            iters += 1;
+            // q2 = R_acc * p2 + t
+            let mut q2 = vec![0.0f64; n2 * 3];
+            for i in 0..n2 {
+                let bx = p2[i * 3];
+                let by = p2[i * 3 + 1];
+                let bz = p2[i * 3 + 2];
+                q2[i * 3] = r_acc[0] * bx + r_acc[1] * by + r_acc[2] * bz + t[0];
+                q2[i * 3 + 1] = r_acc[3] * bx + r_acc[4] * by + r_acc[5] * bz + t[1];
+                q2[i * 3 + 2] = r_acc[6] * bx + r_acc[7] * by + r_acc[8] * bz + t[2];
+            }
+            let (d12, idx12) = nn_batch(&tree1, &q2, gate);
+            let m12: Vec<usize> = (0..n2).filter(|&i| idx12[i] != usize::MAX).collect();
+            if bidirectional {
+                let tree_q = GridNN::build(q2.clone(), cell);
+                let (_d21, idx21) = nn_batch(&tree_q, p1, gate);
+                let m21: Vec<usize> = (0..p1.len() / 3).filter(|&i| idx21[i] != usize::MAX).collect();
+                n_pairs = m12.len().min(m21.len());
+                if m12.len() < min_pairs || m21.len() < min_pairs {
+                    aborted = true;
+                    aborted_gate = gi;
+                    break 'outer;
+                }
+                let mut diffs12 = Vec::with_capacity(m12.len() * 3);
+                for &i in &m12 {
+                    let j = idx12[i];
+                    for d in 0..3 {
+                        diffs12.push(p1[j * 3 + d] - q2[i * 3 + d]);
+                    }
+                }
+                let mut diffs21 = Vec::with_capacity(m21.len() * 3);
+                for &i in &m21 {
+                    let j = idx21[i];
+                    for d in 0..3 {
+                        diffs21.push(p1[i * 3 + d] - q2[j * 3 + d]);
+                    }
+                }
+                let (s1, s2) = if step_mode == "median" {
+                    (median_axis(&diffs12), median_axis(&diffs21))
+                } else {
+                    (trimmed_mean_75(&diffs12), trimmed_mean_75(&diffs21))
+                };
+                let step = [0.5 * (s1[0] + s2[0]), 0.5 * (s1[1] + s2[1]), 0.5 * (s1[2] + s2[2])];
+                t[0] += step[0];
+                t[1] += step[1];
+                t[2] += step[2];
+                let sn = (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt();
+                if sn < eps {
+                    converged = true;
+                    break;
+                }
+            } else {
+                n_pairs = m12.len();
+                if m12.len() < min_pairs {
+                    break 'outer;
+                }
+                let keep_thr = percentile_dist(
+                    &m12.iter().map(|&i| d12[i]).collect::<Vec<f64>>(),
+                    trim_pct,
+                )
+                .max(trim_floor_m);
+                let mut diffs = Vec::with_capacity(m12.len() * 3);
+                let mut a_pts = Vec::new();
+                let mut b_pts = Vec::new();
+                for &i in &m12 {
+                    if d12[i] <= keep_thr {
+                        let j = idx12[i];
+                        for d in 0..3 {
+                            diffs.push(p1[j * 3 + d] - q2[i * 3 + d]);
+                            a_pts.push(p1[j * 3 + d]);
+                            b_pts.push(q2[i * 3 + d]);
+                        }
+                    }
+                }
+                if translation_only {
+                    let step = if step_mode == "trimmed_mean_75" {
+                        trimmed_mean_75(&diffs)
+                    } else {
+                        median_axis(&diffs)
+                    };
+                    t[0] += step[0];
+                    t[1] += step[1];
+                    t[2] += step[2];
+                    let sn = (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt();
+                    if sn < eps {
+                        converged = true;
+                        break;
+                    }
+                } else {
+                    // Kabsch increment on kept pairs: q2 -> p1
+                    let np = a_pts.len() / 3;
+                    if np < 3 {
+                        break 'outer;
+                    }
+                    let dr = horn_rotation(&a_pts, &b_pts);
+                    // centroids of kept a/b
+                    let mut ca = [0.0f64; 3];
+                    let mut cb = [0.0f64; 3];
+                    for i in 0..np {
+                        for d in 0..3 {
+                            ca[d] += a_pts[i * 3 + d];
+                            cb[d] += b_pts[i * 3 + d];
+                        }
+                    }
+                    for d in 0..3 {
+                        ca[d] /= np as f64;
+                        cb[d] /= np as f64;
+                    }
+                    // incremental transform on current q2: p' = dr*(p - cb) + ca
+                    let dt = [
+                        ca[0] - (dr[0] * cb[0] + dr[1] * cb[1] + dr[2] * cb[2]),
+                        ca[1] - (dr[3] * cb[0] + dr[4] * cb[1] + dr[5] * cb[2]),
+                        ca[2] - (dr[6] * cb[0] + dr[7] * cb[1] + dr[8] * cb[2]),
+                    ];
+                    // compose: T_new(p) = dr*(T(p) - cb) + ca = dr*R p + dr*(t - cb) + ca
+                    let mut r_new = [0.0f64; 9];
+                    for rr in 0..3 {
+                        for cc in 0..3 {
+                            r_new[rr * 3 + cc] = dr[rr * 3] * r_acc[cc]
+                                + dr[rr * 3 + 1] * r_acc[3 + cc]
+                                + dr[rr * 3 + 2] * r_acc[6 + cc];
+                        }
+                    }
+                    let t_new = [
+                        dr[0] * (t[0] - cb[0]) + dr[1] * (t[1] - cb[1]) + dr[2] * (t[2] - cb[2]) + ca[0],
+                        dr[3] * (t[0] - cb[0]) + dr[4] * (t[1] - cb[1]) + dr[5] * (t[2] - cb[2]) + ca[1],
+                        dr[6] * (t[0] - cb[0]) + dr[7] * (t[1] - cb[1]) + dr[8] * (t[2] - cb[2]) + ca[2],
+                    ];
+                    let dtn = (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]).sqrt();
+                    r_acc = r_new;
+                    t = t_new;
+                    if dtn < eps {
+                        converged = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // final residual: median NN distance of moving cloud at final transform
+    let mut q2 = vec![0.0f64; n2 * 3];
+    for i in 0..n2 {
+        let bx = p2[i * 3];
+        let by = p2[i * 3 + 1];
+        let bz = p2[i * 3 + 2];
+        q2[i * 3] = r_acc[0] * bx + r_acc[1] * by + r_acc[2] * bz + t[0];
+        q2[i * 3 + 1] = r_acc[3] * bx + r_acc[4] * by + r_acc[5] * bz + t[1];
+        q2[i * 3 + 2] = r_acc[6] * bx + r_acc[7] * by + r_acc[8] * bz + t[2];
+    }
+    let (d_post, idx_post) = nn_batch(&tree1, &q2, last_gate);
+    let post: Vec<f64> = (0..n2)
+        .filter(|&i| idx_post[i] != usize::MAX)
+        .map(|i| d_post[i])
+        .collect();
+    let post_median_m = if post.is_empty() {
+        None
+    } else {
+        let mut col3 = Vec::with_capacity(post.len() * 3);
+        for &v in &post {
+            col3.push(v);
+            col3.push(0.0);
+            col3.push(0.0);
+        }
+        Some(median_axis(&col3)[0])
+    };
+
+    IcpResult {
+        shift: t,
+        rot: r_acc,
+        iters,
+        converged,
+        aborted,
+        aborted_gate,
+        n_pairs,
+        post_median_m,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    p1, p2, gates_m, max_iters=15, bidirectional=false, step_mode="median",
+    trim_pct=80.0, trim_floor_m=1e-4, min_pairs=30, eps_m=1e-5,
+    translation_only=true
+))]
+pub(crate) fn trimmed_icp_rigid(
+    py: Python<'_>,
+    p1: PyReadonlyArray2<'_, f64>,
+    p2: PyReadonlyArray2<'_, f64>,
+    gates_m: Vec<f64>,
+    max_iters: usize,
+    bidirectional: bool,
+    step_mode: &str,
+    trim_pct: f64,
+    trim_floor_m: f64,
+    min_pairs: usize,
+    eps_m: f64,
+    translation_only: bool,
+) -> PyResult<Py<PyDict>> {
+    let a1 = p1.as_array();
+    let a2 = p2.as_array();
+    if a1.shape().len() != 2 || a1.shape()[1] != 3 || a2.shape().len() != 2 || a2.shape()[1] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "p1/p2 must be (N, 3) arrays",
+        ));
+    }
+    if gates_m.is_empty() || gates_m.iter().any(|g| !g.is_finite() || *g <= 0.0) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "gates_m must be non-empty finite positive values",
+        ));
+    }
+    if step_mode != "median" && step_mode != "trimmed_mean_75" {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "step_mode must be 'median' or 'trimmed_mean_75'",
+        ));
+    }
+    if !(trim_pct > 0.0 && trim_pct <= 100.0) || !trim_floor_m.is_finite() || trim_floor_m < 0.0
+        || !eps_m.is_finite() || eps_m <= 0.0
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "trim_pct/trim_floor_m/eps_m out of range",
+        ));
+    }
+    let s1 = a1.as_standard_layout();
+    let p1v: Vec<f64> = s1.iter().copied().collect();
+    let s2 = a2.as_standard_layout();
+    let p2v: Vec<f64> = s2.iter().copied().collect();
+
+    let res = py.detach(|| {
+        trimmed_icp_core(
+            &p1v, &p2v, &gates_m, max_iters, bidirectional, step_mode,
+            trim_pct, trim_floor_m, min_pairs, eps_m, translation_only,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("shift_xyz_m", PyArray1::from_vec(py, res.shift.to_vec()))?;
+    out.set_item("rot", PyArray1::from_vec(py, res.rot.to_vec()))?;
+    out.set_item("iters", res.iters)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("aborted", res.aborted)?;
+    out.set_item("aborted_gate", res.aborted_gate)?;
+    out.set_item("n_pairs", res.n_pairs)?;
+    out.set_item("post_median_3d_m", res.post_median_m)?;
+    Ok(out.into())
+}
+
+// ---------------------------------------------------------------------------
+// nbv_visibility_gain_batch — _hint_rays batched over candidate poses (T4)
+// ---------------------------------------------------------------------------
+//
+// For each candidate camera pose: project shadow voxels to camera frame,
+// keep framed pixels, ray-march each ray's samples (256-row chunking and
+// per-chunk sample count exactly like the Python reference), mark a bin seen
+// iff no sampled voxel is OCC. Returns per-candidate unique-bin counts.
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hint_rays_count(
+    grid: &[u8],
+    shape: [usize; 3],
+    grid_origin: [f64; 3],
+    vs: f64,
+    bounds: &[[f64; 2]; 3],
+    shadow: &[f64],
+    k: &[f64; 9],
+    t_cand: &[f64; 16],
+    img_w: usize,
+    img_h: usize,
+    margin_px: i64,
+    min_d: f64,
+    max_d: f64,
+    bin_factor: i64,
+    occ_state: u8,
+) -> i64 {
+    let (fx, fy, cx, cy) = (k[0], k[4], k[2], k[5]);
+    let r = [
+        [t_cand[0], t_cand[1], t_cand[2]],
+        [t_cand[4], t_cand[5], t_cand[6]],
+        [t_cand[8], t_cand[9], t_cand[10]],
+    ];
+    let origin = [t_cand[3], t_cand[7], t_cand[11]];
+    let n_pts = shadow.len() / 3;
+    let step = 0.5 * vs;
+    let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+
+    // per Python: valid -> framed filter, then delta in base frame
+    let mut uv_ok: Vec<(f64, f64)> = Vec::new();
+    let mut delta_ok: Vec<[f64; 3]> = Vec::new();
+    for i in 0..n_pts {
+        let dx = shadow[i * 3] - origin[0];
+        let dy = shadow[i * 3 + 1] - origin[1];
+        let dz = shadow[i * 3 + 2] - origin[2];
+        let pxc = dx * r[0][0] + dy * r[1][0] + dz * r[2][0];
+        let pyc = dx * r[0][1] + dy * r[1][1] + dz * r[2][1];
+        let pzc = dx * r[0][2] + dy * r[1][2] + dz * r[2][2];
+        if !(pzc >= min_d && pzc <= max_d) {
+            continue;
+        }
+        let u = pxc * fx / pzc + cx;
+        let v = pyc * fy / pzc + cy;
+        if !(u >= margin_px as f64
+            && v >= margin_px as f64
+            && u < (img_w as i64 - margin_px) as f64
+            && v < (img_h as i64 - margin_px) as f64)
+        {
+            continue;
+        }
+        uv_ok.push((u, v));
+        delta_ok.push([dx, dy, dz]);
+    }
+    let step_bin = bin_factor.max(1) as f64;
+    for start in (0..delta_ok.len()).step_by(256) {
+        let end = (start + 256).min(delta_ok.len());
+        let chunk = &delta_ok[start..end];
+        let mut max_norm = 0.0f64;
+        for d in chunk {
+            let nn = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if nn > max_norm {
+                max_norm = nn;
+            }
+        }
+        let n_samp = ((max_norm / step).ceil() as usize).max(1);
+        for (j, d) in chunk.iter().enumerate() {
+            let (u, v) = uv_ok[start + j];
+            let bu = (u / step_bin).floor() as i64;
+            let bv = (v / step_bin).floor() as i64;
+            let mut blocked = false;
+            for s in 0..n_samp {
+                let frac = s as f64 / n_samp as f64;
+                let px = origin[0] + d[0] * frac;
+                let py = origin[1] + d[1] * frac;
+                let pz = origin[2] + d[2] * frac;
+                let ix = ((px - grid_origin[0]) / vs).floor() as i64;
+                let iy = ((py - grid_origin[1]) / vs).floor() as i64;
+                let iz = ((pz - grid_origin[2]) / vs).floor() as i64;
+                let idx_ok = ix >= 0
+                    && (ix as usize) < shape[0]
+                    && iy >= 0
+                    && (iy as usize) < shape[1]
+                    && iz >= 0
+                    && (iz as usize) < shape[2];
+                let in_bounds = idx_ok
+                    && px >= bounds[0][0]
+                    && px <= bounds[0][1]
+                    && py >= bounds[1][0]
+                    && py <= bounds[1][1]
+                    && pz >= bounds[2][0]
+                    && pz <= bounds[2][1];
+                if in_bounds
+                    && grid[(ix as usize * shape[1] + iy as usize) * shape[2] + iz as usize] == occ_state
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                seen.insert((bu, bv));
+            }
+        }
+    }
+    seen.len() as i64
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    grid, bounds_m, voxel_size_m, shadow_pts, k, t_cands,
+    img_hw, margin_px, min_depth_m, max_depth_m, distance_m, occ_state
+))]
+pub(crate) fn nbv_visibility_gain_batch(
+    py: Python<'_>,
+    grid: PyReadonlyArray3<'_, u8>,
+    bounds_m: PyReadonlyArray2<'_, f64>,
+    voxel_size_m: f64,
+    shadow_pts: PyReadonlyArray2<'_, f64>,
+    k: PyReadonlyArray2<'_, f64>,
+    t_cands: PyReadonlyArray3<'_, f64>,
+    img_hw: (usize, usize),
+    margin_px: i64,
+    min_depth_m: f64,
+    max_depth_m: f64,
+    distance_m: f64,
+    occ_state: u8,
+) -> PyResult<Py<PyArray1<i64>>> {
+    let ga = grid.as_array();
+    let shape = [ga.shape()[0], ga.shape()[1], ga.shape()[2]];
+    if shape.iter().any(|&s| s == 0) {
+        return Err(pyo3::exceptions::PyValueError::new_err("grid must be non-empty"));
+    }
+    let ba = bounds_m.as_array();
+    if ba.shape() != [3, 2] {
+        return Err(pyo3::exceptions::PyValueError::new_err("bounds_m must be (3, 2)"));
+    }
+    let b_s = ba.as_standard_layout();
+    let b_v: Vec<f64> = b_s.iter().copied().collect();
+    let bounds = [[b_v[0], b_v[1]], [b_v[2], b_v[3]], [b_v[4], b_v[5]]];
+    if !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("voxel_size_m must be > 0"));
+    }
+    let sa = shadow_pts.as_array();
+    if sa.shape().len() != 2 || sa.shape()[1] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err("shadow_pts must be (N, 3)"));
+    }
+    let ka = k.as_array();
+    if ka.shape() != [3, 3] {
+        return Err(pyo3::exceptions::PyValueError::new_err("K must have shape (3, 3)"));
+    }
+    let k_std = ka.as_standard_layout();
+    let k_v: Vec<f64> = k_std.iter().copied().collect();
+    if !k_v.iter().all(|v| v.is_finite()) || k_v[0].abs() <= 1e-12 || k_v[4].abs() <= 1e-12 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "K must be finite with non-zero fx/fy",
+        ));
+    }
+    let g_s = ga.as_standard_layout();
+    let g_v: Vec<u8> = g_s.iter().copied().collect();
+    let sh_s = sa.as_standard_layout();
+    let sh_v: Vec<f64> = sh_s.iter().copied().collect();
+    let ta = t_cands.as_array();
+    let n_cand = ta.shape()[0];
+    if ta.shape()[1] != 4 || ta.shape()[2] != 4 {
+        return Err(pyo3::exceptions::PyValueError::new_err("t_cands must be (C, 4, 4)"));
+    }
+    let t_s = ta.as_standard_layout();
+    let t_v: Vec<f64> = t_s.iter().copied().collect();
+    if !min_depth_m.is_finite() || !max_depth_m.is_finite() || !(min_depth_m > 0.0 && max_depth_m > min_depth_m) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "min_depth_m/max_depth_m must satisfy 0 < min < max",
+        ));
+    }
+    if !distance_m.is_finite() || distance_m <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("distance_m must be > 0"));
+    }
+    let (fx, fy) = (k_v[0], k_v[4]);
+    let bin_factor = ((fx.min(fy) * voxel_size_m / distance_m) as i64).max(1);
+    let origin = [bounds[0][0], bounds[1][0], bounds[2][0]];
+
+    let counts: Vec<i64> = py.detach(|| {
+        pool().install(|| {
+            (0..n_cand)
+                .into_par_iter()
+                .map(|c| {
+                    let mut t16 = [0f64; 16];
+                    t16.copy_from_slice(&t_v[c * 16..(c + 1) * 16]);
+                    let mut k9 = [0f64; 9];
+                    k9.copy_from_slice(&k_v[..9]);
+                    hint_rays_count(
+                        &g_v, shape, origin, voxel_size_m, &bounds, &sh_v, &k9, &t16,
+                        img_hw.1, img_hw.0, margin_px, min_depth_m, max_depth_m,
+                        bin_factor, occ_state,
+                    )
+                })
+                .collect()
+        })
+    });
+    Ok(PyArray1::from_vec(py, counts).into())
 }
 
 #[cfg(test)]

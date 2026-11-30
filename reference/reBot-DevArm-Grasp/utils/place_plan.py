@@ -310,6 +310,7 @@ class PlanningTriStateGrid:
     max_depth_m: float
     inflation_m: float
     stats: dict[str, Any] = field(default_factory=dict)
+    rust_backend: bool = False
 
     @property
     def states(self) -> np.ndarray:
@@ -346,6 +347,7 @@ def build_planning_tristate_grid(
     min_depth_m: float = 0.14,
     max_depth_m: float = 0.95,
     self_mask: Optional[np.ndarray] = None,
+    rust_backend: bool = False,
 ) -> PlanningTriStateGrid:
     """Build a planning-only tri-state voxel grid from raw camera geometry.
 
@@ -353,6 +355,11 @@ def build_planning_tristate_grid(
     out-of-frustum space and self-masked pixels remain UNKNOWN_UNSEEN; observed
     ray space before the first hit is FREE, space behind it is UNKNOWN_SHADOW,
     and measured/inflated surface voxels are OCC.
+
+    ``rust_backend=True`` dispatches the identical computation to the L1 Rust
+    kernel ``build_planning_tristate_grid_core`` (fail-closed via
+    ``require_rust_core()``); the numpy path below stays the <1e-9 parity
+    reference.
     """
     dm = np.asarray(depth_mm)
     if dm.ndim != 2 or dm.size == 0:
@@ -384,6 +391,39 @@ def build_planning_tristate_grid(
             raise ValueError(f"self_mask shape {sm.shape} != depth shape {dm.shape}")
     else:
         sm = np.zeros(dm.shape, dtype=bool)
+
+    if rust_backend:
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        out = require_rust_core().build_planning_tristate_grid_core(
+            np.ascontiguousarray(depth_mm, dtype=np.float64),
+            np.ascontiguousarray(K, dtype=np.float64),
+            np.ascontiguousarray(T, dtype=np.float64),
+            (float(bounds[0, 0]), float(bounds[0, 1])),
+            (float(bounds[1, 0]), float(bounds[1, 1])),
+            (float(bounds[2, 0]), float(bounds[2, 1])),
+            vs, inflation, lo_d, hi_d,
+            None if self_mask is None else np.ascontiguousarray(sm),
+        )
+        shape = tuple(int(v) for v in out["shape"])
+        stats = {
+            k: (bool(v) if k == "depth_all_zero" else int(v))
+            for k, v in dict(out["stats"]).items()
+        }
+        return PlanningTriStateGrid(
+            grid=np.asarray(out["grid"], dtype=np.uint8).reshape(shape),
+            occ_raw=np.asarray(out["occ_raw"], dtype=bool).reshape(shape),
+            origin_m=np.asarray(out["origin_m"], dtype=np.float64),
+            voxel_size_m=vs,
+            bounds_m=bounds,
+            K=K,
+            T_cam2base_raw=T,
+            min_depth_m=lo_d,
+            max_depth_m=hi_d,
+            inflation_m=inflation,
+            stats=stats,
+            rust_backend=True,
+        )
 
     nxyz = np.maximum(1, np.ceil((bounds[:, 1] - bounds[:, 0]) / vs).astype(np.int64))
     origin = bounds[:, 0].copy()
@@ -751,6 +791,7 @@ def audit_trajectory_corridor(
     step_deg: float = 2.0,
     max_swept_disp_m: Optional[float] = None,
     table_z_m: float = 0.0,
+    rust_backend: Optional[bool] = None,
 ) -> CorridorAuditReport:
     """Audit a joint path through independent rigid-collision and voxel-corridor channels."""
     pts = np.asarray(q_traj, dtype=np.float64)
@@ -810,14 +851,59 @@ def audit_trajectory_corridor(
     totals = {"occ": 0, "shadow": 0, "unseen": 0, "out": 0, "free": 0, "origin_blind": 0}
     first_unknown_sample: Optional[int] = None
     first_occ_sample: Optional[int] = None
+
+    # T4: when the grid was built by the Rust backend (or the caller forces it),
+    # all swept-part OBBs are evaluated in a single obb_grid_counts_batch call;
+    # the sequential accumulation below is replayed verbatim so first_*_sample
+    # tracking stays bit-identical to the _obb_grid_counts reference path.
+    use_rust_obb = bool(getattr(grid, "rust_backend", False)) if rust_backend is None else bool(rust_backend)
+    all_boxes: Optional[list[dict[str, Any]]] = None
+    obb_lookup: dict[tuple[int, str], dict[str, int]] = {}
+    if use_rust_obb:
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        r_mats: list[np.ndarray] = []
+        centers_l: list[np.ndarray] = []
+        sizes_l: list[np.ndarray] = []
+        order: list[tuple[int, str]] = []
+        all_boxes = []
+        for si, q in enumerate(dense):
+            boxes = _world_part_boxes(cm, parts, q)
+            all_boxes.append(boxes)
+            for part in parts:
+                label = str(part["label"])
+                if label not in boxes:
+                    continue
+                R, center, size, _corners = boxes[label]
+                order.append((si, label))
+                r_mats.append(np.asarray(R, dtype=np.float64))
+                centers_l.append(np.asarray(center, dtype=np.float64))
+                sizes_l.append(np.asarray(size, dtype=np.float64))
+        if order:
+            arr = np.asarray(require_rust_core().obb_grid_counts_batch(
+                np.ascontiguousarray(grid.grid, dtype=np.uint8),
+                (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
+                float(grid.voxel_size_m),
+                np.ascontiguousarray(np.stack(r_mats)),
+                np.ascontiguousarray(np.stack(centers_l)),
+                np.ascontiguousarray(np.stack(sizes_l)),
+            ), dtype=np.int64)
+            for (si_o, label_o), row in zip(order, arr):
+                obb_lookup[(si_o, label_o)] = {
+                    "free": int(row[0]), "occ": int(row[1]), "shadow": int(row[2]),
+                    "unseen": int(row[3]), "out": int(row[4]), "intersecting": int(row[5]),
+                }
+
     for si, q in enumerate(dense):
-        boxes = _world_part_boxes(cm, parts, q)
+        boxes = all_boxes[si] if all_boxes is not None else _world_part_boxes(cm, parts, q)
         for part in parts:
             label = str(part["label"])
             if label not in boxes:
                 continue
-            R, center, size, _corners = boxes[label]
-            c = _obb_grid_counts(grid, R, center, size)
+            c = obb_lookup.get((si, label))
+            if c is None:
+                R, center, size, _corners = boxes[label]
+                c = _obb_grid_counts(grid, R, center, size)
             st = per_part[label]
             st["occ_hits"] += c["occ"]
             st["unk_shadow_hits"] += c["shadow"]
@@ -2006,6 +2092,41 @@ def _prepare_place_surface_cloud(
     )
 
 
+def _surface_yaw_masks(
+    yaw_offset_rad: float,
+    *,
+    half_len: float,
+    half_open: float,
+    finger_u_min: float,
+    finger_u_max: float,
+    finger_v_rad: float,
+    palm_u_min: float,
+    palm_u_max: float,
+    palm_v_rad: float,
+    res: float,
+    r_box: int,
+    half_res: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strict footprint + soft-clearance kernels for one yaw offset."""
+    offs = (np.arange(-r_box, r_box + 1, dtype=np.float64)) * res
+    ox_base, oy_base = np.meshgrid(offs, offs)  # grid aligned with (len_0, open_0)
+    cy, sy = math.cos(yaw_offset_rad), math.sin(yaw_offset_rad)
+    # Rotate candidate footprint by +yaw_offset_rad relative to (len_0, open_0):
+    # cell offset (ox_base, oy_base) projected onto rotated (len_axis, open_axis).
+    pu = ox_base * cy + oy_base * sy
+    pv = -ox_base * sy + oy_base * cy
+
+    strict_mask = ((np.abs(pu) <= half_len + 1e-6) & (np.abs(pv) <= half_open + 1e-6)).astype(np.float32)
+    if float(np.sum(strict_mask)) < 1.0:
+        strict_mask[r_box, r_box] = 1.0
+
+    # Soft clearance kernel: known raised obstacles only (open sides + rear palm corridor).
+    soft_finger = (pu >= finger_u_min - half_res) & (pu <= finger_u_max + half_res) & (np.abs(pv) <= finger_v_rad + half_res)
+    soft_palm = (pu >= palm_u_min - half_res) & (pu <= palm_u_max + half_res) & (np.abs(pv) <= palm_v_rad + half_res)
+    soft_mask = (soft_finger | soft_palm).astype(np.float32)
+    return strict_mask, soft_mask
+
+
 def _evaluate_surface_yaw(
     surf: _PreparedPlaceSurface,
     *,
@@ -2048,23 +2169,54 @@ def _evaluate_surface_yaw(
 
     max_extent = max(abs(finger_u_min), abs(finger_u_max), abs(palm_u_min), abs(palm_u_max), finger_v_rad, palm_v_rad) + res
     r_box = max(2, int(math.ceil(max_extent / res)))
-    k_size = 2 * r_box + 1
-    offs = (np.arange(-r_box, r_box + 1, dtype=np.float64)) * res
-    ox_base, oy_base = np.meshgrid(offs, offs)  # grid aligned with (len_0, open_0)
-    cy, sy = math.cos(float(yaw_offset_rad)), math.sin(float(yaw_offset_rad))
-    # Rotate candidate footprint by +yaw_offset_rad relative to (len_0, open_0):
-    # cell offset (ox_base, oy_base) projected onto rotated (len_axis, open_axis).
-    pu = ox_base * cy + oy_base * sy
-    pv = -ox_base * sy + oy_base * cy
+    strict_mask, soft_mask = _surface_yaw_masks(
+        float(yaw_offset_rad),
+        half_len=half_len, half_open=half_open,
+        finger_u_min=finger_u_min, finger_u_max=finger_u_max, finger_v_rad=finger_v_rad,
+        palm_u_min=palm_u_min, palm_u_max=palm_u_max, palm_v_rad=palm_v_rad,
+        res=res, r_box=r_box, half_res=half_res,
+    )
 
-    strict_mask = ((np.abs(pu) <= half_len + 1e-6) & (np.abs(pv) <= half_open + 1e-6)).astype(np.float32)
-    if float(np.sum(strict_mask)) < 1.0:
-        strict_mask[r_box, r_box] = 1.0
+    flat_thr = float(cl.flatness_max_range_m)
+    if bool(getattr(cl, "rust_backend", False)):
+        from rust_core import require_rust_core  # noqa: PLC0415
 
-    # Soft clearance kernel: known raised obstacles only (open sides + rear palm corridor).
-    soft_finger = (pu >= finger_u_min - half_res) & (pu <= finger_u_max + half_res) & (np.abs(pv) <= finger_v_rad + half_res)
-    soft_palm = (pu >= palm_u_min - half_res) & (pu <= palm_u_max + half_res) & (np.abs(pv) <= palm_v_rad + half_res)
-    soft_mask = (soft_finger | soft_palm).astype(np.float32)
+        if preferred_xy_m is not None:
+            px, py = float(preferred_xy_m[0]), float(preferred_xy_m[1])
+        else:
+            px, py = float(surf.center_xy[0]), float(surf.center_xy[1])
+        cx0, cy0 = float(surf.center_xy[0]), float(surf.center_xy[1])
+        pn = np.asarray(surf.plane_normal, dtype=np.float64)
+        batch = require_rust_core().place_evaluate_yaws_batch(
+            np.ascontiguousarray(surf.inside),
+            np.ascontiguousarray(surf.blocked_strict),
+            np.ascontiguousarray(surf.obstacle_only),
+            np.ascontiguousarray(surf.H_res_smooth, dtype=np.float64),
+            np.ascontiguousarray(surf.XY),
+            np.ascontiguousarray(strict_mask[None, :, :]),
+            np.ascontiguousarray(soft_mask[None, :, :]),
+            flat_thr,
+            (px, py),
+            (cx0, cy0),
+            (float(pn[0]), float(pn[1]), float(pn[2])),
+            float(surf.plane_d),
+        )
+        res0 = batch[0]
+        cands_rs: list[PlaceSurfaceCandidate] = []
+        for row, col, sc, ro, zl, vi in zip(
+            res0["rows"], res0["cols"], res0["scores"], res0["roughs"], res0["z_locals"], res0["vis"],
+        ):
+            ri, ci = int(row), int(col)
+            cands_rs.append(PlaceSurfaceCandidate(
+                xy_m=(float(surf.XY[ri, ci, 0]), float(surf.XY[ri, ci, 1])),
+                score=float(sc),
+                flatness_range_m=float(ro),
+                yaw_rad=float(yaw_offset_rad),
+                aligned_primary=bool(aligned_primary),
+                visual_score=float(vi),
+                z_surface_local_m=float(zl),
+            ))
+        return cands_rs, False
 
     strict_pad = cv2.copyMakeBorder(surf.blocked_strict, r_box, r_box, r_box, r_box, cv2.BORDER_CONSTANT, value=1.0)
     strict_sum = cv2.filter2D(strict_pad, -1, strict_mask, anchor=(r_box, r_box), borderType=cv2.BORDER_CONSTANT)[r_box:r_box + nv, r_box:r_box + nu]
@@ -2084,7 +2236,6 @@ def _evaluate_surface_yaw(
     local_range = local_max - local_min
 
     geom_ok = surf.inside & (strict_sum < 0.5) & (soft_sum < 0.5)
-    flat_thr = float(cl.flatness_max_range_m)
     need_trim = geom_ok & (local_range > flat_thr)
     if np.any(need_trim) and len(nz_r) >= 4:
         rr, cc = np.nonzero(need_trim)

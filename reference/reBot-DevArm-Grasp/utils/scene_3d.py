@@ -8,7 +8,7 @@ on top of the live C++/Python ``base_frame_grasp`` and ``RobotModel`` primitives
 1. Precision bottom-edge-connected gripper self-masking (preserves inter-finger gap & side table);
 2. Two-pass object-excluded table RANSAC leveling + MAD residual QC;
 3. 5-frame median + 1.4826*MAD empty-table difference baseline + drift invalidation;
-4. 3D occupancy/shadow ray-carving, 3D ESDF, height-map watershed split, MAD outlier trimming,
+4. 3D occupancy/shadow ray-carving, 3D ESDF, MAD outlier trimming,
    stable cross-frame ``O01/O02`` ID tracking, and ``top_clipped`` / transparent guardrails.
 """
 
@@ -1694,7 +1694,7 @@ def extract_3d_objects(
     tracker: Optional[Object3DTracker] = None,
     seq: Optional[int] = None,
 ) -> list[dict[str, Any]]:
-    """Extract watershed-split, outlier-trimmed, tracked 3D objects + guardrails."""
+    """Extract outlier-trimmed, tracked 3D objects + guardrails."""
     occ: np.ndarray = vox["occ"]
     nx, ny, nz = occ.shape
     vs = float(cfg.voxel_size_m)
