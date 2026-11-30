@@ -583,7 +583,9 @@ class TestGripperOpenSpeed(unittest.TestCase):
             parse_hard_cap,
         )
         self.assertAlmostEqual(HARD_CAP_RAD, 4.8)          # legacy ref kept
-        self.assertAlmostEqual(DEFAULT_HARD_CAP_RAD, 5.2)
+        # review fix: the default refuse line stays at the legacy 4.8 —
+        # probing past it needs an explicit --hard-cap (opt-in, not default)
+        self.assertAlmostEqual(DEFAULT_HARD_CAP_RAD, 4.8)
         self.assertAlmostEqual(MIN_HARD_CAP_RAD, 4.8)
         self.assertAlmostEqual(MAX_HARD_CAP_RAD, 6.5)
         self.assertAlmostEqual(parse_hard_cap(4.8), 4.8)

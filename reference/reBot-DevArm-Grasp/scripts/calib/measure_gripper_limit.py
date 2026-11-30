@@ -49,7 +49,10 @@ HARD_CAP_RAD = 4.8      # legacy absolute refuse line (kept for external refs)
 # 20261130-04 T5: the refuse line is now a CLI knob (--hard-cap) so the
 # real 5.0+ rad physical stop can be probed safely; TORQUE_TRIP still
 # guards every step. Bounds keep the knob inside a sane envelope.
-DEFAULT_HARD_CAP_RAD = 5.2
+# Review fix: the default stays on the legacy 4.8 refuse line — probing
+# beyond it is an explicit opt-in via --hard-cap (new capability defaults
+# off, per AGENTS.md §5.3).
+DEFAULT_HARD_CAP_RAD = 4.8
 MIN_HARD_CAP_RAD = 4.8
 MAX_HARD_CAP_RAD = 6.5
 TORQUE_TRIP = 0.35      # N·m — refuse further OPEN steps above this

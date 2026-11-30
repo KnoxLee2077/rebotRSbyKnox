@@ -2963,18 +2963,78 @@ def _start_open_gripper(
     return False
 
 
-def _wait_gripper_open(grasp_driver: Any, *, timeout: float = 3.0) -> None:
-    """20261130-04 T2: gate on GraspDriver.wait_gripper_open when present.
-    EStopAbort propagates; a False verdict only warns — the close path and
-    the clamped-egress guards still protect the attempt. Fake drivers
-    without the method skip silently (their open call was synchronous)."""
+def _wait_gripper_open(
+    grasp_driver: Any,
+    *,
+    timeout: float = 3.0,
+    jaw_open_m: Optional[float] = None,
+) -> bool:
+    """20261130-04 T2 + review fix: gate on GraspDriver.wait_gripper_open
+    when present — now returns the OPEN verdict. False means the jaw
+    cannot prove it opened and the caller MUST abort the attempt (retreat
+    to ready, never descend):
+
+      * ``gripper_locked`` set — a lock flips the driver to IDLE which
+        ``wait_gripper_open`` reports as True, so it is checked explicitly
+        BEFORE the wait AND again after it (``_lock_gripper`` can trip
+        mid-wait and force ``_position_reached``);
+      * the wait timed out below the arrive tolerance (e.g. a physical
+        stop under ``angle_open - tol`` would otherwise burn 3 s then
+        descend onto the block with an unknown opening);
+      * the measured jaw angle still sits under the required opening —
+        ``jaw_open_m`` mapped through ``opening_to_angle`` (FULL_OPEN_M
+        when the attempt opened fully), with the driver's own
+        ``_arrive_tol`` / ``_open_sign`` as the floor.
+
+    Fake drivers without ``wait_gripper_open`` pass silently (their open
+    call was synchronous); EStopAbort propagates.
+    """
     if grasp_driver is None:
-        return
+        return True
+
+    def _locked() -> Optional[str]:
+        v = getattr(grasp_driver, "gripper_locked", None)
+        if callable(v):
+            try:
+                v = v()
+            except EStopAbort:
+                raise
+            except Exception:
+                v = None
+        return v
+
+    why = _locked()
+    if why:
+        print(f"[Gripper][WARN] 夹爪已锁定（{why}）——放弃本把，回 Ready")
+        return False
     fn = getattr(grasp_driver, "wait_gripper_open", None)
-    if callable(fn):
-        ok = fn(timeout=timeout)
-        if ok is False:
-            print("[Gripper][WARN] 异步开爪超时未达目标容差，继续受闭爪与门禁保护")
+    if not callable(fn):
+        return True
+    if not bool(fn(timeout=timeout)):
+        print("[Gripper][WARN] 异步开爪超时未达目标容差——放弃本把，回 Ready")
+        return False
+    why = _locked()
+    if why:
+        print(f"[Gripper][WARN] 开爪途中夹爪锁定（{why}）——放弃本把，回 Ready")
+        return False
+    meas = getattr(grasp_driver, "get_gripper_state", None)
+    conv = getattr(grasp_driver, "opening_to_angle", None)
+    if callable(meas) and callable(conv):
+        try:
+            req_d = FULL_OPEN_M if jaw_open_m is None else float(jaw_open_m)
+            want = float(conv(req_d))
+            sign = float(getattr(grasp_driver, "_open_sign", 1.0)) or 1.0
+            tol = float(getattr(grasp_driver, "_arrive_tol", 0.12))
+            pos = float(meas()[0])
+            if sign * pos < sign * want - tol:
+                print(f"[Gripper][WARN] 实测开口不足：pos={pos:+.3f} rad "
+                      f"< 需求 {want:+.3f} rad − tol {tol:.2f}——放弃本把，回 Ready")
+                return False
+        except EStopAbort:
+            raise
+        except Exception:
+            pass
+    return True
 
 
 def _execute_grasp(
@@ -3092,6 +3152,25 @@ def _execute_grasp(
             "final_grasp6d": None,
             "final_pregrasp6d": None,
         })
+
+    def _abort_gripper_not_open() -> bool:
+        """20261130-04 review fix: the async-open gate could not prove the
+        jaw is open — never descend or close on an unconfirmed jaw. The
+        arm is still parked at the pregrasp pose: fly it home through the
+        guarded legs and park the jaw (a locked driver raises through
+        rest_gripper -> skipped, the jaw stays passive). Same shape as
+        the servo_target_lost retreat below."""
+        print("[Gripper] 放弃本把：开爪未确认到位——平顺回 Ready（不下探、不闭抓）")
+        _trace_mark(grasp_driver, "return_ready")
+        _move_ready_g(controller, grasp_driver, ready_cfg, j1lead,
+                      max_joint_jerk=max_joint_jerk)
+        try:
+            grasp_driver.rest_gripper()
+        except Exception as exc:
+            print(f"[Gripper][WARN] rest_gripper 回位跳过：{exc}")
+        if rep is not None:
+            rep["status"] = "gripper_open_failed"
+        return False
 
     print(f"[Grasp] pregrasp  xyz=({xp:+.3f},{yp:+.3f},{zp:+.3f})  rpy=({rxp:+.3f},{ryp:+.3f},{rzp:+.3f})")
     print(f"[Grasp] grasp     xyz=({xg:+.3f},{yg:+.3f},{zg:+.3f})  rpy=({rxg:+.3f},{ryg:+.3f},{rzg:+.3f})")
@@ -3387,10 +3466,12 @@ def _execute_grasp(
 
     # 20261130-04 T2 gate 1: the async open must be complete BEFORE the
     # visual servo measures finger_gap_px — wait here (usually ~0 ms since
-    # the ramp rode inside the to_pregrasp leg).
+    # the ramp rode inside the to_pregrasp leg). A False verdict aborts
+    # the attempt to ready — no blind descend on an unconfirmed jaw.
     if _async_open_pending:
-        _wait_gripper_open(grasp_driver)
         _async_open_pending = False
+        if not _wait_gripper_open(grasp_driver, jaw_open_m=jaw_open_m):
+            return _abort_gripper_not_open()
 
     # G3 / wrist visual servo at the pregrasp pose.
     if pregrasp_adjust_hook is not None and not _retarget_applied:
@@ -3475,10 +3556,12 @@ def _execute_grasp(
         except Exception:
             pass
     # 20261130-04 T2 gate 2 (last): covers no-servo / skipped-servo /
-    # C² retarget branches — fingers fully open before descend + close.
+    # C² retarget branches — fingers fully open before descend + close;
+    # the same False verdict aborts to ready instead of pushing in blind.
     if _async_open_pending:
-        _wait_gripper_open(grasp_driver)
         _async_open_pending = False
+        if not _wait_gripper_open(grasp_driver, jaw_open_m=jaw_open_m):
+            return _abort_gripper_not_open()
     attempt_res = _attempt_close(
         controller,
         grasp_driver,

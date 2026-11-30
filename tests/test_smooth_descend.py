@@ -1082,5 +1082,140 @@ class AsyncOpenGateTests(unittest.TestCase):
                         "stretched Cartesian dur_grasp must not inflate the PTP leg")
 
 
+# ---------------------------------------------------------------------------
+# 9. 20261130-04 review fix: unconfirmed-open jaw aborts the attempt
+# ---------------------------------------------------------------------------
+
+class _DrvAsyncAbort(_DrvAsync):
+    """_DrvAsync + open-gate verdict knobs: a wait_gripper_open result
+    override, a gripper_locked property, a measured jaw angle for the
+    opening-deficit check, and a rest_gripper that mirrors the real
+    driver (raises while locked)."""
+
+    MAX_DISTANCE_M = 0.09
+
+    def __init__(self, events):
+        super().__init__(events)
+        self.wait_result = True
+        self.locked = None
+        self.meas_pos = None        # None -> get_gripper_state raises
+        self.open_angle = 4.90      # commanded full-open angle (rad)
+        self._open_sign = 1.0
+        self._arrive_tol = 0.05
+        self.rested = 0
+
+    @property
+    def gripper_locked(self):
+        return self.locked
+
+    def wait_gripper_open(self, timeout=3.0):
+        self.events.append("wait_open")
+        return self.wait_result
+
+    def get_gripper_state(self):
+        if self.meas_pos is None:
+            raise RuntimeError("Gripper feedback is not ready")
+        return (self.meas_pos, 0.0, 0.0)
+
+    def opening_to_angle(self, distance_m):
+        d = min(max(float(distance_m), 0.0), self.MAX_DISTANCE_M)
+        return d / self.MAX_DISTANCE_M * self.open_angle
+
+    def rest_gripper(self):
+        if self.locked:
+            raise RuntimeError(f"gripper locked: {self.locked}")
+        self.rested += 1
+        self.events.append("rest")
+
+
+class AsyncOpenAbortTests(unittest.TestCase):
+    """A jaw that cannot prove it opened must abort the attempt to ready —
+    never descend or close on an unknown opening (locked driver, wait
+    timeout below tolerance, or a measured angle under the requirement)."""
+
+    def _run(self, drv, events, **kw):
+        ctrl = _Ctrl()
+        orig_move = ctrl.move_to_traj
+        ctrl.move_to_traj = lambda *a, **k: events.append("move") or orig_move(*a, **k)
+        with mock.patch.object(gf, "_wait_motion"), \
+                mock.patch.object(gf, "_move_ready_g",
+                                  side_effect=lambda *a, **k: events.append("ready_home")), \
+                mock.patch.object(gf, "_wait_settle"):
+            rep = {}
+            ok = _execute_grasp(ctrl, drv, GRASP6D, PRE6D, ready_cfg={},
+                                dry_run=False, exec_report=rep, **kw)
+        return ok, rep
+
+    def test_wait_timeout_aborts_at_gate1_before_servo(self):
+        """wait_gripper_open -> False (jaw never reached tol): abort at
+        gate 1 — no servo finger-gap read, no descend, no close."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.wait_result = False
+        ok, rep = self._run(
+            drv, events,
+            pregrasp_adjust_hook=lambda *a, **k: events.append("servo") or None)
+        self.assertFalse(ok)
+        self.assertEqual(rep.get("status"), "gripper_open_failed")
+        self.assertFalse(rep.get("ok"))
+        self.assertEqual(events,
+                         ["open_async", "move", "wait_open", "ready_home", "rest"])
+        self.assertNotIn("servo", events)
+        self.assertNotIn("close", events)
+
+    def test_locked_aborts_even_when_wait_would_pass(self):
+        """A locked jaw reports state IDLE which wait_gripper_open treats
+        as arrived — the explicit gripper_locked check must short-circuit
+        BEFORE waiting, and rest_gripper's lock raise must not crash."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.locked = "encoder jump outside calibrated range"
+        ok, rep = self._run(drv, events)
+        self.assertFalse(ok)
+        self.assertEqual(rep.get("status"), "gripper_open_failed")
+        self.assertEqual(events, ["open_async", "move", "ready_home"])
+        self.assertNotIn("wait_open", events)
+        self.assertNotIn("close", events)
+
+    def test_measured_opening_deficit_aborts(self):
+        """wait returned True but the measured jaw angle sits below the
+        required opening minus tol (e.g. locked mid-travel with the
+        reached flag forced): the gate still refuses the descend — the
+        measured-angle floor is the last word, not the driver's flag."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.meas_pos = 4.60            # < 4.90 - 0.05 required for full open
+        ok, rep = self._run(drv, events)
+        self.assertFalse(ok)
+        self.assertEqual(rep.get("status"), "gripper_open_failed")
+        self.assertEqual(events,
+                         ["open_async", "move", "wait_open", "ready_home", "rest"])
+        self.assertNotIn("close", events)
+
+    def test_partial_jaw_open_uses_scaled_requirement(self):
+        """jaw_open_m scales the required angle through opening_to_angle:
+        a 4.60 rad jaw clears the 0.052 m partial-open bar (~2.83 rad)."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.meas_pos = 4.60
+        ok, rep = self._run(drv, events, jaw_open_m=0.052)
+        self.assertTrue(ok)
+        self.assertIn("close", events)
+        self.assertLess(events.index("wait_open"), events.index("close"))
+        self.assertEqual(events[-1], "ready_home")
+
+    def test_confirmed_full_open_proceeds(self):
+        """Nominal path unchanged: measured 4.89 rad clears 4.90-0.05 and
+        the attempt runs through descend+close to holding."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.meas_pos = 4.89
+        ok, rep = self._run(drv, events)
+        self.assertTrue(ok)
+        self.assertIn("close", events)
+        self.assertLess(events.index("wait_open"), events.index("close"))
+        self.assertEqual(events[-1], "ready_home")
+
+
 if __name__ == "__main__":
     unittest.main()
