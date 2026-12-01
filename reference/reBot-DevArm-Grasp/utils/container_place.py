@@ -485,10 +485,11 @@ def fit_rim_locked_radius(
             weights = np.ones_like(residual)
             huber = abs_r > _HUBER_DELTA_M
             weights[huber] = _HUBER_DELTA_M / abs_r[huber]
-            # Lower horizontal mesh wires belong to the tapered wall, not the
-            # mouth wire; keep them usable for coverage but down-weight them.
-            zfrac = (q[:, 2] - (float(z_rim_hint_m) - _LOCKED_Z_BAND_M)) / (2.0 * _LOCKED_Z_BAND_M)
-            zweight = 0.35 + 0.65 * np.clip(zfrac, 0.0, 1.0)
+            # Lower horizontal mesh wires belong to the tapered wall, while
+            # points above the hint are usually held-object/flying clutter.
+            # Peak the height weight at the rim hint and taper both sides.
+            zfrac = np.abs(q[:, 2] - float(z_rim_hint_m)) / _LOCKED_Z_BAND_M
+            zweight = 0.35 + 0.65 * np.clip(1.0 - zfrac, 0.0, 1.0)
             weights = weights * zweight
             J = np.column_stack([(center[0] - q[:, 0]) / r, (center[1] - q[:, 1]) / r])
             JW = J * weights[:, None]
