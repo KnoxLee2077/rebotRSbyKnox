@@ -34,6 +34,7 @@ from utils.container_place import (  # noqa: E402
     fit_rim_locked_radius,
     parse_container_place_config,
 )
+from utils.scene_3d_ref import backproject_pixels  # noqa: E402
 
 DEFAULT_SCAN_DIR = PROJECT_ROOT / "Log" / "scan_360" / "20261201-163730_pen_holder"
 DEFAULT_AUDIT = REPO_ROOT / "audit-dumps" / "20261201-05_container_rim_offline_audit.md"
@@ -180,13 +181,7 @@ def backproject_depth_base(depth_mm: np.ndarray, K: np.ndarray, T_cam2base: np.n
         return np.empty((0, 3), dtype=np.float64)
     vs, us = np.nonzero(valid)
     z = mm[vs, us].astype(np.float64) * 0.001
-    fx, fy = float(K[0, 0]), float(K[1, 1])
-    cx, cy = float(K[0, 2]), float(K[1, 2])
-    pts_cam = np.stack([(us.astype(np.float64) - cx) * z / fx,
-                        (vs.astype(np.float64) - cy) * z / fy,
-                        z], axis=1)
-    T = np.asarray(T_cam2base, dtype=np.float64)
-    return pts_cam @ T[:3, :3].T + T[:3, 3]
+    return backproject_pixels(vs, us, z, K, T_cam2base, use_rust=False)
 
 
 def rim_error_fields(est: CylinderRimEstimate, ref: CylinderRimEstimate) -> dict[str, Any]:
