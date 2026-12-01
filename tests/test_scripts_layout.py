@@ -30,7 +30,7 @@ CALIB = {
 ANALYSIS = {
     "continuous_obs_report.py", "friction_identify.py",
     "motion_trace_report.py", "offline_candidate_check.py", "payload_gravity_fit.py",
-    "phase4_direct_gate_audit.py", "place_path_shadow_audit.py",
+    "phase4_direct_gate_audit.py", "place_path_shadow_audit.py", "place_session_report.py",
     "profile_cpp_candidates.py", "reach_tilt_sweep.py",
     "scene_3d_nbv.py", "scene_3d_nbv_live.py", "scene_3d_offline_viewer.py", "teach_bias_analysis.py", "teach_report.py",
     "vlm_grasp_advisor_eval.py", "z_track_stats.py",
@@ -148,7 +148,7 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 12, "analysis": 16,
+                             {"calib": 12, "analysis": 17,
                               "checks": 23}[d])
 
     def test_all_moved_compile(self):

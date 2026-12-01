@@ -37,7 +37,7 @@
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
 | `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
 
-## `analysis/`（19 个，离线分析/导出，不触硬件）
+## `analysis/`（17 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -61,6 +61,7 @@
 | `scene_3d_nbv_live.py` | **[真机]** 实时补看核心（NbvHub / LiveNbv / run_embedded_request），**主入口是 `main.py --scene-3d` 的 8766 页**：点物体按 N → 首帧静止抓拍 → 72 个光学视角（左右 30~90°、近俯视~40° 斜视、26~38 cm）按“能看到的未观测体素数”排序（页面可选 俯视近看/斜视/侧绕，默认俯视），逐个试 5 档滚转过门禁（光轴倾角/底板下界/IK/关节位移/直线路径速度）→ 移动 → 第二帧 → 有界刚性 ICP 配准修正（≤15 mm/2°，修正后须复检 PASS）→ 叠加 → 回首帧原位；不碰夹爪。也可单独运行（默认 8775，`--no-motion` 只演算）。 |
 | `scene_3d_offline_viewer.py` | **[selftest]** 20261128-05 实时 3D 桌面建模离线快照回放（`--snapshot`）与 RViz WebGL2 查看器自检（`--selftest`）。 |
 | `place_path_shadow_audit.py` | **[selftest]** 20261130-01 放物路径离线影子审计：规划用三态体素、稀疏轨迹细分、双通道刚性/走廊判定、拉平录包拒签与 SDK 滤波边缘位移诊断（纯离线，不签真实 `right_tray` 通过）。 |
+| `place_session_report.py` | **[selftest]** 20261201-01 放置会话 `Log/place/*/info.json` 汇总、按 P1.3 严格 `reason` 集合输出 Phase 1 判定，以及 `--mark` 写入 `operator.json`。 |
 
 ## `checks/`（37 个，纯离线校验）
 

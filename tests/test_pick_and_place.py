@@ -14,7 +14,9 @@ from __future__ import annotations
 import copy
 import importlib.util
 import io
+import json
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -2554,6 +2556,262 @@ class TestClosedLoopPlace(unittest.TestCase):
             for c in dec.candidates
         ))
         self.assertIsNotNone(plan.T_retract)
+
+
+class TestPlaceRunRecord(unittest.TestCase):
+    """Task book 20261201-01 Phase 0 (T0.1/T0.2/T0.4) — trace marks & Log/place."""
+
+    @staticmethod
+    def _attach_trace(drv: _FakeDriver, *, enabled: bool = True) -> list[tuple[str, dict]]:
+        marks: list[tuple[str, dict]] = []
+        drv._trace = SimpleNamespace(
+            enabled=enabled,
+            mark=lambda seg, **meta: marks.append((str(seg), dict(meta))),
+        )
+        return marks
+
+    @staticmethod
+    def _ok_blended(events: list[tuple]):
+        def _fn(_c, d, T_goal, **kw):
+            events.append(("blended", kw.get("trace_tag")))
+            d.tcp_pose = np.asarray(T_goal, dtype=np.float64).copy()
+            return 0.08
+        return _fn
+
+    @staticmethod
+    def _ok_ptp(events: list[tuple]):
+        def _fn(_c, d, T_goal, **kw):
+            events.append(("ptp", str(kw.get("label", ""))))
+            d.tcp_pose = np.asarray(T_goal, dtype=np.float64).copy()
+            return True
+        return _fn
+
+    @staticmethod
+    def _run_dirs(root: Path) -> list[Path]:
+        place_root = root / "Log" / "place"
+        if not place_root.is_dir():
+            return []
+        return sorted(p for p in place_root.iterdir() if p.is_dir())
+
+    def test_zero_depth_and_none_depth_record_stages_and_images(self) -> None:
+        env = TestClosedLoopPlace()
+        cfg, ready_cfg, state0, zone, T_he, shape, K, grasp_cfg, ctx = env._closed_env()
+
+        # 1a: zero_depth=True -> observe_decision + observe_depth_invalid + observe_depth_mm.png exists
+        with tempfile.TemporaryDirectory() as tmp1:
+            tmp_path1 = Path(tmp1)
+            ctrl1, drv1 = _FakeArmController(running=True), _FakeDriver()
+            marks1 = self._attach_trace(drv1, enabled=True)
+            events1: list[tuple] = []
+            ops1 = env._ops(events1, self._ok_blended(events1), self._ok_ptp(events1))
+            ops1.project_root = tmp_path1
+            res1 = execute_place_sequence(
+                ctrl1, drv1, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops1,
+                wrist_cam=env._cam_for(drv1, T_he, K, shape, zone, zero_depth=True),
+                K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                grasp_context=ctx, log=lambda _s: None,
+            )
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1["reason"], "observe_depth_invalid")
+            self.assertEqual(res1["stage"], "observe_decision")
+            self.assertEqual(drv1.open_count, 0)
+            aborts1 = [m for seg, m in marks1 if seg == "place_abort"]
+            self.assertEqual(len(aborts1), 1)
+            self.assertEqual(aborts1[0]["reason"], "observe_depth_invalid")
+            self.assertEqual(aborts1[0]["stage"], "observe_decision")
+            self.assertEqual(aborts1[0]["arm_state"], "observe_high")
+            dirs1 = self._run_dirs(tmp_path1)
+            self.assertEqual(len(dirs1), 1)
+            info1 = json.loads((dirs1[0] / "info.json").read_text(encoding="utf-8"))
+            self.assertEqual(info1["result"]["stage"], "observe_decision")
+            self.assertEqual(info1["result"]["reason"], "observe_depth_invalid")
+            self.assertTrue((dirs1[0] / "observe_depth_mm.png").is_file())
+
+        # 1b: depth=None -> observe_capture + observe_depth_mm.png does NOT exist
+        with tempfile.TemporaryDirectory() as tmp2:
+            tmp_path2 = Path(tmp2)
+            ctrl2, drv2 = _FakeArmController(running=True), _FakeDriver()
+            marks2 = self._attach_trace(drv2, enabled=True)
+            events2: list[tuple] = []
+            ops2 = env._ops(events2, self._ok_blended(events2), self._ok_ptp(events2))
+            ops2.project_root = tmp_path2
+            cam_none = SimpleNamespace(
+                get_latest_frame=lambda: (np.zeros((shape[0], shape[1], 3), dtype=np.uint8), None),
+            )
+            res2 = execute_place_sequence(
+                ctrl2, drv2, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops2,
+                wrist_cam=cam_none, K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                grasp_context=ctx, log=lambda _s: None,
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["reason"], "observe_depth_invalid")
+            self.assertEqual(res2["stage"], "observe_capture")
+            self.assertEqual(drv2.open_count, 0)
+            dirs2 = self._run_dirs(tmp_path2)
+            self.assertEqual(len(dirs2), 1)
+            info2 = json.loads((dirs2[0] / "info.json").read_text(encoding="utf-8"))
+            self.assertEqual(info2["result"]["stage"], "observe_capture")
+            self.assertFalse((dirs2[0] / "observe_depth_mm.png").exists())
+            self.assertTrue(any(seg == "place_abort" and m["stage"] == "observe_capture" for seg, m in marks2))
+
+    def test_success_records_all_stages_referee_and_marks(self) -> None:
+        env = TestClosedLoopPlace()
+        cfg, ready_cfg, state0, zone, T_he, shape, K, grasp_cfg, ctx = env._closed_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctrl, drv = _FakeArmController(running=True), _FakeDriver()
+            marks = self._attach_trace(drv, enabled=True)
+            events: list[tuple] = []
+            ops = env._ops(events, self._ok_blended(events), self._ok_ptp(events))
+            ops.project_root = tmp_path
+            res = execute_place_sequence(
+                ctrl, drv, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops,
+                wrist_cam=env._cam_for(drv, T_he, K, shape, zone, zero_depth=False),
+                K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                grasp_context=ctx, log=lambda _s: None,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(drv.open_count, 1)
+            dirs = self._run_dirs(tmp_path)
+            self.assertEqual(len(dirs), 1)
+            info = json.loads((dirs[0] / "info.json").read_text(encoding="utf-8"))
+            stages = [s["stage"] for s in info["stages"]]
+            expected_prefix = [
+                "context", "observe_plan", "observe_carry", "observe_capture",
+                "observe_decision", "place_plan", "transfer", "descend", "release",
+            ]
+            for st in expected_prefix:
+                self.assertIn(st, stages)
+            self.assertEqual(stages[-1], "exit")
+            self.assertEqual(stages.index("observe_plan"), 1)
+            self.assertIsNotNone(info["referee"]["win"])
+            self.assertTrue(info["result"]["ok"])
+            self.assertEqual([seg for seg, _ in marks].count("place_observe_decision"), 1)
+            self.assertEqual([seg for seg, _ in marks].count("place_referee"), 1)
+            self.assertTrue((dirs[0] / "observe_color.png").is_file())
+            self.assertTrue((dirs[0] / "observe_depth_mm.png").is_file())
+
+    def test_direct_abort_returns_include_stage_and_place_abort_mark(self) -> None:
+        env = TestClosedLoopPlace()
+        cfg, ready_cfg, state0, zone, T_he, shape, K, grasp_cfg, ctx = env._closed_env()
+
+        # observe_carry_retreat_failed
+        with tempfile.TemporaryDirectory() as tmp1:
+            tmp_path1 = Path(tmp1)
+            ctrl1 = _FakeArmController(running=True)
+            ctrl1.move_traj_ok = False
+            drv1 = _FakeDriver()
+            marks1 = self._attach_trace(drv1, enabled=True)
+            events1: list[tuple] = []
+            ops1 = env._ops(events1, lambda *_a, **_k: None, self._ok_ptp(events1))
+            ops1.lift_ik_check = lambda _c: (np.zeros(6), np.ones(6))
+            ops1.feasible_lift6d = lambda *_a: (0.28, -0.18, 0.12, 0.0, 1.2, -0.5)
+            ops1.project_root = tmp_path1
+            res1 = execute_place_sequence(
+                ctrl1, drv1, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops1,
+                wrist_cam=env._cam_for(drv1, T_he, K, shape, zone),
+                K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                grasp_context=ctx, log=lambda _s: None,
+            )
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1["reason"], "observe_carry_retreat_failed")
+            self.assertEqual(res1["stage"], "observe_carry")
+            ab1 = [m for seg, m in marks1 if seg == "place_abort"]
+            self.assertEqual(len(ab1), 1)
+            self.assertEqual(ab1[0]["stage"], "observe_carry")
+            self.assertEqual(ab1[0]["reason"], "observe_carry_retreat_failed")
+
+        # place_exit_failed
+        with tempfile.TemporaryDirectory() as tmp2:
+            tmp_path2 = Path(tmp2)
+            ctrl2 = _FakeArmController(running=True)
+            ctrl2.move_traj_ok = False
+            drv2 = _FakeDriver()
+            marks2 = self._attach_trace(drv2, enabled=True)
+            events2: list[tuple] = []
+
+            def _blended_no_exit(_c, d, T_goal, **kw):
+                tag = kw.get("trace_tag")
+                events2.append(("blended", tag))
+                if tag == "place_exit_blended":
+                    return None
+                d.tcp_pose = np.asarray(T_goal, dtype=np.float64).copy()
+                return 0.08
+
+            ops2 = env._ops(events2, _blended_no_exit, self._ok_ptp(events2))
+            ops2.project_root = tmp_path2
+            res2 = execute_place_sequence(
+                ctrl2, drv2, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops2,
+                wrist_cam=env._cam_for(drv2, T_he, K, shape, zone),
+                K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                grasp_context=ctx, log=lambda _s: None,
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["reason"], "place_exit_failed")
+            self.assertEqual(res2["stage"], "exit")
+            ab2 = [m for seg, m in marks2 if seg == "place_abort"]
+            self.assertEqual(len(ab2), 1)
+            self.assertEqual(ab2[0]["stage"], "exit")
+            self.assertEqual(ab2[0]["reason"], "place_exit_failed")
+
+    def test_trace_disabled_gate_creates_no_log_dir_or_marks(self) -> None:
+        env = TestClosedLoopPlace()
+        cfg, ready_cfg, state0, zone, T_he, shape, K, grasp_cfg, ctx = env._closed_env()
+        cfg["robot"]["motion_trace"]["enabled"] = True
+
+        for attach_disabled in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ctrl, drv = _FakeArmController(running=True), _FakeDriver()
+                marks: list = []
+                if attach_disabled:
+                    marks = self._attach_trace(drv, enabled=False)
+                events: list[tuple] = []
+                ops = env._ops(events, self._ok_blended(events), self._ok_ptp(events))
+                ops.project_root = tmp_path
+                res = execute_place_sequence(
+                    ctrl, drv, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                    "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops,
+                    wrist_cam=env._cam_for(drv, T_he, K, shape, zone),
+                    K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                    grasp_context=ctx, log=lambda _s: None,
+                )
+                self.assertTrue(res["ok"])
+                self.assertFalse((tmp_path / "Log" / "place").exists())
+                self.assertEqual(marks, [])
+
+    def test_recorder_io_failure_never_breaks_place_result(self) -> None:
+        env = TestClosedLoopPlace()
+        cfg, ready_cfg, state0, zone, T_he, shape, K, grasp_cfg, ctx = env._closed_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            place_root = tmp_path / "Log" / "place"
+            place_root.mkdir(parents=True)
+            os.chmod(place_root, 0o555)
+            try:
+                ctrl, drv = _FakeArmController(running=True), _FakeDriver()
+                self._attach_trace(drv, enabled=True)
+                events: list[tuple] = []
+                ops = env._ops(events, self._ok_blended(events), self._ok_ptp(events))
+                ops.project_root = tmp_path
+                logs: list[str] = []
+                res = execute_place_sequence(
+                    ctrl, drv, ready_cfg, cfg, grasp_cfg, PlaceSessionState(state0.place_cfg),
+                    "green block", holding_at_grasp=True, table_z_m=0.0, ops=ops,
+                    wrist_cam=env._cam_for(drv, T_he, K, shape, zone),
+                    K=K, T_hand_eye=T_he, wrist_image_shape=shape,
+                    grasp_context=ctx, log=logs.append,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(drv.open_count, 1)
+                self.assertTrue(any("[Place][WARN]" in s for s in logs))
+            finally:
+                os.chmod(place_root, 0o755)
 
 
 if __name__ == "__main__":

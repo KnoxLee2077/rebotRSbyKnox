@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -191,6 +193,277 @@ def _motion_nominal_s(T_from: np.ndarray, T_to: np.ndarray, lin_vel: float, min_
     return max(float(min_duration), dist / max(1e-6, float(lin_vel)))
 
 
+def _sanitize_run_token(text: Any, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip()).strip("._")
+    return cleaned or fallback
+
+
+def _json_safe_default(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    return str(obj)
+
+
+class _PlaceRunRecorder:
+    """Best-effort, trace-gated session recorder for Log/place/<stamp>_*/."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        project_root: Path,
+        class_name: str,
+        scan_mode: str,
+        holding_at_grasp: bool,
+        table_z_m: float,
+        dry_run: bool,
+        grasp_context: Optional[PlaceGraspContext],
+        t0_mono: float,
+        log: Callable[[str], None],
+    ) -> None:
+        self.enabled = bool(enabled)
+        self._project_root = Path(project_root)
+        self._t0_mono = float(t0_mono)
+        self._log = log
+        self._stamp = time.strftime("%Y%m%d-%H%M%S")
+        self._t_start_wall = time.time()
+        self._class_name = str(class_name)
+        self._zone = ""
+        self._slot_index: Optional[int] = None
+        self._slot_count_before: Optional[int] = None
+        self._scan_mode = str(scan_mode)
+        self._holding_at_grasp = bool(holding_at_grasp)
+        self._table_z_m = float(table_z_m)
+        self._dry_run = bool(dry_run)
+        self._grasp_context = None
+        if grasp_context is not None:
+            self._grasp_context = {
+                "grasp_tilt_deg": grasp_context.grasp_tilt_deg,
+                "grasp_z_m": grasp_context.grasp_z_m,
+                "live_table_z_m": grasp_context.live_table_z_m,
+                "jaw_width_m": grasp_context.jaw_width_m,
+                "object_length_m": grasp_context.object_length_m,
+                "final_grasp6d": (
+                    None if grasp_context.final_grasp6d is None
+                    else [float(v) for v in grasp_context.final_grasp6d]
+                ),
+                "q_grasp": (
+                    None if grasp_context.q_grasp is None
+                    else [float(v) for v in grasp_context.q_grasp]
+                ),
+            }
+        self._stages: list[dict[str, Any]] = []
+        self._observe: dict[str, Any] = {
+            "n_candidates": 0,
+            "n_feasible": 0,
+            "hit_idx": None,
+            "hit_path": None,
+            "backoff_m": None,
+            "tcp_z_m": None,
+            "T_cam2base": None,
+            "depth_valid_frac": None,
+        }
+        self._decision: Optional[dict[str, Any]] = None
+        self._referee: Optional[dict[str, Any]] = None
+        self._result: Optional[dict[str, Any]] = None
+        self._obs_color: Optional[np.ndarray] = None
+        self._obs_depth: Optional[np.ndarray] = None
+        self.run_dir: Optional[Path] = None
+
+    def set_route(self, *, zone: str, slot_index: Optional[int], slot_count_before: Optional[int]) -> None:
+        if not self.enabled:
+            return
+        self._zone = str(zone)
+        self._slot_index = slot_index
+        self._slot_count_before = slot_count_before
+
+    def stage(self, stage: str, *, arm_state: str = "", ok: Optional[bool] = True, note: str = "") -> None:
+        if not self.enabled:
+            return
+        self._stages.append({
+            "stage": str(stage),
+            "t_s": round(max(0.0, time.monotonic() - self._t0_mono), 4),
+            "arm_state": str(arm_state),
+            "ok": ok,
+            "note": str(note),
+        })
+
+    def fail_stage(self, stage: str, *, arm_state: str = "", reason: str = "") -> None:
+        if not self.enabled:
+            return
+        if self._stages and self._stages[-1]["stage"] == str(stage):
+            self._stages[-1]["ok"] = False
+            self._stages[-1]["arm_state"] = str(arm_state)
+            self._stages[-1]["note"] = str(reason)
+        else:
+            self.stage(stage, arm_state=arm_state, ok=False, note=reason)
+
+    def set_observe_candidates(self, *, n_candidates: int, n_feasible: int) -> None:
+        if not self.enabled:
+            return
+        self._observe["n_candidates"] = int(n_candidates)
+        self._observe["n_feasible"] = int(n_feasible)
+
+    def set_observe_hit(self, *, hit_idx: int, hit_path: str, backoff_m: float, tcp_z_m: float) -> None:
+        if not self.enabled:
+            return
+        self._observe["hit_idx"] = int(hit_idx)
+        self._observe["hit_path"] = str(hit_path)
+        self._observe["backoff_m"] = float(backoff_m)
+        self._observe["tcp_z_m"] = float(tcp_z_m)
+
+    def set_observe_capture(
+        self,
+        *,
+        color_bgr: Optional[np.ndarray],
+        depth_mm: Optional[np.ndarray],
+        T_cam2base: Optional[np.ndarray],
+        depth_valid_frac: Optional[float],
+    ) -> None:
+        if not self.enabled:
+            return
+        self._obs_color = None if color_bgr is None else np.asarray(color_bgr).copy()
+        self._obs_depth = None if depth_mm is None else np.asarray(depth_mm).copy()
+        self._observe["T_cam2base"] = None if T_cam2base is None else np.asarray(T_cam2base, dtype=np.float64).tolist()
+        self._observe["depth_valid_frac"] = None if depth_valid_frac is None else round(float(depth_valid_frac), 4)
+
+    def set_decision(self, decision: Any) -> None:
+        if not self.enabled or decision is None:
+            return
+        self._decision = {
+            "ok": bool(decision.ok),
+            "reason": str(decision.reason),
+            "z_surface_m": decision.z_surface_m,
+            "plane_tilt_deg": float(decision.plane_tilt_deg),
+            "coverage": float(decision.coverage),
+            "occupied_frac": float(decision.occupied_frac),
+            "n_candidates": len(decision.candidates or ()),
+        }
+
+    def set_referee(self, ref_stats: dict[str, Any], plan: Any) -> None:
+        if not self.enabled:
+            return
+        win = None
+        if plan is not None and getattr(plan, "ok", False):
+            rm = plan.referee_metrics or {}
+            win = {
+                "slot_xy_m": [float(plan.slot_xy_m[0]), float(plan.slot_xy_m[1])],
+                "yaw_deg": round(math.degrees(float(plan.yaw_rad)), 2),
+                "tilt_deg": round(float(plan.tilt_deg), 2),
+                "margin_deg": rm.get("margin_deg"),
+                "sv_min": rm.get("sv_min"),
+                "table_clear_m": rm.get("table_clear_m"),
+                "z_rel_m": plan.z_rel_m,
+                "surface_z_m": plan.surface_z_m,
+            }
+        self._referee = {
+            "checked": int((ref_stats or {}).get("checked", 0)),
+            "ik_ok": int((ref_stats or {}).get("ik_ok", 0)),
+            "kept": int((ref_stats or {}).get("kept", 0)),
+            "reject_reasons": dict((ref_stats or {}).get("reject_reasons") or {}),
+            "win": win,
+        }
+
+    def set_result(self, res: Optional[dict[str, Any]], *, exc: Optional[BaseException] = None) -> None:
+        if not self.enabled:
+            return
+        elapsed = round(max(0.0, time.monotonic() - self._t0_mono), 3)
+        last_stage = self._stages[-1]["stage"] if self._stages else "context"
+        if exc is not None:
+            self._result = {
+                "ok": False,
+                "reason": type(exc).__name__,
+                "stage": last_stage,
+                "held_low": bool(self._holding_at_grasp),
+                "returned_ready": False,
+                "elapsed_s": elapsed,
+                "exception": f"{type(exc).__name__}: {exc}",
+            }
+            return
+        res_d = res or {}
+        ok = bool(res_d.get("ok", False))
+        self._result = {
+            "ok": ok,
+            "reason": str(res_d.get("reason") or ("ok" if ok else "unknown")),
+            "stage": str(res_d.get("stage") or ("done" if ok else last_stage)),
+            "held_low": bool(res_d.get("held_low", False)),
+            "returned_ready": res_d.get("returned_ready"),
+            "elapsed_s": round(float(res_d.get("elapsed_s", elapsed)), 3),
+        }
+
+    def flush(self) -> Optional[Path]:
+        if not self.enabled:
+            return None
+        try:
+            place_root = self._project_root / "Log" / "place"
+            place_root.mkdir(parents=True, exist_ok=True)
+            cls_tok = _sanitize_run_token(self._class_name, "item")
+            zone_tok = _sanitize_run_token(self._zone, "unknown")
+            slot_tok = "snone" if self._slot_index is None else f"s{int(self._slot_index)}"
+            base_name = f"{self._stamp}_{cls_tok}_{zone_tok}_{slot_tok}"
+            run_dir = place_root / base_name
+            suffix = 1
+            while run_dir.exists():
+                run_dir = place_root / f"{base_name}_{suffix}"
+                suffix += 1
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            payload = {
+                "schema": "place_run/1",
+                "kind": "place",
+                "stamp": self._stamp,
+                "t_start_wall": self._t_start_wall,
+                "t_end_wall": time.time(),
+                "class_name": self._class_name,
+                "zone": self._zone,
+                "slot_index": self._slot_index,
+                "slot_count_before": self._slot_count_before,
+                "scan_mode": self._scan_mode,
+                "holding_at_grasp": self._holding_at_grasp,
+                "table_z_m": self._table_z_m,
+                "dry_run": self._dry_run,
+                "grasp_context": self._grasp_context,
+                "stages": self._stages,
+                "observe": self._observe,
+                "decision": self._decision,
+                "referee": self._referee,
+                "result": self._result,
+            }
+            info_path = run_dir / "info.json"
+            tmp_json = run_dir / "info.json.tmp"
+            tmp_json.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2, default=_json_safe_default),
+                encoding="utf-8",
+            )
+            os.replace(tmp_json, info_path)
+
+            if self._obs_color is not None:
+                tmp_c = run_dir / "observe_color.tmp.png"
+                if cv2.imwrite(str(tmp_c), np.asarray(self._obs_color)):
+                    os.replace(tmp_c, run_dir / "observe_color.png")
+            if self._obs_depth is not None:
+                d_arr = np.asarray(self._obs_depth)
+                if d_arr.dtype != np.uint16:
+                    d_arr = np.clip(
+                        np.nan_to_num(d_arr, nan=0.0, posinf=0.0, neginf=0.0), 0, 65535
+                    ).astype(np.uint16)
+                tmp_d = run_dir / "observe_depth_mm.tmp.png"
+                if cv2.imwrite(str(tmp_d), d_arr):
+                    os.replace(tmp_d, run_dir / "observe_depth_mm.png")
+
+            self.run_dir = run_dir
+            return run_dir
+        except Exception as exc:
+            self._log(f"[Place][WARN] 会话日志写入失败（{exc}）")
+            return None
+
+
 def _execute_closed_loop_place_sequence(
     controller: Any,
     grasp_driver: Any,
@@ -214,6 +487,7 @@ def _execute_closed_loop_place_sequence(
     grasp_context: PlaceGraspContext,
     log: Callable[[str], None],
     t0: float,
+    run_log: Any = None,
 ) -> dict[str, Any]:
     """Wrist-observed closed-loop placement sequence (L4 orchestration)."""
     pcfg = place_state.place_cfg
@@ -229,8 +503,23 @@ def _execute_closed_loop_place_sequence(
     mjk = get_max_joint_jerk(cfg)
 
     arm_state = "grasp_low" if holding_at_grasp else "ready"
+    if run_log is not None and (not run_log._stages or run_log._stages[-1]["stage"] != "context"):
+        run_log.stage("context", arm_state=arm_state)
 
     def _abort(reason: str, *, stage: str) -> dict[str, Any]:
+        _trace_mark(
+            grasp_driver,
+            "place_abort",
+            reason=str(reason),
+            stage=str(stage),
+            arm_state=str(arm_state),
+            holding_at_grasp=bool(holding_at_grasp),
+            zone=zone.name,
+            slot_index=int(slot_idx),
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+        if run_log is not None:
+            run_log.fail_stage(stage, arm_state=arm_state, reason=reason)
         log(f"[Place][WARN] 闭环放置中止（{reason}, stage={stage}），不松爪，携物安全退回 ready")
         ret_ok = True
         if arm_state == "ready":
@@ -251,7 +540,7 @@ def _execute_closed_loop_place_sequence(
                 table_z_m, j1lead_cfg, ops, log=log,
             )
         return {
-            "ok": False, "reason": reason, "zone": zone.name, "slot_index": slot_idx,
+            "ok": False, "reason": reason, "stage": stage, "zone": zone.name, "slot_index": slot_idx,
             "held_low": not ret_ok, "returned_ready": ret_ok, "closed_loop": True,
         }
 
@@ -319,6 +608,8 @@ def _execute_closed_loop_place_sequence(
         if q_arr.size >= 6:
             q_grasp_ctx = tuple(float(v) for v in q_arr[:6])
 
+    if run_log is not None:
+        run_log.stage("observe_plan", arm_state=arm_state)
     obs_candidates = solve_place_observe_candidates(
         zone,
         surface_z_m=surface_hint,
@@ -346,6 +637,8 @@ def _execute_closed_loop_place_sequence(
             qsol = ik_check(cand.T_tcp, q_now) if (ik_check is not None and q_now is not None) else np.zeros(6, dtype=np.float64)
         if qsol is not None:
             feasible_obs.append((cand, np.asarray(qsol, dtype=np.float64).reshape(-1)[:6]))
+    if run_log is not None:
+        run_log.set_observe_candidates(n_candidates=len(obs_candidates), n_feasible=len(feasible_obs))
     if not feasible_obs:
         return _abort("observe_ik_failed", stage="observe_plan")
 
@@ -355,6 +648,8 @@ def _execute_closed_loop_place_sequence(
     q_observe = None
     obs_sel = None
     try:
+        if run_log is not None:
+            run_log.stage("observe_carry", arm_state=arm_state)
         estop_ctx_fn(f"Place: observe {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_observe_carry")
         arrived = False
@@ -375,6 +670,11 @@ def _execute_closed_loop_place_sequence(
                     q_observe = q_cand
                     obs_sel = cand
                     arrived = True
+                    if run_log is not None:
+                        run_log.set_observe_hit(
+                            hit_idx=idx, hit_path="blended",
+                            backoff_m=float(cand.backoff_m), tcp_z_m=float(cand.tcp_z_m),
+                        )
                     log(f"[Place] 抓后直飞观察位命中候选 #{idx + 1}/{len(feasible_obs)}")
                     break
 
@@ -384,10 +684,19 @@ def _execute_closed_loop_place_sequence(
                     controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
                     table_z_m, j1lead_cfg, ops, log=log,
                 ):
+                    _trace_mark(
+                        grasp_driver, "place_abort",
+                        reason="observe_carry_retreat_failed", stage="observe_carry",
+                        arm_state=arm_state, holding_at_grasp=bool(holding_at_grasp),
+                        zone=zone.name, slot_index=int(slot_idx),
+                        elapsed_s=round(time.monotonic() - t0, 3),
+                    )
+                    if run_log is not None:
+                        run_log.fail_stage("observe_carry", arm_state=arm_state, reason="observe_carry_retreat_failed")
                     return {
-                        "ok": False, "reason": "observe_carry_retreat_failed", "zone": zone.name,
-                        "slot_index": slot_idx, "held_low": True, "returned_ready": False,
-                        "closed_loop": True,
+                        "ok": False, "reason": "observe_carry_retreat_failed", "stage": "observe_carry",
+                        "zone": zone.name, "slot_index": slot_idx, "held_low": True,
+                        "returned_ready": False, "closed_loop": True,
                     }
                 arm_state = "ready"
             carry_mjv = _scale_limit(mjv, pcfg.carry_vel_scale)
@@ -411,6 +720,11 @@ def _execute_closed_loop_place_sequence(
                     q_observe = q_cand
                     obs_sel = cand
                     arrived = True
+                    if run_log is not None:
+                        run_log.set_observe_hit(
+                            hit_idx=idx, hit_path="ptp",
+                            backoff_m=float(cand.backoff_m), tcp_z_m=float(cand.tcp_z_m),
+                        )
                     log(f"[Place] 退回 ready 后 PTP 观察位命中候选 #{idx + 1}/{len(feasible_obs)}")
                     break
             if not arrived:
@@ -426,6 +740,11 @@ def _execute_closed_loop_place_sequence(
                         q_observe = q_cand
                         obs_sel = cand
                         arrived = True
+                        if run_log is not None:
+                            run_log.set_observe_hit(
+                                hit_idx=idx, hit_path="cartesian",
+                                backoff_m=float(cand.backoff_m), tcp_z_m=float(cand.tcp_z_m),
+                            )
                         log(f"[Place] 退回 ready 后 Cartesian 观察位命中候选 #{idx + 1}/{min(3, len(feasible_obs))}")
                         break
         if arrived:
@@ -434,14 +753,28 @@ def _execute_closed_loop_place_sequence(
             return _abort("observe_carry_failed", stage="observe_carry")
 
         # The only deliberate full stop before release: measured-still + fresh frame.
+        if run_log is not None:
+            run_log.stage("observe_capture", arm_state=arm_state)
         _wait_observe_still(ops, grasp_driver, max(0.08, float(pcfg.pre_place_settle_s)))
         _trace_mark(grasp_driver, "place_observe_snapshot")
         color_bgr, depth_mm = _read_latest_wrist_frame(wrist_cam)
         if depth_mm is None:
+            if run_log is not None:
+                run_log.set_observe_capture(
+                    color_bgr=color_bgr, depth_mm=None, T_cam2base=None, depth_valid_frac=0.0,
+                )
             return _abort("observe_depth_invalid", stage="observe_capture")
         T_tcp_actual = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64)
         T_cam2base = compose_cam_to_base_transform(T_tcp_actual, np.asarray(T_hand_eye, dtype=np.float64), cfg)
+        if run_log is not None:
+            d_arr = np.asarray(depth_mm)
+            dvf = float(np.count_nonzero(np.isfinite(d_arr) & (d_arr > 0))) / float(d_arr.size) if d_arr.size > 0 else 0.0
+            run_log.set_observe_capture(
+                color_bgr=color_bgr, depth_mm=depth_mm, T_cam2base=T_cam2base, depth_valid_frac=dvf,
+            )
 
+        if run_log is not None:
+            run_log.stage("observe_decision", arm_state=arm_state)
         att_cfg_raw = (grasp_cfg or {}).get("attitude_select") or {}
         ik_cfg_raw = (grasp_cfg or {}).get("ik_candidates") or {}
         finger_half = float(
@@ -463,6 +796,19 @@ def _execute_closed_loop_place_sequence(
             finger_half_thickness_m=finger_half,
             open_xy_m=open_xy,
         )
+        _trace_mark(
+            grasp_driver,
+            "place_observe_decision",
+            ok=bool(decision.ok),
+            reason=str(decision.reason),
+            z_surface_m=None if decision.z_surface_m is None else round(float(decision.z_surface_m), 5),
+            plane_tilt_deg=round(float(decision.plane_tilt_deg), 2),
+            coverage=round(float(decision.coverage), 4),
+            occupied_frac=round(float(decision.occupied_frac), 4),
+            n_candidates=len(decision.candidates),
+        )
+        if run_log is not None:
+            run_log.set_decision(decision)
         z_surf_txt = "None" if decision.z_surface_m is None else f"{decision.z_surface_m:+.4f}m"
         log(
             f"[Place][Obs] ok={decision.ok} reason={decision.reason} "
@@ -472,6 +818,8 @@ def _execute_closed_loop_place_sequence(
         if not decision.ok or not decision.candidates or decision.z_surface_m is None:
             return _abort(decision.reason or "no_free_slot", stage="observe_decision")
 
+        if run_log is not None:
+            run_log.stage("place_plan", arm_state=arm_state)
         try:
             q_at_obs = read_q_fn(controller)
         except Exception:
@@ -495,6 +843,21 @@ def _execute_closed_loop_place_sequence(
         ref_reasons = ref_stats.get("reject_reasons") or {}
         if plan is not None and plan.ok:
             rm = plan.referee_metrics or {}
+            _trace_mark(
+                grasp_driver,
+                "place_referee",
+                ok=True,
+                checked=int(ref_stats.get("checked", 0)),
+                ik_ok=int(ref_stats.get("ik_ok", 0)),
+                kept=int(ref_stats.get("kept", 0)),
+                reject_reasons=dict(ref_reasons),
+                win_yaw_deg=round(math.degrees(float(plan.yaw_rad)), 2),
+                margin_deg=rm.get("margin_deg"),
+                table_clear_m=rm.get("table_clear_m"),
+                referee_score=round(float(plan.referee_score), 4),
+            )
+            if run_log is not None:
+                run_log.set_referee(ref_stats, plan)
             log(
                 f"[Place][Ref] checked={ref_stats.get('checked', 0)} ik_ok={ref_stats.get('ik_ok', 0)} "
                 f"kept={ref_stats.get('kept', 0)} win_yaw={math.degrees(plan.yaw_rad):+.0f}° "
@@ -503,6 +866,17 @@ def _execute_closed_loop_place_sequence(
             )
             chosen_xy = plan.slot_xy_m
         else:
+            _trace_mark(
+                grasp_driver,
+                "place_referee",
+                ok=False,
+                checked=int(ref_stats.get("checked", 0)),
+                ik_ok=int(ref_stats.get("ik_ok", 0)),
+                kept=int(ref_stats.get("kept", 0)),
+                reject_reasons=dict(ref_reasons),
+            )
+            if run_log is not None:
+                run_log.set_referee(ref_stats, plan)
             post_ik_keys = ("table_clearance", "margin_deg", "singular_sv")
             post_ik_reasons = {k: v for k, v in ref_reasons.items() if k in post_ik_keys}
             pick_from = post_ik_reasons or ref_reasons
@@ -516,6 +890,8 @@ def _execute_closed_loop_place_sequence(
         z_surf_local = float(plan.surface_z_m if plan.surface_z_m is not None else decision.z_surface_m)
 
         # Observation -> pre-place: joint-space PTP preferred, with non-creeping fallback.
+        if run_log is not None:
+            run_log.stage("transfer", arm_state=arm_state)
         estop_ctx_fn(f"Place: transfer {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_transfer_pre")
         T_cur = T_observe
@@ -538,6 +914,8 @@ def _execute_closed_loop_place_sequence(
         arm_state = "observe_high"
 
         # Pre-place -> place: compact, straight-enough joint-space descent.
+        if run_log is not None:
+            run_log.stage("descend", arm_state=arm_state)
         wait_settle_fn(float(pcfg.pre_place_settle_s))
         estop_ctx_fn(f"Place: descend {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_descend")
@@ -570,6 +948,8 @@ def _execute_closed_loop_place_sequence(
             return _abort("place_descend_failed", stage="descend")
         arm_state = "place_low"
 
+        if run_log is not None:
+            run_log.stage("release", arm_state=arm_state)
         wait_settle_fn(float(pcfg.place_settle_s))
         estop_ctx_fn(f"Place: release {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_release")
@@ -577,6 +957,8 @@ def _execute_closed_loop_place_sequence(
         wait_settle_fn(float(pcfg.release_settle_s))
 
         if plan.T_retract is not None:
+            if run_log is not None:
+                run_log.stage("retract", arm_state=arm_state)
             estop_ctx_fn(f"Place: retract {zone.name}#{slot_idx}")
             _trace_mark(grasp_driver, "place_retract")
             r6d = mat4_to_pose6d(plan.T_retract)
@@ -587,6 +969,8 @@ def _execute_closed_loop_place_sequence(
             else:
                 log("[Place][WARN] 侧放退刀失败，尝试直接高位退出（物体已释放，不再夹取）")
 
+        if run_log is not None:
+            run_log.stage("exit", arm_state=arm_state)
         estop_ctx_fn(f"Place: exit {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_exit")
         T_ready = _ready_T(ready_cfg)
@@ -608,10 +992,19 @@ def _execute_closed_loop_place_sequence(
                 wait_motion_fn(controller, dur_x)
                 move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
             else:
+                _trace_mark(
+                    grasp_driver, "place_abort",
+                    reason="place_exit_failed", stage="exit",
+                    arm_state=arm_state, holding_at_grasp=bool(holding_at_grasp),
+                    zone=zone.name, slot_index=int(slot_idx),
+                    elapsed_s=round(time.monotonic() - t0, 3),
+                )
+                if run_log is not None:
+                    run_log.fail_stage("exit", arm_state=arm_state, reason="place_exit_failed")
                 return {
-                    "ok": False, "reason": "place_exit_failed", "zone": zone.name,
-                    "slot_index": slot_idx, "held_low": False, "returned_ready": False,
-                    "closed_loop": True,
+                    "ok": False, "reason": "place_exit_failed", "stage": "exit",
+                    "zone": zone.name, "slot_index": slot_idx, "held_low": False,
+                    "returned_ready": False, "closed_loop": True,
                 }
 
         place_state.slot_counts[zone.name] = cur_cnt + 1
@@ -659,7 +1052,7 @@ def _execute_closed_loop_place_sequence(
         estop_ctx_fn("idle (live view)")
 
 
-def execute_place_sequence(
+def _execute_place_sequence_impl(
     controller: Any,
     grasp_driver: Any,
     ready_cfg: dict[str, Any],
@@ -679,13 +1072,10 @@ def execute_place_sequence(
     wrist_image_shape: Optional[tuple[int, int]] = None,
     grasp_context: Optional[PlaceGraspContext] = None,
     log: Callable[[str], None] = print,
+    run_log: Any = None,
 ) -> dict[str, Any]:
-    """Execute Tier-1 Pick-and-Place transfer, controlled release, and tray exit.
-
-    Never opens the gripper on any planning, carry, or descent failure; safely
-    carries the held item back to ``ready`` instead.
-    """
-    t0 = time.monotonic()
+    """Internal implementation of execute_place_sequence with optional session recorder."""
+    t0 = float(run_log._t0_mono) if run_log is not None else time.monotonic()
     pcfg = place_state.place_cfg
     estop_ctx_fn = getattr(ops, "estop_ctx", _estop_ctx)
     blended_fn = getattr(ops, "blended_lift_to_pose", _blended_lift_to_pose)
@@ -696,6 +1086,10 @@ def execute_place_sequence(
     wait_settle_fn = getattr(ops, "wait_settle", _wait_settle)
     read_q_fn = getattr(ops, "read_arm_joint_positions", _read_arm_joint_positions)
 
+    arm_state0 = "grasp_low" if holding_at_grasp else "ready"
+    if run_log is not None:
+        run_log.stage("context", arm_state=arm_state0)
+
     zone = route_drop_zone(
         class_name,
         place_state.active_zones,
@@ -705,6 +1099,16 @@ def execute_place_sequence(
     cap = max(1, int(zone.grid_shape[0]) * int(zone.grid_shape[1]))
     cur_cnt = int(place_state.slot_counts.get(zone.name, 0))
     if cur_cnt >= cap and pcfg.slot_overflow_policy == "stop":
+        if run_log is not None:
+            run_log.set_route(zone=zone.name, slot_index=cur_cnt, slot_count_before=cur_cnt)
+        _trace_mark(
+            grasp_driver, "place_abort",
+            reason="tray_full", stage="context", arm_state=arm_state0,
+            holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+            slot_index=int(cur_cnt), elapsed_s=round(time.monotonic() - t0, 3),
+        )
+        if run_log is not None:
+            run_log.fail_stage("context", arm_state=arm_state0, reason="tray_full")
         log(f"[Place][WARN] 托盘 {zone.name} 已满 ({cur_cnt}/{cap})，携物退回 ready，按 U 手动松爪")
         ret_ok = True
         if holding_at_grasp and not dry_run:
@@ -713,11 +1117,13 @@ def execute_place_sequence(
                 table_z_m, j1lead_cfg, ops, log=log,
             )
         return {
-            "ok": False, "reason": "tray_full", "zone": zone.name,
+            "ok": False, "reason": "tray_full", "stage": "context", "zone": zone.name,
             "slot_index": cur_cnt, "held_low": not ret_ok, "returned_ready": ret_ok,
         }
 
     slot_idx = cur_cnt % cap
+    if run_log is not None:
+        run_log.set_route(zone=zone.name, slot_index=slot_idx, slot_count_before=cur_cnt)
     closed_inputs = (wrist_cam is not None, K is not None, T_hand_eye is not None, grasp_context is not None)
     if pcfg.closed_loop.enabled and all(closed_inputs) and not dry_run:
         img_shape = wrist_image_shape
@@ -736,9 +1142,17 @@ def execute_place_sequence(
             wrist_cam=wrist_cam, K=np.asarray(K, dtype=np.float64),
             T_hand_eye=np.asarray(T_hand_eye, dtype=np.float64),
             wrist_image_shape=(int(img_shape[0]), int(img_shape[1])),
-            grasp_context=grasp_context, log=log, t0=t0,
+            grasp_context=grasp_context, log=log, t0=t0, run_log=run_log,
         )
     if pcfg.closed_loop.enabled and any(closed_inputs) and not dry_run:
+        _trace_mark(
+            grasp_driver, "place_abort",
+            reason="missing_closed_loop_inputs", stage="context", arm_state=arm_state0,
+            holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+            slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+        )
+        if run_log is not None:
+            run_log.fail_stage("context", arm_state=arm_state0, reason="missing_closed_loop_inputs")
         log("[Place][WARN] 闭环放置输入不完整（相机/K/手眼/抓取上下文），拒绝盲放")
         ret_ok = True
         if holding_at_grasp:
@@ -747,10 +1161,12 @@ def execute_place_sequence(
                 table_z_m, j1lead_cfg, ops, log=log,
             )
         return {
-            "ok": False, "reason": "missing_closed_loop_inputs", "zone": zone.name,
+            "ok": False, "reason": "missing_closed_loop_inputs", "stage": "context", "zone": zone.name,
             "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
         }
 
+    if run_log is not None:
+        run_log.stage("place_plan", arm_state=arm_state0)
     ik_check = getattr(ops, "ik_check", None)
     q_seed_base = None
     if ik_check is None and hasattr(controller, "_model") and getattr(controller, "_running", False):
@@ -778,13 +1194,24 @@ def execute_place_sequence(
             f"z_pre={plan.T_pre_place[2, 3]:.3f} z_place={plan.T_place[2, 3]:.3f} "
             f"tilt={plan.tilt_deg:.0f}deg ok={plan.ok} ({plan.reason})"
         )
-        return {
+        out_dry: dict[str, Any] = {
             "ok": bool(plan.ok), "dry_run": True, "zone": zone.name,
             "slot_index": slot_idx, "slot_xy_m": plan.slot_xy_m,
             "tilt_deg": plan.tilt_deg, "reason": plan.reason, "held_low": False,
         }
+        if not plan.ok:
+            out_dry["stage"] = "place_plan"
+        return out_dry
 
     if not plan.ok:
+        _trace_mark(
+            grasp_driver, "place_abort",
+            reason=str(plan.reason), stage="place_plan", arm_state=arm_state0,
+            holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+            slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+        )
+        if run_log is not None:
+            run_log.fail_stage("place_plan", arm_state=arm_state0, reason=str(plan.reason))
         log(f"[Place][WARN] 托盘不可达（{plan.reason}），已携物退回 ready，按 U 手动松爪")
         ret_ok = True
         if holding_at_grasp:
@@ -793,7 +1220,7 @@ def execute_place_sequence(
                 table_z_m, j1lead_cfg, ops, log=log,
             )
         return {
-            "ok": False, "reason": plan.reason, "zone": zone.name,
+            "ok": False, "reason": plan.reason, "stage": "place_plan", "zone": zone.name,
             "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
         }
 
@@ -805,6 +1232,8 @@ def execute_place_sequence(
 
     try:
         # Step 1: carry to T_pre_place
+        if run_log is not None:
+            run_log.stage("transfer", arm_state=arm_state0)
         estop_ctx_fn(f"Place: carry to {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_carry")
         carried = False
@@ -827,9 +1256,18 @@ def execute_place_sequence(
                     controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
                     table_z_m, j1lead_cfg, ops, log=log,
                 ):
+                    _trace_mark(
+                        grasp_driver, "place_abort",
+                        reason="carry_retreat_failed", stage="transfer", arm_state="grasp_low",
+                        holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+                        slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+                    )
+                    if run_log is not None:
+                        run_log.fail_stage("transfer", arm_state="grasp_low", reason="carry_retreat_failed")
                     return {
-                        "ok": False, "reason": "carry_retreat_failed", "zone": zone.name,
-                        "slot_index": slot_idx, "held_low": True, "returned_ready": False,
+                        "ok": False, "reason": "carry_retreat_failed", "stage": "transfer",
+                        "zone": zone.name, "slot_index": slot_idx,
+                        "held_low": True, "returned_ready": False,
                     }
             carry_mjv = _scale_limit(mjv, pcfg.carry_vel_scale)
             carry_mjk = _scale_limit(mjk, pcfg.carry_vel_scale)
@@ -864,14 +1302,24 @@ def execute_place_sequence(
                     carried = True
 
         if not carried:
+            _trace_mark(
+                grasp_driver, "place_abort",
+                reason="carry_failed", stage="transfer", arm_state="ready",
+                holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+                slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+            )
+            if run_log is not None:
+                run_log.fail_stage("transfer", arm_state="ready", reason="carry_failed")
             log(f"[Place][WARN] 移载至托盘 {zone.name} 失败，已携物退回 ready，按 U 手动松爪")
             move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
             return {
-                "ok": False, "reason": "carry_failed", "zone": zone.name,
+                "ok": False, "reason": "carry_failed", "stage": "transfer", "zone": zone.name,
                 "slot_index": slot_idx, "held_low": False, "returned_ready": True,
             }
 
         # Step 2: controlled vertical descend T_pre_place -> T_place
+        if run_log is not None:
+            run_log.stage("descend", arm_state="observe_high")
         wait_settle_fn(pcfg.pre_place_settle_s)
         estop_ctx_fn(f"Place: descend {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_descend")
@@ -893,6 +1341,14 @@ def execute_place_sequence(
                 descended = True
 
         if not descended:
+            _trace_mark(
+                grasp_driver, "place_abort",
+                reason="place_descend_failed", stage="descend", arm_state="observe_high",
+                holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+                slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+            )
+            if run_log is not None:
+                run_log.fail_stage("descend", arm_state="observe_high", reason="place_descend_failed")
             log(f"[Place][WARN] 下放至 {zone.name} 失败，不松爪，抬升退回 ready")
             if controller.move_to_traj(*pre6d, duration=0.8):
                 wait_motion_fn(controller, 0.8)
@@ -901,19 +1357,23 @@ def execute_place_sequence(
                 table_z_m, j1lead_cfg, ops, log=log,
             )
             return {
-                "ok": False, "reason": "place_descend_failed", "zone": zone.name,
+                "ok": False, "reason": "place_descend_failed", "stage": "descend", "zone": zone.name,
                 "slot_index": slot_idx, "held_low": not ret_ok, "returned_ready": ret_ok,
             }
 
         wait_settle_fn(pcfg.place_settle_s)
 
         # Step 3: release gripper
+        if run_log is not None:
+            run_log.stage("release", arm_state="place_low")
         estop_ctx_fn(f"Place: release {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_release")
         grasp_driver.open_gripper()
         wait_settle_fn(pcfg.release_settle_s)
 
         # Step 4: vertical exit above tray wall + blended return to ready
+        if run_log is not None:
+            run_log.stage("exit", arm_state="place_low")
         estop_ctx_fn(f"Place: exit {zone.name}#{slot_idx}")
         _trace_mark(grasp_driver, "place_exit")
         T_ready = _ready_T(ready_cfg)
@@ -929,9 +1389,17 @@ def execute_place_sequence(
         )
         if dz_exit is None:
             if not controller.move_to_traj(*exit6d, duration=0.8):
+                _trace_mark(
+                    grasp_driver, "place_abort",
+                    reason="place_exit_failed", stage="exit", arm_state="place_low",
+                    holding_at_grasp=bool(holding_at_grasp), zone=zone.name,
+                    slot_index=int(slot_idx), elapsed_s=round(time.monotonic() - t0, 3),
+                )
+                if run_log is not None:
+                    run_log.fail_stage("exit", arm_state="place_low", reason="place_exit_failed")
                 log(f"[Place][WARN] 越壁抬升失败，保持当前构型")
                 return {
-                    "ok": False, "reason": "place_exit_failed", "zone": zone.name,
+                    "ok": False, "reason": "place_exit_failed", "stage": "exit", "zone": zone.name,
                     "slot_index": slot_idx, "held_low": True, "returned_ready": False,
                 }
             wait_motion_fn(controller, 0.8)
@@ -960,6 +1428,83 @@ def execute_place_sequence(
         }
     finally:
         estop_ctx_fn("idle (live view)")
+
+
+def execute_place_sequence(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    place_state: PlaceSessionState,
+    class_name: str,
+    *,
+    holding_at_grasp: bool,
+    table_z_m: float,
+    j1lead_cfg: Any = None,
+    dry_run: bool = False,
+    ops: Any = None,
+    wrist_cam: Any = None,
+    K: Optional[np.ndarray] = None,
+    T_hand_eye: Optional[np.ndarray] = None,
+    wrist_image_shape: Optional[tuple[int, int]] = None,
+    grasp_context: Optional[PlaceGraspContext] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Execute Tier-1 Pick-and-Place transfer, controlled release, and tray exit.
+
+    Never opens the gripper on any planning, carry, or descent failure; safely
+    carries the held item back to ``ready`` instead.
+    """
+    t0 = time.monotonic()
+    trace_enabled = bool(getattr(getattr(grasp_driver, "_trace", None), "enabled", False))
+    root_attr = getattr(ops, "project_root", None) if ops is not None else None
+    project_root = Path(root_attr) if root_attr is not None else Path(__file__).resolve().parents[1]
+    pcfg = place_state.place_cfg
+    scan_mode = str(getattr(getattr(getattr(pcfg, "closed_loop", None), "scan", None), "mode", "holding") or "holding")
+    run_log = _PlaceRunRecorder(
+        enabled=trace_enabled,
+        project_root=project_root,
+        class_name=class_name,
+        scan_mode=scan_mode,
+        holding_at_grasp=holding_at_grasp,
+        table_z_m=table_z_m,
+        dry_run=dry_run,
+        grasp_context=grasp_context,
+        t0_mono=t0,
+        log=log,
+    )
+    res: Optional[dict[str, Any]] = None
+    caught_exc: Optional[BaseException] = None
+    try:
+        res = _execute_place_sequence_impl(
+            controller,
+            grasp_driver,
+            ready_cfg,
+            cfg,
+            grasp_cfg,
+            place_state,
+            class_name,
+            holding_at_grasp=holding_at_grasp,
+            table_z_m=table_z_m,
+            j1lead_cfg=j1lead_cfg,
+            dry_run=dry_run,
+            ops=ops,
+            wrist_cam=wrist_cam,
+            K=K,
+            T_hand_eye=T_hand_eye,
+            wrist_image_shape=wrist_image_shape,
+            grasp_context=grasp_context,
+            log=log,
+            run_log=run_log,
+        )
+        return res
+    except BaseException as exc:
+        caught_exc = exc
+        raise
+    finally:
+        run_log.set_result(res, exc=caught_exc)
+        run_log.flush()
 
 
 def _fallback_foreground_surface_z(
