@@ -256,6 +256,37 @@ class MeasureTests(unittest.TestCase):
         self.assertAlmostEqual(m["x"], c[0], delta=0.005)
         self.assertAlmostEqual(m["y"], c[1], delta=0.005)
 
+    def test_bimodal_table_and_block_top_not_trimmed_by_mad(self):
+        # Far-reach oblique mask: contiguous ~65% table-level points, ~30% block top (0.030 m), ~5% contiguous spike patch
+        c = box_at(0.60)
+        depth, mask = render_box(K, T_CAM2BASE, c, BOX, BOX_YAW)
+        ys, xs = np.nonzero(mask)
+        # Split spatially by image x-quantile so the table region is contiguous (not flying-pixel killed)
+        x_cut = float(np.quantile(xs, 0.30))
+        tbl_idx = np.nonzero(xs > x_cut)[0]
+        # Put 5% flying spikes in one contiguous corner of tbl_idx so 5x5 flying_pixels doesn't wipe out the table
+        spk_idx = tbl_idx[-max(5, len(xs) // 20):]
+        fx, fy = float(K[0, 0]), float(K[1, 1])
+        cx, cy = float(K[0, 2]), float(K[1, 2])
+        R_cb = T_CAM2BASE[:3, :3]
+        t_cb = T_CAM2BASE[:3, 3]
+        ray_c = np.stack([(xs - cx) / fx, (ys - cy) / fy, np.ones(len(xs))], axis=1)
+        ray_b = ray_c @ R_cb.T
+        bimodal = depth.copy()
+        for idx in tbl_idx:
+            t_hit = (0.005 - t_cb[2]) / ray_b[idx, 2]
+            bimodal[ys[idx], xs[idx]] = int(round(t_hit * 1000.0))
+        for idx in spk_idx:
+            t_hit = (0.25 - t_cb[2]) / ray_b[idx, 2]
+            bimodal[ys[idx], xs[idx]] = int(round(t_hit * 1000.0))
+        # Narrow trim_min_width=0.02 trims the 30mm block top down to table; default 0.065 preserves it
+        m_old = measure_top_surface_base(bimodal, mask, K, T_CAM2BASE, trim_min_width=0.02)
+        self.assertIsNotNone(m_old)
+        self.assertLess(m_old["z_top"], 0.020)
+        m = measure_top_surface_base(bimodal, mask, K, T_CAM2BASE)
+        self.assertIsNotNone(m)
+        self.assertAlmostEqual(m["z_top"], 0.030, delta=0.005)
+
     def test_fallback_when_measure_fails(self):
         c = box_at(0.45)
         depth, mask = render_box(K, T_CAM2BASE, c, BOX, BOX_YAW)

@@ -279,10 +279,16 @@ def _feasible_lift6d(
     max_lift_m: float,
     min_lift_m: float = 0.02,
     step_m: float = 0.01,
+    *,
+    allow_pullback: bool = False,
+    pre6d: Optional[tuple[float, ...]] = None,
+    pullback_min_dz_m: float = 0.03,
 ) -> Optional[tuple[float, ...]]:
     """Straight-up (+base z) lift above pose6d, orientation unchanged. Tries
     dz = max_lift_m down to min_lift_m in step_m decrements and returns the
-    first pose ik_check accepts; None when none is reachable."""
+    first pose ik_check accepts; when ``allow_pullback=True`` and straight-up
+    lift fails (e.g. far-reach outer workspace boundary), falls back to a
+    small radial-inward pullback + vertical lift or retract along ``pre6d``."""
     from utils.transforms import pose6d_to_mat4
 
     for i in range(int(round((max_lift_m - min_lift_m) / step_m)) + 1):
@@ -291,6 +297,65 @@ def _feasible_lift6d(
         T[2, 3] += dz
         if ik_check(T, q_seed) is not None:
             return (pose6d[0], pose6d[1], pose6d[2] + dz, pose6d[3], pose6d[4], pose6d[5])
+
+    if not allow_pullback:
+        return None
+
+    def _check_segment(cand6d: tuple[float, ...]) -> bool:
+        mid6d = (
+            0.5 * (float(pose6d[0]) + float(cand6d[0])),
+            0.5 * (float(pose6d[1]) + float(cand6d[1])),
+            0.5 * (float(pose6d[2]) + float(cand6d[2])),
+            float(pose6d[3]),
+            float(pose6d[4]),
+            float(pose6d[5]),
+        )
+        q_mid = ik_check(pose6d_to_mat4(*mid6d), q_seed)
+        if q_mid is None:
+            return False
+        return ik_check(pose6d_to_mat4(*cand6d), q_mid) is not None
+
+    r_xy = math.hypot(float(pose6d[0]), float(pose6d[1]))
+    if r_xy > 0.05:
+        ux = float(pose6d[0]) / r_xy
+        uy = float(pose6d[1]) / r_xy
+        dz_cap = max(float(max_lift_m), 0.06)
+        for dr_m, dz_m in (
+            (0.015, 0.040),
+            (0.015, 0.030),
+            (0.025, 0.050),
+            (0.025, 0.035),
+            (0.040, 0.060),
+            (0.040, 0.040),
+        ):
+            dz = min(dz_m, dz_cap)
+            if dz < float(pullback_min_dz_m) or dr_m >= r_xy - 0.05:
+                continue
+            cand = (
+                float(pose6d[0]) - dr_m * ux,
+                float(pose6d[1]) - dr_m * uy,
+                float(pose6d[2]) + dz,
+                float(pose6d[3]),
+                float(pose6d[4]),
+                float(pose6d[5]),
+            )
+            if _check_segment(cand):
+                return cand
+
+    if pre6d is not None and (float(pre6d[2]) - float(pose6d[2])) >= float(pullback_min_dz_m):
+        for frac in (0.5, 0.75, 1.0):
+            nx = float(pose6d[0]) + frac * (float(pre6d[0]) - float(pose6d[0]))
+            ny = float(pose6d[1]) + frac * (float(pre6d[1]) - float(pose6d[1]))
+            nz = float(pose6d[2]) + frac * (float(pre6d[2]) - float(pose6d[2]))
+            if nz - float(pose6d[2]) < float(pullback_min_dz_m):
+                continue
+            ori = (float(pre6d[3]), float(pre6d[4]), float(pre6d[5])) if frac >= 1.0 else (
+                float(pose6d[3]), float(pose6d[4]), float(pose6d[5])
+            )
+            cand = (nx, ny, nz, ori[0], ori[1], ori[2])
+            if _check_segment(cand):
+                return cand
+
     return None
 
 

@@ -663,6 +663,42 @@ class WiredPipelineParityTests(unittest.TestCase):
             np.testing.assert_array_equal(surf_rs.obstacle, surf_py.obstacle)
             np.testing.assert_allclose(surf_rs.blocked_strict, surf_py.blocked_strict, atol=0, rtol=0)
 
+    def test_place_grid_accepts_strided_views(self) -> None:
+        m = _rust()
+        us_full = np.arange(20, dtype=np.int64) % 160
+        vs_full = np.arange(20, dtype=np.int64) % 120
+        zm_full = np.linspace(0.45, 0.55, 20, dtype=np.float64)
+        us_s, vs_s, zm_s = us_full[::2], vs_full[::2], zm_full[::2]
+        self.assertFalse(zm_s.flags["C_CONTIGUOUS"])
+        K = np.array([[600.0, 0.0, 80.0], [0.0, 600.0, 60.0], [0.0, 0.0, 1.0]])
+        T = np.array([[1.0, 0.0, 0.0, 0.45], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.55], [0.0, 0.0, 0.0, 1.0]])
+        rs_s = m.place_grid_build(
+            us_s, vs_s, zm_s, K, T, (0.45, 0.0), 0.0, None, 0.12, 0.14,
+            (1.0, 0.0), (0.0, 1.0), 9, 9, 0.02, 0.10, 0.10, 0.75, 0.20, 0.35,
+        )
+        rs_c = m.place_grid_build(
+            np.ascontiguousarray(us_s), np.ascontiguousarray(vs_s), np.ascontiguousarray(zm_s),
+            K, T, (0.45, 0.0), 0.0, None, 0.12, 0.14,
+            (1.0, 0.0), (0.0, 1.0), 9, 9, 0.02, 0.10, 0.10, 0.75, 0.20, 0.35,
+        )
+        np.testing.assert_allclose(rs_s["H"], rs_c["H"], atol=0, rtol=0)
+        np.testing.assert_array_equal(rs_s["counts"], rs_c["counts"])
+
+        h = np.linspace(-0.01, 0.03, 50, dtype=np.float64)[::2]
+        known = (np.arange(50) % 3 != 0)[::2]
+        inside = np.ones(50, dtype=bool)[::2]
+        zp = np.zeros(50, dtype=np.float64)[::2]
+        self.assertFalse(h.flags["C_CONTIGUOUS"])
+        f_s = m.place_grid_finish(h, known, inside, zp, 5, 5, 0.015)
+        f_c = m.place_grid_finish(
+            np.ascontiguousarray(h), np.ascontiguousarray(known),
+            np.ascontiguousarray(inside), np.ascontiguousarray(zp),
+            5, 5, 0.015,
+        )
+        np.testing.assert_allclose(f_s["h_res_smooth"], f_c["h_res_smooth"], atol=0, rtol=0)
+        np.testing.assert_array_equal(f_s["obstacle"], f_c["obstacle"])
+        np.testing.assert_allclose(f_s["blocked_strict"], f_c["blocked_strict"], atol=0, rtol=0)
+
 
 class Pyo3BoundaryTests(unittest.TestCase):
     """Malformed shapes / singular matrices / out-of-range quantiles must raise ValueError, never SIGABRT."""
@@ -1043,6 +1079,48 @@ class PlaceEvalYawsParity(unittest.TestCase):
                 self.assertEqual(cr.yaw_rad, cp.yaw_rad)
                 self.assertEqual(cr.aligned_primary, cp.aligned_primary)
 
+    def test_multi_yaw_end_to_end_rust_vs_python(self) -> None:
+        from utils.place_plan import (  # noqa: PLC0415
+            DropZone,
+            analyze_place_depth_multi_yaw,
+            parse_place_config,
+        )
+
+        _rust()
+        place_py = parse_place_config({})
+        place_rs = parse_place_config({"pick_and_place": {"closed_loop": {"rust_backend": True}}})
+        zone = DropZone(name="test", xy_base_m=(0.45, 0.0), exclude_radius_m=0.12)
+        rng = np.random.default_rng(43)
+        depth = np.full((240, 320), 550.0, dtype=np.float32)
+        depth[90:130, 140:180] = 480.0
+        depth += rng.normal(0, 1.0, depth.shape).astype(np.float32)
+        K_p = np.array([[600.0, 0.0, 160.0], [0.0, 600.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T_p = np.array([
+            [1.0, 0.0, 0.0, 0.45],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.55],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        d_py = analyze_place_depth_multi_yaw(
+            depth, K_p, T_p, zone, place_cfg=place_py, grasp_tilt_deg=45.0,
+        )
+        d_rs = analyze_place_depth_multi_yaw(
+            depth, K_p, T_p, zone, place_cfg=place_rs, grasp_tilt_deg=45.0,
+        )
+        self.assertEqual(d_rs.ok, d_py.ok)
+        self.assertEqual(d_rs.reason, d_py.reason)
+        self.assertEqual(len(d_rs.candidates), len(d_py.candidates))
+        self.assertGreater(len(d_py.candidates), 0)
+        for cp, cr in zip(d_py.candidates, d_rs.candidates):
+            self.assertAlmostEqual(cr.xy_m[0], cp.xy_m[0], delta=1e-9)
+            self.assertAlmostEqual(cr.xy_m[1], cp.xy_m[1], delta=1e-9)
+            self.assertEqual(cr.yaw_rad, cp.yaw_rad)
+            self.assertEqual(cr.aligned_primary, cp.aligned_primary)
+            self.assertAlmostEqual(cr.score, cp.score, delta=1e-9)
+            self.assertAlmostEqual(cr.flatness_range_m, cp.flatness_range_m, delta=1e-9)
+            self.assertAlmostEqual(cr.z_surface_local_m, cp.z_surface_local_m, delta=1e-9)
+            self.assertAlmostEqual(cr.visual_score, cp.visual_score, delta=1e-9)
+
 
 class TrimmedIcpParity(unittest.TestCase):
     """T4: trimmed_icp_rigid vs _estimate_trimmed_shift_mm + bidirectional refine loop."""
@@ -1109,6 +1187,44 @@ class TrimmedIcpParity(unittest.TestCase):
         self.assertEqual(bool(rs["aborted"]), aborted_py)
         np.testing.assert_allclose(np.asarray(rs["shift_xyz_m"]), t_loc, atol=1e-9, rtol=0,
                                    err_msg="bidirectional ICP shift")
+
+    def test_nonfinite_rejected_and_outlier_safe(self) -> None:
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+
+        m = _rust()
+        good = np.zeros((40, 3), dtype=np.float64)
+        for bad_val in (np.nan, np.inf, -np.inf):
+            bad = good.copy()
+            bad[5, 1] = bad_val
+            with self.assertRaises(ValueError):
+                m.trimmed_icp_rigid(bad, good, [0.04], 5, False, "median", 80.0, 1e-4, 10, 1e-5, True)
+            with self.assertRaises(ValueError):
+                m.trimmed_icp_rigid(good, bad, [0.04], 5, False, "median", 80.0, 1e-4, 10, 1e-5, True)
+
+        rng = np.random.default_rng(29)
+        base = rng.uniform([0.36, -0.10, 0.02], [0.52, 0.10, 0.12], (300, 3))
+        p1 = np.vstack([base, np.array([[50.0, -50.0, 20.0]])])
+        shift = np.array([0.004, -0.003, 0.002])
+        p2 = np.vstack([base + shift, np.array([[-40.0, 40.0, 10.0]])])
+        gate = 0.01
+        rs = m.trimmed_icp_rigid(
+            np.ascontiguousarray(p1), np.ascontiguousarray(p2),
+            [gate], 15, False, "median", 80.0, 1e-4, 30, 1e-5, True,
+        )
+        tree1 = cKDTree(p1)
+        sh_py = np.zeros(3, dtype=np.float64)
+        for _ in range(15):
+            d, idx = tree1.query(p2 + sh_py, distance_upper_bound=gate)
+            msk = np.isfinite(d) & (idx < len(p1))
+            if int(np.count_nonzero(msk)) < 30:
+                break
+            keep_thr = float(np.percentile(d[msk], 80))
+            km = msk & (d <= max(keep_thr, 1e-4))
+            step = np.median(p1[idx[km]] - (p2[km] + sh_py), axis=0)
+            sh_py += step
+            if float(np.linalg.norm(step)) < 1e-5:
+                break
+        np.testing.assert_allclose(np.asarray(rs["shift_xyz_m"]), sh_py, atol=1e-9, rtol=0)
 
 
 class NbvVisibilityGainParity(unittest.TestCase):

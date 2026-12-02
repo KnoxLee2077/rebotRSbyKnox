@@ -340,28 +340,9 @@ def _leg_block_mode(leg_name: str) -> str:
 
 
 def _cpp_table_form(table_z_fn: Any) -> Optional[tuple]:
-    """Probe a ``table_z_fn(x, y)`` for affinity — the only forms
-    IkPlannerCore.check_points_batch supports (constant / planar, per the
-    task book; anything else falls back to the Python per-sample path).
-    Returns ("plane", n3, d) describing z = -(nx*x + ny*y + d)/nz, or None.
-    Three exact evaluations pin (a, b, c); a fourth random probe must then
-    match to float noise or the function is refused as non-affine."""
-    if table_z_fn is None:
-        return None
-    try:
-        z00 = float(table_z_fn(0.0, 0.0))
-        z10 = float(table_z_fn(1.0, 0.0))
-        z01 = float(table_z_fn(0.0, 1.0))
-        a, b, c = z10 - z00, z01 - z00, z00
-        x, y = 0.371, -0.623
-        if abs(float(table_z_fn(x, y)) - (a * x + b * y + c)) > 1e-9:
-            return None
-        x, y = -0.913, 0.447
-        if abs(float(table_z_fn(x, y)) - (a * x + b * y + c)) > 1e-9:
-            return None
-        return ("plane", np.array([a, b, -1.0], dtype=np.float64), c)
-    except Exception:
-        return None
+    """Probe a ``table_z_fn(x, y)`` for affinity — delegates to shared L1 probe."""
+    from utils.cpp_backend import probe_table_plane
+    return probe_table_plane(table_z_fn)
 
 
 def _check_leg_clearance(

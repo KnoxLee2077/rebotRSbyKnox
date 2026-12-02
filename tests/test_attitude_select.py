@@ -550,6 +550,48 @@ class ExecuteGraspLiftTests(unittest.TestCase):
         self.assertFalse(ready_calls)
         self.assertNotIn(self.LIFT6D, calls)
 
+    def test_empty_grasp_lift_infeasible_retreats_to_ready(self):
+        ctrl, drv = self._Ctrl(), self._Drv()
+        drv.grasp = lambda: False
+        held = []
+        rep = {}
+        retreat_calls = []
+        with mock.patch.object(gf, "_wait_motion"), \
+             mock.patch.object(gf, "_lift_ik_check",
+                               return_value=(lambda T, q: np.zeros(6), np.zeros(6))), \
+             mock.patch.object(gf, "_feasible_lift6d", return_value=None), \
+             mock.patch.object(gf, "_retreat_to_ready",
+                               lambda *a, **k: (retreat_calls.append(a), True)[1]):
+            ok = gf._execute_grasp(
+                ctrl, drv, self.GRASP6D, self.PRE6D, self.READY,
+                dry_run=False, table_z_m=0.0, pregrasp_offset_m=0.08,
+                held_out=held, post_grasp_lift=True, exec_report=rep)
+        self.assertFalse(ok)
+        self.assertFalse(held)
+        self.assertFalse(rep["held_low"])
+        self.assertEqual(len(retreat_calls), 1)
+
+    def test_empty_grasp_lift_infeasible_retreat_fails_holds_low(self):
+        ctrl, drv = self._Ctrl(), self._Drv()
+        drv.grasp = lambda: False
+        held = []
+        rep = {}
+        retreat_calls = []
+        with mock.patch.object(gf, "_wait_motion"), \
+             mock.patch.object(gf, "_lift_ik_check",
+                               return_value=(lambda T, q: np.zeros(6), np.zeros(6))), \
+             mock.patch.object(gf, "_feasible_lift6d", return_value=None), \
+             mock.patch.object(gf, "_retreat_to_ready",
+                               lambda *a, **k: (retreat_calls.append(a), False)[1]):
+            ok = gf._execute_grasp(
+                ctrl, drv, self.GRASP6D, self.PRE6D, self.READY,
+                dry_run=False, table_z_m=0.0, pregrasp_offset_m=0.08,
+                held_out=held, post_grasp_lift=True, exec_report=rep)
+        self.assertFalse(ok)
+        self.assertTrue(held)
+        self.assertTrue(rep["held_low"])
+        self.assertEqual(len(retreat_calls), 1)
+
     def test_no_lift_flag_keeps_legacy_path(self):
         ctrl, drv = self._Ctrl(), self._Drv()
         ready_calls = []
@@ -982,6 +1024,152 @@ class HeadingFallbackTests(unittest.TestCase):
             abs(float(top_rank["heading_offset_deg"])), 15.0, places=6,
             msg="winner must be a ±15° fallback short candidate")
         self.assertEqual(top_rank["open_axis"], "short")
+
+
+class PostGraspPullbackLiftTests(unittest.TestCase):
+    """Far-reach post-grasp lift fallback (20261201-145514 held_low fix) & UI prompt."""
+
+    def test_pullback_fallback_when_straight_up_fails(self):
+        from utils.safe_exit import _feasible_lift6d
+
+        pose = (0.58, -0.28, 0.02, 0.0, 0.96, -0.49)
+        r0 = math.hypot(pose[0], pose[1])
+
+        def ik_far(T, q_seed):
+            r = math.hypot(float(T[0, 3]), float(T[1, 3]))
+            # Straight-up keeps r == r0 -> unreachable; radial pullback shrinks r
+            if r >= r0 - 0.010:
+                return None
+            return np.asarray(q_seed, dtype=np.float64)
+
+        self.assertIsNone(_feasible_lift6d(ik_far, np.zeros(6), pose, 0.08))
+        out = _feasible_lift6d(
+            ik_far, np.zeros(6), pose, 0.08, allow_pullback=True,
+        )
+        self.assertIsNotNone(out)
+        self.assertGreaterEqual(out[2] - pose[2], 0.030 - 1e-6)
+        self.assertLess(math.hypot(out[0], out[1]), r0)
+
+    def test_pre6d_retract_fallback_and_min_dz_guard(self):
+        from utils.safe_exit import _feasible_lift6d
+
+        pose = (0.58, -0.28, 0.02, 0.0, 0.96, -0.49)
+        pre_ok = (0.52, -0.24, 0.09, 0.0, 0.96, -0.49)
+        pre_low = (0.52, -0.24, 0.04, 0.0, 0.96, -0.49)  # dz = 20mm < 30mm
+
+        def ik_only_pre_path(T, q_seed):
+            # Reject pure radial line (same angle & exact dr in 15..40mm) unless z >= 0.055
+            if float(T[2, 3]) < 0.050:
+                return None
+            # Only allow near the pre_ok ray (where x <= 0.56 and z >= 0.052)
+            if float(T[0, 3]) <= 0.56 and float(T[2, 3]) >= 0.052:
+                return np.asarray(q_seed, dtype=np.float64)
+            return None
+
+        out = _feasible_lift6d(
+            ik_only_pre_path, np.zeros(6), pose, 0.08,
+            allow_pullback=True, pre6d=pre_ok,
+        )
+        self.assertIsNotNone(out)
+        self.assertGreaterEqual(out[2] - pose[2], 0.030 - 1e-6)
+
+        # When both straight-up and radial pullback fail, and pre6d dz < 30mm, stay None
+        self.assertIsNone(_feasible_lift6d(
+            lambda T, q: None, np.zeros(6), pose, 0.08,
+            allow_pullback=True, pre6d=pre_low,
+        ))
+
+    def test_execute_grasp_uses_pullback_lift_to_clear_held_low(self):
+        ctrl = ExecuteGraspLiftTests._Ctrl()
+        drv = ExecuteGraspLiftTests._Drv()
+        grasp = (0.58, -0.28, 0.02, 0.0, 0.96, -0.49)
+        pre = (0.54, -0.25, 0.09, 0.0, 0.96, -0.49)
+        ready = {"x": 0.27, "y": -0.12, "z": 0.30, "roll": 0.0, "pitch": 0.7, "yaw": -0.43}
+        T_actual = pose6d_to_mat4(*grasp)
+        drv.get_tcp_pose = lambda: T_actual.copy()
+        r0 = math.hypot(grasp[0], grasp[1])
+
+        def ik_far(T, q_seed):
+            if math.hypot(float(T[0, 3]), float(T[1, 3])) >= r0 - 0.010:
+                return None
+            return np.asarray(q_seed, dtype=np.float64)
+
+        held = []
+        rep = {}
+        ready_calls = []
+        with mock.patch.object(gf, "_wait_motion"), \
+             mock.patch.object(gf, "_lift_ik_check",
+                               return_value=(ik_far, np.zeros(6))), \
+             mock.patch.object(gf, "_move_ready_g",
+                               lambda *a, **k: ready_calls.append(a)):
+            ok = gf._execute_grasp(
+                ctrl, drv, grasp, pre, ready,
+                dry_run=False, table_z_m=0.0, pregrasp_offset_m=0.08,
+                held_out=held, post_grasp_lift=True, exec_report=rep,
+            )
+        self.assertTrue(ok)
+        self.assertFalse(held)
+        self.assertFalse(rep["held_low"])
+        self.assertTrue(ready_calls)
+        self.assertGreaterEqual(rep["post_grasp_lift_dz_m"], 0.030 - 1e-6)
+
+    def test_145514_real_urdf_regression_pullback_lifts(self):
+        from utils.safe_exit import _feasible_lift6d
+
+        ik_5deg, _ = _ik_chain_for_plan(
+            None, READY_CFG, min_joint_margin_rad=math.radians(5.0),
+        )
+        cur6d = (0.581748, -0.276527, 0.020448, 0.0, 0.959931, -0.491862)
+        pre6d = (0.541653, -0.251730, 0.089217, 0.0, 0.959931, -0.491862)
+        q_end = np.radians([24.85, 160.58, 151.42, -46.23, -1.78, -2.57])
+
+        # Old straight-up only behavior fails on 145514 actual boundary pose
+        self.assertIsNone(_feasible_lift6d(ik_5deg, q_end, cur6d, 0.080))
+        # Pullback lift succeeds with >=30mm vertical lift & inward radial move
+        out = _feasible_lift6d(
+            ik_5deg, q_end, cur6d, 0.080, allow_pullback=True, pre6d=pre6d,
+        )
+        self.assertIsNotNone(out)
+        self.assertGreaterEqual(out[2] - cur6d[2], 0.030 - 1e-6)
+        self.assertLess(
+            math.hypot(out[0], out[1]),
+            math.hypot(cur6d[0], cur6d[1]),
+        )
+
+    def test_frozen_held_low_banner_drawn(self):
+        from utils.live_ui import render_live_preview
+
+        bg = np.zeros((240, 640, 3), dtype=np.uint8)
+        recorded = []
+
+        class _FakeCv:
+            FONT_HERSHEY_SIMPLEX = 0
+            def putText(self, img, text, *args, **kwargs):
+                recorded.append(text)
+            def resize(self, img, *args, **kwargs):
+                return img
+
+        render_live_preview(
+            color_bgr=bg,
+            frozen=True,
+            last_display=bg,
+            last_grasps=[],
+            best_live=None,
+            need_ready=True,
+            j1_soft_active=False,
+            j1_teach_session=None,
+            fps_value=30.0,
+            T_hand_eye=None,
+            grasp_driver=None,
+            cfg=CFG,
+            estop_warn="",
+            display_scale=1.0,
+            cam_to_base_fn=lambda *a: None,
+            render_display_fn=lambda *a, **k: bg,
+            cv2_mod=_FakeCv(),
+        )
+        self.assertIn("[FROZEN]", recorded)
+        self.assertTrue(any("HELD LOW" in t for t in recorded))
 
 
 if __name__ == "__main__":

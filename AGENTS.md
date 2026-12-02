@@ -1,6 +1,6 @@
 # AGENTS.md — rebotRS 协作规则
 
-## 0. 仓库状态（2026-11-27 更新，基线 `b50dbd2`）
+## 0. 仓库状态（2026-12-01 更新，基线 `b50dbd2`）
 
 **主开发线在 `reference/reBot-DevArm-Grasp/` 官方抓取管线镜像内。**
 11-07 清盘移除的顶层自写应用层（src/rebot_rs、scripts/vision、
@@ -50,6 +50,8 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
   `direct_outbound_phase_sync` 与 `direct_return_blended_arc` 默认 `true`；
   全局相机（Insta360 Ace Pro 2）已完成鱼眼内参 + 借桥外参标定（`global_ptp=5.3 mm, rt=0.2 mm`），
   `--global-cam` 支持双路实时画面、独立 `imgsz=1280 / conf=0.25` 推理与 `B` 键借桥重标。
+  **2026-12-01 硬件与手眼校准基线（详见 `docs/taskbooks/20261201-03_handover_20261201_joints_handeye_calib.md`）**：
+  `J3/J4/J5` 已通过 SDO `0x7019` 重设机械零点并调用 `store_parameters()` 写入 Flash，同步 `config/rs_lift_path.json` `rest`（`[-0.20°, -2.30°, +0.71°]`）；夹爪 `J7` 全开 `5.30 rad`（`robot.gripper.rs.angle_open=5.408`）；腕部手眼 `config/calibration/orbbec_gemini2/hand_eye.npz` 已基于 `132257`（`--sdk-distortion` 25 内点 + 深度桌面平面）更新为 `ARUCO+DEPTH_PLANE_J5_ZERO`（`t=[-102.32,+4.61,+106.04] mm`，`144250` 桌面倾角 `0.36°/0.15°`、桌中方块 `3.97 mm`），`default.yaml` 保持零软件补偿；全局相机 `insta360/bridge_extrinsics.npz` 仍为 `2026-11-27` 旧基准，启用 `--global-cam` 前需按 `B` 键重借桥；已修复 `145514` 远距抓后直上不可达卡死（`_feasible_lift6d` `allow_pullback=True` + 冻结 `HELD LOW` 提示）。
   **未开启/未标定项**：`camera_bracket` 碰撞包络、`jaw_margin_m` 仍未开启/未标定；遗留 `P1~P5` 见 `20261127-02`。
 
 ## 1. 复用优先（硬性要求）

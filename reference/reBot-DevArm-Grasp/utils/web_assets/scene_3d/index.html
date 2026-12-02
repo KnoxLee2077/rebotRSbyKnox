@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>rebotRS 实时 3D 桌面建模与 RViz 查看器</title>
+<style>/* __INLINE_STYLE__ */</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>rebotRS 实时 3D 桌面建模 & RViz 查看器</span>
+    <span id="hdrFps" class="pill">-- Hz | -- ms</span>
+    <span id="hdrPlane" class="pill">平面等待中</span>
+    <span id="hdrRef" class="pill">空桌基线: 关闭</span>
+  </div>
+  <div style="color:var(--muted);font-size:12px;">
+    左键旋转 · 右键平移 · 滚轮缩放 · 只读建模(Zero Control)
+  </div>
+</header>
+<main>
+  <aside>
+    <div class="sec">
+      <div class="sec-title">Displays 图层显隐</div>
+      <label class="chk"><input id="dMesh" type="checkbox" checked /> 真实 3D RGB-D 表面网格</label>
+      <div class="row-between" style="margin:2px 0 4px 22px;">
+        <span style="color:var(--muted);font-size:11.5px;">着色模式</span>
+        <select id="dShade" onchange="onShadeMode(this.value)">
+          <option value="rgb_height" selected>RGB+高度叠加</option>
+          <option value="rgb">纯真实 RGB</option>
+          <option value="clear_rgb">清晰实物（原图贴图）</option>
+          <option value="height">纯离桌高度伪彩</option>
+          __S3D_SHADE_OPTIONS__
+        </select>
+      </div>
+      <div id="rgbTextureStatus" hidden style="margin-left:22px;color:var(--muted);font-size:11px;"></div>
+      <label class="chk" style="padding-left:22px;"><input id="dMeshFg" type="checkbox" /> 仅前景表面(隐藏桌面)</label>
+      <label class="chk"><input id="dGrid" type="checkbox" checked /> 10cm 校准桌面标尺网格</label>
+      <label class="chk"><input id="dRobot" type="checkbox" checked /> 立体机械臂与夹爪</label>
+      <label class="chk"><input id="dCamBox" type="checkbox" checked /> Gemini 305 红盒与视锥</label>
+      <label class="chk"><input id="dObj" type="checkbox" checked /> 物体尺寸细框与稳 ID</label>
+      <label class="chk"><input id="dDen" type="checkbox" /> 叠加稀疏点云(调试)</label>
+      <label class="chk"><input id="dRaw" type="checkbox" /> 原始点云</label>
+      <label class="chk"><input id="dOcc" type="checkbox" /> 3D 占据体素</label>
+      <label class="chk"><input id="dUnk" type="checkbox" /> 背面阴影盲区 (UNKNOWN)</label>
+      <label class="chk"><input id="dEsdf" type="checkbox" /> ESDF 避障热力切片</label>
+      <div class="row-between" style="margin-top:8px;">
+        <span style="color:var(--muted);font-size:11.5px;">点云尺寸</span>
+        <span id="ptSzVal" style="font-family:monospace;">3.0 px</span>
+      </div>
+      <input id="ptSz" type="range" min="1.5" max="6.0" step="0.5" value="3.0" />
+    </div>
+    <div class="sec">
+      <div class="sec-title">只读状态指标</div>
+      <div class="kv">
+        <span class="k">去噪有效点</span><span id="cntDen" class="v">0</span>
+        <span class="k">飞点剔除</span><span id="cntFly" class="v">0</span>
+        <span class="k">夹爪掩码</span><span id="cntSelf" class="v">0 px</span>
+        <span class="k">3D 占据格</span><span id="cntOcc" class="v">0</span>
+        <span class="k">阴影盲区格</span><span id="cntUnk" class="v">0</span>
+        <span class="k">表面网格</span><span id="cntMesh" class="v">--</span>
+        <span class="k">起报高度地板</span><span id="minHVal" class="v">-- mm</span>
+        <span class="k">视锥天花板 r=0.55</span><span id="ceil55" class="v">-- mm</span>
+        <span class="k">视锥天花板 r=0.60</span><span id="ceil60" class="v">-- mm</span>
+      </div>
+    </div>
+  </aside>
+
+  <section class="viewport-wrap" id="vpWrap">
+    <canvas id="glCanvas"></canvas>
+    <canvas id="overlay"></canvas>
+    <div class="cam-bar">
+      <button onclick="setView('oblique')">斜俯视</button>
+      <button onclick="setView('top')">顶视 (XY)</button>
+      <button onclick="setView('side')">侧视 (XZ)</button>
+      <button onclick="setView('cam')">腕部相机视角</button>
+    </div>
+    <div id="warnBanner" class="banner"></div>
+    <div class="legend">
+      X(红前) · Y(绿左) · Z(蓝上) | 红盒: Gemini 305 | 橙帽: 顶边出画 | 青柱: 透明接地 | ESDF: 红&lt;2cm 黄2-6cm 绿&gt;10cm
+    </div>
+  </section>
+
+  <aside class="right">
+    <div class="sec">
+      <div class="sec-title">奥比 SDK 源头滤波</div>
+      <label class="chk"><input id="sdkFilt" type="checkbox" onchange="toggleSdkFilt(this.checked)" /> SDK 三联深度滤波 (Spatial+Temporal+Hole)</label>
+      <div class="kv" style="margin-top:5px;">
+        <span class="k">生效滤波器</span><span id="sdkFiltState" class="v">--</span>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">真实表面网格</div>
+      <label class="chk"><input id="oMesh" type="checkbox" onchange="pushOpt('mesh_enabled', this.checked)" /> 构建 RGB-D 表面网格</label>
+      <div class="row-between" style="margin-top:6px;">
+        <span style="color:var(--muted);">网格精度 stride</span>
+        <select id="oStride" onchange="pushOpt('mesh_stride', parseInt(this.value, 10))">
+          <option value="2">2 (超精 ~12万面)</option>
+          <option value="3" selected>3 (默认实时 ~5万面)</option>
+          <option value="4">4 (极速 ~3万面)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">视觉处理管线控制</div>
+      <label class="chk"><input id="oTemp" type="checkbox" onchange="pushOpt('enable_temporal', this.checked)" /> 5 帧软件时序中值</label>
+      <label class="chk"><input id="oFly" type="checkbox" onchange="pushOpt('enable_flying', this.checked)" /> 边缘去飞点</label>
+      <div class="row-between" style="margin:2px 0 4px 22px;">
+        <span style="color:var(--muted);font-size:11.5px;">滤波模式</span>
+        <select id="oEdge" onchange="pushOpt('edge_filter_mode', this.value)">
+          <option value="neighbor_support" selected>保边8邻域</option>
+          <option value="range">旧范围裁剪</option>
+          <option value="off">关闭</option>
+        </select>
+      </div>
+      <label class="chk"><input id="oSelf" type="checkbox" onchange="pushOpt('self_mask_enabled', this.checked)" /> 底边连通域夹爪自遮挡</label>
+      <label class="chk"><input id="oPlane" type="checkbox" onchange="pushOpt('enable_plane_correction', this.checked)" /> 两遍去物桌面拉平</label>
+      <label class="chk"><input id="oHideUnc" type="checkbox" onchange="pushOpt('hide_unconfirmed_tracks', this.checked)" /> 隐藏未确认噪点</label>
+      <label class="chk"><input id="oTrack" type="checkbox" onchange="pushOpt('track_enabled', this.checked)" /> 跨帧稳 ID 追踪 (O01)</label>
+      <div class="row-between" style="margin-top:6px;">
+        <span style="color:var(--muted);">体素分辨率</span>
+        <select id="oVox" onchange="pushOpt('voxel_size_m', parseFloat(this.value))">
+          <option value="0.005">5 mm (精细)</option>
+          <option value="0.008" selected>8 mm (默认实时)</option>
+          <option value="0.010">10 mm (极速)</option>
+        </select>
+      </div>
+      <div class="row-between" style="margin-top:6px;">
+        <span style="color:var(--muted);">ESDF 切片高度</span>
+        <span id="esdfZTxt" style="font-family:monospace;">60 mm</span>
+      </div>
+      <input id="oEsdfZ" type="range" min="0" max="250" step="5" value="60"
+             oninput="document.getElementById('esdfZTxt').textContent=this.value+' mm'"
+             onchange="pushOpt('esdf_slice_z_m', parseFloat(this.value)/1000.0)" />
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">诊断录包 <span id="logPill" class="pill">off</span></div>
+      <div class="kv" style="margin-bottom:6px;">
+        <span class="k">帧数 / 关键帧</span><span id="logCnt" class="v">0 / 0</span>
+        <span class="k">目录</span><span id="logDir" class="v" style="font-size:10.5px;">--</span>
+      </div>
+      <div class="row">
+        <button class="primary" id="btnRec" onclick="toggleRecording()">开始录制</button>
+        <button onclick="sendAction('capture_keyframe')">抓拍诊断帧</button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">两项一键标定</div>
+      <div class="row-between">
+        <span style="font-size:12px;">夹爪掩码: <b id="selfCalState">实时自适应</b></span>
+        <div class="row" style="margin:0;">
+          <button class="primary" onclick="sendAction('calib_self_mask')">标定5帧</button>
+          <button onclick="sendAction('clear_self_mask')">清除</button>
+        </div>
+      </div>
+      <div class="row-between" style="margin-top:8px;">
+        <span style="font-size:12px;">空桌基线: <b id="refCalState">off</b></span>
+        <div class="row" style="margin:0;">
+          <button class="primary" onclick="sendAction('calib_empty_table')">标定5帧</button>
+          <button onclick="sendAction('clear_empty_table')">清除</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">桌面地基体检</div>
+      <div class="kv">
+        <span class="k">原始 / 拉平倾角</span><span id="plTilt" class="v">--° -> --°</span>
+        <span class="k">RMSE / MAD σ</span><span id="plSigma" class="v">-- / -- mm</span>
+        <span class="k">内点数 / 双遍</span><span id="plInl" class="v">--</span>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">无监督 3D 物体表 <span id="objCntPill" class="pill">0</span></div>
+      <div id="objList" class="obj-list"></div>
+    </div>
+
+    <div class="sec">
+      <details>
+        <summary>Gemini 305 防撞盒实时微调 (TCP 系 m)</summary>
+        <div class="box-grid">
+          <label>size_x<input id="bxSx" type="number" step="0.002" value="0.045" /></label>
+          <label>size_y<input id="bxSy" type="number" step="0.002" value="0.098" /></label>
+          <label>size_z<input id="bxSz" type="number" step="0.002" value="0.042" /></label>
+          <label>off_x<input id="bxOx" type="number" step="0.002" value="-0.008" /></label>
+          <label>off_y<input id="bxOy" type="number" step="0.002" value="0.000" /></label>
+          <label>off_z<input id="bxOz" type="number" step="0.002" value="0.004" /></label>
+        </div>
+        <div class="row" style="margin-top:7px;">
+          <button class="primary" onclick="applyCamBox()">应用微调</button>
+          <button onclick="copyCamYaml()">复制 YAML</button>
+        </div>
+      </details>
+    </div>
+  </aside>
+</main>
+
+<script>// __INLINE_SCRIPT__</script>
+</body>
+</html>

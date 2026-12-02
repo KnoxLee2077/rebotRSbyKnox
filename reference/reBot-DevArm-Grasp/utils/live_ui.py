@@ -553,12 +553,18 @@ def render_live_preview(
         else "HOLD"
     )
     if need_ready:
-        status = f"HELD: G=回ready Q=退出归位 | Ctrl+Space=回溯 | {fps_value:.1f}fps"
+        status = f"HELD: G=回ready U=松爪 Q=退出归位 | Ctrl+Space=回溯 | {fps_value:.1f}fps"
     else:
         status = f"J1-FREE [{lock_st}] | G=grasp U=release Q=quit | {fps_value:.1f}fps"
     if frozen and last_display is not None:
         display = last_display.copy()
         cv.putText(display, "[FROZEN]", (10, 54), cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
+        if need_ready:
+            cv.putText(
+                display,
+                "HELD LOW: press G=ready | U=open | Q=quit",
+                (10, 82), cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2,
+            )
     else:
         T_live_cam2base = (
             cam_to_base_fn(T_hand_eye, grasp_driver, cfg)
@@ -656,8 +662,13 @@ def shutdown_live_session(
     global_cam_session: Any,
     cam: Any,
     ops: Any,
+    dataset_recorder: Any = None,
 ) -> None:
-    """Identical teardown sequence from ``scripts/main.py`` finally block."""
+    """Identical teardown sequence from ``scripts/main.py`` finally block.
+
+    20261201-04: ``dataset_recorder`` is optional for backward compatibility;
+    it is closed only after the safe-exit/fold sequence has completed.
+    """
     _safe_exit_mod._ui_pump_hook = None
     _safe_exit_mod._ui_stage_hook = None
     if active_obs_recorder is not None:
@@ -738,6 +749,20 @@ def shutdown_live_session(
                     pass
             print("\n[Exit] Ctrl-C during shutdown — exiting now")
             break
+    # 20261201-04: flush the asynchronous episode recorder only *after* the
+    # safety fold/power-down path above. A slow disk must never delay safe_exit.
+    if dataset_recorder is not None:
+        try:
+            _flush_s = float(
+                getattr(getattr(dataset_recorder, "config", None), "flush_timeout_s", 3.0) or 3.0
+            )
+            close_result = dataset_recorder.close(timeout_s=_flush_s)
+            print(
+                f"[Dataset] close: completed={close_result.get('completed')} "
+                f"dropped_frames={close_result.get('dropped_frames')}"
+            )
+        except Exception as exc:
+            print(f"[Dataset][WARN] recorder close failed: {exc}")
     if estop_hotkeys is not None:
         estop_hotkeys.stop()
     try:
@@ -785,8 +810,49 @@ def prepare_live_startup(
         return None
 
     cfg = ops.load_config(ops.project_root / args.config)
+
+    # 20261201-04: validate dataset recorder configuration and instantiate it
+    # before any motor/camera startup work. Invalid config is fail-closed.
+    dataset_recorder = None
+    dataset_log_cfg = None
+    try:
+        from utils.dataset_recorder import DatasetRecorder, parse_dataset_log_config
+        dataset_log_cfg = parse_dataset_log_config(
+            cfg.get("dataset_log"),
+            cli_enabled=bool(getattr(args, "dataset_log", False)),
+            cli_dir=getattr(args, "dataset_dir", None),
+        )
+    except ValueError as exc:
+        print(f"[Error] invalid dataset_log configuration: {exc}")
+        return None
+    except Exception as exc:
+        print(f"[Error] dataset_log initialization error: {exc}")
+        return None
+    if dataset_log_cfg.enabled:
+        try:
+            dataset_recorder = DatasetRecorder(
+                dataset_log_cfg,
+                project_root=ops.project_root,
+                runtime_config=cfg,
+                cv2_mod=getattr(ops, "cv2", None),
+            )
+            if getattr(dataset_recorder, "enabled", False):
+                print(f"[Dataset] recording root: {dataset_recorder.root_dir}")
+            else:
+                print(
+                    f"[Dataset][WARN] recording unavailable "
+                    f"({dataset_recorder.disabled_reason}); continuing without dataset capture"
+                )
+        except Exception as exc:
+            print(f"[Dataset][WARN] recorder initialization failed: {exc}; continuing without capture")
+            dataset_recorder = None
+
     mt = cfg.setdefault("robot", {}).setdefault("motion_trace", {})
-    mt["enabled"] = bool(args.log or args.observe_log)
+    mt["enabled"] = bool(
+        args.log
+        or args.observe_log
+        or (dataset_log_cfg.enabled and dataset_log_cfg.save_trace)
+    )
 
     # 20261130-03 T3: wire scene_3d.rust_backend and pick_and_place.closed_loop.rust_backend
     # (opt-in, default false, fail-closed on missing wheel/ABI/exports or --no-estop).
@@ -885,6 +951,35 @@ def prepare_live_startup(
             print(f"[Error] --cpp-vision: {exc}")
             return None
         print("[Vision] backend=cpp (vision_cloud_core)")
+    if getattr(args, "cpp_batch_eval", False):
+        cfg.setdefault("grasp_pipeline", {}).setdefault("grasp", {}).setdefault(
+            "attitude_select", {},
+        )["cpp_batch_eval"] = True
+    _att_sec = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {}).get("attitude_select") or {}
+    if isinstance(_att_sec, dict) and "cpp_batch_eval" in _att_sec:
+        _cbe = _att_sec["cpp_batch_eval"]
+        if not isinstance(_cbe, bool):
+            print(f"[Error] attitude_select.cpp_batch_eval must be bool, got {_cbe!r}")
+            return None
+        if _cbe:
+            if resolved_planner_backend != "cpp" or not _cppb.is_available() or not _cppb.planner_has("evaluate_candidates_batch"):
+                print(
+                    "[Error] --cpp-batch-eval / attitude_select.cpp_batch_eval=true "
+                    "requires planner_backend='cpp' and rebuilt _rebot_cpp_core."
+                )
+                return None
+            print("[cpp] attitude_select.cpp_batch_eval=true (IkPlannerCore.evaluate_candidates_batch)")
+    if isinstance(_pp_cl, dict) and "corridor_native_backend" in _pp_cl:
+        _cnb = _pp_cl["corridor_native_backend"]
+        if not isinstance(_cnb, bool):
+            print(f"[Error] pick_and_place.closed_loop.corridor_native_backend must be bool, got {_cnb!r}")
+            return None
+        if _cnb and (not _cppb.is_available() or not _cppb.planner_has("audit_swept_corridor_kinematics")):
+            print(
+                "[Error] pick_and_place.closed_loop.corridor_native_backend=true "
+                "requires rebuilt _rebot_cpp_core with audit_swept_corridor_kinematics."
+            )
+            return None
     if args.observe_log and resolved_rt_backend != "cpp":
         print(
             "[Obs][WARN] --observe-log 在 rt_backend=python 下运行可能因 GIL "
@@ -1060,6 +1155,8 @@ def prepare_live_startup(
         "vlm_cfg": vlm_cfg,
         "vlm_client": vlm_client,
         "scene_3d_cfg": scene_3d_cfg,
+        "dataset_log_cfg": dataset_log_cfg,
+        "dataset_recorder": dataset_recorder,
     }
 
 

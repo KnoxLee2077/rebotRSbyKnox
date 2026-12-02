@@ -562,8 +562,8 @@ class TestGripperOpenSpeed(unittest.TestCase):
         )
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         rs = cfg["robot"]["gripper"]["rs"]
-        self.assertAlmostEqual(float(rs["angle_open"]), 5.0)
-        self.assertAlmostEqual(0.98 * float(rs["angle_open"]), 4.90, places=6)
+        self.assertAlmostEqual(float(rs["angle_open"]), 5.408)
+        self.assertAlmostEqual(0.98 * float(rs["angle_open"]), 5.30, places=3)
         self.assertAlmostEqual(float(rs["max_rate_rad_s"]), 7.5)
         self.assertAlmostEqual(float(rs["kp_move"]), 8.0)
         self.assertAlmostEqual(float(rs["kd_move"]), 0.35)

@@ -24,10 +24,10 @@ flowchart TB
 | 层 | 职责 | 登记成员 |
 |---|---|---|
 | L0 上游与硬件适配 | 只读真源或已登记本机改动；硬件/相机/标定/上游基础工具 | `reference/reBotArm_control_py/**`、`drivers/camera/**`、`calibration/**`、`utils/{__init__,camera_utils,common_utils,graspnet_utils,ordinary_grasp,transforms,yolo_utils}.py` |
-| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体）、`utils/payload.py`、`utils/ik_geometry.py`、`rust_core/`（PyO3+NumPy+rayon 扩展 `_rebot_rust_core` + 惰性门面 `rust_core/__init__.py`；20261129-03 离线原型） |
-| L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact}.py` |
-| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、放物路由/坐标/腕部 RGB-D 表面与占位决策、视觉伺服、相机桥、手眼核验、只读持续观测、实时 3D 桌面建模 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,place_plan,visual_servo,global_cam_bridge,handeye_verify,continuous_obs,grasp_vlm_advisor,scene_3d}.py` |
-| L4 流程编排 | 抓取/放物/示教状态机、重试、触碰测试、上游入口脚本 | `utils/{grasp_flow,place_flow,teach_flow,grasp_retry,touch_test,side_session,live_ui,global_cam_flow,vlm_chat_ui,scene_3d_ui}.py`、`scripts/*.py` 根目录 7 个锁定脚本 |
+| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体，含线程安全共享 `get_shared_robot_model`）、`utils/payload.py`、`utils/ik_geometry.py`、`utils/scene_3d_ref.py`（统一 `backproject_pixels`、网格/ESDF/自遮挡）、`rust_core/`（PyO3+NumPy+rayon 扩展 `_rebot_rust_core` + 惰性门面 `rust_core/__init__.py`；20261129-03/20261130-03） |
+| L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact,dataset_recorder}.py` |
+| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、放物路由/坐标/三态走廊/腕部 RGB-D 表面与占位决策、空爪扫描缓存、圆筒容器投放、视觉伺服、相机桥、手眼核验、只读持续观测、实时 3D 桌面建模 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,place_plan,place_scan,container_place,corridor_audit,place_surface,visual_servo,visual_servo_cfg,global_cam_bridge,handeye_verify,handeye_solvers,joint_offset_calib,continuous_obs,grasp_vlm_advisor,scene_3d,scene_3d_calib,scene_3d_nbv_core,grasp_cfg}.py` |
+| L4 流程编排 | 抓取/放物/示教/VLM 状态机、重试、触碰测试、本地 Web UI 底座、上游入口脚本 | `utils/{grasp_flow,grasp_traj_exec,grasp_retry_exec,place_flow,teach_flow,grasp_retry,touch_test,side_session,side_session_stages,live_ui,global_cam_flow,http_ui_base,vlm_chat_ui,vlm_flow,scene_3d_ui,scene_3d_nbv_flow}.py`、`utils/web_assets/**`、`scripts/*.py` 根目录 7 个锁定脚本 |
 | L5 离线工具 | 只读分析、标定、检查、测试、工具；禁止被运行时代码反向依赖 | `scripts/{analysis,calib,checks}/`、`tests/`、`tools/` |
 
 ### 当前冻结例外
@@ -100,7 +100,9 @@ flowchart TB
 | `payload.enabled` | `true`（配置化） | Python/C++ 模型必须在上电前 `g/rnea <1e-9` 对拍，不一致即拒绝上电 | 20261125-03；20261125-04 T2 |
 | `reobserve.side_mode` | `reobserve` | `j1_aim_direct` / `continuous_retarget` 为灰度（`--side-mode`、`--fast` 或 `main.py` 默认融合启动预设自动展开为 `continuous_retarget`，`--legacy` 回退）；`continuous_retarget` 要求双 C++ 后端，未收敛/门禁拒批/错峰无缝回退 S6+S7 | 20261126-01；20261128-01 |
 | `scene_3d.rust_backend` / CLI `--scene-3d-rust` | `false` | Rust 建图核（体素/EDT/成网/时序/邻域/反投影）；须 `--scene-3d`，与 `--no-estop`/`estop.enabled:false` 不兼容；离线原型期 `main.py` 显式启用即上电前 exit 2 | 20261129-03 |
-| `pick_and_place.closed_loop.rust_backend` / CLI `--place-rust` | `false` | Rust 放置表面栅格核；须 `--place`/`--auto-clear` 闭环，另拒 `--IK`/`--stop`/`--teach` 与急停关闭组合；离线原型期同样 fail-closed | 20261129-03 |
+| `pick_and_place.closed_loop.rust_backend` / CLI `--place-rust` | `false` | Rust 放置表面栅格/多 yaw/批量 OBB/三态体素核；须 `--place`/`--auto-clear` 闭环，另拒 `--IK`/`--stop`/`--teach` 与急停关闭组合；缺失/不兼容上电前 fail-closed | 20261129-03；20261130-03 T4 |
+| `grasp_pipeline.grasp.attitude_select.cpp_batch_eval` / CLI `--cpp-batch-eval` | `false` | C++ `IkPlannerCore::evaluateCandidatesBatch` 批量候选校验（镜像 `validate_pool`）；要求 `planner_backend=cpp` 且扩展含该符号，否则上电前 exit 2 fail-closed | 20261130-03 T5 |
+| `pick_and_place.closed_loop.corridor_native_backend` | `false` | C++ `IkPlannerCore::auditSweptCorridorKinematics` 扫掠走廊批量 FK + 自适应加密（直喂 Rust `obb_grid_counts_batch`）；要求 C++ 扩展含该符号，否则 fail-closed | 20261130-03 T5 |
 | `estop.rust_guard.enabled` | `false` | `rebot-estop-guard` 离线热键代理原型；仅 `estop_offline_check.py --rust-guard` 可用，`main.py` 遇 true 一律上电前 exit 2 | 20261129-03 T3 |
 
 ## 5. 变更登记三件套

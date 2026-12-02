@@ -3,8 +3,11 @@
 Cargo workspace with two crates:
 
 - `crates/rebot_rust_core` — PyO3/maturin extension `_rebot_rust_core`
-  (scene_3d voxel/ESDF + RGB-D mesh packer, temporal median, neighbor
-  support filter, backprojection, place_plan surface grid kernels).
+  (`0.2.0`, ABI 1): scene_3d voxel/ESDF + RGB-D mesh packer, temporal median,
+  neighbor support filter, backprojection, place_plan surface grid kernels,
+  plus 20261130-03 T4 kernels (`build_planning_tristate_grid_core`,
+  `obb_grid_counts_batch`, `place_evaluate_yaws_batch`, `trimmed_icp_rigid`,
+  `nbv_visibility_gain_batch`).
 - `crates/rebot_estop_guard` — `rebot-estop-guard` offline binary prototype
   (evdev Ctrl+Space -> UDP forward + heartbeat diagnostics). L2: only ever
   launched by L5 check scripts, never a system service.

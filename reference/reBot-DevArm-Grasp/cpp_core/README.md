@@ -32,6 +32,14 @@
 - 默认生产开关不变；只有 `--side-mode continuous_retarget --rt-backend cpp
   --planner-backend cpp` 显式灰度启用，任一前置不满足上电前 fail-closed。
 
+## 20261130-03 T5 批量候选校验与扫掠走廊运动学内核
+
+- `IkPlannerCore::evaluateCandidatesBatch`（绑定 `evaluate_candidates_batch`）：
+  单次 GIL 释放内完成整池候选的 pre/grasp/mid 链式 IK、alt-seed 回退、模板预抓退让步进、20 点 SE3 路径校验、关节余量/奇异值 `taskSvMin` 与指尖离桌净空计算；由 `attitude_select.cpp_batch_eval` / `--cpp-batch-eval` 显式开启（默认 `false`，缺失能力上电前 exit 2 fail-closed）。
+- `IkPlannerCore::auditSweptCorridorKinematics`（绑定 `audit_swept_corridor_kinematics`）：
+  单次 GIL 释放内完成 Pinocchio 批量 FK、自适应扫掠顶点位移加密（`<=10` 轮迭代）及全部扫掠部件世界 OBB `(r_mats, centers, sizes)` 输出，可直喂 `rust_core::obb_grid_counts_batch`；由 `pick_and_place.closed_loop.corridor_native_backend` 显式开启（默认 `false`，fail-closed）。
+- 对拍门禁见 `tests/test_cpp_ik_planner_parity.py::T5BatchAndCorridorParityTests` 与 `tests/test_place_path_shadow_audit.py::test09_corridor_native_plus_rust_parity`。
+
 ## 绑定拆分规则
 
 - `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及

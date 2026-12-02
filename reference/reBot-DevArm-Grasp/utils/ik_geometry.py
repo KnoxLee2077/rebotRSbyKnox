@@ -188,7 +188,7 @@ def _top_cloud_base(depth_mm, mask, K, T_cam2base, *, erode_px, band_m, min_poin
     pts = mask_cloud_base(
         depth_mm, mask, K, T_cam2base,
         erode_px=erode_px, min_points=min_points,
-        trim_mult=3.0, trim_min_width=0.02)
+        trim_mult=3.0, trim_min_width=0.065)
     if pts is None:
         return None
     z_top = float(np.quantile(pts[:, 2], top_quantile))

@@ -171,9 +171,10 @@ robot:
       # (rebotarm_hardware.yaml). 20261130-04 Stage A 硬门禁：必须先经
       # measure_gripper_limit.py --hard-cap 5.2 点动确认 >=5.00 rad 无遇阻，
       # 否则立即下调到 p_stop - 0.05。
+      # 2026-12-01 实机 134432 验证 >=4.95 rad 顺滑通过，按用户确认扩大实开上限至 5.30 rad（0.98 * 5.408 ≈ 5.30 rad）。
       # The old 2.255 was measured in a drifted encoder frame and opened
       # only about half.
-      angle_open: 5.0
+      angle_open: 5.408
       counterclockwise: false
       tau_max: 1.5
       close_torque: 1.5
@@ -299,7 +300,8 @@ grasp_pipeline:
     # If composed grasp z is well above the table, descend to this height.
     table_z_m: 0.00
     # Half the open fingertip spacing; raises z when the gripper is rolled. 0 = off.
-    finger_half_span_m: 0.04
+    # 5.30 rad real open span (~86 mm) measured 2026-12-01.
+    finger_half_span_m: 0.043
     # --- far-range accuracy (GRASP_FAR_ACCURACY_SWE T1/T2), legacy defaults ---
     # camera_ray | top_down | fixed_pitch | steepest: top_down descends
     # vertically, fixed_pitch keeps ready_pose pitch (or fixed_pitch_rad)
@@ -414,6 +416,7 @@ grasp_pipeline:
       side_confirm: false           # 非 top 胜出后自动由门禁/急停接管执行（2026-11-26 按操作员要求免 Enter 确认；改回 true 恢复人工确认）
       side_fallback: "top"          # 无可行横向候选时：top=退回竖直(WARN) | reject=本次G不抓
       top_fast_exec: false          # 默认关；融合 auto 模式在内存中开启，使 top 胜者也复用关节 PTP 去程与 C++ 融合弧回位
+      cpp_batch_eval: false         # 20261130-03 T5: C++ evaluateCandidatesBatch（默认关；需 planner_backend=cpp）
       # 2026-11-21 --side 任务书 T2-C：开启 60°~80° 参数化横向扫描。
       # steepest 只覆盖 0~40°、模板在 70~71°，41°~69° 完全空白；param 候选
       # prior_q=None -> _branch_gate 直接跳过，不受 45° 枷锁。heading 偏移
@@ -589,7 +592,7 @@ grasp_pipeline:
       #   Report C 未达 n>=10 且 |dy_tool_y| P95<10.0mm 前保持 "reobserve"
       #   默认，由 --side-mode j1_aim_direct 灰度触发。
       side_mode: "reobserve"
-      j1_aim_min_delta_deg: 7.5      # |q1_aim - q1_now| < 7.5° 免转直用当前帧（2026-11-27：现已有近距 u_fwd+dy 双修，放宽省去 ~1.1s 单独转向）
+      j1_aim_min_delta_deg: 20.0     # |q1_aim - q1_now| < 20.0° 免转直用当前帧（2026-12-01：放宽使中小偏角直接由 6 轴 C++ planPhaseSyncPtp 齐发过去，仅 >=20° 大边缘保底先转 J1 对准；改回 7.5 即可回退）
       j1_aim_settle_s: 0.12          # J1 转到位后滑窗停稳下限 s（复用 _wait_arm_still 80ms <=0.12deg）
       direct_front_clear_m: 0.020    # Step 3 一步落点指尖距进刀前表面最小水平净空 20mm
       direct_land_max_m: 0.076       # Step 3 安全预抓位 TCP 退刀硬上限 76mm
@@ -672,7 +675,7 @@ grasp_pipeline:
       move_duration_s: 0.25
       offset_source: hand_eye
       ref_px: null            # [u, v]，取自一次 --stop 居中成功的最后一帧 servo/iter_N 物体中心
-      finger_gap_px: [[505, 525], [842, 532]]    # [[u1, v1], [u2, v2]]，夹爪全开 0.090m 实测两指内侧尖端像素（中线 u_mid=673.5px）
+      finger_gap_px: [[491, 525], [857, 532]]    # [[u1, v1], [u2, v2]]，夹爪实开 5.30 rad 实测两指内侧尖端像素（中线 u_mid=674.0px）
       wrap_margin_px: 4
       tip_level_tol_m: null   # 两指尖高低差容差 (m)，null 时跳过该项检查（可先试 0.005）
       min_overlap_m: null     # 指尖至少低于物体顶面多少 (m)，null 时跳过该项检查（可先试 0.010）
@@ -929,6 +932,7 @@ pick_and_place:
   closed_loop:
     enabled: true
     rust_backend: false              # 20261129-03 T2: Rust 放置栅格核，默认关闭（离线原型，接口稳定期未满）
+    corridor_native_backend: false   # 20261130-03 T5: C++ auditSweptCorridorKinematics 扫掠走廊核，默认关闭
     roi_radius_m: 0.11               # 22 cm 直径无围墙观察/决策 ROI
     grid_resolution_m: 0.005
     min_depth_m: 0.22                # 近距爪/手持物自遮挡硬剔除
@@ -1084,3 +1088,15 @@ scene_3d:
   camera_box_tcp:                   # Gemini 305 + 支架初始防撞包络盒（TCP 系，可在 3D UI 实时微调）
     size_m: [0.045, 0.098, 0.042]   # [沿tool_x厚, 沿tool_y宽, 沿tool_z高] 含支架与保护余量
     center_offset_from_cam_m: [-0.008, 0.0, 0.004]  # 相对 T_hand_eye 光心的盒心偏置 (m)
+
+# 20261201-04 Phase 1: 抓取数据飞轮异步录制（默认关闭，仅 --dataset-log 启用）
+dataset_log:
+  enabled: false
+  root_dir: "../../../datasets/grasp_episodes"
+  queue_maxsize: 16
+  flush_timeout_s: 3.0
+  min_free_gb: 5.0
+  require_mount_root: "/mnt/rebot"
+  save_global_cam: true
+  upgrade_on_failure: true
+  save_trace: true

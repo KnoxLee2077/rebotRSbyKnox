@@ -1216,6 +1216,74 @@ class AsyncOpenAbortTests(unittest.TestCase):
         self.assertLess(events.index("wait_open"), events.index("close"))
         self.assertEqual(events[-1], "ready_home")
 
+    def test_feedback_runtime_error_aborts_fail_closed(self):
+        """Real get_gripper_state RuntimeError must abort fail-closed instead
+        of being silently ignored before closing."""
+        events = []
+        drv = _DrvAsyncAbort(events)
+        drv.meas_pos = None     # raises RuntimeError("Gripper feedback is not ready")
+        ok, rep = self._run(drv, events)
+        self.assertFalse(ok)
+        self.assertEqual(rep.get("status"), "gripper_open_failed")
+        self.assertEqual(events,
+                         ["open_async", "move", "wait_open", "ready_home", "rest"])
+        self.assertNotIn("close", events)
+
+    def test_c2_retarget_low_pose_abort_retreats_and_marks_held_low_on_failure(self):
+        """When C² retarget already landed at the low grasp pose
+        (_retarget_applied=True), an open-gate abort must invoke the guarded
+        low-pose retreat (not bare _move_ready_g); if retreat fails, mark
+        held_low=True and do not rest_gripper."""
+        import types
+
+        def _fake_make_hook(*_a, diag=None, **_k):
+            diag.update({
+                "enabled": True, "triggered": True, "gen2": 2,
+                "grasp6d_new": list(GRASP6D), "pre6d_new": list(PRE6D),
+            })
+            return lambda _stream, _g1: 2
+
+        for retreat_ok in (True, False):
+            events = []
+            drv = _DrvAsyncAbort(events)
+            drv.wait_result = False
+            ctrl = _Ctrl()
+            ctrl._smooth_stream = types.SimpleNamespace(done_gen=2)
+            held_out = []
+            rep = {}
+            with mock.patch.object(gf, "_wait_motion"), \
+                    mock.patch.object(gf, "_make_c2_retarget_hook",
+                                      side_effect=_fake_make_hook), \
+                    mock.patch.object(
+                        gf, "_pregrasp_ptp",
+                        side_effect=lambda c, *_a, gen_update_hook=None, **_k: (
+                            gen_update_hook(c._smooth_stream, 1), True)[1]), \
+                    mock.patch.object(
+                        gf, "_retreat_to_ready",
+                        side_effect=lambda *_a, **_k: (
+                            events.append("retreat_low"), retreat_ok)[1]), \
+                    mock.patch.object(
+                        gf, "_move_ready_g",
+                        side_effect=lambda *_a, **_k: events.append("ready_home")), \
+                    mock.patch.object(gf, "_wait_settle"):
+                ok = _execute_grasp(
+                    ctrl, drv, GRASP6D, PRE6D, ready_cfg={}, dry_run=False,
+                    pregrasp_joint_ptp=True, held_out=held_out, exec_report=rep,
+                    retarget_ctx={"config": {}, "diag": {}})
+            self.assertFalse(ok)
+            self.assertEqual(rep.get("status"), "gripper_open_failed")
+            self.assertNotIn("ready_home", events)
+            self.assertIn("retreat_low", events)
+            self.assertNotIn("close", events)
+            if retreat_ok:
+                self.assertEqual(held_out, [])
+                self.assertFalse(rep.get("held_low"))
+                self.assertIn("rest", events)
+            else:
+                self.assertEqual(held_out, [True])
+                self.assertTrue(rep.get("held_low"))
+                self.assertNotIn("rest", events)
+
 
 if __name__ == "__main__":
     unittest.main()

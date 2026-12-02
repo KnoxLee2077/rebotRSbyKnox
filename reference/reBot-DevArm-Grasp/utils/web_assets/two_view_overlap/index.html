@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>rebotRS 静止两视角红青叠图体检</title>
+<style>/* __INLINE_STYLE__ */</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:10px;font-weight:700;">
+    <span>rebotRS 静止两视角叠图体检（原始 FK(q) × T_hand_eye · 零桌面拉平美颜）</span>
+    <span id="hdrVerdict" class="pill">等待抓拍</span>
+    <span id="hdrLive" class="pill">--</span>
+  </div>
+  <div style="color:var(--muted);font-size:12px;">左键旋转 · 右键平移 · 滚轮缩放 · 仅看前景+顶视最容易辨别重影</div>
+</header>
+<main>
+  <aside>
+    <div class="sec">
+      <div class="sec-title">显示模式与图层</div>
+      <div style="margin-bottom:6px;">
+        <div style="color:var(--muted);font-size:11px;margin-bottom:3px;">着色方式</div>
+        <select id="cMode">
+          <option value="add" selected>红青叠加 (重叠发光变白)</option>
+          <option value="solid">红蓝实色对比</option>
+          <option value="rgb">原始 RGB 真彩</option>
+        </select>
+      </div>
+      <label class="chk"><input id="dV1" type="checkbox" checked /> 显示视角 1 (红)</label>
+      <label class="chk"><input id="dV2" type="checkbox" checked /> 显示视角 2 (青/蓝)</label>
+      <label class="chk"><input id="dBlink" type="checkbox" /> A/B 交替闪烁 (抓细微跳动)</label>
+      <label class="chk"><input id="dFgOnly" type="checkbox" /> 仅看前景物体 (隐藏桌面)</label>
+      <label class="chk"><input id="dPts" type="checkbox" checked /> 3D 点云</label>
+      <label class="chk"><input id="dMesh" type="checkbox" /> 3D 表面网格</label>
+      <label class="chk"><input id="dRob" type="checkbox" checked /> 机械臂与双视角红蓝相机盒</label>
+      <label class="chk"><input id="dGrid" type="checkbox" checked /> 10cm 水平标尺网格 (Z=0)</label>
+      <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:11.5px;color:var(--muted);">
+        <span>点云大小</span><span id="ptSzTxt">3.5 px</span>
+      </div>
+      <input id="ptSz" type="range" min="1.5" max="8.0" step="0.5" value="3.5" />
+    </div>
+    <div class="sec">
+      <div class="sec-title">判读参考</div>
+      <div style="font-size:12px;line-height:1.5;color:#cbd5e1;">
+        <div><b style="color:#4ade80;">🟢 严丝合缝 (&lt;5mm)</b>：方块边缘发白重合，无明显红青双边，手眼正常。</div>
+        <div style="margin-top:5px;"><b style="color:#f87171;">🔴 重影/双边 (&gt;8mm)</b>：同一物体出现红边+青边错开，或侧视桌面呈 X 形分叉。</div>
+      </div>
+    </div>
+  </aside>
+
+  <section class="vp" id="vpWrap">
+    <canvas id="glCanvas"></canvas>
+    <div class="cam-bar">
+      <button onclick="setView('oblique')">斜俯视</button>
+      <button onclick="setView('top')">顶视 XY (查水平重影)</button>
+      <button onclick="setView('side')">侧视 (查桌面分叉)</button>
+      <button onclick="focusObjects()">自动对准物体</button>
+    </div>
+    <div class="legend">红 = 视角 1 · 青/蓝 = 视角 2 · 重合 = 亮白 | 红框/蓝框 = 两视角原始相机位置 | 灰格 = 基座 Z=0 水平参考面</div>
+  </section>
+
+  <aside class="right">
+    <div class="sec" id="ctrlSec">
+      <div class="sec-title">抓拍控制 <span id="modeTag" class="pill">--</span></div>
+      <div class="kv" style="margin-bottom:6px;">
+        <span class="k">当前 J1 / 状态</span><span id="liveJ1" class="v">--</span>
+        <span class="k">停稳检测</span><span id="liveStill" class="v">--</span>
+      </div>
+      <div class="row" id="liveBtns">
+        <button class="red" onclick="sendAct('capture_1')">1. 抓拍视角 1 (红)</button>
+        <button class="blue" onclick="sendAct('capture_2')">2. 抓拍视角 2 (蓝)</button>
+        <button onclick="sendAct('clear')">清空重拍</button>
+        <button onclick="sendAct('safe_exit')">安全退出 (Q)</button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">体检结论</div>
+      <div id="verdictBox" class="verdict-box">请先依次抓拍两个静止不同角度的画面（建议 J1 相差 25°~45°）。</div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">量化指标 (Raw FK × HandEye)</div>
+      <div class="kv">
+        <span class="k">视角差异 ΔJ1 / 基线</span><span id="mPose" class="v">--</span>
+        <span class="k">视角1 原始桌倾角 / 抓拍Δq</span><span id="mV1" class="v">--</span>
+        <span class="k">视角2 原始桌倾角 / 抓拍Δq</span><span id="mV2" class="v">--</span>
+        <span class="k">两视角桌面法向夹角</span><span id="mAng" class="v">--</span>
+        <span class="k">重叠区桌面高差 (中/最大)</span><span id="mTZ" class="v">--</span>
+        <span class="k">前景物体 3D 错位 (中/P90)</span><span id="mFg3d" class="v">--</span>
+        <span class="k">前景水平 XY 错位 (中/P90)</span><span id="mFgXY" class="v">--</span>
+        <span class="k">前景垂直 Z 错位 (中位)</span><span id="mFgZ" class="v">--</span>
+        <span class="k">ICP 刚体偏移 (ΔX,ΔY,ΔZ)</span><span id="mIcp" class="v">--</span>
+        <span class="k">全场景中位 / P90 错位</span><span id="mScn" class="v">--</span>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">存档路径</div>
+      <div id="saveDir" style="font-family:monospace;font-size:11px;color:var(--muted);word-break:break-all;">--</div>
+    </div>
+  </aside>
+</main>
+<script>// __INLINE_SCRIPT__</script>
+</body>
+</html>

@@ -90,15 +90,15 @@ pub(crate) fn place_grid_build(
     z0_quantile: f64,
     self_occlusion_depth_m: f64,
 ) -> PyResult<Py<PyDict>> {
-    let us_v = us.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("us not contiguous")
-    })?.to_vec();
-    let vs_v = vs.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("vs not contiguous")
-    })?.to_vec();
-    let z_v = z_m.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("z_m not contiguous")
-    })?.to_vec();
+    let us_a = us.as_array();
+    let us_s = us_a.as_standard_layout();
+    let us_v: Vec<i64> = us_s.iter().copied().collect();
+    let vs_a = vs.as_array();
+    let vs_s = vs_a.as_standard_layout();
+    let vs_v: Vec<i64> = vs_s.iter().copied().collect();
+    let z_a = z_m.as_array();
+    let z_s = z_a.as_standard_layout();
+    let z_v: Vec<f64> = z_s.iter().copied().collect();
     let n = us_v.len();
     if vs_v.len() != n || z_v.len() != n {
         return Err(pyo3::exceptions::PyValueError::new_err("length mismatch"));
@@ -445,18 +445,18 @@ pub(crate) fn place_grid_finish(
     let ncell = nu
         .checked_mul(nv)
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("grid size overflow"))?;
-    let h_v = h.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("h not contiguous")
-    })?.to_vec();
-    let k_v = known.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("known not contiguous")
-    })?.to_vec();
-    let i_v = inside.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("inside not contiguous")
-    })?.to_vec();
-    let z_v = z_plane.as_array().as_slice().ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("z_plane not contiguous")
-    })?.to_vec();
+    let h_a = h.as_array();
+    let h_s = h_a.as_standard_layout();
+    let h_v: Vec<f64> = h_s.iter().copied().collect();
+    let k_a = known.as_array();
+    let k_s = k_a.as_standard_layout();
+    let k_v: Vec<bool> = k_s.iter().copied().collect();
+    let i_a = inside.as_array();
+    let i_s = i_a.as_standard_layout();
+    let i_v: Vec<bool> = i_s.iter().copied().collect();
+    let z_a = z_plane.as_array();
+    let z_s = z_a.as_standard_layout();
+    let z_v: Vec<f64> = z_s.iter().copied().collect();
     if h_v.len() != ncell || k_v.len() != ncell || i_v.len() != ncell || z_v.len() != ncell {
         return Err(pyo3::exceptions::PyValueError::new_err("grid size mismatch"));
     }
@@ -654,12 +654,22 @@ pub(crate) fn eval_yaw_core(
     let r_box = (k - 1) / 2;
     let pw = nu + 2 * r_box;
 
-    // nz footprint of strict_mask (>0.5) in row-major order
+    // Sparse non-zero entries of strict_mask / soft_mask + (>0.5) footprint
+    let mut strict_nz: Vec<(usize, usize, f32)> = Vec::new();
+    let mut soft_nz: Vec<(usize, usize, f32)> = Vec::new();
     let mut nz: Vec<(usize, usize)> = Vec::new();
     for i in 0..k {
         for j in 0..k {
-            if strict_mask[i * k + j] > 0.5 {
-                nz.push((i, j));
+            let ws = strict_mask[i * k + j];
+            if ws != 0.0 {
+                strict_nz.push((i, j, ws));
+                if ws > 0.5 {
+                    nz.push((i, j));
+                }
+            }
+            let wf = soft_mask[i * k + j];
+            if wf != 0.0 {
+                soft_nz.push((i, j, wf));
             }
         }
     }
@@ -684,23 +694,29 @@ pub(crate) fn eval_yaw_core(
         }
     }
 
-    // correlation sums + morphological range
-    let mut strict_sum = vec![0.0f32; nv * nu];
-    let mut soft_sum = vec![0.0f32; nv * nu];
-    let mut local_max = vec![f64::NEG_INFINITY; nv * nu];
-    let mut local_min = vec![f64::INFINITY; nv * nu];
+    // Sparse correlation sums + early-skipped morphological range on inside cells
+    let mut geom_ok = vec![false; nv * nu];
+    let mut local_range = vec![f64::INFINITY; nv * nu];
     for r in 0..nv {
         for c in 0..nu {
-            let mut ss = 0.0f32;
-            let mut sf = 0.0f32;
-            for ki in 0..k {
-                for kj in 0..k {
-                    ss += strict_mask[ki * k + kj] * strict_pad[(r + ki) * pw + (c + kj)];
-                    sf += soft_mask[ki * k + kj] * soft_pad[(r + ki) * pw + (c + kj)];
-                }
+            let idx = r * nu + c;
+            if !inside[idx] {
+                continue;
             }
-            strict_sum[r * nu + c] = ss;
-            soft_sum[r * nu + c] = sf;
+            let mut ss = 0.0f32;
+            for &(ki, kj, w) in &strict_nz {
+                ss += w * strict_pad[(r + ki) * pw + (c + kj)];
+            }
+            if !(ss < 0.5) {
+                continue;
+            }
+            let mut sf = 0.0f32;
+            for &(ki, kj, w) in &soft_nz {
+                sf += w * soft_pad[(r + ki) * pw + (c + kj)];
+            }
+            if !(sf < 0.5) {
+                continue;
+            }
             let mut mx = f64::NEG_INFINITY;
             let mut mn = f64::INFINITY;
             for &(ki, kj) in &nz {
@@ -712,17 +728,9 @@ pub(crate) fn eval_yaw_core(
                     mn = v;
                 }
             }
-            local_max[r * nu + c] = mx;
-            local_min[r * nu + c] = mn;
+            geom_ok[idx] = true;
+            local_range[idx] = mx - mn;
         }
-    }
-    let mut local_range: Vec<f64> = (0..nv * nu)
-        .map(|i| local_max[i] - local_min[i])
-        .collect();
-
-    let mut geom_ok = vec![false; nv * nu];
-    for i in 0..nv * nu {
-        geom_ok[i] = inside[i] && strict_sum[i] < 0.5 && soft_sum[i] < 0.5;
     }
 
     // need_trim -> 5%/95% patch range (f64 -> f32 -> f64)

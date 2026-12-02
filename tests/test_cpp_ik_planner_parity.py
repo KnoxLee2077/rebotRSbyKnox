@@ -799,5 +799,210 @@ class IkPlannerCoreSmoothTrajTests(unittest.TestCase):
                     self._early_drift_m(qa, Q, float(r["dz_lift_m"])), 0.006)
 
 
+class T5BatchAndCorridorParityTests(unittest.TestCase):
+    """20261130-03 T5: batch attitude validation & swept-corridor kinematics parity."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import cpp_core
+        from reBotArm_control_py.kinematics.robot_model import (
+            get_end_effector_frame, load_robot_model)
+        from reBotArm_control_py.kinematics.inverse_kinematics import IKParams
+
+        cls.cpp_core = cpp_core
+        cls.model = load_robot_model()
+        cls.data = cls.model.createData()
+        cls.fid = cls.model.getFrameId(get_end_effector_frame())
+        cls.params = IKParams(max_iter=200, tolerance=1e-4, step_size=0.5, damping=1e-6)
+        import types
+        cls.ns = types.SimpleNamespace(
+            _model=cls.model, _data=cls.data, _end_frame_id=cls.fid,
+            _ik_solver_params=cls.params, _n=6, _model_path=None)
+        cls.core = cpp_core.build_planner(cls.ns, math.radians(10.0))
+
+    def test_validate_pool_cpp_batch_eval_parity_and_fail_closed(self):
+        from pathlib import Path
+        import dataclasses
+        from scripts.checks.ik_steepest_offline_check import _make_block_detection
+        from utils.attitude_candidates import (
+            AttitudeContext,
+            kinematics_for,
+            parse_attitude_config,
+            select_attitude_grasp,
+            to_score_policy,
+            validate_pool,
+        )
+        from utils.base_frame_grasp import make_controller_ik_check
+        from utils.camera_utils import load_config
+        from utils.grasp_flow import _ik_chain_for_plan
+        from utils.ik_geometry import FingerGeom
+        from utils.side_gates import SideGateEnv
+
+        cfg_yaml = load_config(
+            Path(__file__).resolve().parents[1] / "reference" / "reBot-DevArm-Grasp" / "config" / "default.yaml"
+        )
+        gcfg = dict(cfg_yaml["grasp_pipeline"]["grasp"])
+        ready_cfg = cfg_yaml["robot"]["ready_pose"]
+
+        ik_cpp = make_controller_ik_check(
+            self.ns, min_joint_margin_rad=math.radians(10.0), planner_backend="cpp"
+        )
+        self.assertIsNotNone(getattr(ik_cpp, "_cpp_planner", None))
+        _, q_seed = _ik_chain_for_plan(
+            None, ready_cfg, min_joint_margin_rad=math.radians(10.0)
+        )
+        kin = kinematics_for()
+
+        grasp_obj, depth, K, T_cb = _make_block_detection(
+            np.array([0.45, 0.0, 0.035], dtype=np.float64),
+            short_dir_xy=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            jaw_width_m=0.035,
+            object_length_m=0.067,
+        )
+        base_att = parse_attitude_config(gcfg)
+        self.assertIsNotNone(base_att)
+        self.assertFalse(base_att.cpp_batch_eval)
+
+        cfg_py = dataclasses.replace(
+            base_att,
+            mode="scored",
+            param_sweep=base_att.param_sweep or {
+                "tilt_deg": [0.0, 35.0, 65.0],
+                "heading_offset_deg": [0.0],
+                "open_axes": ["short", "long"],
+                "try_inward": False,
+            },
+            cpp_batch_eval=False,
+        )
+        cfg_cpp = dataclasses.replace(cfg_py, cpp_batch_eval=True)
+        side_env = SideGateEnv(ik_margin_deg=10.0, log=lambda *_a, **_k: None)
+
+        sel_kw = dict(
+            table_z_fn=lambda _x, _y: 0.0,
+            ik_check=ik_cpp,
+            q_seed=q_seed,
+            kin=kin,
+            grasp_cfg=gcfg,
+            ik_cfg=dict(gcfg.get("ik_candidates") or {}),
+            max_joint_vel=0.9,
+            log=lambda *_a, **_k: None,
+            measure_mode="center_pixel",
+            pregrasp_offset_m=float(gcfg.get("pregrasp_offset_m", 0.08)),
+            insertion_depth_m=float(gcfg.get("insertion_depth_m", 0.026)),
+            table_z_m=0.0,
+            min_base_z_m=-0.01,
+            fingertip_clearance_m=0.005,
+            steepest_max_tilt_deg=40.0,
+            steepest_step_deg=5.0,
+            steepest_square_ratio=1.3,
+            steepest_max_open_m=0.075,
+            fingertip_beyond_tcp_m=0.0,
+            max_reach_m=0.0,
+            side=side_env,
+        )
+        g6_py, p6_py, info_py = select_attitude_grasp(grasp_obj, depth, K, T_cb, att_cfg=cfg_py, **sel_kw)
+        g6_cpp, p6_cpp, info_cpp = select_attitude_grasp(grasp_obj, depth, K, T_cb, att_cfg=cfg_cpp, **sel_kw)
+
+        self.assertIsNotNone(g6_py)
+        self.assertIsNotNone(g6_cpp)
+        self.assertLess(float(np.max(np.abs(np.array(g6_py) - np.array(g6_cpp)))), 1e-9)
+        self.assertLess(float(np.max(np.abs(np.array(p6_py) - np.array(p6_cpp)))), 1e-9)
+
+        asel_py = info_py["attitude_select"]
+        asel_cpp = info_cpp["attitude_select"]
+        self.assertEqual(asel_py["source"], asel_cpp["source"])
+        self.assertEqual(asel_py["variant_key"], asel_cpp["variant_key"])
+        cands_py = asel_py["candidates"]
+        cands_cpp = asel_cpp["candidates"]
+        self.assertGreater(len(cands_py), 5)
+        self.assertEqual(len(cands_py), len(cands_cpp))
+        for a, b in zip(cands_py, cands_cpp):
+            self.assertEqual(a["feasible"], b["feasible"])
+            self.assertEqual(a["dead_stage"], b["dead_stage"])
+            self.assertEqual(a["alt_seed"], b["alt_seed"])
+            if a["feasible"]:
+                self.assertLess(abs(float(a["score"]) - float(b["score"])), 1e-9)
+                self.assertEqual(set(a["terms"].keys()), set(b["terms"].keys()))
+                for tk in a["terms"]:
+                    self.assertLess(abs(float(a["terms"][tk]) - float(b["terms"][tk])), 1e-9)
+
+        # Empty pool + fail-closed when _cpp_planner is absent
+        p_base = T_cb[:3, :3] @ np.asarray(grasp_obj.position, dtype=np.float64) + T_cb[:3, 3]
+        ctx_min = AttitudeContext(
+            target=p_base, open_xy=np.array([0.0, 1.0, 0.0]), j1_azimuth=0.0,
+            z_floor_m=0.005, min_base_z_m=-0.01, fingertip_clearance_m=0.005,
+            pregrasp_offset_m=0.08, insertion_depth_m=0.026, fingertip_beyond_tcp_m=0.0,
+            grasp=grasp_obj, table_z_fn=lambda _x, _y: 0.0, z_top=0.035,
+            block_frame=None, ik_cfg={}, finger=FingerGeom(half_thickness_m=0.010),
+            max_open_m=0.075, steepest_max_tilt_deg=40.0, steepest_step_deg=5.0,
+            steepest_square_ratio=1.3, max_joint_vel=0.9, log=lambda *_a, **_k: None,
+        )
+        policy = to_score_policy(cfg_py)
+        self.assertEqual([], validate_pool([], ctx_min, cfg_cpp, ik_check=ik_cpp, q_seed=q_seed, kin=kin, policy=policy, side=side_env))
+        with self.assertRaises(RuntimeError):
+            validate_pool([], ctx_min, cfg_cpp, ik_check=lambda *_a: None, q_seed=q_seed, kin=kin, policy=policy)
+
+    def test_audit_swept_corridor_kinematics_parity(self):
+        from utils.arm_planner import PROVISIONAL_CAM_BRACKET_BOX_LINK6, ArmPlanner, MotionLimits
+        from utils.ik_geometry import FingerGeom
+        from utils.place_plan import (
+            _build_audit_collision_model,
+            _densify_for_swept_boxes,
+            _swept_part_templates,
+            _world_part_boxes,
+        )
+
+        planner = ArmPlanner(
+            np.eye(4),
+            MotionLimits(),
+            FingerGeom(half_span_m=0.04, beyond_tcp_m=0.0, finger_len_m=0.042, half_thickness_m=0.008),
+            lambda _x, _y: 0.0,
+            collision_cfg={"enabled": True, "sample_step_deg": 1.0, "camera_bracket": PROVISIONAL_CAM_BRACKET_BOX_LINK6},
+        )
+        cm, _robot, err = _build_audit_collision_model(
+            planner, None, [0.04, 0.04, 0.05], np.eye(4, dtype=np.float64)
+        )
+        self.assertIsNone(err)
+        parts = _swept_part_templates(cm, True)
+        pts = np.deg2rad(np.array([
+            [40.9, 132.5, 109.5, -66.8, -2.4, -49.9],
+            [66.2, 116.2, 38.2, 39.0, 59.2, 33.0],
+            [40.0, 80.0, 80.0, 0.0, 40.0, 0.0],
+        ], dtype=np.float64))
+
+        dense_py, max_step_py, refine_py = _densify_for_swept_boxes(
+            cm, parts, pts, step_deg=2.0, max_swept_disp_m=0.01
+        )
+        parts_spec = []
+        for p in parts:
+            go = cm.geom.geometryObjects[int(p["gid"])]
+            parts_spec.append({
+                "parent_frame": str(cm.robot.model.names[int(go.parentJoint)]),
+                "T_local": np.asarray(go.placement.homogeneous, dtype=np.float64),
+                "center_local": np.asarray(p["center_local"], dtype=np.float64),
+                "size_m": np.asarray(p["size_m"], dtype=np.float64),
+            })
+        kin_res = self.core.audit_swept_corridor_kinematics(pts, parts_spec, 2.0, 0.01, 0.0)
+
+        dense_cpp = np.asarray(kin_res["dense_q"], dtype=np.float64)
+        self.assertEqual(dense_py.shape, dense_cpp.shape)
+        self.assertLess(float(np.max(np.abs(dense_py - dense_cpp))), 1e-12)
+        self.assertEqual(int(kin_res["refine_iterations"]), int(refine_py))
+        self.assertLess(abs(float(kin_res["max_vertex_step"]) - float(max_step_py)), 1e-12)
+
+        r_mats = np.asarray(kin_res["r_mats"], dtype=np.float64).reshape(len(dense_cpp), len(parts), 3, 3)
+        centers = np.asarray(kin_res["centers"], dtype=np.float64).reshape(len(dense_cpp), len(parts), 3)
+        sizes = np.asarray(kin_res["sizes"], dtype=np.float64).reshape(len(dense_cpp), len(parts), 3)
+        for si, q in enumerate(dense_py):
+            boxes_py = _world_part_boxes(cm, parts, q)
+            for pi, part in enumerate(parts):
+                R_py, c_py, s_py, _ = boxes_py[str(part["label"])]
+                self.assertLess(float(np.max(np.abs(r_mats[si, pi] - R_py))), 1e-12)
+                self.assertLess(float(np.max(np.abs(centers[si, pi] - c_py))), 1e-12)
+                self.assertLess(float(np.max(np.abs(sizes[si, pi] - s_py))), 1e-12)
+        self.assertIn("table_hit_sample", kin_res)
+        self.assertIn("table_min_z", kin_res)
+
+
 if __name__ == "__main__":
     unittest.main()

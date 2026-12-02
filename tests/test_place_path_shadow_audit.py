@@ -343,6 +343,66 @@ class TestPlacePathShadowAudit(unittest.TestCase):
         self.assertFalse(sig.parameters["fail_on_unchecked"].default)
         self.assertFalse(sig.parameters["interpolate"].default)
 
+    def test09_corridor_native_plus_rust_parity(self) -> None:
+        planner = self.planner
+        pts_pass = np.stack([_q_side_short(), _q_high()])
+        pts_low = np.stack([_q_low(), _q_low()])
+
+        # PASS grid
+        grid_pass = _free_grid()
+        rep_py = audit_trajectory_corridor(
+            pts_pass, planner, grid_pass, step_deg=2.0,
+            corridor_native_backend=False, rust_backend=False,
+        )
+        rep_native = audit_trajectory_corridor(
+            pts_pass, planner, grid_pass, step_deg=2.0,
+            corridor_native_backend=True, rust_backend=True,
+        )
+
+        # BLOCKED grid (interior OBB + swept midpoint)
+        qm = 0.5 * (_q_side_short() + _q_high())
+        center_mid = audit_cli._audit_part_centers(planner, qm)["camera_bracket"]
+        grid_blk = _free_grid()
+        _mark_occ(grid_blk, center_mid)
+        rep_blk_py = audit_trajectory_corridor(
+            pts_pass, planner, grid_blk, step_deg=2.0,
+            corridor_native_backend=False, rust_backend=False,
+        )
+        rep_blk_native = audit_trajectory_corridor(
+            pts_pass, planner, grid_blk, step_deg=2.0,
+            corridor_native_backend=True, rust_backend=True,
+        )
+
+        # UNKNOWN grid (back-shadow + blind wrist)
+        grid_sh = audit_cli._external_grid(depth_value_mm=500)[0]
+        rep_unk_py = audit_trajectory_corridor(
+            pts_low, planner, grid_sh, step_deg=2.0,
+            corridor_native_backend=False, rust_backend=False,
+        )
+        rep_unk_native = audit_trajectory_corridor(
+            pts_low, planner, grid_sh, step_deg=2.0,
+            corridor_native_backend=True, rust_backend=True,
+        )
+
+        for a, b in (
+            (rep_py, rep_native),
+            (rep_blk_py, rep_blk_native),
+            (rep_unk_py, rep_unk_native),
+        ):
+            self.assertEqual(a.rigid_verdict, b.rigid_verdict)
+            self.assertEqual(a.corridor_verdict, b.corridor_verdict)
+            self.assertEqual(a.overall_verdict, b.overall_verdict)
+            self.assertEqual(a.occ_hits, b.occ_hits)
+            self.assertEqual(a.unk_shadow_hits, b.unk_shadow_hits)
+            self.assertEqual(a.unk_unseen_hits, b.unk_unseen_hits)
+            self.assertEqual(a.out_of_bounds_hits, b.out_of_bounds_hits)
+            self.assertEqual(a.free_hits, b.free_hits)
+            self.assertEqual(a.checked_samples, b.checked_samples)
+            self.assertEqual(a.refine_iterations, b.refine_iterations)
+            self.assertEqual(a.diagnostics["first_occ_sample"], b.diagnostics["first_occ_sample"])
+            self.assertEqual(a.diagnostics["first_unknown_sample"], b.diagnostics["first_unknown_sample"])
+            self.assertLess(abs(float(a.max_vertex_step_m) - float(b.max_vertex_step_m)), 1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()

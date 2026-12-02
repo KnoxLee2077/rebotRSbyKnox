@@ -136,6 +136,7 @@ class AttitudeConfig:
     # --- 20261128-01 fused launch profile (--legacy escape hatch) ---
     active_preset: str = "prefer_side"      # preset name apply_side_preset resolved ("auto" = fused multi-IK)
     top_fast_exec: bool = False             # auto preset: top winners reuse joint PTP outbound + blended return
+    cpp_batch_eval: bool = False            # 20261130-03 T5: C++ evaluateCandidatesBatch opt-in
     # --- 20261128-02 VLM soft biases (grasp_vlm_advisor.apply_vlm_advice_to_
     # att_cfg writes these on a per-G copy; all defaults inert -> bit-identical) ---
     target_tilt_deg: Optional[float] = None      # continuous tilt anchor (deg from vertical)
@@ -342,6 +343,10 @@ def parse_attitude_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[Attit
     if not cfg.active_preset:
         raise ValueError("attitude_select.active_preset must be a non-empty string")
     cfg.top_fast_exec = bool(raw.get("top_fast_exec", False))
+    cbe = raw.get("cpp_batch_eval", False)
+    if not isinstance(cbe, bool):
+        raise ValueError(f"attitude_select.cpp_batch_eval must be true|false, got {cbe!r}")
+    cfg.cpp_batch_eval = bool(cbe)
     return cfg
 
 
@@ -1365,71 +1370,43 @@ def validate_candidate(
     return res
 
 
-def compute_terms(
+def _compute_terms_with_metrics(
     cand: AttitudeCandidate,
     res: CandidateResult,
     ctx: AttitudeContext,
     q_seed: np.ndarray,
-    kin: Optional[_Kin],
+    marg: float,
+    sv: float,
     policy: ScorePolicy,
 ) -> dict[str, float]:
     q_pre, q_g, q_m = res.q_pre, res.q_g, res.q_m
-    # tilt_pref: tilt_deg/90 — positive weight prefers vertical.
     tilt_pref = float(cand.tilt_deg) / 90.0
-    # wrist_twist: sum |J4,J5,J6 dq vs seed| / (3*pi), clipped [0,1].
     wrist = float(np.sum(np.abs(_wrap_pi(q_g[3:6] - q_seed[3:6])))) / (3.0 * math.pi)
     wrist_twist = float(np.clip(wrist, 0.0, 1.0))
-    # branch: max|q_g - prior_q| / pi vs the taught config; 0 without prior.
     if cand.prior_q is not None:
         prior = np.asarray(cand.prior_q, dtype=np.float64)
         branch = float(np.max(np.abs(_wrap_pi(q_g - prior)))) / math.pi
     else:
         branch = 0.0
-    # path: joint travel seed->pre->mid->grasp, L2 per leg /(6*pi) — the
-    # dsum_norm slot (task book: dsum=path in ordinary-G meaning).
     legs = [q_pre - q_seed, q_m - q_pre, q_g - q_m]
     path_len = float(sum(np.linalg.norm(_wrap_pi(d)) for d in legs))
     dsum_norm = path_len / (6.0 * math.pi)
-    # margin_pen: 1 - min normalised joint-limit margin over solved configs.
-    if kin is not None:
-        marg = min(_margin_norm(kin.lo, kin.hi, q) for q in (q_pre, q_m, q_g))
-        sv = min(kin.sv_min(q) for q in (q_pre, q_m, q_g))
-    else:
-        marg, sv = 1.0, policy.sv_ref
-    margin_pen = float(np.clip(1.0 - marg, 0.0, 1.0))
-    sing_pen = float(np.clip(1.0 - sv / policy.sv_ref, 0.0, 1.0))
-    # clear_pen: finger/table clearance vs CLEAR_REF_M.
+    margin_pen = float(np.clip(1.0 - float(marg), 0.0, 1.0))
+    sing_pen = float(np.clip(1.0 - float(sv) / policy.sv_ref, 0.0, 1.0))
     low = res.finger_low_m if res.finger_low_m is not None else CLEAR_REF_M
     clear_pen = float(np.clip(1.0 - low / CLEAR_REF_M, 0.0, 1.0))
-    # opening_pen: required jaw opening (closing-axis block extent, the same
-    # measurement _opening_margin_gate enforces) vs the jaw budget — a
-    # 26 mm narrow edge scores ~0.35, a 61 mm wide face ~0.81 at 75 mm max.
-    # Unmeasurable extent -> worst case 1.0 (consistent with the gate's
-    # assume-long fallback).
     extent, _why = closing_axis_extent_m(cand, ctx)
     max_open = float(getattr(ctx, "max_open_m", 0.0) or 0.0)
     opening_pen = (float(np.clip(extent / max_open, 0.0, 1.0))
                    if extent is not None and max_open > 0.0 else 1.0)
-    # radial_align (T2-D, 2026-11-21 --side task book): dot of the approach
-    # tool_x XY projection with the base->object radial direction, in
-    # [-1, 1] — +1 = approach straight along the arm's radial (J1 barely
-    # moves on the descend leg), 0 = tangential cut, -1 = inverted.
-    # A tangential approach at equal tilt used to score the same as the
-    # radial one and win ~randomly; J1 then drags through the stick-slip
-    # band during the push-in. Degenerate cases (object on the J1 axis,
-    # near-vertical approach with no XY tool_x) stay neutral at 0.
     radial_align = 0.0
-    tgt = getattr(ctx, "target", None)      # SimpleNamespace ctxs may omit it
+    tgt = getattr(ctx, "target", None)
     tgt_xy = np.asarray(tgt, dtype=np.float64)[:2] if tgt is not None else np.zeros(2)
     tx = np.asarray(cand.T_grasp[:3, 0], dtype=np.float64)[:2] \
         if cand.T_grasp is not None else np.zeros(2)
     n_tgt, n_tx = float(np.linalg.norm(tgt_xy)), float(np.linalg.norm(tx))
     if n_tgt > 1e-9 and n_tx > 1e-9:
         radial_align = float(np.clip(np.dot(tx / n_tx, tgt_xy / n_tgt), -1.0, 1.0))
-    # 20261128-02 VLM soft-bias terms (inert unless policy carries targets):
-    # tilt_target_dev anchors the continuous tilt spectrum (not top/side
-    # binary); heading_pref rewards the advised lean side; open_axis_pref
-    # rewards the advised jaw-open axis. Empty/unknown axes stay neutral.
     tilt_target_dev = 0.0
     if policy.tilt_target_deg is not None:
         tilt_target_dev = float(np.clip(
@@ -1450,7 +1427,7 @@ def compute_terms(
     return {
         "dmax_norm": float(branch),
         "dsum_norm": float(dsum_norm),
-        "path_norm": 0.0,          # no --IK execution-route traj in ordinary G
+        "path_norm": 0.0,
         "margin_pen": margin_pen,
         "sing_pen": sing_pen,
         "tilt_pref": tilt_pref,
@@ -1462,6 +1439,115 @@ def compute_terms(
         "heading_pref": heading_pref,
         "open_axis_pref": open_axis_pref,
     }
+
+
+def compute_terms(
+    cand: AttitudeCandidate,
+    res: CandidateResult,
+    ctx: AttitudeContext,
+    q_seed: np.ndarray,
+    kin: Optional[_Kin],
+    policy: ScorePolicy,
+) -> dict[str, float]:
+    q_pre, q_g, q_m = res.q_pre, res.q_g, res.q_m
+    if kin is not None:
+        marg = min(_margin_norm(kin.lo, kin.hi, q) for q in (q_pre, q_m, q_g))
+        sv = min(kin.sv_min(q) for q in (q_pre, q_m, q_g))
+    else:
+        marg, sv = 1.0, policy.sv_ref
+    return _compute_terms_with_metrics(cand, res, ctx, q_seed, marg, sv, policy)
+
+
+def _validate_pool_cpp(
+    pool: list[AttitudeCandidate],
+    ctx: AttitudeContext,
+    cfg: AttitudeConfig,
+    *,
+    cpp_planner: Any,
+    q_seed: np.ndarray,
+    kin: Optional[_Kin],
+    policy: ScorePolicy,
+    side: Any = None,
+) -> list[CandidateResult]:
+    """Batch-validate the candidate pool inside C++ IkPlannerCore (20261130-03 T5)."""
+    from utils.cpp_backend import probe_table_plane
+
+    out: list[Optional[CandidateResult]] = [None] * len(pool)
+    batch_idx: list[int] = []
+    batch_inputs: list[dict[str, Any]] = []
+    for i, cand in enumerate(pool):
+        res = CandidateResult(cand=cand)
+        if cand.T_grasp is None:
+            res.dead_stage = "compose"
+            res.dead_reason = str(cand.pose_info.get("rejected") or "compose_grasp_pose rejected")
+            out[i] = res
+            continue
+        ok, why = _gate_check(cand, ctx, cfg)
+        if not ok:
+            res.dead_stage = "gate"
+            res.dead_reason = why
+            out[i] = res
+            continue
+        batch_idx.append(i)
+        batch_inputs.append({
+            "T_grasp": np.asarray(cand.T_grasp, dtype=np.float64),
+            "T_pre": None if cand.T_pre is None else np.asarray(cand.T_pre, dtype=np.float64),
+            "is_template": bool(cand.source_kind == "template" and cand.template is not None),
+            "is_top": bool(cand.family == "top"),
+            "is_steepest": bool(cand.source_kind == "steepest"),
+            "pregrasp_offset_m": float(cand.pregrasp_offset_m),
+            "pre_min_m": float(cand.pre_min_m),
+            "prior_q": None if cand.prior_q is None else np.asarray(cand.prior_q, dtype=np.float64),
+        })
+
+    if batch_inputs:
+        tbl_plane = probe_table_plane(getattr(ctx, "table_z_fn", None))
+        j1_need = getattr(ctx, "j1_needed_rad", None)
+        cfg_py = {
+            "q_seed": np.asarray(q_seed, dtype=np.float64),
+            "j1_needed_rad": None if j1_need is None else float(j1_need),
+            "side_active": bool(side is not None),
+            "check_paths": bool(kin is not None),
+            "n_path_samples": 20,
+            "finger_pts": np.asarray(ctx.finger.points_local(), dtype=np.float64),
+            "table_plane": tbl_plane,
+        }
+        cpp_outs = cpp_planner.evaluate_candidates_batch(batch_inputs, cfg_py)
+        for pool_i, c_out in zip(batch_idx, cpp_outs):
+            cand = pool[pool_i]
+            res = CandidateResult(cand=cand)
+            res.alt_seed = bool(c_out["alt_seed"])
+            res.pregrasp_offset_used_m = float(c_out["pregrasp_offset_used_m"])
+            res.T_pre_used = np.asarray(c_out["T_pre_used"], dtype=np.float64) if c_out["q_pre"] is not None else None
+            res.q_pre = None if c_out["q_pre"] is None else np.asarray(c_out["q_pre"], dtype=np.float64)
+            res.q_g = None if c_out["q_g"] is None else np.asarray(c_out["q_g"], dtype=np.float64)
+            res.q_m = None if c_out["q_m"] is None else np.asarray(c_out["q_m"], dtype=np.float64)
+            f_low = float(c_out["finger_low_m"])
+            if not bool(c_out["feasible"]):
+                res.feasible = False
+                res.dead_stage = None if c_out["dead_stage"] is None else str(c_out["dead_stage"])
+                res.dead_reason = str(c_out["dead_reason"] or "")
+                res.finger_low_m = f_low if math.isfinite(f_low) else None
+                out[pool_i] = res
+                continue
+            if math.isfinite(f_low):
+                res.finger_low_m = f_low
+            else:
+                res.finger_low_m = _finger_low_above_table(cand.T_grasp, ctx.finger, ctx.table_z_fn)
+                if res.finger_low_m < -1e-6 and cand.source_kind != "steepest":
+                    res.feasible = False
+                    res.dead_stage = "finger_floor"
+                    res.dead_reason = f"finger_low_above_table {res.finger_low_m * 1000:.1f} mm < 0"
+                    out[pool_i] = res
+                    continue
+            res.feasible = True
+            marg = float(c_out["margin_min_norm"]) if kin is not None else 1.0
+            sv = float(c_out["sv_min"]) if kin is not None else policy.sv_ref
+            res.terms = _compute_terms_with_metrics(cand, res, ctx, q_seed, marg, sv, policy)
+            res.score = score_total(res.terms, policy)
+            out[pool_i] = res
+
+    return [r for r in out if r is not None]
 
 
 def validate_pool(
@@ -1482,6 +1568,18 @@ def validate_pool(
     ``side`` (SideGateEnv) only changes the template pregrasp no-shrink rule
     for non-top families — see validate_candidate."""
     policy = policy or to_score_policy(cfg)
+    if bool(getattr(cfg, "cpp_batch_eval", False)):
+        cpp_planner = getattr(ik_check, "_cpp_planner", None)
+        if cpp_planner is None or not hasattr(cpp_planner, "evaluate_candidates_batch"):
+            raise RuntimeError(
+                "attitude_select.cpp_batch_eval=True requires planner_backend='cpp' "
+                "with IkPlannerCore.evaluate_candidates_batch"
+            )
+        return _validate_pool_cpp(
+            pool, ctx, cfg, cpp_planner=cpp_planner,
+            q_seed=np.asarray(q_seed, dtype=np.float64),
+            kin=kin, policy=policy, side=side,
+        )
     out: list[CandidateResult] = []
     n = len(pool)
     for i, cand in enumerate(pool):

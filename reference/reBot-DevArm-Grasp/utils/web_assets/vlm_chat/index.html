@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>rebotRS 语义抓取实时控制台</title>
+<style>/* __INLINE_STYLE__ */</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>rebotRS 语义抓取控制台</span>
+    <span id="statePill" class="pill">空闲就绪</span>
+  </div>
+  <div style="color:var(--muted);font-size:12px;">
+    词表:<span id="vocabCnt">-</span> | 急停始终有效(Ctrl+Space)
+  </div>
+</header>
+<main>
+  <section class="panel">
+    <div class="video-wrap"><img id="cam" src="/stream.mjpg" alt="live stream" /></div>
+    <div class="status-line">
+      <span id="promptInfo">当前指令: 未设定</span>
+      <span id="lockInfo">锁定: 无</span>
+    </div>
+    <div class="toolbar">
+      <button id="btnGrasp" class="primary" onclick="sendAction('grasp')">执行抓取 (G)</button>
+      <button id="btnOpen" onclick="sendAction('open_gripper')">松开夹爪 (U)</button>
+      <button onclick="sendAction('clear')">清除锁定</button>
+      <button id="btnVlm" class="warn" onclick="sendAction('toggle_vlm')">暂停 VLM</button>
+    </div>
+  </section>
+  <section class="panel">
+    <div class="chat-head">
+      <strong style="font-size:14px;">语义对话</strong>
+      <label class="chk">
+        <input id="autoChk" type="checkbox" onchange="onAutoToggle()" />
+        <span>说出后自动抓(高置信度)</span>
+      </label>
+    </div>
+    <div id="feed" class="chat-feed"></div>
+    <div class="chips">
+      <button class="chip" onclick="quickSend('抓取黄色方块')">抓取黄色方块</button>
+      <button class="chip" onclick="quickSend('抓取红色')">抓取红色</button>
+      <button class="chip" onclick="quickSend('抓取蓝色')">抓取蓝色</button>
+      <button class="chip" onclick="quickSend('抓取水瓶')">抓取水瓶</button>
+    </div>
+    <div class="compose">
+      <div class="row">
+        <input id="txt" type="text" placeholder="输入想抓的目标（如：抓取黄色方块 / 抓剪刀）…" autocomplete="off" />
+        <button id="btnSend" class="primary" onclick="sendChat()">发送</button>
+      </div>
+    </div>
+  </section>
+</main>
+<script>// __INLINE_SCRIPT__</script>
+</body>
+</html>

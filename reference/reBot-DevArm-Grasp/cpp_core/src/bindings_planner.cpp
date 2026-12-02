@@ -1,6 +1,9 @@
 // rebot cpp_core — planner bindings (split from bindings.cpp, task book
 // 20261125-04 T1). Move-only: the binding bodies are the original ones.
 #include "bindings_common.hpp"
+#include <pybind11/numpy.h>
+
+#include <cstring>
 
 using rebot::IkAllSolution;
 using rebot::IkParams;
@@ -171,6 +174,143 @@ void register_planner(py::module_& m) {
       .def("gravity", &IkPlannerCore::gravity, py::arg("q"))
       .def("rnea", &IkPlannerCore::rnea, py::arg("q"), py::arg("qd"),
            py::arg("qdd"))
+      // 20261130-03 T5: batch candidate validation + swept corridor FK
+      .def(
+          "evaluate_candidates_batch",
+          [](IkPlannerCore& self, const py::list& cands_py, const py::dict& cfg_py) {
+            rebot::CandEvalConfig cfg;
+            cfg.q_seed = py::cast<Eigen::VectorXd>(cfg_py["q_seed"]);
+            if (cfg_py.contains("j1_needed_rad") && !cfg_py["j1_needed_rad"].is_none()) {
+              cfg.has_j1_needed = true;
+              cfg.j1_needed_rad = py::cast<double>(cfg_py["j1_needed_rad"]);
+            }
+            if (cfg_py.contains("side_active"))
+              cfg.side_active = py::cast<bool>(cfg_py["side_active"]);
+            if (cfg_py.contains("check_paths"))
+              cfg.check_paths = py::cast<bool>(cfg_py["check_paths"]);
+            if (cfg_py.contains("n_path_samples"))
+              cfg.n_path_samples = py::cast<int>(cfg_py["n_path_samples"]);
+            if (cfg_py.contains("finger_pts") && !cfg_py["finger_pts"].is_none()) {
+              cfg.finger_pts = py::cast<Eigen::MatrixXd>(cfg_py["finger_pts"]);
+              cfg.has_finger_pts = cfg.finger_pts.rows() > 0;
+            }
+            if (cfg_py.contains("table_plane") && !cfg_py["table_plane"].is_none()) {
+              const py::tuple tbl = py::cast<py::tuple>(cfg_py["table_plane"]);
+              const std::string kind = py::cast<std::string>(tbl[0]);
+              cfg.has_table_plane = true;
+              if (kind == "const") {
+                cfg.tz_c = py::cast<double>(tbl[1]);
+              } else if (kind == "plane") {
+                const Eigen::Vector3d n = py::cast<Eigen::Vector3d>(tbl[1]);
+                const double d = py::cast<double>(tbl[2]);
+                cfg.tz_a = -n[0] / n[2];
+                cfg.tz_b = -n[1] / n[2];
+                cfg.tz_c = -d / n[2];
+              } else {
+                throw py::value_error("table_plane kind must be 'const' or 'plane'");
+              }
+            }
+
+            std::vector<rebot::CandEvalInput> cands;
+            cands.reserve(cands_py.size());
+            for (const auto& item : cands_py) {
+              const py::dict d = py::cast<py::dict>(item);
+              rebot::CandEvalInput ci;
+              ci.T_grasp = to_se3(py::cast<Eigen::Matrix4d>(d["T_grasp"]));
+              if (d.contains("T_pre") && !d["T_pre"].is_none()) {
+                ci.has_pre = true;
+                ci.T_pre = to_se3(py::cast<Eigen::Matrix4d>(d["T_pre"]));
+              }
+              if (d.contains("is_template")) ci.is_template = py::cast<bool>(d["is_template"]);
+              if (d.contains("is_top")) ci.is_top = py::cast<bool>(d["is_top"]);
+              if (d.contains("is_steepest")) ci.is_steepest = py::cast<bool>(d["is_steepest"]);
+              if (d.contains("pregrasp_offset_m"))
+                ci.pregrasp_offset_m = py::cast<double>(d["pregrasp_offset_m"]);
+              if (d.contains("pre_min_m"))
+                ci.pre_min_m = py::cast<double>(d["pre_min_m"]);
+              if (d.contains("prior_q") && !d["prior_q"].is_none()) {
+                ci.has_prior_q = true;
+                ci.prior_q = py::cast<Eigen::VectorXd>(d["prior_q"]);
+              }
+              cands.push_back(std::move(ci));
+            }
+
+            std::vector<rebot::CandEvalOutput> res_vec;
+            {
+              py::gil_scoped_release nogil;
+              res_vec = self.evaluateCandidatesBatch(cands, cfg);
+            }
+
+            py::list out;
+            for (const auto& r : res_vec) {
+              py::dict d;
+              d["feasible"] = r.feasible;
+              d["dead_stage"] = r.dead_stage.empty() ? py::object(py::none()) : py::str(r.dead_stage);
+              d["dead_reason"] = r.dead_reason;
+              d["alt_seed"] = r.alt_seed;
+              d["pregrasp_offset_used_m"] = r.pregrasp_offset_used_m;
+              d["T_pre_used"] = r.T_pre_used.toHomogeneousMatrix();
+              d["q_pre"] = r.has_q_pre ? py::cast(r.q_pre) : py::object(py::none());
+              d["q_g"] = r.has_q_g ? py::cast(r.q_g) : py::object(py::none());
+              d["q_m"] = r.has_q_m ? py::cast(r.q_m) : py::object(py::none());
+              d["margin_min_norm"] = r.margin_min_norm;
+              d["sv_min"] = r.sv_min;
+              d["finger_low_m"] = r.finger_low_m;
+              out.append(std::move(d));
+            }
+            return out;
+          },
+          py::arg("cands"), py::arg("cfg"))
+      .def(
+          "audit_swept_corridor_kinematics",
+          [](IkPlannerCore& self, const Eigen::MatrixXd& q_traj,
+             const py::list& parts_py, double step_deg,
+             double max_swept_disp_m, double table_z_m) {
+            std::vector<rebot::CorridorPartSpec> parts;
+            parts.reserve(parts_py.size());
+            for (const auto& item : parts_py) {
+              const py::dict d = py::cast<py::dict>(item);
+              rebot::CorridorPartSpec sp;
+              sp.parent_frame = py::cast<std::string>(d["parent_frame"]);
+              sp.T_local = to_se3(py::cast<Eigen::Matrix4d>(d["T_local"]));
+              sp.center_local = py::cast<Eigen::Vector3d>(d["center_local"]);
+              sp.size_m = py::cast<Eigen::Vector3d>(d["size_m"]);
+              parts.push_back(std::move(sp));
+            }
+
+            rebot::CorridorKinematicsResult res;
+            {
+              py::gil_scoped_release nogil;
+              res = self.auditSweptCorridorKinematics(
+                  q_traj, parts, step_deg, max_swept_disp_m, table_z_m);
+            }
+
+            const py::ssize_t m_boxes = static_cast<py::ssize_t>(res.centers.size() / 3);
+            py::array_t<double> r_mats({m_boxes, static_cast<py::ssize_t>(3), static_cast<py::ssize_t>(3)});
+            py::array_t<double> centers({m_boxes, static_cast<py::ssize_t>(3)});
+            py::array_t<double> sizes({m_boxes, static_cast<py::ssize_t>(3)});
+            if (m_boxes > 0) {
+              std::memcpy(r_mats.mutable_data(), res.r_mats.data(),
+                          res.r_mats.size() * sizeof(double));
+              std::memcpy(centers.mutable_data(), res.centers.data(),
+                          res.centers.size() * sizeof(double));
+              std::memcpy(sizes.mutable_data(), res.sizes.data(),
+                          res.sizes.size() * sizeof(double));
+            }
+
+            py::dict out;
+            out["dense_q"] = res.dense_q;
+            out["max_vertex_step"] = res.max_vertex_step;
+            out["refine_iterations"] = res.refine_iterations;
+            out["r_mats"] = r_mats;
+            out["centers"] = centers;
+            out["sizes"] = sizes;
+            out["table_hit_sample"] = res.table_hit_sample;
+            out["table_min_z"] = res.table_min_z;
+            return out;
+          },
+          py::arg("q_traj"), py::arg("parts_spec"), py::arg("step_deg") = 2.0,
+          py::arg("max_swept_disp_m") = 0.01, py::arg("table_z_m") = 0.0)
 ;
 
   m.def("se3_interp",

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -186,3 +187,18 @@ class RobotModel:
     def within_limits(self, q6, eps=0.0) -> bool:
         q6 = np.asarray(q6, float)
         return bool(np.all(q6 >= self.lower - eps) and np.all(q6 <= self.upper + eps))
+
+
+_SHARED_MODELS_LOCK = threading.Lock()
+_SHARED_MODELS: dict[tuple[float, float], RobotModel] = {}
+
+
+def get_shared_robot_model(gripper_q=(0.04, 0.04)) -> RobotModel:
+    """Return a cached process-wide RobotModel instance keyed by *gripper_q* (thread-safe)."""
+    key = (round(float(gripper_q[0]), 6), round(float(gripper_q[1]), 6))
+    with _SHARED_MODELS_LOCK:
+        rm = _SHARED_MODELS.get(key)
+        if rm is None:
+            rm = RobotModel(gripper_q=gripper_q)
+            _SHARED_MODELS[key] = rm
+        return rm

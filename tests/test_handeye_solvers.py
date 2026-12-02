@@ -565,6 +565,24 @@ class JointOffsetSolverTests(unittest.TestCase):
         dq_j34 = np.asarray(diag["dq_j3_j4_deg"], dtype=np.float64)
         self.assertLess(float(dq_j34[2]), -2.0)
 
+    def test_only_j5_structure_registered_and_recovers_offset(self):
+        from utils.joint_offset_calib import JOINT_OFFSET_STRUCTURES
+        self.assertIn(("only_j5", (4,)), JOINT_OFFSET_STRUCTURES)
+        scene_j5 = _JointOffsetScene(seed=105)
+        dq = np.array([0.0, 0.0, 0.0, 0.0, -1.0, 0.0])
+        samples = scene_j5.build_samples(dq)
+        rep = solve_joint_offset_and_hand_eye(
+            samples,
+            scene_j5.rm,
+            T_hand_eye0=scene_j5.X_true,
+            structures=(("only_j5", (4,)),),
+            holdout=False,
+            iters=20,
+        )
+        self.assertTrue(rep["accepted"], rep["reject_reasons"])
+        qoff = np.asarray(rep["q_offset_deg"], dtype=np.float64)
+        self.assertLess(abs(float(qoff[4]) - (-1.0)), 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

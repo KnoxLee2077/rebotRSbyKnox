@@ -13,6 +13,7 @@ __pycache__/
 # runtime data and logs (default not tracked)
 /Log/
 /data/
+/datasets/
 /logs/
 /outputs/
 *.bag

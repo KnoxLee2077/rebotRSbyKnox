@@ -409,17 +409,17 @@ class OneshotSideIsolationTests(unittest.TestCase):
             and (not att_non_top or vs_off.oneshot_non_top)))
 
     def test_main_source_keeps_wrap_retry_under_gate(self):
-        """Wiring guard: scripts/main.py forwards run_top_wrap_retry into
-        utils/side_session.py::build_servo_adjust_hook, where pre_close_check
-        and _run_retry remain gated under run_top_wrap_retry (decoupled from
-        run_s6_servo)."""
-        main_src = (GRASP_ROOT / "scripts" / "main.py").read_text(encoding="utf-8")
+        """Wiring guard: utils/vlm_flow.py (extracted from scripts/main.py) forwards
+        run_top_wrap_retry into utils/side_session_stages.py::build_servo_adjust_hook,
+        where pre_close_check and _run_retry remain gated under run_top_wrap_retry
+        (decoupled from run_s6_servo)."""
+        main_src = (GRASP_ROOT / "utils" / "vlm_flow.py").read_text(encoding="utf-8")
         self.assertIn("run_top_wrap_retry = bool(", main_src)
         self.assertIn("build_servo_adjust_hook(", main_src)
         self.assertIn("run_top_wrap_retry=run_top_wrap_retry", main_src)
 
         sess_src = (
-            GRASP_ROOT / "utils" / "side_session.py"
+            GRASP_ROOT / "utils" / "side_session_stages.py"
         ).read_text(encoding="utf-8")
         gate_pos = sess_src.find("if run_top_wrap_retry:")
         hook_pos = sess_src.find("def pre_close_check")

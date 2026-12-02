@@ -220,6 +220,7 @@ def measure_top_surface_base(
     band_m: float = 0.008,
     min_points: int = 30,
     top_quantile: float = 0.90,
+    trim_min_width: float = 0.065,
 ) -> Optional[dict[str, Any]]:
     """Measure the object top surface in the base frame from ALL mask pixels.
 
@@ -241,6 +242,7 @@ def measure_top_surface_base(
         T_cam2base,
         erode_px=erode_px,
         min_points=min_points,
+        trim_min_width=trim_min_width,
     )
     if pts is None:
         return None

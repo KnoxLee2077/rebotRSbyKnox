@@ -20,11 +20,12 @@
 | `ordinary_grasp_pipeline.py` | **[真机]** 普通抓取流程测试。 |
 | `set.py` | **[真机]** 「把香蕉放进盒子」demo（YOLO）。 |
 
-## `calib/`（12 个，标定与真机测量）
+## `calib/`（13 个，标定与真机测量）
 
 | 脚本 | 用途 |
 |---|---|
 | `verify_handeye.py` | **[真机]** 手眼标定验证（scatter/table 两套位姿复核；H1 硬件验收项）。 |
+| `scan_object_360.py` | **[真机][selftest]** 从 `ready_pose` 张开夹爪（~5.3 rad）后环绕多视角（俯视/高斜/低斜/近景）扫描物体（如笔筒），复用 `_pregrasp_ptp` 与 `place_scan.fuse_depth_frames` 落盘 RGB、原/中值深度、`T_cam2base`/`q` 位姿及融合彩色 PLY 点云。 |
 | `two_view_overlap.py` | **[真机][selftest]** 静止两视角原始 `FK(q) × T_hand_eye` 红青叠图体检（`--free-j1` / `--auto` / `--replay`，WebGL2 3D 查看器 + PNG + 错位定量报告）。 |
 | `calibrate_global_bridge.py` | **[真机]** 全局相机「放纸桥」外参标定（20261123-06 T3）。 |
 | `calibrate_global_intrinsics.py` | **[真机]** 全局相机内参标定（可选，20261123-06 T3）。 |
@@ -37,7 +38,7 @@
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
 | `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
 
-## `analysis/`（17 个，离线分析/导出，不触硬件）
+## `analysis/`（18 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -62,6 +63,7 @@
 | `scene_3d_offline_viewer.py` | **[selftest]** 20261128-05 实时 3D 桌面建模离线快照回放（`--snapshot`）与 RViz WebGL2 查看器自检（`--selftest`）。 |
 | `place_path_shadow_audit.py` | **[selftest]** 20261130-01 放物路径离线影子审计：规划用三态体素、稀疏轨迹细分、双通道刚性/走廊判定、拉平录包拒签与 SDK 滤波边缘位移诊断（纯离线，不签真实 `right_tray` 通过）。 |
 | `place_session_report.py` | **[selftest]** 20261201-01 放置会话 `Log/place/*/info.json` 汇总、按 P1.3 严格 `reason` 集合输出 Phase 1 判定，以及 `--mark` 写入 `operator.json`。 |
+| `container_rim_offline_check.py` | **[selftest]** 20261201-05 圆筒容器（笔筒）杯口 3-DOF / 锁半径 Huber-IRLS 残弧压测、`848×480` 降采样回放、卡尺偏差对比与 `--ik-sweep` 存证。 |
 
 ## `checks/`（37 个，纯离线校验）
 

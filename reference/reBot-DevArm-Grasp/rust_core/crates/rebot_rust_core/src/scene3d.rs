@@ -1537,114 +1537,201 @@ pub(crate) fn build_mesh_packed(
 // trimmed_icp_rigid — unified bounded-NN trimmed ICP (20261130-03 T4)
 // ---------------------------------------------------------------------------
 //
-// Exact L2 nearest neighbour within a distance gate via a uniform spatial
-// hash (cell >= max gate => ±1 ring covers every in-gate point). Mirrors both
+// Exact L2 nearest neighbour within a distance gate via a flat, leaf-bucketed
+// balanced 3D KD-tree (`KdTree3`). Mirrors both
 // scene_3d_nbv_core._estimate_trimmed_shift_mm (forward, per-axis median step,
 // distance-percentile trim) and refine_second_view (bidirectional, symmetric
 // 75% trimmed-mean step, abort on underlap). Parity: f64 < 1e-9, masks exact.
 
-pub(crate) struct GridNN {
-    pts: Vec<f64>,
-    cell: f64,
-    origin: [f64; 3],
-    dims: [usize; 3],
-    cells: Vec<Vec<usize>>,
+const KD_LEAF_SIZE: usize = 16;
+
+enum KdNode {
+    Internal {
+        axis: u8,
+        split_val: f64,
+        left: u32,
+        right: u32,
+    },
+    Leaf {
+        start: u32,
+        len: u32,
+    },
 }
 
-impl GridNN {
-    pub(crate) fn build(pts: Vec<f64>, cell: f64) -> Self {
-        let n = pts.len() / 3;
+pub(crate) struct KdTree3 {
+    pts: Vec<[f64; 3]>,
+    orig_idx: Vec<usize>,
+    nodes: Vec<KdNode>,
+}
+
+impl KdTree3 {
+    pub(crate) fn build(pts_flat: &[f64]) -> Self {
+        let n = pts_flat.len() / 3;
+        if n == 0 {
+            return KdTree3 {
+                pts: Vec::new(),
+                orig_idx: Vec::new(),
+                nodes: Vec::new(),
+            };
+        }
+        let mut items: Vec<(usize, [f64; 3])> = (0..n)
+            .map(|i| (i, [pts_flat[i * 3], pts_flat[i * 3 + 1], pts_flat[i * 3 + 2]]))
+            .collect();
+        let mut nodes = Vec::with_capacity((2 * n / KD_LEAF_SIZE).max(4));
+        Self::build_node(&mut items, 0, &mut nodes);
+        let mut pts = Vec::with_capacity(n);
+        let mut orig_idx = Vec::with_capacity(n);
+        for (idx, p) in items {
+            orig_idx.push(idx);
+            pts.push(p);
+        }
+        KdTree3 { pts, orig_idx, nodes }
+    }
+
+    fn build_node(items: &mut [(usize, [f64; 3])], offset: usize, nodes: &mut Vec<KdNode>) -> u32 {
+        let count = items.len();
+        if count <= KD_LEAF_SIZE {
+            let id = nodes.len() as u32;
+            nodes.push(KdNode::Leaf {
+                start: offset as u32,
+                len: count as u32,
+            });
+            return id;
+        }
         let mut mn = [f64::INFINITY; 3];
         let mut mx = [f64::NEG_INFINITY; 3];
-        for i in 0..n {
+        for &(_, p) in items.iter() {
             for d in 0..3 {
-                let v = pts[i * 3 + d];
-                if v < mn[d] {
-                    mn[d] = v;
+                if p[d] < mn[d] {
+                    mn[d] = p[d];
                 }
-                if v > mx[d] {
-                    mx[d] = v;
+                if p[d] > mx[d] {
+                    mx[d] = p[d];
                 }
             }
         }
-        if n == 0 {
-            mn = [0.0; 3];
-            mx = [0.0; 3];
-        }
-        let cell = if cell.is_finite() && cell > 0.0 { cell } else { 1.0 };
-        let mut dims = [0usize; 3];
-        for d in 0..3 {
-            dims[d] = (((mx[d] - mn[d]) / cell).floor() as usize) + 1;
-        }
-        let total = dims[0] * dims[1] * dims[2];
-        let mut cells: Vec<Vec<usize>> = (0..total).map(|_| Vec::new()).collect();
-        for i in 0..n {
-            let mut ic = [0usize; 3];
-            for d in 0..3 {
-                let c = ((pts[i * 3 + d] - mn[d]) / cell).floor() as i64;
-                ic[d] = c.clamp(0, dims[d] as i64 - 1) as usize;
+        let mut axis = 0usize;
+        let mut best_span = mx[0] - mn[0];
+        for d in 1..3 {
+            let span = mx[d] - mn[d];
+            if span > best_span {
+                best_span = span;
+                axis = d;
             }
-            cells[(ic[0] * dims[1] + ic[1]) * dims[2] + ic[2]].push(i);
         }
-        GridNN { pts, cell, origin: mn, dims, cells }
+        let mid = count / 2;
+        items.select_nth_unstable_by(mid, |a, b| {
+            a.1[axis]
+                .partial_cmp(&b.1[axis])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let split_val = items[mid].1[axis];
+        let node_id = nodes.len() as u32;
+        nodes.push(KdNode::Leaf { start: 0, len: 0 });
+        let (left_slice, right_slice) = items.split_at_mut(mid);
+        let left = Self::build_node(left_slice, offset, nodes);
+        let right = Self::build_node(right_slice, offset + mid, nodes);
+        nodes[node_id as usize] = KdNode::Internal {
+            axis: axis as u8,
+            split_val,
+            left,
+            right,
+        };
+        node_id
     }
 
     /// Exact nearest neighbour within `gate`. Returns (dist, idx) or (INF, MAX).
     pub(crate) fn query(&self, q: [f64; 3], gate: f64) -> (f64, usize) {
-        let mut ic0 = [0i64; 3];
-        for d in 0..3 {
-            ic0[d] = ((q[d] - self.origin[d]) / self.cell).floor() as i64;
+        if self.nodes.is_empty() {
+            return (f64::INFINITY, usize::MAX);
         }
-        let g2 = gate * gate;
-        let mut best = f64::INFINITY;
+        let mut best_d2 = gate * gate;
         let mut best_i = usize::MAX;
-        for dx in -1i64..=1 {
-            let ix = ic0[0] + dx;
-            if ix < 0 || ix >= self.dims[0] as i64 {
-                continue;
-            }
-            for dy in -1i64..=1 {
-                let iy = ic0[1] + dy;
-                if iy < 0 || iy >= self.dims[1] as i64 {
-                    continue;
-                }
-                for dz in -1i64..=1 {
-                    let iz = ic0[2] + dz;
-                    if iz < 0 || iz >= self.dims[2] as i64 {
-                        continue;
-                    }
-                    let ci = (ix as usize * self.dims[1] + iy as usize) * self.dims[2] + iz as usize;
-                    for &i in &self.cells[ci] {
-                        let ddx = self.pts[i * 3] - q[0];
-                        let ddy = self.pts[i * 3 + 1] - q[1];
-                        let ddz = self.pts[i * 3 + 2] - q[2];
-                        let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-                        if d2 < best || (d2 == best && i < best_i) {
-                            best = d2;
-                            best_i = i;
-                        }
-                    }
-                }
-            }
-        }
-        if best <= g2 {
-            (best.sqrt(), best_i)
+        self.query_node(0, &q, &mut best_d2, &mut best_i);
+        if best_i != usize::MAX {
+            (best_d2.sqrt(), best_i)
         } else {
             (f64::INFINITY, usize::MAX)
         }
     }
+
+    fn query_node(&self, node_idx: u32, q: &[f64; 3], best_d2: &mut f64, best_i: &mut usize) {
+        match self.nodes[node_idx as usize] {
+            KdNode::Leaf { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for pos in s..e {
+                    let p = self.pts[pos];
+                    let dx = p[0] - q[0];
+                    let dy = p[1] - q[1];
+                    let dz = p[2] - q[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    let idx = self.orig_idx[pos];
+                    if d2 < *best_d2 || (d2 == *best_d2 && idx < *best_i) {
+                        *best_d2 = d2;
+                        *best_i = idx;
+                    }
+                }
+            }
+            KdNode::Internal {
+                axis,
+                split_val,
+                left,
+                right,
+            } => {
+                let diff = q[axis as usize] - split_val;
+                let (first, second) = if diff <= 0.0 {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                self.query_node(first, q, best_d2, best_i);
+                if diff * diff <= *best_d2 {
+                    self.query_node(second, q, best_d2, best_i);
+                }
+            }
+        }
+    }
 }
 
-fn nn_batch(tree: &GridNN, qs: &[f64], gate: f64) -> (Vec<f64>, Vec<usize>) {
+fn nn_batch(tree: &KdTree3, qs: &[f64], gate: f64) -> (Vec<f64>, Vec<usize>) {
     let n = qs.len() / 3;
-    let mut d = vec![f64::INFINITY; n];
-    let mut idx = vec![usize::MAX; n];
-    for i in 0..n {
-        let (di, ii) = tree.query([qs[i * 3], qs[i * 3 + 1], qs[i * 3 + 2]], gate);
-        d[i] = di;
-        idx[i] = ii;
+    let mut d = Vec::with_capacity(n);
+    let mut idx = Vec::with_capacity(n);
+    if n >= 256 {
+        let pairs: Vec<(f64, usize)> = pool().install(|| {
+            (0..n)
+                .into_par_iter()
+                .map(|i| tree.query([qs[i * 3], qs[i * 3 + 1], qs[i * 3 + 2]], gate))
+                .collect()
+        });
+        for (di, ii) in pairs {
+            d.push(di);
+            idx.push(ii);
+        }
+    } else {
+        for i in 0..n {
+            let (di, ii) = tree.query([qs[i * 3], qs[i * 3 + 1], qs[i * 3 + 2]], gate);
+            d.push(di);
+            idx.push(ii);
+        }
     }
     (d, idx)
+}
+
+fn median_1d(col: &[f64]) -> f64 {
+    let n = col.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    let mut s = col.to_vec();
+    s.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        0.5 * (s[n / 2 - 1] + s[n / 2])
+    }
 }
 
 fn median_axis(diffs: &[f64]) -> [f64; 3] {
@@ -1652,15 +1739,8 @@ fn median_axis(diffs: &[f64]) -> [f64; 3] {
     let n = diffs.len() / 3;
     let mut out = [f64::NAN; 3];
     for a in 0..3 {
-        let mut col: Vec<f64> = (0..n).map(|i| diffs[i * 3 + a]).collect();
-        col.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-        if n == 0 {
-            out[a] = f64::NAN;
-        } else if n % 2 == 1 {
-            out[a] = col[n / 2];
-        } else {
-            out[a] = 0.5 * (col[n / 2 - 1] + col[n / 2]);
-        }
+        let col: Vec<f64> = (0..n).map(|i| diffs[i * 3 + a]).collect();
+        out[a] = median_1d(&col);
     }
     out
 }
@@ -1704,23 +1784,12 @@ fn trimmed_mean_75(diffs: &[f64]) -> [f64; 3] {
         let hi_q = quantile_axis(&col, 0.875);
         let sel: Vec<f64> = col.iter().copied().filter(|&v| v >= lo_q && v <= hi_q).collect();
         out[a] = if sel.is_empty() {
-            median_axis(&col_to_flat(&col, n, a))[a]
+            median_1d(&col)
         } else {
             sel.iter().sum::<f64>() / sel.len() as f64
         };
     }
     out
-}
-
-#[inline]
-fn col_to_flat(col: &[f64], _n: usize, _a: usize) -> Vec<f64> {
-    // helper: rebuild a flat (N,3)-shaped slice for median_axis of a column —
-    // only used on the degenerate empty-selection path; wrap scalar in 3 cols.
-    let mut v = vec![0.0f64; col.len() * 3];
-    for (i, &x) in col.iter().enumerate() {
-        v[i * 3] = x;
-    }
-    v
 }
 
 fn percentile_dist(dists: &[f64], q: f64) -> f64 {
@@ -1873,8 +1942,7 @@ pub(crate) fn trimmed_icp_core(
     translation_only: bool,
 ) -> IcpResult {
     let n2 = p2.len() / 3;
-    let cell = gates.iter().cloned().fold(0.0f64, f64::max).max(1e-6);
-    let tree1 = GridNN::build(p1.to_vec(), cell);
+    let tree1 = KdTree3::build(p1);
     let mut t = [0.0f64; 3];
     let mut r_acc = [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     let mut iters = 0usize;
@@ -1882,7 +1950,7 @@ pub(crate) fn trimmed_icp_core(
     let mut aborted = false;
     let mut aborted_gate = 0usize;
     let mut n_pairs = 0usize;
-    let last_gate = *gates.last().unwrap_or(&cell);
+    let last_gate = *gates.last().unwrap_or(&1e-6);
 
     'outer: for (gi, &gate) in gates.iter().enumerate() {
         for _ in 0..max_iters {
@@ -1900,7 +1968,7 @@ pub(crate) fn trimmed_icp_core(
             let (d12, idx12) = nn_batch(&tree1, &q2, gate);
             let m12: Vec<usize> = (0..n2).filter(|&i| idx12[i] != usize::MAX).collect();
             if bidirectional {
-                let tree_q = GridNN::build(q2.clone(), cell);
+                let tree_q = KdTree3::build(&q2);
                 let (_d21, idx21) = nn_batch(&tree_q, p1, gate);
                 let m21: Vec<usize> = (0..p1.len() / 3).filter(|&i| idx21[i] != usize::MAX).collect();
                 n_pairs = m12.len().min(m21.len());
@@ -2044,13 +2112,7 @@ pub(crate) fn trimmed_icp_core(
     let post_median_m = if post.is_empty() {
         None
     } else {
-        let mut col3 = Vec::with_capacity(post.len() * 3);
-        for &v in &post {
-            col3.push(v);
-            col3.push(0.0);
-            col3.push(0.0);
-        }
-        Some(median_axis(&col3)[0])
+        Some(median_1d(&post))
     };
 
     IcpResult {
@@ -2114,6 +2176,11 @@ pub(crate) fn trimmed_icp_rigid(
     let p1v: Vec<f64> = s1.iter().copied().collect();
     let s2 = a2.as_standard_layout();
     let p2v: Vec<f64> = s2.iter().copied().collect();
+    if !p1v.iter().all(|v| v.is_finite()) || !p2v.iter().all(|v| v.is_finite()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "p1/p2 must be finite",
+        ));
+    }
 
     let res = py.detach(|| {
         trimmed_icp_core(
@@ -2399,5 +2466,71 @@ mod tests {
         assert_eq!(tm.head, 0);
         assert_eq!(tm.count, 0);
         assert!(tm.buf.is_empty());
+    }
+
+    #[test]
+    fn kdtree3_matches_bruteforce_and_handles_outliers() {
+        let mut pts = Vec::new();
+        for i in 0..80 {
+            let fi = i as f64;
+            pts.push((fi * 0.37).sin() * 0.25);
+            pts.push((fi * 0.73).cos() * 0.20);
+            pts.push(0.05 + (fi * 0.19).sin() * 0.10);
+        }
+        // Extreme 100m outlier must not inflate memory or panic with tiny gate.
+        pts.extend_from_slice(&[100.0, -100.0, 50.0]);
+        let n = pts.len() / 3;
+        let tree = KdTree3::build(&pts);
+        let gate = 0.01;
+        let mut queries = vec![[100.0, -100.0, 50.0], [0.0, 0.0, 0.05], [0.1, -0.1, 0.12]];
+        for j in 0..30 {
+            let fj = j as f64;
+            queries.push([
+                (fj * 0.51).sin() * 0.22,
+                (fj * 0.89).cos() * 0.18,
+                0.05 + (fj * 0.23).sin() * 0.09,
+            ]);
+        }
+        for q in queries {
+            let (d_kd, idx_kd) = tree.query(q, gate);
+            let mut best_d2 = gate * gate;
+            let mut best_i = usize::MAX;
+            for i in 0..n {
+                let dx = pts[i * 3] - q[0];
+                let dy = pts[i * 3 + 1] - q[1];
+                let dz = pts[i * 3 + 2] - q[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 || (d2 == best_d2 && i < best_i) {
+                    best_d2 = d2;
+                    best_i = i;
+                }
+            }
+            assert_eq!(idx_kd, best_i);
+            if best_i == usize::MAX {
+                assert!(d_kd.is_infinite());
+            } else {
+                assert!((d_kd - best_d2.sqrt()).abs() < 1e-12);
+            }
+        }
+        // Empty tree returns (INF, MAX)
+        let empty = KdTree3::build(&[]);
+        let (de, ie) = empty.query([0.0, 0.0, 0.0], 0.05);
+        assert!(de.is_infinite() && ie == usize::MAX);
+    }
+
+    #[test]
+    fn median_1d_and_trimmed_mean_75_all_axes() {
+        assert!((median_1d(&[5.0, 1.0, 3.0]) - 3.0).abs() < 1e-12);
+        assert!((median_1d(&[10.0, 2.0, 6.0, 4.0]) - 5.0).abs() < 1e-12);
+        // 10 rows per axis; verify y and z axes are independently trimmed and never collapsed to 0
+        let mut diffs = Vec::new();
+        for i in 0..10 {
+            let v = i as f64;
+            diffs.extend_from_slice(&[1.0 + v * 0.1, -5.0 + v * 0.2, 20.0 + v * 0.3]);
+        }
+        let tm = trimmed_mean_75(&diffs);
+        assert!((tm[0] - 1.45).abs() < 1e-12);
+        assert!((tm[1] - (-4.1)).abs() < 1e-12);
+        assert!((tm[2] - 21.35).abs() < 1e-12);
     }
 }

@@ -12,10 +12,13 @@
 #include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/spatial/explog.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace rebot {
 
@@ -556,6 +559,431 @@ IkAllResult IkPlannerCore::solveIkAll(
   if (static_cast<int>(kept.size()) > max_solutions)
     kept.resize(static_cast<size_t>(std::max(0, max_solutions)));
   res.kept = std::move(kept);
+  return res;
+}
+
+std::vector<CandEvalOutput> IkPlannerCore::evaluateCandidatesBatch(
+    const std::vector<CandEvalInput>& cands,
+    const CandEvalConfig& cfg) {
+  std::vector<CandEvalOutput> out_vec(cands.size());
+  if (cands.empty()) return out_vec;
+
+  const Eigen::Index nc = n_ctrl_;
+  if (cfg.q_seed.size() < nc) {
+    throw std::invalid_argument("evaluateCandidatesBatch: q_seed length < n_ctrl");
+  }
+  const Eigen::VectorXd q_seed = cfg.q_seed.head(nc);
+  const Eigen::Matrix4d T_start_mat = fk(q_seed);
+  const pinocchio::SE3 T_start(T_start_mat.topLeftCorner<3, 3>(),
+                               T_start_mat.topRightCorner<3, 1>());
+
+  const Eigen::VectorXd lo = model_.lowerPositionLimit.head(nc);
+  const Eigen::VectorXd hi = model_.upperPositionLimit.head(nc);
+  const Eigen::VectorXd half_span = 0.5 * (hi - lo);
+
+  auto marginNorm = [&](const Eigen::VectorXd& q) -> double {
+    double m = std::numeric_limits<double>::infinity();
+    for (Eigen::Index j = 0; j < nc; ++j) {
+      const double c = std::min(q[j] - lo[j], hi[j] - q[j]) / half_span[j];
+      if (c < m) m = c;
+    }
+    return m;
+  };
+
+  struct MemoEntry {
+    bool ok = false;
+    Eigen::VectorXd q;
+    std::string reason;
+  };
+  std::unordered_map<std::string, MemoEntry> ik_memo;
+  ik_memo.reserve(cands.size() * 8 + 32);
+
+  std::string key_buf;
+  key_buf.resize(static_cast<size_t>(16 + nc) * sizeof(double));
+  auto cachedIkChecked = [&](const pinocchio::SE3& T, const Eigen::VectorXd& seed,
+                             std::string& reason_out) -> std::optional<Eigen::VectorXd> {
+    const Eigen::Matrix4d M = T.toHomogeneousMatrix();
+    double* dst = reinterpret_cast<double*>(key_buf.data());
+    for (int r = 0; r < 4; ++r) {
+      for (int col = 0; col < 4; ++col) {
+        *dst++ = M(r, col);
+      }
+    }
+    for (Eigen::Index j = 0; j < nc; ++j) {
+      *dst++ = seed[j];
+    }
+    auto it = ik_memo.find(key_buf);
+    if (it != ik_memo.end()) {
+      reason_out = it->second.reason;
+      if (it->second.ok) return it->second.q;
+      return std::nullopt;
+    }
+    std::string r_sol;
+    auto q_sol = solveIkChecked(T, seed, r_sol);
+    MemoEntry ent;
+    ent.ok = q_sol.has_value();
+    if (q_sol) ent.q = *q_sol;
+    ent.reason = r_sol;
+    ik_memo.emplace(key_buf, std::move(ent));
+    reason_out = r_sol;
+    return q_sol;
+  };
+
+  auto allcloseNp = [&](const Eigen::VectorXd& a, const Eigen::VectorXd& b) -> bool {
+    for (Eigen::Index j = 0; j < nc; ++j) {
+      if (std::abs(a[j] - b[j]) > 1e-9 + 1e-5 * std::abs(b[j])) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto tryIk = [&](const pinocchio::SE3& T, const Eigen::VectorXd& seed,
+                   bool has_prior, const Eigen::VectorXd& prior_q,
+                   bool& alt_used_out, std::string& why_out) -> std::optional<Eigen::VectorXd> {
+    std::string r1;
+    auto q1 = cachedIkChecked(T, seed, r1);
+    if (q1) {
+      alt_used_out = false;
+      why_out.clear();
+      return q1;
+    }
+    if (!has_prior || !cfg.has_j1_needed || prior_q.size() < nc) {
+      alt_used_out = false;
+      why_out = r1;
+      return std::nullopt;
+    }
+    Eigen::VectorXd alt = prior_q.head(nc);
+    alt[0] = cfg.j1_needed_rad;
+    if (allcloseNp(alt, seed)) {
+      alt_used_out = false;
+      why_out = r1;
+      return std::nullopt;
+    }
+    std::string r2;
+    auto q2 = cachedIkChecked(T, alt, r2);
+    if (q2) {
+      alt_used_out = true;
+      why_out.clear();
+      return q2;
+    }
+    alt_used_out = false;
+    why_out = r1 + "; alt_seed " + r2;
+    return std::nullopt;
+  };
+
+  auto checkGeodesicCached = [&](const pinocchio::SE3& T0, const pinocchio::SE3& T1,
+                                 const Eigen::VectorXd& seed_q, int n_samples) -> bool {
+    const int ns = std::max(2, n_samples);
+    Eigen::VectorXd q_curr = seed_q.head(nc);
+    std::string dummy;
+    for (int i = 0; i < ns; ++i) {
+      const double u = static_cast<double>(i) / static_cast<double>(n_samples - 1);
+      auto q_sol = cachedIkChecked(se3_interp(T0, T1, u), q_curr, dummy);
+      if (!q_sol) return false;
+      q_curr = *q_sol;
+    }
+    return true;
+  };
+
+  for (size_t idx = 0; idx < cands.size(); ++idx) {
+    const CandEvalInput& c = cands[idx];
+    CandEvalOutput& res = out_vec[idx];
+
+    const pinocchio::SE3& T_g = c.T_grasp;
+    const bool lateral_no_shrink = cfg.side_active && !c.is_top;
+
+    std::optional<Eigen::VectorXd> q_pre;
+    pinocchio::SE3 T_pre_used = c.T_pre;
+    double off_used = c.pregrasp_offset_m;
+    std::string ik_why;
+
+    if (c.is_template && !lateral_no_shrink) {
+      double off = c.pregrasp_offset_m;
+      while (off >= c.pre_min_m - 1e-9) {
+        pinocchio::SE3 T_try = T_g;
+        T_try.translation() = T_g.translation() - T_g.rotation().col(0) * off;
+        bool alt_here = false;
+        std::string why;
+        auto q_try = tryIk(T_try, q_seed, c.has_prior_q, c.prior_q, alt_here, why);
+        if (ik_why.empty()) ik_why = why;
+        if (q_try) {
+          q_pre = q_try;
+          T_pre_used = T_try;
+          off_used = off;
+          res.alt_seed = alt_here;
+          break;
+        }
+        off = std::round((off - 0.005) * 1e6) / 1e6;
+      }
+    } else if (c.has_pre) {
+      bool alt_here = false;
+      auto q_try = tryIk(T_pre_used, q_seed, c.has_prior_q, c.prior_q, alt_here, ik_why);
+      if (q_try) {
+        q_pre = q_try;
+        off_used = c.pregrasp_offset_m;
+        res.alt_seed = alt_here;
+      }
+    }
+
+    if (!q_pre) {
+      res.dead_stage = "pregrasp_ik";
+      res.dead_reason = "pregrasp IK failed";
+      if (c.is_template) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " down to %.0f mm offset", c.pre_min_m * 1000.0);
+        res.dead_reason += buf;
+      }
+      if (!ik_why.empty()) {
+        res.dead_reason += " (" + ik_why + ")";
+      }
+      continue;
+    }
+    res.has_q_pre = true;
+    res.q_pre = *q_pre;
+    res.T_pre_used = T_pre_used;
+    res.pregrasp_offset_used_m = off_used;
+
+    bool alt_g = false;
+    std::string why_g;
+    auto q_g = tryIk(T_g, *q_pre, c.has_prior_q, c.prior_q, alt_g, why_g);
+    if (!q_g) {
+      res.dead_stage = "grasp_ik";
+      res.dead_reason = "grasp IK failed";
+      if (!why_g.empty()) res.dead_reason += " (" + why_g + ")";
+      continue;
+    }
+    res.has_q_g = true;
+    res.q_g = *q_g;
+    res.alt_seed = res.alt_seed || alt_g;
+
+    pinocchio::SE3 T_m = T_g;
+    T_m.translation() = 0.5 * (T_pre_used.translation() + T_g.translation());
+    bool alt_m = false;
+    std::string why_m;
+    auto q_m = tryIk(T_m, *q_pre, c.has_prior_q, c.prior_q, alt_m, why_m);
+    if (!q_m) {
+      res.dead_stage = "mid_ik";
+      res.dead_reason = "midpoint IK failed";
+      if (!why_m.empty()) res.dead_reason += " (" + why_m + ")";
+      continue;
+    }
+    res.has_q_m = true;
+    res.q_m = *q_m;
+    res.alt_seed = res.alt_seed || alt_m;
+
+    if (cfg.check_paths) {
+      if (!(cfg.side_active && !c.is_top)) {
+        if (!checkGeodesicCached(T_start, T_pre_used, q_seed, cfg.n_path_samples)) {
+          res.dead_stage = "path_pre";
+          res.dead_reason = "20-pt IK sampling failed on the pregrasp leg";
+          continue;
+        }
+      }
+      if (!checkGeodesicCached(T_pre_used, T_g, *q_pre, cfg.n_path_samples)) {
+        res.dead_stage = "path_grasp";
+        res.dead_reason = "20-pt IK sampling failed on the descent leg";
+        continue;
+      }
+    }
+
+    if (cfg.has_finger_pts && cfg.has_table_plane && cfg.finger_pts.cols() == 3) {
+      double f_low = std::numeric_limits<double>::infinity();
+      const Eigen::Matrix3d& R = T_g.rotation();
+      const Eigen::Vector3d& p = T_g.translation();
+      for (Eigen::Index k = 0; k < cfg.finger_pts.rows(); ++k) {
+        const Eigen::Vector3d w = p + R * cfg.finger_pts.row(k).transpose();
+        const double tz = cfg.tz_a * w[0] + cfg.tz_b * w[1] + cfg.tz_c;
+        const double diff = w[2] - tz;
+        if (diff < f_low) f_low = diff;
+      }
+      res.finger_low_m = f_low;
+      if (f_low < -1e-6 && !c.is_steepest) {
+        res.feasible = false;
+        res.dead_stage = "finger_floor";
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "finger_low_above_table %.1f mm < 0", f_low * 1000.0);
+        res.dead_reason = buf;
+        continue;
+      }
+    }
+
+    res.feasible = true;
+    res.margin_min_norm = std::min({marginNorm(*q_pre), marginNorm(*q_m), marginNorm(*q_g)});
+    res.sv_min = std::min({taskSvMin(*q_pre), taskSvMin(*q_m), taskSvMin(*q_g)});
+  }
+
+  return out_vec;
+}
+
+CorridorKinematicsResult IkPlannerCore::auditSweptCorridorKinematics(
+    const Eigen::MatrixXd& q_traj,
+    const std::vector<CorridorPartSpec>& parts_spec,
+    double step_deg,
+    double max_swept_disp_m,
+    double table_z_m) {
+  if (q_traj.rows() == 0 || q_traj.cols() != n_ctrl_ || !q_traj.allFinite()) {
+    throw std::invalid_argument("auditSweptCorridorKinematics: q_traj must be finite (N, n_ctrl)");
+  }
+  const double step_rad = step_deg * (M_PI / 180.0);
+  if (!finite(step_rad) || step_rad <= 0.0) {
+    throw std::invalid_argument("auditSweptCorridorKinematics: step_deg must be positive");
+  }
+  if (!finite(max_swept_disp_m) || max_swept_disp_m <= 0.0) {
+    throw std::invalid_argument("auditSweptCorridorKinematics: max_swept_disp_m must be positive");
+  }
+
+  struct ResolvedPart {
+    bool is_joint = false;
+    pinocchio::JointIndex jid = 0;
+    pinocchio::FrameIndex fid = 0;
+    pinocchio::SE3 T_local = pinocchio::SE3::Identity();
+    Eigen::Vector3d center_local = Eigen::Vector3d::Zero();
+    Eigen::Vector3d size_m = Eigen::Vector3d::Zero();
+    Eigen::Matrix<double, 8, 3> corners_local;
+  };
+  std::vector<ResolvedPart> parts;
+  parts.reserve(parts_spec.size());
+  for (const auto& sp : parts_spec) {
+    ResolvedPart rp;
+    if (model_.existJointName(sp.parent_frame)) {
+      rp.is_joint = true;
+      rp.jid = model_.getJointId(sp.parent_frame);
+    } else if (model_.existFrame(sp.parent_frame)) {
+      rp.is_joint = false;
+      rp.fid = model_.getFrameId(sp.parent_frame);
+    } else {
+      throw std::invalid_argument("auditSweptCorridorKinematics: unknown parent_frame '" +
+                                  sp.parent_frame + "'");
+    }
+    rp.T_local = sp.T_local;
+    rp.center_local = sp.center_local;
+    rp.size_m = sp.size_m;
+    int row = 0;
+    for (int sx : {-1, 1}) {
+      for (int sy : {-1, 1}) {
+        for (int sz : {-1, 1}) {
+          rp.corners_local(row, 0) = sp.center_local[0] + 0.5 * sx * sp.size_m[0];
+          rp.corners_local(row, 1) = sp.center_local[1] + 0.5 * sy * sp.size_m[1];
+          rp.corners_local(row, 2) = sp.center_local[2] + 0.5 * sz * sp.size_m[2];
+          ++row;
+        }
+      }
+    }
+    parts.push_back(std::move(rp));
+  }
+
+  // Initial densify matching arm_planner.densify_joint_traj(..., step_deg=step_deg, max_subdiv=4096)
+  std::vector<Eigen::VectorXd> seq_vec;
+  seq_vec.emplace_back(q_traj.row(0).transpose());
+  for (Eigen::Index i = 0; i + 1 < q_traj.rows(); ++i) {
+    const Eigen::VectorXd qa = q_traj.row(i).transpose();
+    const Eigen::VectorXd qb = q_traj.row(i + 1).transpose();
+    const double dq = (qb - qa).cwiseAbs().maxCoeff();
+    int n = (dq > 0.0) ? static_cast<int>(std::ceil(dq / step_rad)) : 1;
+    n = std::min(4096, std::max(1, n));
+    for (int k = 1; k <= n; ++k) {
+      seq_vec.emplace_back(qa + (qb - qa) * (static_cast<double>(k) / static_cast<double>(n)));
+    }
+  }
+
+  const size_t np = parts.size();
+  struct BoxState {
+    Eigen::Matrix3d R;
+    Eigen::Vector3d center;
+    Eigen::Matrix<double, 8, 3> corners;
+  };
+
+  auto computeAllBoxes = [&](const std::vector<Eigen::VectorXd>& seq,
+                             std::vector<BoxState>& boxes_out,
+                             std::vector<double>& steps_out) {
+    const size_t ns = seq.size();
+    boxes_out.resize(ns * np);
+    steps_out.assign(ns > 1 ? ns - 1 : 0, 0.0);
+    for (size_t si = 0; si < ns; ++si) {
+      pinocchio::framesForwardKinematics(model_, data_, padQ(seq[si]));
+      for (size_t pi = 0; pi < np; ++pi) {
+        const ResolvedPart& rp = parts[pi];
+        const pinocchio::SE3 T = rp.is_joint ? (data_.oMi[rp.jid] * rp.T_local)
+                                             : (data_.oMf[rp.fid] * rp.T_local);
+        BoxState& bs = boxes_out[si * np + pi];
+        bs.R = T.rotation();
+        bs.center = bs.R * rp.center_local + T.translation();
+        for (int c = 0; c < 8; ++c) {
+          bs.corners.row(c) = (bs.R * rp.corners_local.row(c).transpose() + T.translation()).transpose();
+        }
+        if (si > 0) {
+          const BoxState& prev = boxes_out[(si - 1) * np + pi];
+          for (int c = 0; c < 8; ++c) {
+            const double d = (bs.corners.row(c) - prev.corners.row(c)).norm();
+            if (d > steps_out[si - 1]) steps_out[si - 1] = d;
+          }
+        }
+      }
+    }
+  };
+
+  std::vector<BoxState> boxes;
+  std::vector<double> steps;
+  computeAllBoxes(seq_vec, boxes, steps);
+
+  int iterations = 0;
+  auto maxStep = [&]() -> double {
+    double m = 0.0;
+    for (double s : steps) {
+      if (s > m) m = s;
+    }
+    return m;
+  };
+
+  while (!steps.empty() && maxStep() > max_swept_disp_m && iterations < 10 && seq_vec.size() < 20000) {
+    std::vector<Eigen::VectorXd> next_seq;
+    next_seq.reserve(seq_vec.size() * 2);
+    next_seq.push_back(seq_vec[0]);
+    for (size_t i = 0; i + 1 < seq_vec.size(); ++i) {
+      const double ratio = steps[i] / std::max(max_swept_disp_m, 1e-12);
+      const int n = std::min(8, std::max(1, static_cast<int>(std::ceil(ratio))));
+      for (int k = 1; k <= n; ++k) {
+        next_seq.emplace_back(seq_vec[i] + (seq_vec[i + 1] - seq_vec[i]) *
+                                               (static_cast<double>(k) / static_cast<double>(n)));
+      }
+    }
+    seq_vec = std::move(next_seq);
+    ++iterations;
+    computeAllBoxes(seq_vec, boxes, steps);
+  }
+
+  CorridorKinematicsResult res;
+  const size_t ns = seq_vec.size();
+  res.dense_q.resize(static_cast<Eigen::Index>(ns), n_ctrl_);
+  for (size_t i = 0; i < ns; ++i) {
+    res.dense_q.row(static_cast<Eigen::Index>(i)) = seq_vec[i].transpose();
+  }
+  res.max_vertex_step = maxStep();
+  res.refine_iterations = iterations;
+  res.r_mats.resize(ns * np * 9);
+  res.centers.resize(ns * np * 3);
+  res.sizes.resize(ns * np * 3);
+  for (size_t si = 0; si < ns; ++si) {
+    for (size_t pi = 0; pi < np; ++pi) {
+      const size_t flat_i = si * np + pi;
+      const BoxState& bs = boxes[flat_i];
+      for (int r = 0; r < 3; ++r) {
+        for (int col = 0; col < 3; ++col) {
+          res.r_mats[flat_i * 9 + static_cast<size_t>(r * 3 + col)] = bs.R(r, col);
+        }
+        res.centers[flat_i * 3 + static_cast<size_t>(r)] = bs.center[r];
+        res.sizes[flat_i * 3 + static_cast<size_t>(r)] = parts[pi].size_m[r];
+      }
+      for (int c = 0; c < 8; ++c) {
+        const double dz = bs.corners(c, 2) - table_z_m;
+        if (dz < res.table_min_z) res.table_min_z = dz;
+        if (res.table_hit_sample < 0 && bs.corners(c, 2) < table_z_m) {
+          res.table_hit_sample = static_cast<int>(si);
+        }
+      }
+    }
+  }
   return res;
 }
 

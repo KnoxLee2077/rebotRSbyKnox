@@ -80,6 +80,34 @@ def vision_available() -> bool:
         return False
 
 
+def planner_has(attr: str) -> bool:
+    """True iff IkPlannerCore in the compiled extension exposes ``attr``."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return hasattr(mod.IkPlannerCore, str(attr))
+    except Exception:
+        return False
+
+
+def probe_table_plane(table_z_fn: Any) -> Optional[tuple]:
+    """Probe ``table_z_fn(x, y)`` for constant/planar affinity -> ('plane', n3, d) or None."""
+    if table_z_fn is None:
+        return None
+    try:
+        import numpy as np
+
+        z00 = float(table_z_fn(0.0, 0.0))
+        z10 = float(table_z_fn(1.0, 0.0))
+        z01 = float(table_z_fn(0.0, 1.0))
+        a, b, c = z10 - z00, z01 - z00, z00
+        for x, y in ((0.371, -0.623), (-0.913, 0.447)):
+            if abs(float(table_z_fn(x, y)) - (a * x + b * y + c)) > 1e-9:
+                return None
+        return ("plane", np.array([a, b, -1.0], dtype=np.float64), c)
+    except Exception:
+        return None
+
+
 def _yaml_backend(cfg: Any, kind: str) -> Optional[str]:
     return (((cfg or {}).get("robot") or {}).get("motion_smoothing") or {}) \
         .get(f"{kind}_backend")

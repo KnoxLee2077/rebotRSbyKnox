@@ -17,17 +17,20 @@ UTILS = DEVARM / "utils"
 LAYER_MODULES = {
     0: {"__init__", "camera_utils", "common_utils", "graspnet_utils",
         "ordinary_grasp", "transforms", "yolo_utils"},
-    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry"},
+    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry", "scene_3d_ref"},
     2: {"smooth_motion", "rt_backend", "rt_state_proxy", "motion_trace",
-        "safe_exit", "estop", "teach_lock", "gripper_contact"},
+        "safe_exit", "estop", "teach_lock", "gripper_contact", "dataset_recorder"},
     3: {"arm_planner", "ik_candidates", "ik_plan", "ik_session",
         "attitude_candidates", "side_gates", "lift_path", "base_frame_grasp",
-        "place_plan", "visual_servo", "global_cam_bridge", "handeye_verify",
-        "continuous_obs", "grasp_vlm_advisor", "scene_3d",
-        "scene_3d_nbv_core"},
-    4: {"grasp_flow", "place_flow", "teach_flow", "grasp_retry", "touch_test",
-        "side_session", "live_ui", "global_cam_flow", "vlm_chat_ui",
-        "scene_3d_ui", "scene_3d_nbv_flow"},
+        "place_plan", "place_scan", "container_place", "corridor_audit", "place_surface",
+        "visual_servo", "visual_servo_cfg", "global_cam_bridge", "handeye_verify",
+        "handeye_solvers", "joint_offset_calib",
+        "continuous_obs", "grasp_vlm_advisor", "scene_3d", "scene_3d_calib",
+        "scene_3d_nbv_core", "grasp_cfg"},
+    4: {"grasp_flow", "grasp_traj_exec", "grasp_retry_exec",
+        "place_flow", "teach_flow", "grasp_retry", "touch_test",
+        "side_session", "side_session_stages", "live_ui", "global_cam_flow", "vlm_chat_ui",
+        "scene_3d_ui", "scene_3d_nbv_flow", "http_ui_base", "vlm_flow"},
 }
 MODULE_LAYER = {m: layer for layer, mods in LAYER_MODULES.items() for m in mods}
 # Non-utils destinations named in the architecture table.

@@ -32,7 +32,7 @@ from utils.place_plan import (
     build_planning_tristate_grid,
 )
 from utils.rs_kinematics.model import RobotModel, TCP_FRAME
-from utils.scene_3d import (
+from utils.scene_3d_ref import (
     MESH_VERT_DTYPE,
     Scene3DConfig,
     SelfMaskTracker,
@@ -77,14 +77,9 @@ NBV_MODES = {
 }
 MODE_NAMES = {"top": "俯视近看", "oblique": "斜视", "side": "侧绕"}
 
-_SHARED_ROBOT_MODEL: Optional[RobotModel] = None
-
-
 def _get_robot_model() -> RobotModel:
-    global _SHARED_ROBOT_MODEL
-    if _SHARED_ROBOT_MODEL is None:
-        _SHARED_ROBOT_MODEL = RobotModel()
-    return _SHARED_ROBOT_MODEL
+    from utils.rs_kinematics.model import get_shared_robot_model
+    return get_shared_robot_model(gripper_q=(0.0, 0.0))
 
 
 @dataclass

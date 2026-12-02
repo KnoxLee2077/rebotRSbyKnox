@@ -271,6 +271,11 @@ ALLOWED_LOCAL_MODS = {
         #   parse_* 代码默认仍 false）。
         # + 20261130-02 T4: 追认上述两开关生产默认 true（与 20261130-04
         #   T3 同一改动；03/04 并行落笔，台账以 04 为准）。
+        # + 20261130-03 T5: 新增 attitude_select.cpp_batch_eval (false) 与
+        #   pick_and_place.closed_loop.corridor_native_backend (false) 两个
+        #   默认关闭的原生批量/走廊加速开关，显式启用且能力缺失时上电前 fail-closed。
+        # + 20261201-04: 末尾新增 dataset_log 段（默认 enabled:false；仅
+        #   --dataset-log 启用异步抓取数据集录制，不改任何既有生产运动/视觉/夹爪参数）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -569,6 +574,12 @@ ALLOWED_LOCAL_MODS = {
         #   刚化 J1 → 首帧静止抓拍 → 门禁（倾角/底板下界/IK/关节位移/直线路径）
         #   → move_to_traj 去程 → 第二帧 → 回首帧原位；不碰夹爪；EStopAbort 走
         #   _estop_recover，未回原位则 need_ready=True。未传 --scene-3d 时逐位不变。
+        # + 20261130-03 T1/T5/T7: 移除已废弃 --IK 会话分支；新增默认关
+        #   --cpp-batch-eval（须 planner_backend=cpp 否则上电前 exit 2）；
+        #   将 VLM/ChatUI/Scene3D 启动与主交互事件循环迁至 L4 utils/vlm_flow.py，
+        #   scripts/main.py 瘦身至 <=1,000 行并完整保留 _side_session_ops 与顶层重导出。
+        # + 20261201-04: 新增 --dataset-log/--dataset-dir 与上电前互斥门禁；
+        #   DatasetRecorder 仅经 live_ui 启停链路注入/关闭，默认不传时逐位不变。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效

@@ -96,7 +96,7 @@ class SideModeConfigTests(unittest.TestCase):
                 encoding="utf-8"))
         reobs = cfg["grasp_pipeline"]["grasp"]["reobserve"]
         self.assertEqual(reobs["side_mode"], "reobserve")
-        self.assertEqual(reobs["j1_aim_min_delta_deg"], 7.5)
+        self.assertEqual(reobs["j1_aim_min_delta_deg"], 20.0)
         # frozen safety constants — the task book's untouched red lines
         vs = cfg["grasp_pipeline"]["grasp"]["visual_servo"]
         self.assertEqual(vs["cumulative_limit_m"], 0.030)

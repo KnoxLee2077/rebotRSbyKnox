@@ -29,6 +29,7 @@
 #include <pinocchio/multibody/model.hpp>
 #include <pinocchio/spatial/se3.hpp>
 
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -71,6 +72,72 @@ struct IkAllResult {
   std::vector<std::string> tried;
   std::vector<std::string> clamped;
   int n_solutions = 0;
+};
+
+// -- T5 batch candidate evaluator structs (20261130-03) ------------------
+struct CandEvalInput {
+  pinocchio::SE3 T_grasp = pinocchio::SE3::Identity();
+  pinocchio::SE3 T_pre = pinocchio::SE3::Identity();
+  bool has_pre = false;
+  bool is_template = false;
+  bool is_top = false;
+  bool is_steepest = false;
+  double pregrasp_offset_m = 0.08;
+  double pre_min_m = 0.08;
+  bool has_prior_q = false;
+  Eigen::VectorXd prior_q;
+};
+
+struct CandEvalConfig {
+  Eigen::VectorXd q_seed;
+  bool has_j1_needed = false;
+  double j1_needed_rad = 0.0;
+  bool side_active = false;
+  bool check_paths = true;
+  int n_path_samples = 20;
+  Eigen::MatrixXd finger_pts;
+  bool has_finger_pts = false;
+  bool has_table_plane = false;
+  double tz_a = 0.0;
+  double tz_b = 0.0;
+  double tz_c = 0.0;
+};
+
+struct CandEvalOutput {
+  bool feasible = false;
+  std::string dead_stage;
+  std::string dead_reason;
+  bool alt_seed = false;
+  double pregrasp_offset_used_m = 0.0;
+  pinocchio::SE3 T_pre_used = pinocchio::SE3::Identity();
+  bool has_q_pre = false;
+  Eigen::VectorXd q_pre;
+  bool has_q_g = false;
+  Eigen::VectorXd q_g;
+  bool has_q_m = false;
+  Eigen::VectorXd q_m;
+  double margin_min_norm = 1.0;
+  double sv_min = 0.15;
+  double finger_low_m = std::numeric_limits<double>::quiet_NaN();
+};
+
+// -- T5 swept corridor kinematics structs (20261130-03) ------------------
+struct CorridorPartSpec {
+  std::string parent_frame;  // joint name (preferred) or frame name
+  pinocchio::SE3 T_local = pinocchio::SE3::Identity();
+  Eigen::Vector3d center_local = Eigen::Vector3d::Zero();
+  Eigen::Vector3d size_m = Eigen::Vector3d::Zero();
+};
+
+struct CorridorKinematicsResult {
+  Eigen::MatrixXd dense_q;  // (S, n_ctrl)
+  double max_vertex_step = 0.0;
+  int refine_iterations = 0;
+  std::vector<double> r_mats;   // M * 9 (row-major 3x3 per OBB, M = S * n_parts)
+  std::vector<double> centers;  // M * 3
+  std::vector<double> sizes;    // M * 3
+  int table_hit_sample = -1;
+  double table_min_z = std::numeric_limits<double>::infinity();
 };
 
 class IkPlannerCore {
@@ -165,6 +232,18 @@ class IkPlannerCore {
                                   const Eigen::VectorXd& v0,
                                   const Eigen::VectorXd& a0,
                                   const C2RetargetConfig& cfg);
+
+  // 20261130-03 T5: batched candidate validation + swept corridor FK.
+  std::vector<CandEvalOutput> evaluateCandidatesBatch(
+      const std::vector<CandEvalInput>& cands,
+      const CandEvalConfig& cfg);
+
+  CorridorKinematicsResult auditSweptCorridorKinematics(
+      const Eigen::MatrixXd& q_traj,
+      const std::vector<CorridorPartSpec>& parts_spec,
+      double step_deg,
+      double max_swept_disp_m,
+      double table_z_m);
 
  private:
   Eigen::VectorXd padQ(const Eigen::VectorXd& q) const;

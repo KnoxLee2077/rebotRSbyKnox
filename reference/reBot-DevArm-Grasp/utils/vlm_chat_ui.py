@@ -11,9 +11,7 @@ with ``poll_command()`` without ever blocking the camera/IK/RT threads.
 from __future__ import annotations
 
 import http.server
-import json
 import queue
-import socketserver
 import threading
 import time
 from typing import Any, Optional
@@ -21,227 +19,29 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
-
-_HTML_PAGE = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>rebotRS 语义抓取实时控制台</title>
-<style>
-  :root {
-    --bg: #0f141b; --card: #18202b; --line: #283342; --fg: #e7eef7;
-    --muted: #8ca0b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b;
-    --danger: #ef4444; --user: #1d4ed8; --bot: #1f2a38;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Noto Sans SC", system-ui, -apple-system, sans-serif;
-         background: var(--bg); color: var(--fg); height: 100vh; display: flex;
-         flex-direction: column; overflow: hidden; }
-  header { padding: 10px 16px; border-bottom: 1px solid var(--line);
-           display: flex; align-items: center; justify-content: space-between;
-           background: #131a23; font-size: 14px; }
-  .brand { font-weight: 700; display: flex; align-items: center; gap: 10px; }
-  .pill { padding: 2px 8px; border-radius: 999px; font-size: 12px;
-          background: #203044; color: var(--accent); }
-  .pill.busy { background: #3b2a10; color: var(--warn); }
-  main { flex: 1; display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px;
-         padding: 12px; min-height: 0; }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; overflow-y: auto; } }
-  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-           display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-  .video-wrap { flex: 1; background: #090c10; display: flex; align-items: center;
-                justify-content: center; min-height: 0; position: relative; }
-  .video-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
-  .toolbar { padding: 10px 12px; border-top: 1px solid var(--line);
-             display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  button { border: 1px solid var(--line); background: #222d3c; color: var(--fg);
-           padding: 7px 13px; border-radius: 7px; font-size: 13px; cursor: pointer;
-           transition: 0.12s; }
-  button:hover:not(:disabled) { border-color: var(--accent); background: #29384b; }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.primary { background: #0284c7; border-color: #0ea5e9; font-weight: 600; }
-  button.primary:hover:not(:disabled) { background: #0369a1; }
-  button.warn { background: #92400e; border-color: #d97706; }
-  .status-line { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 12px;
-                 color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
-  .chat-head { padding: 10px 14px; border-bottom: 1px solid var(--line);
-               display: flex; justify-content: space-between; align-items: center; }
-  .chat-feed { flex: 1; overflow-y: auto; padding: 12px; display: flex;
-               flex-direction: column; gap: 10px; }
-  .msg { max-width: 88%; padding: 9px 12px; border-radius: 10px; font-size: 13.5px;
-         line-height: 1.45; word-break: break-word; }
-  .msg.user { align-self: flex-end; background: var(--user); }
-  .msg.assistant { align-self: flex-start; background: var(--bot); border: 1px solid var(--line); }
-  .msg.system { align-self: center; background: #141b24; color: var(--muted);
-                font-size: 12px; border: 1px dashed var(--line); max-width: 96%; }
-  .msg .ts { font-size: 11px; opacity: 0.65; margin-top: 4px; }
-  .chips { padding: 8px 12px 0; display: flex; flex-wrap: wrap; gap: 6px; }
-  .chip { padding: 4px 9px; font-size: 12px; border-radius: 999px;
-          background: #1d2735; border: 1px solid var(--line); color: #cde2f7; }
-  .compose { padding: 10px 12px 12px; border-top: 1px solid var(--line);
-             display: flex; flex-direction: column; gap: 8px; }
-  .row { display: flex; gap: 8px; }
-  input[type=text] { flex: 1; padding: 9px 11px; border-radius: 8px;
-                     border: 1px solid var(--line); background: #0f151d;
-                     color: var(--fg); font-size: 14px; outline: none; }
-  input[type=text]:focus { border-color: var(--accent); }
-  label.chk { display: flex; align-items: center; gap: 6px; font-size: 12.5px;
-              color: #cbd5e1; cursor: pointer; user-select: none; }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">
-    <span>rebotRS 语义抓取控制台</span>
-    <span id="statePill" class="pill">空闲就绪</span>
-  </div>
-  <div style="color:var(--muted);font-size:12px;">
-    词表:<span id="vocabCnt">-</span> | 急停始终有效(Ctrl+Space)
-  </div>
-</header>
-<main>
-  <section class="panel">
-    <div class="video-wrap"><img id="cam" src="/stream.mjpg" alt="live stream" /></div>
-    <div class="status-line">
-      <span id="promptInfo">当前指令: 未设定</span>
-      <span id="lockInfo">锁定: 无</span>
-    </div>
-    <div class="toolbar">
-      <button id="btnGrasp" class="primary" onclick="sendAction('grasp')">执行抓取 (G)</button>
-      <button id="btnOpen" onclick="sendAction('open_gripper')">松开夹爪 (U)</button>
-      <button onclick="sendAction('clear')">清除锁定</button>
-      <button id="btnVlm" class="warn" onclick="sendAction('toggle_vlm')">暂停 VLM</button>
-    </div>
-  </section>
-  <section class="panel">
-    <div class="chat-head">
-      <strong style="font-size:14px;">语义对话</strong>
-      <label class="chk">
-        <input id="autoChk" type="checkbox" onchange="onAutoToggle()" />
-        <span>说出后自动抓(高置信度)</span>
-      </label>
-    </div>
-    <div id="feed" class="chat-feed"></div>
-    <div class="chips">
-      <button class="chip" onclick="quickSend('抓取黄色方块')">抓取黄色方块</button>
-      <button class="chip" onclick="quickSend('抓取红色')">抓取红色</button>
-      <button class="chip" onclick="quickSend('抓取蓝色')">抓取蓝色</button>
-      <button class="chip" onclick="quickSend('抓取水瓶')">抓取水瓶</button>
-    </div>
-    <div class="compose">
-      <div class="row">
-        <input id="txt" type="text" placeholder="输入想抓的目标（如：抓取黄色方块 / 抓剪刀）…" autocomplete="off" />
-        <button id="btnSend" class="primary" onclick="sendChat()">发送</button>
-      </div>
-    </div>
-  </section>
-</main>
-<script>
-const feed = document.getElementById('feed');
-const txt = document.getElementById('txt');
-const autoChk = document.getElementById('autoChk');
-let isComposing = false;
-let lastMsgCount = -1;
-let userSyncedChk = false;
-
-txt.addEventListener('compositionstart', () => { isComposing = true; });
-txt.addEventListener('compositionend', () => { isComposing = false; });
-txt.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !isComposing && !e.isComposing) {
-    e.preventDefault();
-    sendChat();
-  }
-});
-
-function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = s == null ? '' : String(s);
-  return d.innerHTML;
-}
-
-function renderState(st) {
-  const pill = document.getElementById('statePill');
-  pill.textContent = st.busy ? ('忙碌: ' + (st.busy_reason || '执行中')) : (st.status_text || '空闲就绪');
-  pill.className = 'pill' + (st.busy ? ' busy' : '');
-  document.getElementById('vocabCnt').textContent = st.vocab_count ?? '-';
-  document.getElementById('promptInfo').textContent = '当前指令: ' + (st.prompt || '未设定（默认选优）');
-  document.getElementById('lockInfo').textContent = '锁定: ' + (st.locked_label || '无');
-  document.getElementById('btnGrasp').disabled = !!st.busy;
-  document.getElementById('btnOpen').disabled = !!st.busy;
-  document.getElementById('btnSend').disabled = !!st.busy;
-  document.getElementById('btnVlm').textContent = st.vlm_enabled ? '暂停 VLM' : '启用 VLM';
-  if (!userSyncedChk) { autoChk.checked = !!st.auto_grasp; }
-  const msgs = st.messages || [];
-  if (msgs.length !== lastMsgCount) {
-    lastMsgCount = msgs.length;
-    feed.innerHTML = msgs.map(m =>
-      `<div class="msg ${esc(m.role)}"><div>${esc(m.text)}</div><div class="ts">${esc(m.ts)}</div></div>`
-    ).join('');
-    feed.scrollTop = feed.scrollHeight;
-  }
-}
-
-async function poll() {
-  try {
-    const r = await fetch('/api/state', {cache: 'no-store'});
-    if (r.ok) { renderState(await r.json()); }
-  } catch (_) {}
-}
-
-async function sendChat(overrideText) {
-  const text = (overrideText !== undefined ? overrideText : txt.value).trim();
-  if (!text) return;
-  if (overrideText === undefined) txt.value = '';
-  const r = await fetch('/api/chat', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({text, auto_grasp: !!autoChk.checked}),
-  });
-  await poll();
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    if (j.error) alert(j.error);
-  }
-}
-
-function quickSend(q) { sendChat(q); }
-
-async function onAutoToggle() {
-  userSyncedChk = true;
-  await fetch('/api/action', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({action: 'set_auto_grasp', auto_grasp: !!autoChk.checked}),
-  });
-  userSyncedChk = false;
-  await poll();
-}
-
-async function sendAction(action) {
-  const r = await fetch('/api/action', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({action}),
-  });
-  await poll();
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    if (j.error) alert(j.error);
-  }
-}
-
-setInterval(poll, 450);
-poll();
-</script>
-</body>
-</html>
-"""
+try:
+    from .http_ui_base import (
+        LocalThreadingHTTPServer,
+        load_inlined_html,
+        read_json_body,
+        send_bytes,
+        send_json,
+    )
+except ImportError:  # pragma: no cover - flat import when utils/ is on sys.path
+    from http_ui_base import (
+        LocalThreadingHTTPServer,
+        load_inlined_html,
+        read_json_body,
+        send_bytes,
+        send_json,
+    )
 
 
-class _ThreadingHttpServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+_HTML_PAGE = load_inlined_html(
+    "vlm_chat",
+    css_placeholder="/* __INLINE_STYLE__ */",
+    js_placeholders={"// __INLINE_SCRIPT__": "app.js"},
+)
 
 
 class VlmChatServer:
@@ -272,7 +72,7 @@ class VlmChatServer:
             "status_text": "空闲就绪",
             "vocab_count": 0,
         }
-        self._httpd: Optional[_ThreadingHttpServer] = None
+        self._httpd: Optional[LocalThreadingHTTPServer] = None
         self._th: Optional[threading.Thread] = None
 
     @property
@@ -296,37 +96,15 @@ class VlmChatServer:
                 return  # keep console clean for grasp logs
 
             def _send_json(self, code: int, payload: Any) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                send_json(self, payload, status=code)
 
             def _read_json(self) -> Optional[dict[str, Any]]:
-                try:
-                    n = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    return None
-                if n <= 0 or n > 65536:
-                    return None
-                raw = self.rfile.read(n)
-                try:
-                    obj = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    return None
-                return obj if isinstance(obj, dict) else None
+                return read_json_body(self)
 
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if path in ("/", "/index.html"):
-                    body = _HTML_PAGE.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    send_bytes(self, _HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
                     return
                 if path == "/api/state":
                     self._send_json(200, srv.snapshot_state())
@@ -336,12 +114,7 @@ class VlmChatServer:
                     if jpeg is None:
                         self.send_error(404, "no frame yet")
                         return
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(jpeg)))
-                    self.end_headers()
-                    self.wfile.write(jpeg)
+                    send_bytes(self, jpeg, "image/jpeg")
                     return
                 if path == "/stream.mjpg":
                     self.send_response(200)
@@ -416,7 +189,7 @@ class VlmChatServer:
                     return
                 self.send_error(404)
 
-        httpd = _ThreadingHttpServer((self._host, self._port), _Handler)
+        httpd = LocalThreadingHTTPServer((self._host, self._port), _Handler)
         self._port = int(httpd.server_address[1])
         self._httpd = httpd
         self._stop_event.clear()

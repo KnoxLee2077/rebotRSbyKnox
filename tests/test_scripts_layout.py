@@ -23,12 +23,12 @@ LOCKED = {
 CALIB = {
     "calibrate_global_bridge.py", "calibrate_global_intrinsics.py",
     "cam_gil_probe.py", "estop_hotkey.py", "gemini305_hw_probe.py",
-    "measure_gripper_limit.py", "sdo_latency_probe.py",
+    "measure_gripper_limit.py", "scan_object_360.py", "sdo_latency_probe.py",
     "table_span_measure.py", "tcp_touch_calib.py", "tcp_touch_marker.py",
     "two_view_overlap.py", "verify_handeye.py",
 }
 ANALYSIS = {
-    "continuous_obs_report.py", "friction_identify.py",
+    "container_rim_offline_check.py", "continuous_obs_report.py", "friction_identify.py",
     "motion_trace_report.py", "offline_candidate_check.py", "payload_gravity_fit.py",
     "phase4_direct_gate_audit.py", "place_path_shadow_audit.py", "place_session_report.py",
     "profile_cpp_candidates.py", "reach_tilt_sweep.py",
@@ -148,7 +148,7 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 12, "analysis": 17,
+                             {"calib": 13, "analysis": 18,
                               "checks": 23}[d])
 
     def test_all_moved_compile(self):

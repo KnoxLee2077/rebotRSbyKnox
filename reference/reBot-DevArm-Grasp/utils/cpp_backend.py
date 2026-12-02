@@ -18,6 +18,8 @@ from cpp_core import (  # noqa: E402,F401
     build_info,
     build_planner,
     is_available,
+    planner_has,
+    probe_table_plane,
     resolve_backend,
     set_planner_backend,
     set_rt_backend,
