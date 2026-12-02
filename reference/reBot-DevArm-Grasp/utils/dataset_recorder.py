@@ -325,6 +325,8 @@ class _EpisodeState:
     frames: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     frame_counts: dict[tuple[str, str], int] = dataclasses.field(default_factory=dict)
     dropped_frames: int = 0
+    demo_traj: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    demo_frame_count: int = 0
 
 
 class DatasetRecorder:
@@ -350,6 +352,9 @@ class DatasetRecorder:
         self.cv2 = cv2_mod if cv2_mod is not None else cv2
 
         self._frame_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=config.queue_maxsize)
+        self._demo_q: queue.Queue[dict[str, Any]] = queue.Queue(
+            maxsize=max(128, int(config.queue_maxsize) * 8)
+        )
         self._ctrl_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=0)
         self._lock = threading.Lock()
         self._close_done = threading.Event()
@@ -361,6 +366,7 @@ class DatasetRecorder:
         self._open_episode_ids: set[str] = set()
         self._active: dict[str, _EpisodeState] = {}
         self._pending_frames: dict[str, list[dict[str, Any]]] = {}
+        self._pending_demo_frames: dict[str, list[dict[str, Any]]] = {}
         self._completed = 0
         self._calib_cache: dict[str, Any] = {}
         self._thread: Optional[threading.Thread] = None
@@ -505,6 +511,53 @@ class DatasetRecorder:
         except Exception:
             return False
 
+    def push_demo_frame(
+        self,
+        episode_id: str,
+        *,
+        color_bgr: Optional[np.ndarray],
+        depth_mm: Optional[np.ndarray] = None,
+        global_bgr: Optional[np.ndarray] = None,
+        q_meas: Optional[np.ndarray] = None,
+        qd_meas: Optional[np.ndarray] = None,
+        tcp_mat4: Optional[np.ndarray] = None,
+        T_cam2base: Optional[np.ndarray] = None,
+        grip_pos: Optional[float] = None,
+        gripper_open: bool = False,
+        phase: str = "place_teach",
+        t_mono: Optional[float] = None,
+    ) -> bool:
+        """Deep-copy one continuous teleop/teach demo frame without blocking."""
+        if not self.enabled or self._close_requested:
+            return False
+        with self._lock:
+            if episode_id not in self._open_episode_ids:
+                return False
+        frame = {
+            "episode_id": str(episode_id),
+            "color_bgr": self._arr_copy(color_bgr),
+            "depth_mm": self._arr_copy(depth_mm),
+            "global_bgr": self._arr_copy(global_bgr),
+            "q_meas": self._arr_copy(q_meas),
+            "qd_meas": self._arr_copy(qd_meas),
+            "tcp_mat4": self._arr_copy(tcp_mat4),
+            "T_cam2base": self._arr_copy(T_cam2base),
+            "grip_pos": (None if grip_pos is None else float(grip_pos)),
+            "gripper_open": bool(gripper_open),
+            "phase": str(phase or "place_teach"),
+            "t_mono": float(time.monotonic() if t_mono is None else t_mono),
+        }
+        try:
+            self._demo_q.put_nowait(frame)
+            return True
+        except queue.Full:
+            with self._lock:
+                self._dropped_total += 1
+                self._episode_dropped[episode_id] = self._episode_dropped.get(episode_id, 0) + 1
+            return False
+        except Exception:
+            return False
+
     def end_episode(
         self,
         episode_id: str,
@@ -608,6 +661,7 @@ class DatasetRecorder:
                 elif kind == "close":
                     self._drain_frames()
                     self._pending_frames.clear()
+                    self._pending_demo_frames.clear()
                     self._close_done.set()
                     return
         except Exception as exc:  # defensive outermost boundary — should never happen
@@ -625,11 +679,21 @@ class DatasetRecorder:
             try:
                 frame = self._frame_q.get_nowait()
             except queue.Empty:
-                return
+                break
             try:
                 self._write_frame(frame)
             except Exception as exc:
                 self._disable(f"frame write failed: {exc}")
+                return
+        while True:
+            try:
+                dframe = self._demo_q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._write_demo_frame(dframe)
+            except Exception as exc:
+                self._disable(f"demo frame write failed: {exc}")
                 return
 
     def _handle_begin(self, ctrl: dict[str, Any]) -> None:
@@ -657,6 +721,67 @@ class DatasetRecorder:
         pending = self._pending_frames.pop(ep_id, [])
         for frame in pending:
             self._write_frame(frame)
+        pending_demo = self._pending_demo_frames.pop(ep_id, [])
+        for dframe in pending_demo:
+            self._write_demo_frame(dframe)
+
+    def _write_demo_frame(self, frame: dict[str, Any]) -> None:
+        ep_id = str(frame.get("episode_id") or "")
+        ep = self._active.get(ep_id)
+        if ep is None:
+            pend = self._pending_demo_frames.setdefault(ep_id, [])
+            if len(pend) < max(64, int(self.config.queue_maxsize) * 4):
+                pend.append(frame)
+            else:
+                with self._lock:
+                    self._dropped_total += 1
+                    self._episode_dropped[ep_id] = self._episode_dropped.get(ep_id, 0) + 1
+            return
+
+        idx = int(ep.demo_frame_count)
+        ep.demo_frame_count = idx + 1
+        demo_dir = ep.partial_dir / "demo_frames"
+        demo_dir.mkdir(parents=True, exist_ok=True)
+        jpg_params = [int(getattr(self.cv2, "IMWRITE_JPEG_QUALITY", 1)), 90]
+
+        wrist_rel = ""
+        color = frame.get("color_bgr")
+        if color is not None:
+            wname = f"wrist_{idx:04d}.jpg"
+            if not bool(self.cv2.imwrite(str(demo_dir / wname), color, jpg_params)):
+                raise OSError(f"cv2.imwrite failed for {demo_dir / wname}")
+            wrist_rel = f"demo_frames/{wname}"
+
+        depth_rel = ""
+        depth = frame.get("depth_mm")
+        if depth is not None:
+            dname = f"wrist_{idx:04d}_depth.png"
+            d_u16 = np.clip(np.nan_to_num(np.asarray(depth), nan=0.0), 0, 65535).astype(np.uint16)
+            if not bool(self.cv2.imwrite(str(demo_dir / dname), d_u16)):
+                raise OSError(f"cv2.imwrite failed for {demo_dir / dname}")
+            depth_rel = f"demo_frames/{dname}"
+
+        global_rel = ""
+        g_bgr = frame.get("global_bgr")
+        if g_bgr is not None and bool(self.config.save_global_cam):
+            gname = f"global_{idx:04d}.jpg"
+            if not bool(self.cv2.imwrite(str(demo_dir / gname), g_bgr, jpg_params)):
+                raise OSError(f"cv2.imwrite failed for {demo_dir / gname}")
+            global_rel = f"demo_frames/{gname}"
+
+        ep.demo_traj.append({
+            "t_mono": float(frame.get("t_mono") or 0.0),
+            "q_meas": frame.get("q_meas"),
+            "qd_meas": frame.get("qd_meas"),
+            "tcp_mat4": frame.get("tcp_mat4"),
+            "T_cam2base": frame.get("T_cam2base"),
+            "grip_pos": frame.get("grip_pos"),
+            "gripper_open": bool(frame.get("gripper_open", False)),
+            "phase": str(frame.get("phase") or "place_teach"),
+            "wrist_file": wrist_rel,
+            "depth_file": depth_rel,
+            "global_file": global_rel,
+        })
 
     def _write_frame(self, frame: dict[str, Any]) -> None:
         ep_id = str(frame.get("episode_id") or "")
@@ -876,6 +1001,45 @@ class DatasetRecorder:
             )
         servo_rel = self._copy_servo(ep, ctrl.get("servo_src_dir")) if upgrade else None
         trace_rel = self._copy_trace(ep, ctrl)
+        demo_rel: Optional[str] = None
+        if ep.demo_traj:
+            n_d = len(ep.demo_traj)
+            t_arr = np.array([float(r["t_mono"]) for r in ep.demo_traj], dtype=np.float64)
+            q_dim = max((len(np.asarray(r["q_meas"]).ravel()) for r in ep.demo_traj if r["q_meas"] is not None), default=6)
+            q_arr = np.full((n_d, q_dim), np.nan, dtype=np.float64)
+            qd_arr = np.full((n_d, q_dim), np.nan, dtype=np.float64)
+            tcp_arr = np.full((n_d, 4, 4), np.nan, dtype=np.float64)
+            tcb_arr = np.full((n_d, 4, 4), np.nan, dtype=np.float64)
+            grip_arr = np.full(n_d, np.nan, dtype=np.float64)
+            open_arr = np.array([bool(r["gripper_open"]) for r in ep.demo_traj], dtype=bool)
+            for i, r in enumerate(ep.demo_traj):
+                if r["q_meas"] is not None:
+                    v = np.asarray(r["q_meas"], dtype=np.float64).ravel()
+                    q_arr[i, : len(v)] = v[:q_dim]
+                if r["qd_meas"] is not None:
+                    v = np.asarray(r["qd_meas"], dtype=np.float64).ravel()
+                    qd_arr[i, : len(v)] = v[:q_dim]
+                if r["tcp_mat4"] is not None:
+                    tcp_arr[i] = np.asarray(r["tcp_mat4"], dtype=np.float64)
+                if r["T_cam2base"] is not None:
+                    tcb_arr[i] = np.asarray(r["T_cam2base"], dtype=np.float64)
+                if r["grip_pos"] is not None:
+                    grip_arr[i] = float(r["grip_pos"])
+            np.savez_compressed(
+                str(ep.partial_dir / "demo_trajectory.npz"),
+                t_mono=t_arr,
+                q_meas=q_arr,
+                qd_meas=qd_arr,
+                tcp_mat4=tcp_arr,
+                T_cam2base=tcb_arr,
+                grip_pos=grip_arr,
+                gripper_open=open_arr,
+                phase=np.asarray([str(r["phase"]) for r in ep.demo_traj]),
+                wrist_files=np.asarray([str(r["wrist_file"]) for r in ep.demo_traj]),
+                depth_files=np.asarray([str(r["depth_file"]) for r in ep.demo_traj]),
+                global_files=np.asarray([str(r["global_file"]) for r in ep.demo_traj]),
+            )
+            demo_rel = "demo_trajectory.npz"
         ep.dropped_frames = int(self._episode_dropped.get(ep_id, ep.dropped_frames))
         end_mono = float(ctrl.get("end_mono") or time.monotonic())
         manifest = {
@@ -902,6 +1066,9 @@ class DatasetRecorder:
             "place_outcome": ctrl.get("place_outcome"),
             "notes": ctrl.get("notes"),
         }
+        if demo_rel is not None:
+            manifest["demo_trajectory_file"] = demo_rel
+            manifest["demo_frame_count"] = len(ep.demo_traj)
         self._write_json_atomic(ep.partial_dir / "manifest.json", manifest)
         os.replace(ep.partial_dir, ep.final_dir)
         self._completed += 1

@@ -104,7 +104,8 @@ flowchart TB
 | `grasp_pipeline.grasp.attitude_select.cpp_batch_eval` / CLI `--cpp-batch-eval` | `false` | C++ `IkPlannerCore::evaluateCandidatesBatch` 批量候选校验（镜像 `validate_pool`）；要求 `planner_backend=cpp` 且扩展含该符号，否则上电前 exit 2 fail-closed | 20261130-03 T5 |
 | `pick_and_place.closed_loop.corridor_native_backend` | `false` | C++ `IkPlannerCore::auditSweptCorridorKinematics` 扫掠走廊批量 FK + 自适应加密（直喂 Rust `obb_grid_counts_batch`）；要求 C++ 扩展含该符号，否则 fail-closed | 20261130-03 T5 |
 | `estop.rust_guard.enabled` | `false` | `rebot-estop-guard` 离线热键代理原型；仅 `estop_offline_check.py --rust-guard` 可用，`main.py` 遇 true 一律上电前 exit 2 | 20261129-03 T3 |
-| `pick_and_place.container.enabled` / CLI `--place-container` | `false` | 圆筒容器（笔筒）木块投放：`ready` 帧零额外动作定粗位 → 单弧直飞 `T_hover` → 同帧手内体检 + 锁半径口沿纠偏（`<=2` 轮硬拒投）→ 准纵向口上双约束松爪；禁配 `--stop`/`--teach`/`--no-estop`，非 `cylinder_container` 区 fail-closed | 20261201-05 Phase 1/2 |
+| `pick_and_place.container.enabled` / CLI `--place-container` | `false` | 圆筒容器（笔筒）木块投放：`ready` 帧零额外动作定粗位 → 单弧直飞 `T_hover` → 同帧手内体检 + 锁半径口沿纠偏（`min_radial_clearance_m=0.001`，软视觉门禁警告放行）→ 准纵向口上双约束松爪；禁配 `--stop`/`--teach`/`--no-estop`，非 `cylinder_container` 区 fail-closed | 20261201-05 Phase 1/2 |
+| CLI `--place-teach` | `false` | `G` 抓取回 `ready` 后按 `T` 全关节柔顺示教放入，按 `Enter` 自动退回 `ready` 再按示教轨迹最小加加速度快速复现放入、开爪并退回 `ready`；兼容 `--dataset-log` 连续帧入库；禁配 `--stop`/`--teach`/`--dry-run`/`--no-estop` | 20261202 |
 
 ## 5. 变更登记三件套
 

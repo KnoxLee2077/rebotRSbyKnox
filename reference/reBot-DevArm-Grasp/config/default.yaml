@@ -1010,6 +1010,7 @@ pick_and_place:
   container:                         # 20261201-05 Phase 2：圆筒容器（笔筒）投放（默认关闭；--place-container 开启）
     enabled: false
     hover_above_rim_m: 0.080         # 使杯口落在近口腕相机 z_cam > 0.24 m 且 x_tcp > 0.065 m，双隔离手内抠点
+    min_radial_clearance_m: 0.001    # 放宽长条木块对角半径软余量（仅作诊断与微调参考，软门禁警告放行）
 
 # VLM 抓取策略顾问（20261128-02；utils/grasp_vlm_advisor.py）。默认关闭，
 # 仅显式传入 --vlm 时激活；未传 --vlm 时全流程与打分逐位不变。

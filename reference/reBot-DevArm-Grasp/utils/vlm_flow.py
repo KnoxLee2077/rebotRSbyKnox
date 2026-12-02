@@ -26,6 +26,7 @@ from utils.place_flow import (
     execute_place_sequence,
     refresh_dynamic_drop_zones,
     run_auto_clear_loop,
+    teach_and_replay_place_key_t,
     teach_drop_zone_key_p,
 )
 from utils.place_plan import PlaceGraspContext, grasp_tilt_from_pose6d
@@ -61,6 +62,7 @@ class LiveSessionState:
     last_global_results: Any = None
     last_g_submit_ts: float = -1.0
     active_obs_recorder: Any = None
+    last_grasped_class: str = ""
 
 
 def warmup_global_cam_yolo(
@@ -1748,6 +1750,17 @@ def handle_grasp_trigger(
     """Run G-key grasp (plus pick-and-place when enabled); returns True to exit main loop."""
     vlm_ctrl.locked_bbox = None
     vlm_ctrl.locked_label = ""
+    if bool(getattr(args, "place_teach", False)):
+        g_res = run_round_fn(skip_return_ready=False, remount_free_j1_on_done=True)
+        if g_res.get("grasp_ok") and not g_res.get("held_low"):
+            state.last_grasped_class = str(g_res.get("class_name", "") or "")
+            print(
+                f"[PlaceTeach] 已抓取 {state.last_grasped_class!r} 并回到 ready，"
+                "按 T 开始柔顺示教放入并快速复现（按 U 手动松爪）"
+            )
+        vlm_ctrl.notify_round_done(g_res, phase_label="本轮抓取结束（待按 T 示教放入）")
+        return bool(g_res.get("should_break"))
+
     if place_state is None:
         g_res = run_round_fn(skip_return_ready=False, remount_free_j1_on_done=True)
         vlm_ctrl.notify_round_done(g_res, phase_label="本轮抓取结束")
@@ -1971,6 +1984,73 @@ def handle_place_key_p(
         state.q_ready_orig = p_res["q_ready_orig"]
         state.j1_soft_start_t = p_res["j1_soft_start_t"]
         state.ready_override_data = p_res["ready_override_data"]
+    except EStopAbort:
+        state.j1_soft_active = False
+        state.j1_teach_session = None
+        state.need_ready = not ops.estop_recover(estop, controller, cam, window_name, display_scale)
+    state.frozen = False
+    state.last_display = None
+
+
+def handle_place_teach_key_t(
+    state: LiveSessionState,
+    *,
+    ops: Any,
+    cam: Any,
+    controller: Any,
+    grasp_driver: Any,
+    cfg: dict[str, Any],
+    ready_cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    j1lead_cfg: Any,
+    window_name: str,
+    display_scale: float,
+    estop: Any,
+    K: np.ndarray,
+    T_hand_eye: Any,
+    global_cam_session: Any,
+    dataset_recorder: Any,
+    chat_server: Optional[Any],
+    live_worker: Optional[Any],
+    vlm_worker: Optional[Any],
+    scene_3d_worker: Optional[Any],
+    ui_ka: Any,
+) -> None:
+    """Handle ``T``-key compliant placement demonstration and fast replay under UI quiesce."""
+    enter_motion_ui(
+        state, chat_server=chat_server, live_worker=live_worker,
+        vlm_worker=vlm_worker, scene_3d_worker=scene_3d_worker, ui_ka=ui_ka,
+    )
+    try:
+        t_res = teach_and_replay_place_key_t(
+            wrist_cam=cam,
+            controller=controller,
+            grasp_driver=grasp_driver,
+            cfg=cfg,
+            ready_cfg=ready_cfg,
+            grasp_cfg=grasp_cfg,
+            j1lead_cfg=j1lead_cfg,
+            need_ready=state.need_ready,
+            j1_soft_active=state.j1_soft_active,
+            j1_teach_session=state.j1_teach_session,
+            q_ready_orig=state.q_ready_orig,
+            ready_override_data=state.ready_override_data,
+            target_class=state.last_grasped_class,
+            global_cam_session=global_cam_session,
+            dataset_recorder=dataset_recorder,
+            window_name=window_name,
+            display_scale=display_scale,
+            project_root=ops.project_root,
+            ops=ops,
+            K=K,
+            T_hand_eye=T_hand_eye,
+            log=print,
+        )
+        state.j1_soft_active = t_res["j1_soft_active"]
+        state.j1_teach_session = t_res["j1_teach_session"]
+        state.q_ready_orig = t_res["q_ready_orig"]
+        state.j1_soft_start_t = t_res["j1_soft_start_t"]
+        state.ready_override_data = t_res["ready_override_data"]
     except EStopAbort:
         state.j1_soft_active = False
         state.j1_teach_session = None
@@ -2264,6 +2344,17 @@ def run_live_event_loop(
                 j1_margin_rad=j1_margin_rad, window_name=window_name,
                 display_scale=display_scale, estop=estop, K=K, T_hand_eye=T_hand_eye,
                 chat_server=chat_server, live_worker=live_worker, vlm_worker=vlm_worker,
+                scene_3d_worker=scene_3d_worker, ui_ka=ui_ka,
+            )
+            continue
+        if key in (ord("t"), ord("T")):
+            handle_place_teach_key_t(
+                state, ops=ops, cam=cam, controller=controller, grasp_driver=grasp_driver,
+                cfg=cfg, ready_cfg=ready_cfg, grasp_cfg=grasp_cfg, j1lead_cfg=j1lead_cfg,
+                window_name=window_name, display_scale=display_scale, estop=estop,
+                K=K, T_hand_eye=T_hand_eye, global_cam_session=global_cam_session,
+                dataset_recorder=dataset_recorder, chat_server=chat_server,
+                live_worker=live_worker, vlm_worker=vlm_worker,
                 scene_3d_worker=scene_3d_worker, ui_ka=ui_ka,
             )
             continue

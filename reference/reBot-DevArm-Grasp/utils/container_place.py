@@ -633,7 +633,14 @@ def inspect_in_hand_object(
     # tool_x is the finger/protrusion axis, not a horizontal container-clearance
     # axis.  The conservative horizontal envelope therefore uses the two axes
     # transverse to it (opening direction y and width/depth direction z).
-    horiz_radius = float(np.max(np.hypot(obj_tcp[:, 1] - center_tcp[1], obj_tcp[:, 2] - center_tcp[2])))
+    # Robust 95th percentile resists single flying depth pixels at object/finger borders
+    # while preserving the true wide-object envelope check.
+    horiz_radius = float(
+        np.percentile(
+            np.hypot(obj_tcp[:, 1] - center_tcp[1], obj_tcp[:, 2] - center_tcp[2]),
+            95.0,
+        )
+    )
     clearance = float("inf") if R_inner_m is None else float(R_inner_m) - horiz_radius
     reason = "ok"
     if R_inner_m is not None and clearance < float(cfg.min_radial_clearance_m):

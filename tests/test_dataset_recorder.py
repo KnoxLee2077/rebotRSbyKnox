@@ -694,5 +694,40 @@ class DatasetFingerprintUnitTests(unittest.TestCase):
             self.assertIn("config_sha256_12", fp)
 
 
+class DemoFrameStreamTests(unittest.TestCase):
+    def test_push_demo_frame_writes_demo_trajectory_and_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "episodes"
+            rec = DatasetRecorder(_cfg(root), project_root=Path(td), runtime_config={})
+            ep = rec.begin_episode(task_mode="place_teach", target_class="wood block")
+            self.assertIsNotNone(ep)
+            for idx in range(2):
+                ok = rec.push_demo_frame(
+                    ep,
+                    color_bgr=_frame(idx),
+                    depth_mm=_depth(value=250 + idx * 10),
+                    global_bgr=_frame(idx + 5),
+                    q_meas=np.full(6, 0.1 * idx, dtype=np.float64),
+                    tcp_mat4=np.eye(4, dtype=np.float64),
+                    T_cam2base=np.eye(4, dtype=np.float64),
+                    grip_pos=1.5 + 0.5 * idx,
+                    gripper_open=(idx == 1),
+                    phase="teach" if idx == 0 else "exit",
+                )
+                self.assertTrue(ok)
+            rec.end_episode(ep, ok=True, place_outcome={"mode": "place_teach"})
+            self.assertTrue(rec.close(3.0)["completed"])
+            final = next(root.glob("*/ep_*"))
+            manifest = json.loads((final / "manifest.json").read_text())
+            self.assertEqual("demo_trajectory.npz", manifest["demo_trajectory_file"])
+            self.assertEqual(2, manifest["demo_frame_count"])
+            self.assertTrue((final / "demo_frames" / "wrist_0000.jpg").is_file())
+            self.assertTrue((final / "demo_frames" / "wrist_0000_depth.png").is_file())
+            self.assertTrue((final / "demo_frames" / "global_0000.jpg").is_file())
+            npz = np.load(final / "demo_trajectory.npz", allow_pickle=True)
+            self.assertEqual((2, 6), npz["q_meas"].shape)
+            self.assertEqual([False, True], npz["gripper_open"].tolist())
+
+
 if __name__ == "__main__":
     unittest.main()

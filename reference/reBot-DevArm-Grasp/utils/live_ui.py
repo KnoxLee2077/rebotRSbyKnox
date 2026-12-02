@@ -1048,6 +1048,14 @@ def prepare_live_startup(
             f"[Place][Container] enabled zone={_tgt_name} xy={_tgt_zone.xy_base_m} "
             f"R={_r_mm:.1f}mm H={_h_mm:.1f}mm tilt={place_cfg.container.place_tilt_range_deg}"
         )
+    if getattr(args, "place_teach", False):
+        _estop_off_t = bool(getattr(args, "no_estop", False)) or (
+            isinstance(_estop_sec, dict) and _estop_sec.get("enabled") is False
+        )
+        if _estop_off_t or args.stop or args.teach or args.dry_run:
+            print("[Error] --place-teach cannot run with --stop, --teach, --dry-run, or --no-estop")
+            return None
+        print("[Mode] --place-teach enabled: G 抓取回 ready 后按 T 柔顺示教放入并快速复现")
 
     try:
         j1lead_cfg = ops.parse_j1lead_config(((cfg.get("grasp_pipeline") or {}).get("grasp") or {}))

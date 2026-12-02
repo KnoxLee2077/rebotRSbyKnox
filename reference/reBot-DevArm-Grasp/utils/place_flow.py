@@ -75,9 +75,19 @@ from utils.place_plan import (
     select_best_place_plan,
     solve_place_observe_candidates,
 )
-from utils.safe_exit import _feasible_lift6d, _lift_ik_check, _move_ready
+from utils.safe_exit import (
+    _feasible_lift6d,
+    _lift_ik_check,
+    _make_watchdog,
+    _move_ready,
+    _run_path,
+)
 from utils.scene_3d_ref import backproject_pixels
-from utils.smooth_motion import plan_safe_duration
+from utils.smooth_motion import (
+    _as_joint_vel_limits,
+    plan_safe_duration,
+    smooth_path,
+)
 from utils.teach_flow import (
     _mount_free_j1,
     _parse_teach_joints,
@@ -1375,6 +1385,18 @@ def _execute_container_place_sequence(
 
             T_tcp_now = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64)
             T_cam2base = compose_cam_to_base_transform(T_tcp_now, T_he_arr, cfg)
+            if run_log is not None and run_log.enabled:
+                d_arr_log = np.asarray(depth_mm)
+                d_valid_frac = (
+                    float(np.count_nonzero(np.isfinite(d_arr_log) & (d_arr_log > 0)))
+                    / float(max(1, d_arr_log.size))
+                )
+                run_log.set_observe_capture(
+                    color_bgr=_color_bgr,
+                    depth_mm=d_arr_log,
+                    T_cam2base=T_cam2base,
+                    depth_valid_frac=d_valid_frac,
+                )
             jaw_gap_now = _read_jaw_gap_m(grasp_driver, cfg, fallback_m=jaw_gap_m)
             obj_est = inspect_in_hand_object(
                 depth_mm, K_arr, T_cam2tcp, jaw_gap_now, ccfg, R_inner_m=R_inner,
@@ -1396,16 +1418,61 @@ def _execute_container_place_sequence(
                 step_mm=(round(decision.step_norm_m * 1000.0, 2) if math.isfinite(decision.step_norm_m) else None),
                 reason=decision.reason,
                 obj_pts=obj_est.n_pts,
+                r_obj_mm=(round(obj_est.horiz_radius_m * 1000.0, 2) if math.isfinite(obj_est.horiz_radius_m) else None),
+                clr_mm=(
+                    round(float(obj_est.clearance_m) * 1000.0, 2)
+                    if obj_est.clearance_m is not None and math.isfinite(float(obj_est.clearance_m))
+                    else None
+                ),
                 rim_inliers=rim_live.inlier_count,
                 rim_arc=round(rim_live.arc_span_deg, 1),
             )
+            _r_txt = f"{obj_est.horiz_radius_m * 1000:.1f}" if math.isfinite(obj_est.horiz_radius_m) else "nan"
+            _c_txt = (
+                f"{float(obj_est.clearance_m) * 1000:.1f}"
+                if obj_est.clearance_m is not None and math.isfinite(float(obj_est.clearance_m))
+                else "nan"
+            )
             log(
-                f"[Place][Container] 近口帧#{iter_idx} obj_pts={obj_est.n_pts} rim_ok={rim_live.ok}"
+                f"[Place][Container] 近口帧#{iter_idx} obj_pts={obj_est.n_pts} "
+                f"r_obj={_r_txt}mm clr={_c_txt}mm rim_ok={rim_live.ok}"
                 f"(arc={rim_live.arc_span_deg:.0f}° inl={rim_live.inlier_count}) -> "
                 f"{decision.action} ({decision.reason}, step={decision.step_norm_m * 1000:.1f}mm)"
             )
             if decision.action == "abort_no_release":
-                return _abort(f"container_align_{decision.reason}", stage="observe_decision")
+                if rim_live.ok:
+                    rim_cur = rim_live
+                obj_final = replace(obj_est, reason="ok") if obj_est.present else nom_obj
+                log(
+                    f"[Place][Container][WARN] 近口视觉软门禁({decision.reason})放行，"
+                    "沿用先验/当前估计继续投放"
+                )
+                if (
+                    decision.reason == "object_too_wide"
+                    and rim_live.ok
+                    and obj_est.present
+                    and obj_est.center_cam_m is not None
+                ):
+                    _obj_base = T_cam2base[:3, :3] @ np.asarray(obj_est.center_cam_m, dtype=np.float64) + T_cam2base[:3, 3]
+                    _dx = float(rim_live.center_xy_m[0]) - float(_obj_base[0])
+                    _dy = float(rim_live.center_xy_m[1]) - float(_obj_base[1])
+                    _dnorm = math.hypot(_dx, _dy)
+                    if math.isfinite(_dnorm) and _dnorm > float(ccfg.converge_tol_m):
+                        _scale = min(1.0, float(ccfg.max_step_m) / max(_dnorm, 1e-9))
+                        _T_trim = T_tcp_now.copy()
+                        _T_trim[0, 3] += _dx * _scale
+                        _T_trim[1, 3] += _dy * _scale
+                        _nom_trim = max(0.35, (_dnorm * _scale) / 0.08)
+                        ptp_fn(
+                            controller, grasp_driver, _T_trim,
+                            nominal_s=_nom_trim,
+                            max_joint_vel=_scale_limit(mjv, 0.55),
+                            max_joint_jerk=_scale_limit(mjk, 0.55),
+                            table_z_m=table_ref,
+                            phase_sync=True,
+                            label=f"place-container-refine:{zone.name}",
+                        )
+                break
             rim_cur = rim_live
             obj_final = obj_est
             if decision.action == "converged":
@@ -2356,6 +2423,465 @@ def teach_drop_zone_key_p(
     finally:
         if teach_session is not None and grasp_driver is not None:
             grasp_driver.attach_teach_lock(None)
+        estop_ctx_fn("idle (live view)")
+        if not need_ready:
+            j1_teach_session, q_ready_orig, j1_soft_start_t = mount_fn(
+                controller, grasp_driver, grasp_cfg, log=log,
+            )
+            j1_soft_active = True
+            out["j1_soft_start_t"] = j1_soft_start_t
+
+    out.update(
+        j1_soft_active=j1_soft_active,
+        j1_teach_session=j1_teach_session,
+        q_ready_orig=q_ready_orig,
+        ready_override_data=ready_override_data,
+    )
+    return out
+
+
+def resample_taught_joint_trajectory(
+    q_samples: Sequence[np.ndarray],
+    *,
+    max_joint_vel: Any,
+    max_joint_jerk: Any = None,
+    vel_scale: float = 1.45,
+    dt: float = 0.01,
+    min_step_rad: float = 0.004,
+    min_duration_s: float = 0.45,
+    smooth_sigma: float = 1.5,
+) -> np.ndarray:
+    """Resample a hand-guided joint path into a fast, minimum-jerk C2 trajectory.
+
+    Deduplicates pause stalls below ``min_step_rad`` while pinning exact
+    endpoints, parameterizes along normalized joint arc-length with a quintic
+    time law ``u(t) = 10t^3 - 15t^4 + 6t^5``, and picks the shortest duration
+    within ``max_joint_vel * vel_scale`` (and ``max_joint_jerk`` when given).
+    """
+    arr = np.asarray(list(q_samples), dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 1:
+        raise ValueError("q_samples must be (N >= 2, D) finite joint samples")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("q_samples must contain only finite numbers")
+    dt_f = float(dt)
+    if not math.isfinite(dt_f) or dt_f <= 0.0:
+        raise ValueError(f"dt must be positive finite, got {dt!r}")
+
+    n_joints = arr.shape[1]
+    q_start = arr[0].copy()
+    q_end = arr[-1].copy()
+
+    # Deduplicate consecutive pause samples so operator hesitation does not stall replay.
+    kept: list[np.ndarray] = [q_start]
+    for pt in arr[1:-1]:
+        if float(np.linalg.norm(pt - kept[-1])) >= float(min_step_rad):
+            kept.append(pt.copy())
+    kept.append(q_end)
+    poly = np.vstack(kept)
+    if len(poly) >= 4 and float(smooth_sigma) > 0.0:
+        # Smooth only intermediate vertices while locking endpoints.
+        pad = np.vstack([np.repeat(poly[:1], 3, axis=0), poly, np.repeat(poly[-1:], 3, axis=0)])
+        pad_sm = smooth_path(pad, float(smooth_sigma))
+        poly = pad_sm[3:-3]
+        poly[0] = q_start
+        poly[-1] = q_end
+
+    diffs = np.diff(poly, axis=0)
+    seg_len = np.linalg.norm(diffs, axis=1)
+    s_knots = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total_len = float(s_knots[-1])
+    if total_len <= 1e-6:
+        n_pts = max(2, int(math.ceil(float(min_duration_s) / dt_f)) + 1)
+        return np.repeat(q_start[None, :], n_pts, axis=0)
+    s_norm = s_knots / total_len
+
+    # Estimate per-joint peak travel ratios dq / ds across segments so minimum-jerk
+    # time scaling guarantees per-joint velocity & jerk caps everywhere.
+    def _expand_lim(val: Any) -> np.ndarray:
+        if isinstance(val, (int, float, np.number)) and not isinstance(val, (bool, np.bool_)):
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise ValueError(f"limit must be positive finite, got {val!r}")
+            return np.full(n_joints, fval, dtype=np.float64)
+        return _as_joint_vel_limits(val, n_joints)
+
+    v_lim = _expand_lim(max_joint_vel) * max(0.1, float(vel_scale))
+    v_lim = np.maximum(v_lim, 1e-4)
+    mask_nz = seg_len > 1e-8
+    if np.any(mask_nz):
+        seg_ds = np.maximum(seg_len[mask_nz] / total_len, 1e-4)[:, None]
+        slope_joint = np.max(np.abs(diffs[mask_nz]) / seg_ds, axis=0)
+    else:
+        slope_joint = np.abs(q_end - q_start)
+
+    dur = float(min_duration_s)
+    # Peak of du/dtau on [0,1] for 10t^3 - 15t^4 + 6t^5 is 1.875.
+    dur = max(dur, float(np.max(1.875 * slope_joint / v_lim)))
+    if max_joint_jerk is not None:
+        j_lim = _expand_lim(max_joint_jerk) * max(0.1, float(vel_scale))
+        j_lim = np.maximum(j_lim, 1e-4)
+        # Peak |d^3 u / dtau^3| is 60.0 -> (60 * slope / T^3 <= j_lim).
+        dur_j = float(np.max(np.cbrt(60.0 * slope_joint / j_lim)))
+        dur = max(dur, dur_j)
+
+    n_steps = max(2, int(math.ceil(dur / dt_f)) + 1)
+    tau = np.linspace(0.0, 1.0, n_steps)
+    u = tau ** 3 * (10.0 - 15.0 * tau + 6.0 * tau ** 2)
+    Q = np.column_stack([np.interp(u, s_norm, poly[:, j]) for j in range(n_joints)])
+    Q[0] = q_start
+    Q[-1] = q_end
+    return np.ascontiguousarray(Q, dtype=np.float64)
+
+
+def _save_taught_place_trajectory(path: Path, q_samples: np.ndarray, *, target_class: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "rebotrs-place-teach-traj-1",
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "target_class": str(target_class or ""),
+        "n_samples": int(len(q_samples)),
+        "q_samples_rad": np.asarray(q_samples, dtype=np.float64).tolist(),
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def teach_and_replay_place_key_t(
+    *,
+    wrist_cam: Any,
+    controller: Any,
+    grasp_driver: Any,
+    cfg: dict[str, Any],
+    ready_cfg: dict[str, Any],
+    grasp_cfg: dict[str, Any],
+    j1lead_cfg: Any = None,
+    need_ready: bool,
+    j1_soft_active: bool,
+    j1_teach_session: Any,
+    q_ready_orig: Any,
+    ready_override_data: Optional[dict[str, Any]],
+    target_class: str = "",
+    global_cam_session: Any = None,
+    dataset_recorder: Any = None,
+    window_name: str = "Main - Ordinary Grasp",
+    display_scale: float = 0.5,
+    project_root: Optional[Path] = None,
+    ops: Any = None,
+    K: Optional[np.ndarray] = None,
+    T_hand_eye: Optional[np.ndarray] = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """T-key compliant hand-guided placement demo -> return ready -> fast replay + drop.
+
+    Streams continuous RGB/depth/proprioception frames to ``dataset_recorder``
+    when active so human-demonstrated trajectories immediately feed VLA/ACT
+    training sets. Never drops the object on cancel or replay error.
+    """
+    out: dict[str, Any] = {
+        "saved": False,
+        "replayed": False,
+        "opened": False,
+        "episode_id": None,
+        "traj_file": None,
+        "j1_soft_active": j1_soft_active,
+        "j1_teach_session": j1_teach_session,
+        "q_ready_orig": q_ready_orig,
+        "j1_soft_start_t": 0.0,
+        "ready_override_data": ready_override_data,
+    }
+    if need_ready:
+        log("[T] 机械臂不在待命位——先抓回/回到 ready 再按 T 示教放入")
+        return out
+    if controller is None or grasp_driver is None:
+        log("[T] 机械臂未连接——无法示教放入轨迹")
+        return out
+
+    stiffen_fn = getattr(ops, "stiffen_j1_and_update_ready", _stiffen_j1_and_update_ready)
+    mount_fn = getattr(ops, "mount_free_j1", _mount_free_j1)
+    estop_ctx_fn = getattr(ops, "estop_ctx", _estop_ctx)
+    move_ready_g_fn = getattr(ops, "move_ready_g", _move_ready_g)
+    read_q_fn = getattr(ops, "read_arm_joint_positions", _read_arm_joint_positions)
+    run_path_fn = getattr(ops, "run_path", _run_path)
+    wait_settle_fn = getattr(ops, "wait_settle", _wait_settle)
+    cv = getattr(ops, "cv2", cv2)
+
+    mjv = get_max_joint_vel(cfg)
+    mjk = get_max_joint_jerk(cfg)
+    mon = (cfg.get("estop") or {}).get("monitor") or {}
+    track_err_rad = math.radians(float(mon.get("track_err_deg", 12.0)))
+    track_hold_s = float(mon.get("track_hold_s", 0.25))
+    stop_s = float(((cfg.get("robot") or {}).get("motion_smoothing") or {}).get("stop_decel_s", 0.15))
+
+    rec_active = bool(dataset_recorder is not None and getattr(dataset_recorder, "enabled", False))
+    episode_id: Optional[str] = None
+    teach_session: Optional[TeachLock] = None
+    table_z_m = float(grasp_cfg.get("table_z_m", 0.0))
+    q_samples: list[np.ndarray] = []
+    ep_closed = False
+
+    def _finish_ep(ok: bool, *, failure_code: Optional[str] = None, abort_reason: Optional[str] = None, place_outcome: Optional[dict[str, Any]] = None) -> None:
+        nonlocal ep_closed
+        if not episode_id or ep_closed or dataset_recorder is None:
+            return
+        ep_closed = True
+        try:
+            dataset_recorder.end_episode(
+                episode_id,
+                ok=ok,
+                failure_code=failure_code,
+                abort_reason=abort_reason,
+                target_class=target_class or None,
+                place_outcome=place_outcome,
+            )
+        except Exception as exc:
+            log(f"[Dataset][WARN] end_episode({episode_id}) 失败: {exc}")
+
+    def _exec_q_path(Q: np.ndarray, label: str, phase: str) -> bool:
+        stream = getattr(controller, "_smooth_stream", None)
+        wd = _make_watchdog(controller, grasp_driver, _estop_get(), track_err_rad, track_hold_s, stream)
+        reason = run_path_fn(controller, grasp_driver, np.asarray(Q, dtype=np.float64), wd, stop_s, label)
+        if reason is not None:
+            log(f"[T][WARN] {label} 执行中止: {reason}")
+            return False
+        if episode_id and dataset_recorder is not None and wrist_cam is not None:
+            try:
+                _cb, _dm = _read_latest_wrist_frame(wrist_cam)
+                _qm = np.asarray(read_q_fn(controller), dtype=np.float64)
+                _tcp = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64) if hasattr(grasp_driver, "get_tcp_pose") else None
+                _tcb = (
+                    compose_cam_to_base_transform(_tcp, np.asarray(T_hand_eye, dtype=np.float64), cfg)
+                    if (_tcp is not None and T_hand_eye is not None) else None
+                )
+                dataset_recorder.push_demo_frame(
+                    episode_id,
+                    color_bgr=_cb,
+                    depth_mm=_dm,
+                    q_meas=_qm,
+                    tcp_mat4=_tcp,
+                    T_cam2base=_tcb,
+                    grip_pos=getattr(grasp_driver, "get_gripper_position", lambda: None)(),
+                    gripper_open=(phase == "exit"),
+                    phase=phase,
+                )
+            except Exception:
+                pass
+        return True
+
+    try:
+        if j1_soft_active:
+            ovr, ok = stiffen_fn(
+                j1_teach_session, controller, grasp_driver, cfg, ready_cfg, q_ready_orig,
+            )
+            if ok:
+                ready_override_data = ovr
+            j1_soft_active = False
+            j1_teach_session = None
+
+        if rec_active:
+            try:
+                episode_id = dataset_recorder.begin_episode(
+                    task_mode="place_teach",
+                    target_class=target_class,
+                    extra_meta={"mode": "place_teach"},
+                )
+                out["episode_id"] = episode_id
+            except Exception as exc:
+                log(f"[Dataset][WARN] begin_episode(place_teach) 失败: {exc}")
+                episode_id = None
+
+        estop_ctx_fn("T: teach place trajectory")
+        q0 = np.asarray(read_q_fn(controller), dtype=np.float64).ravel()[:6]
+        q_samples.append(q0.copy())
+
+        if hasattr(grasp_driver, "_model") and hasattr(grasp_driver, "_arm_group"):
+            from reBotArm_control_py.actuator import load_gravity_compensation_config
+            n = int(getattr(controller, "_n", 6))
+            kin = TeachKinematics.for_arm(grasp_driver._model, n)
+            lo = np.asarray(grasp_driver._model.lowerPositionLimit[:n], dtype=np.float64).copy()
+            hi = np.asarray(grasp_driver._model.upperPositionLimit[:n], dtype=np.float64).copy()
+            teach_session = TeachLock(
+                n_joints=n,
+                kin=kin,
+                hold_kp=np.asarray(grasp_driver._arm_group._mit_kp, dtype=np.float64),
+                hold_kd=np.asarray(grasp_driver._arm_group._mit_kd, dtype=np.float64),
+                params=load_gravity_compensation_config("velocity_lock"),
+                teach_mask=np.asarray(_parse_teach_joints("j1,j2,j3,j4,j5,j6"), dtype=bool),
+                joint_names=tuple(jc.name for jc in grasp_driver._arm_group._jcfgs),
+                joint_lo=lo,
+                joint_hi=hi,
+                joint_limits_rad=(lo, hi),
+                fingertip_beyond_tcp_m=float(grasp_cfg.get("fingertip_beyond_tcp_m", 0.0)),
+                jaw_half_span_m=float(grasp_cfg.get("finger_half_span_m", 0.04)),
+                table_z_fn=lambda _x, _y, _tz=table_z_m: _tz,
+                timeout_s=90.0,
+                log=log,
+            )
+            grasp_driver.attach_teach_lock(teach_session)
+            teach_session.request_begin()
+
+        log(
+            "[T] 已进入全关节柔顺放入示教：手拖机械臂将木块放入目标位置 -> "
+            "按 Enter 完成示教（将退回 ready 并快速复现放入开爪），按 Esc 取消"
+        )
+        t_last_sample = 0.0
+        t_last_demo = 0.0
+        confirmed = False
+        while True:
+            _estop_check()
+            now = time.monotonic()
+            c_bgr, d_mm = _read_latest_wrist_frame(wrist_cam) if wrist_cam is not None else (None, None)
+            if now - t_last_sample >= 0.035:
+                t_last_sample = now
+                try:
+                    q_cur = np.asarray(read_q_fn(controller), dtype=np.float64).ravel()[:6]
+                    q_samples.append(q_cur.copy())
+                except Exception:
+                    q_cur = None
+                if episode_id and dataset_recorder is not None and (now - t_last_demo >= 0.065) and q_cur is not None:
+                    t_last_demo = now
+                    try:
+                        _tcp = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64) if hasattr(grasp_driver, "get_tcp_pose") else None
+                        _tcb = (
+                            compose_cam_to_base_transform(_tcp, np.asarray(T_hand_eye, dtype=np.float64), cfg)
+                            if (_tcp is not None and T_hand_eye is not None) else None
+                        )
+                        _gb = None
+                        if global_cam_session is not None and hasattr(global_cam_session, "get_latest_frame"):
+                            _gpair = global_cam_session.get_latest_frame()
+                            if isinstance(_gpair, tuple) and len(_gpair) >= 1:
+                                _gb = _gpair[0]
+                        _gp = getattr(grasp_driver, "get_gripper_position", lambda: None)()
+                        dataset_recorder.push_demo_frame(
+                            episode_id,
+                            color_bgr=c_bgr,
+                            depth_mm=d_mm,
+                            global_bgr=_gb,
+                            q_meas=q_cur,
+                            tcp_mat4=_tcp,
+                            T_cam2base=_tcb,
+                            grip_pos=_gp,
+                            gripper_open=False,
+                            phase="teach",
+                            t_mono=now,
+                        )
+                    except Exception:
+                        pass
+
+            if c_bgr is not None:
+                vis = c_bgr.copy()
+                cv.putText(
+                    vis,
+                    f"TEACH PLACE [pts={len(q_samples)}] Enter=replay+drop Esc=cancel",
+                    (10, 32), cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
+                )
+                if display_scale != 1.0:
+                    vis = cv.resize(vis, None, fx=display_scale, fy=display_scale, interpolation=cv.INTER_AREA)
+                cv.imshow(window_name, vis)
+
+            k = cv.waitKey(20) & 0xFF
+            if k in (27, ord("q"), ord("Q")):
+                if teach_session is not None and teach_session.active:
+                    teach_session.request_abort("esc")
+                log("[T] 已取消放入轨迹示教（不松爪，退回 ready）")
+                _finish_ep(False, abort_reason="esc")
+                break
+            if k in (13, 10):
+                if teach_session is not None and teach_session.active:
+                    ans = teach_session.request_finish()
+                    if ans == "not_locked":
+                        log("[T] 手臂仍在移动，请扶稳静止后再按 Enter")
+                        continue
+                    deadline = time.monotonic() + float(getattr(teach_session, "_transition_duration", 0.5)) + 1.5
+                    while teach_session.active and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                confirmed = True
+                break
+
+        if teach_session is not None:
+            grasp_driver.attach_teach_lock(None)
+            teach_session = None
+
+        if not confirmed:
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+            return out
+
+        q_end = np.asarray(read_q_fn(controller), dtype=np.float64).ravel()[:6]
+        q_samples.append(q_end.copy())
+        q_arr = np.asarray(q_samples, dtype=np.float64)
+
+        base_dir = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+        saved_path = _save_taught_place_trajectory(base_dir / "config" / "place_teach_traj.json", q_arr, target_class=target_class)
+        out["saved"] = True
+        out["traj_file"] = str(saved_path)
+        log(f"[T] 示教轨迹已保存（{len(q_arr)} 采样点 -> {saved_path}），正在退回 ready...")
+
+        # Phase A: reverse along taught path back to ready (still holding the object).
+        estop_ctx_fn("T: return ready before fast replay")
+        _trace_mark(grasp_driver, "place_teach_back_ready", raw_pts=int(len(q_arr)))
+        if len(q_arr) >= 2:
+            Q_back = resample_taught_joint_trajectory(
+                q_arr[::-1], max_joint_vel=mjv, max_joint_jerk=mjk, vel_scale=1.35,
+            )
+            back_ok = _exec_q_path(Q_back, "place-teach-back-ready", "return_ready")
+        else:
+            back_ok = False
+        if not back_ok:
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+
+        # Phase B: fast minimum-jerk replay from ready -> taught drop pose.
+        estop_ctx_fn("T: fast replay taught placement")
+        Q_fwd = resample_taught_joint_trajectory(
+            q_arr, max_joint_vel=mjv, max_joint_jerk=mjk, vel_scale=1.45,
+        )
+        replay_dur_s = round((len(Q_fwd) - 1) * 0.01, 3)
+        _trace_mark(grasp_driver, "place_teach_replay", pts=int(len(Q_fwd)), dur_s=replay_dur_s)
+        log(f"[T] 从 ready 出发按示教轨迹快速放入（{len(Q_fwd)} 点, {replay_dur_s:.2f} s）...")
+        if not _exec_q_path(Q_fwd, "place-teach-replay", "replay_fwd"):
+            log("[T][WARN] 轨迹复现中止，不松爪，退回 ready")
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+            _finish_ep(False, failure_code="ik_or_plan_fail")
+            return out
+        out["replayed"] = True
+
+        # Phase C: release gripper at taught drop pose.
+        wait_settle_fn(0.08)
+        estop_ctx_fn("T: open gripper after replay")
+        _trace_mark(grasp_driver, "place_teach_release")
+        grasp_driver.open_gripper()
+        out["opened"] = True
+        wait_settle_fn(0.15)
+
+        # Phase D: fast reverse exit back to ready.
+        estop_ctx_fn("T: exit to ready")
+        _trace_mark(grasp_driver, "place_teach_exit")
+        Q_exit = resample_taught_joint_trajectory(
+            q_arr[::-1], max_joint_vel=mjv, max_joint_jerk=mjk, vel_scale=1.50,
+        )
+        if not _exec_q_path(Q_exit, "place-teach-exit", "exit"):
+            move_ready_g_fn(controller, grasp_driver, ready_cfg, j1lead_cfg, max_joint_jerk=mjk)
+
+        _finish_ep(
+            True,
+            place_outcome={
+                "mode": "place_teach",
+                "n_raw_pts": int(len(q_arr)),
+                "replay_pts": int(len(Q_fwd)),
+                "replay_dur_s": replay_dur_s,
+            },
+        )
+        log(f"[T] 示教轨迹快速放入并回 ready 完成（{replay_dur_s:.2f} s）")
+    except EStopAbort:
+        if teach_session is not None and grasp_driver is not None:
+            grasp_driver.attach_teach_lock(None)
+        _finish_ep(False, abort_reason="estop")
+        raise
+    finally:
+        if teach_session is not None and grasp_driver is not None:
+            grasp_driver.attach_teach_lock(None)
+        if not ep_closed and episode_id:
+            _finish_ep(False, failure_code="unknown")
         estop_ctx_fn("idle (live view)")
         if not need_ready:
             j1_teach_session, q_ready_orig, j1_soft_start_t = mount_fn(

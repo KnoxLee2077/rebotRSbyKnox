@@ -277,7 +277,8 @@ ALLOWED_LOCAL_MODS = {
         # + 20261201-04: 末尾新增 dataset_log 段（默认 enabled:false；仅
         #   --dataset-log 启用异步抓取数据集录制，不改任何既有生产运动/视觉/夹爪参数）。
         # + 20261201-05 Phase 2: 新增 pick_and_place.zones.pen_holder (kind="cylinder_container")
-        #   与默认关闭的 pick_and_place.container.enabled: false（仅 --place-container 开启）。
+        #   与默认关闭的 pick_and_place.container.enabled: false（仅 --place-container 开启；
+        #   hover_above_rim_m: 0.080 / min_radial_clearance_m: 0.001）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -583,7 +584,9 @@ ALLOWED_LOCAL_MODS = {
         # + 20261201-04: 新增 --dataset-log/--dataset-dir 与上电前互斥门禁；
         #   DatasetRecorder 仅经 live_ui 启停链路注入/关闭，默认不传时逐位不变。
         # + 20261201-05 Phase 2: 新增 --place-container（隐含 --place，默认区 pen_holder；
-        #   与 --stop/--teach/--no-estop 互斥并在上电前 exit 2 fail-closed）。
+        #   与 --stop/--teach/--no-estop 互斥并在上电前 exit 2 fail-closed）；
+        #   20261202 新增 --place-teach（G 回 ready 后按 T 柔顺示教放入并快速复现，兼容 --dataset-log，
+        #   与 --stop/--teach/--dry-run/--no-estop 互斥）。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效

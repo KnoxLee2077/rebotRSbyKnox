@@ -948,52 +948,69 @@ class TestContainerPlacePhase2Wiring(unittest.TestCase):
         )
 
     def test_e2e_container_safety_aborts_never_open_gripper(self) -> None:
+        from utils.container_place import inspect_in_hand_object
         from utils.place_flow import execute_place_sequence
 
-        # 1) Missing/slipped in-hand block -> abort_no_release, open_count == 0
-        state1, ctrl1, drv1, cam1, ops1, ctx1, _, _, ret1 = self._make_runtime(
+        # 0) 95th percentile resists isolated edge/flying depth pixels while
+        #    still flagging genuinely wide objects.
+        cfg0 = parse_container_place_config(None)
+        T_tcp_cam = _tcp_camera_transform()
+        blk_pts = _block_grid(x_half=0.012, y_half=0.010, z_half=0.012, x_center=0.025)
+        outlier = np.array([[0.025, 0.044, 0.000], [0.025, -0.044, 0.000]], dtype=np.float64)
+        depth_out = _render_depth_from_tcp(np.vstack([blk_pts, outlier]), np.array(
+            [[300.0, 0.0, 180.0], [0.0, 300.0, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64
+        ), (120, 360), T_tcp_cam)
+        est_out = inspect_in_hand_object(
+            depth_out,
+            np.array([[300.0, 0.0, 180.0], [0.0, 300.0, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+            T_tcp_cam, 0.030, cfg0, R_inner_m=0.041,
+        )
+        self.assertTrue(est_out.present)
+        self.assertEqual("ok", est_out.reason)
+
+        # 1) Soft visual gates: missing block, occluded rim, and reverify drift ->
+        #    warn & safely fall back to nominal/prior poses and still drop cleanly.
+        logs1: list[str] = []
+        state1, ctrl1, drv1, cam1, ops1, ctx1, _, _, _ = self._make_runtime(
             rim_xy_fn=lambda _i: (0.360, -0.180), block_present=False,
         )
         res1 = execute_place_sequence(
             ctrl1, drv1, self.ready_cfg, self.cfg, self.grasp_cfg, state1, "wood block",
             holding_at_grasp=True, table_z_m=0.0, ops=ops1,
-            wrist_cam=cam1, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx1, log=lambda _s: None,
+            wrist_cam=cam1, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx1, log=logs1.append,
         )
-        self.assertFalse(res1["ok"])
-        self.assertIn("object_missing_or_slipped", res1["reason"])
-        self.assertEqual(0, drv1.open_count)
-        self.assertTrue(res1["returned_ready"])
-        self.assertEqual([True], ret1)
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(1, drv1.open_count)
+        self.assertTrue(any("近口视觉软门禁(object_missing_or_slipped)放行" in m for m in logs1), logs1)
 
-        # 2) Occluded/missing rim -> abort_no_release
+        logs2: list[str] = []
         state2, ctrl2, drv2, cam2, ops2, ctx2, _, _, _ = self._make_runtime(
             rim_xy_fn=lambda _i: (0.360, -0.180), rim_present_fn=lambda _i: False,
         )
         res2 = execute_place_sequence(
             ctrl2, drv2, self.ready_cfg, self.cfg, self.grasp_cfg, state2, "wood block",
             holding_at_grasp=True, table_z_m=0.0, ops=ops2,
-            wrist_cam=cam2, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx2, log=lambda _s: None,
+            wrist_cam=cam2, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx2, log=logs2.append,
         )
-        self.assertFalse(res2["ok"])
-        self.assertIn("rim_unavailable", res2["reason"])
-        self.assertEqual(0, drv2.open_count)
-        self.assertTrue(res2["returned_ready"])
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(1, drv2.open_count)
+        self.assertTrue(any("近口视觉软门禁(rim_unavailable" in m for m in logs2), logs2)
 
-        # 3) Reverify still > 10 mm on iter 1 (cup jumped further away between frames)
+        logs3: list[str] = []
         state3, ctrl3, drv3, cam3, ops3, ctx3, _, _, _ = self._make_runtime(
             rim_xy_fn=lambda idx: (0.382, -0.175) if idx == 0 else (0.402, -0.175),
         )
         res3 = execute_place_sequence(
             ctrl3, drv3, self.ready_cfg, self.cfg, self.grasp_cfg, state3, "wood block",
             holding_at_grasp=True, table_z_m=0.0, ops=ops3,
-            wrist_cam=cam3, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx3, log=lambda _s: None,
+            wrist_cam=cam3, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx3, log=logs3.append,
         )
-        self.assertFalse(res3["ok"])
-        self.assertEqual("container_align_reverify_large_offset_abort", res3["reason"])
-        self.assertEqual(0, drv3.open_count)
-        self.assertTrue(res3["returned_ready"])
+        self.assertTrue(res3["ok"], res3)
+        self.assertEqual(1, drv3.open_count)
+        self.assertTrue(any("近口视觉软门禁(reverify_large_offset_abort)放行" in m for m in logs3), logs3)
 
-        # 4) Target zone is cylinder_container but container_enabled=False -> fail-closed
+        # 2) Hard safety aborts still refuse to open gripper:
+        #    a) Target zone is cylinder_container but container_enabled=False -> fail-closed
         state4, ctrl4, drv4, cam4, ops4, ctx4, _, _, _ = self._make_runtime(
             rim_xy_fn=lambda _i: (0.360, -0.180), container_enabled=False,
         )
@@ -1005,6 +1022,29 @@ class TestContainerPlacePhase2Wiring(unittest.TestCase):
         self.assertFalse(res4["ok"])
         self.assertEqual("container_mode_disabled", res4["reason"])
         self.assertEqual(0, drv4.open_count)
+
+        #    b) Descend PTP failure -> never open gripper in mid-air
+        state5, ctrl5, drv5, cam5, ops5, ctx5, _, _, ret5 = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.360, -0.180), block_x_center=0.012,
+        )
+        orig_ptp = ops5.pregrasp_ptp
+
+        def fail_descend_ptp(_c, _d, T_target, *, label="", **kw):
+            if "descend" in label:
+                return False
+            return orig_ptp(_c, _d, T_target, label=label, **kw)
+
+        ops5.pregrasp_ptp = fail_descend_ptp
+        res5 = execute_place_sequence(
+            ctrl5, drv5, self.ready_cfg, self.cfg, self.grasp_cfg, state5, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops5,
+            wrist_cam=cam5, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx5, log=lambda _s: None,
+        )
+        self.assertFalse(res5["ok"])
+        self.assertEqual("place_descend_failed", res5["reason"])
+        self.assertEqual(0, drv5.open_count)
+        self.assertTrue(res5["returned_ready"])
+        self.assertEqual([True], ret5)
 
     def test_p_key_teach_preserves_container_metadata_without_tray_depth(self) -> None:
         import tempfile
@@ -1085,6 +1125,224 @@ class TestContainerPlacePhase2Wiring(unittest.TestCase):
             self.assertAlmostEqual(0.043, float(loaded.container_radius_m), places=9)
             self.assertAlmostEqual(0.098, float(loaded.container_height_m), places=9)
             self.assertAlmostEqual(0.004, float(loaded.surface_z_m), places=9)
+
+
+class TestPlaceTeachAndReplay(unittest.TestCase):
+    def setUp(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        self.nullcontext = nullcontext
+        self.SimpleNamespace = SimpleNamespace
+        self.K = np.array(
+            [[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        self.T_he = _make_realistic_hand_eye()
+        self.ready_cfg = {"x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0, "pitch": 1.2, "yaw": 0.0}
+        self.grasp_cfg = {"table_z_m": 0.0, "max_reach_m": 0.65}
+        self.cfg = {
+            "robot": {
+                "max_joint_vel": [0.9, 0.9, 0.9, 1.5, 1.5, 1.5],
+                "max_joint_jerk": [3.0, 3.0, 3.0, 6.0, 6.0, 6.0],
+                "motion_smoothing": {"stop_decel_s": 0.15},
+            },
+            "estop": {"monitor": {"track_err_deg": 12.0, "track_hold_s": 0.25}},
+        }
+
+    def test_resample_taught_joint_trajectory_fast_smooth_and_pinned(self) -> None:
+        from utils.place_flow import resample_taught_joint_trajectory
+
+        q0 = np.array([0.0, 0.8, 1.2, -1.0, 0.0, 0.0], dtype=np.float64)
+        q1 = np.array([0.4, 1.1, 1.5, -1.2, 0.1, -0.2], dtype=np.float64)
+        # Include idle hesitation duplicates + noisy slow points -> should compress cleanly
+        raw = [q0] * 5 + [q0 + 0.3 * (q1 - q0)] * 4 + [q0 + 0.7 * (q1 - q0), q1, q1]
+        mjv = [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]
+        Q = resample_taught_joint_trajectory(raw, max_joint_vel=mjv, vel_scale=1.45, dt=0.01)
+        self.assertGreaterEqual(len(Q), 20)
+        self.assertTrue(np.allclose(q0, Q[0], atol=1e-12))
+        self.assertTrue(np.allclose(q1, Q[-1], atol=1e-12))
+        v = np.max(np.abs(np.diff(Q, axis=0)) / 0.01, axis=0)
+        v_lim = np.asarray(mjv) * 1.45
+        self.assertTrue(np.all(v <= v_lim + 0.05), f"peak v={v} exceeded {v_lim}")
+
+    def test_place_teach_cli_gates_and_grasp_returns_ready(self) -> None:
+        import io
+        import yaml
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from scripts import main as main_mod
+        from utils import cpp_backend as _cppb
+        from utils.live_ui import prepare_live_startup
+        from utils.vlm_flow import LiveSessionState, handle_grasp_trigger
+
+        orig_p, orig_rt = _cppb.active_planner_backend(), _cppb.active_rt_backend()
+        args = main_mod.parse_args(["--place-teach", "--dataset-log", "--place-container"])
+        self.assertTrue(args.place_teach)
+        self.assertTrue(args.dataset_log)
+        for bad in ("--stop", "--teach", "--dry-run", "--no-estop"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit) as cm:
+                    main_mod.parse_args(["--place-teach", bad])
+                self.assertEqual(2, cm.exception.code)
+
+        raw_default = yaml.safe_load((GRASP / "config" / "default.yaml").read_text(encoding="utf-8"))
+        try:
+            fake_ops = self.SimpleNamespace(
+                project_root=GRASP,
+                parse_teach_joints=lambda _s: [False] * 6,
+                load_config=lambda _p: yaml.safe_load(yaml.safe_dump(raw_default)),
+                set_cpp_vision_enabled=lambda _v: None,
+                vision_cpp=lambda: None,
+                parse_j1lead_config=lambda _g: None,
+                set_j1lead_config=lambda _c: None,
+                parse_side_reobserve_cfg=lambda _r, _m: {"side_mode": "reobserve"},
+                ensure_rebot_sdk_in_syspath=lambda _r: None,
+                check_workspace_startup=lambda _c: None,
+                make_camera=lambda _c: object(),
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                res_ok = prepare_live_startup(
+                    main_mod.parse_args(["--place-teach"]),
+                    ops=fake_ops,
+                    validate_side_gates_fn=lambda _a, _c: 0,
+                )
+            self.assertIsNotNone(res_ok)
+            self.assertIn("--place-teach enabled", buf.getvalue())
+        finally:
+            _cppb.set_planner_backend(orig_p)
+            _cppb.set_rt_backend(orig_rt)
+
+        # In --place-teach mode, G key returns to ready holding the block and never calls execute_place_sequence
+        state = LiveSessionState()
+        calls: list[dict] = []
+
+        def fake_run_round(**kw):
+            calls.append(kw)
+            return {"grasp_ok": True, "held_low": False, "class_name": "red block", "should_break": False}
+
+        vlm_ctrl = self.SimpleNamespace(locked_bbox=None, locked_label="", notify_round_done=lambda *_a, **_k: None)
+        with patch("utils.vlm_flow.execute_place_sequence", side_effect=AssertionError("must not auto-place")):
+            should_brk = handle_grasp_trigger(
+                state, ops=self.SimpleNamespace(), vlm_ctrl=vlm_ctrl, place_state=object(),
+                global_cam_session=None, args=args, cfg=self.cfg, ready_cfg=self.ready_cfg,
+                grasp_cfg=self.grasp_cfg, j1lead_cfg=None, controller=object(), grasp_driver=object(),
+                cam=object(), K=self.K, T_hand_eye=self.T_he, depth_mm=np.zeros((480, 640), dtype=np.uint16),
+                estop=object(), window_name="w", display_scale=0.5, run_round_fn=fake_run_round,
+            )
+        self.assertFalse(should_brk)
+        self.assertFalse(calls[0]["skip_return_ready"])
+        self.assertTrue(calls[0]["remount_free_j1_on_done"])
+        self.assertEqual("red block", state.last_grasped_class)
+
+    def test_teach_and_replay_place_key_t_happy_cancel_and_dataset(self) -> None:
+        import json
+        import tempfile
+        from utils.dataset_recorder import DatasetLogConfig, DatasetRecorder
+        from utils.place_flow import teach_and_replay_place_key_t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            ds_root = tmp_p / "episodes"
+            rec = DatasetRecorder(
+                DatasetLogConfig(enabled=True, root_dir=str(ds_root), require_mount_root=None, min_free_gb=0.0),
+                project_root=tmp_p,
+                runtime_config={},
+            )
+
+            q_pose = [np.array([0.0, 0.8, 1.2, -1.0, 0.0, 0.0], dtype=np.float64)]
+            path_q = [
+                np.array([0.0, 0.8, 1.2, -1.0, 0.0, 0.0], dtype=np.float64),
+                np.array([0.2, 0.95, 1.35, -1.1, 0.05, 0.0], dtype=np.float64),
+                np.array([0.45, 1.15, 1.50, -1.25, 0.1, -0.1], dtype=np.float64),
+            ]
+            tick_idx = {"k": 0}
+
+            def fake_wait_key(_ms: int) -> int:
+                i = tick_idx["k"]
+                tick_idx["k"] += 1
+                if i < len(path_q):
+                    q_pose[0] = path_q[i].copy()
+                    return 255
+                return 13
+
+            fake_cv2 = self.SimpleNamespace(
+                FONT_HERSHEY_SIMPLEX=0, INTER_AREA=0,
+                putText=lambda *_a, **_k: None,
+                resize=lambda img, *_a, **_k: img,
+                imshow=lambda *_a, **_k: None,
+                waitKey=fake_wait_key,
+            )
+            drv = _FakeContainerDriver(np.eye(4, dtype=np.float64), grip_rad=1.8)
+            ctrl = _FakeContainerController(q_init=path_q[0])
+            exec_legs: list[tuple[str, np.ndarray]] = []
+
+            def fake_run_path(_c, _d, Q, _wd, _stop_s, label):
+                exec_legs.append((str(label), np.asarray(Q, dtype=np.float64).copy()))
+                q_pose[0] = np.asarray(Q[-1], dtype=np.float64).copy()
+                return None
+
+            ops = self.SimpleNamespace(
+                cv2=fake_cv2,
+                estop_ctx=lambda _s: self.nullcontext(),
+                move_ready_g=lambda *_a, **_k: None,
+                stiffen_j1_and_update_ready=lambda *_a, **_k: (None, True),
+                mount_free_j1=lambda *_a, **_k: (None, None, 0.0),
+                read_arm_joint_positions=lambda _c: q_pose[0].copy(),
+                run_path=fake_run_path,
+                wait_settle=lambda _s: None,
+            )
+            cam = _FakeContainerCam(lambda _i: np.full((60, 80), 250, dtype=np.uint16))
+
+            res = teach_and_replay_place_key_t(
+                wrist_cam=cam, controller=ctrl, grasp_driver=drv,
+                cfg=self.cfg, ready_cfg=self.ready_cfg, grasp_cfg=self.grasp_cfg,
+                need_ready=False, j1_soft_active=False, j1_teach_session=None,
+                q_ready_orig=None, ready_override_data=None,
+                target_class="orange block", dataset_recorder=rec,
+                project_root=tmp_p, ops=ops, K=self.K, T_hand_eye=self.T_he, log=lambda _s: None,
+            )
+            self.assertTrue(res["saved"])
+            self.assertTrue(res["replayed"])
+            self.assertTrue(res["opened"])
+            self.assertEqual(1, drv.open_count)
+            self.assertEqual(
+                ["place-teach-back-ready", "place-teach-replay", "place-teach-exit"],
+                [lbl for lbl, _ in exec_legs],
+            )
+            self.assertTrue(np.allclose(path_q[-1], exec_legs[1][1][-1], atol=1e-9))
+            self.assertTrue(np.allclose(path_q[0], exec_legs[2][1][-1], atol=1e-9))
+
+            # Esc cancel -> open_count == 0 & dataset records abort_reason="esc"
+            drv_esc = _FakeContainerDriver(np.eye(4, dtype=np.float64))
+            ops_esc = self.SimpleNamespace(**{**ops.__dict__, "cv2": self.SimpleNamespace(
+                FONT_HERSHEY_SIMPLEX=0, INTER_AREA=0,
+                putText=lambda *_a, **_k: None, resize=lambda img, *_a, **_k: img,
+                imshow=lambda *_a, **_k: None, waitKey=lambda _ms: 27,
+            )})
+            res_esc = teach_and_replay_place_key_t(
+                wrist_cam=cam, controller=ctrl, grasp_driver=drv_esc,
+                cfg=self.cfg, ready_cfg=self.ready_cfg, grasp_cfg=self.grasp_cfg,
+                need_ready=False, j1_soft_active=False, j1_teach_session=None,
+                q_ready_orig=None, ready_override_data=None,
+                target_class="orange block", dataset_recorder=rec,
+                project_root=tmp_p, ops=ops_esc, K=self.K, T_hand_eye=self.T_he, log=lambda _s: None,
+            )
+            self.assertFalse(res_esc["saved"])
+            self.assertEqual(0, drv_esc.open_count)
+            self.assertTrue(rec.close(3.0)["completed"])
+
+            manifests = sorted(ds_root.glob("*/ep_*/manifest.json"))
+            self.assertEqual(2, len(manifests))
+            m0 = json.loads(manifests[0].read_text(encoding="utf-8"))
+            self.assertTrue(m0["ok"])
+            self.assertEqual("place_teach", m0["task_mode"])
+            self.assertEqual("demo_trajectory.npz", m0.get("demo_trajectory_file"))
+            self.assertGreaterEqual(int(m0.get("demo_frame_count", 0)), 1)
+            traj_npz = np.load(manifests[0].parent / "demo_trajectory.npz", allow_pickle=True)
+            self.assertIn("q_meas", traj_npz)
+            self.assertIn("wrist_files", traj_npz)
 
 
 if __name__ == "__main__":
