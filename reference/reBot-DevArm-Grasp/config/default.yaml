@@ -914,6 +914,18 @@ pick_and_place:
       slot_spacing_m: 0.055
       yaw_rad: 0.0
       match_keywords: []
+    pen_holder:
+      kind: "cylinder_container"
+      xy_base_m: [0.36, -0.18]       # 建议摆近区 r=0.30~0.40 m；P 键可重示教
+      tray_wall_m: 0.098             # 商家标称笔筒高 98 mm
+      tray_bottom_m: 0.005
+      exclude_radius_m: 0.065
+      grid_shape: [1, 1]
+      slot_spacing_m: 0.0
+      yaw_rad: 0.0
+      match_keywords: []
+      container_radius_m: 0.043      # 商家外径 90 mm、融合半径 42.3 mm
+      container_height_m: 0.098
   direct_carry_from_grasp: true   # 抓后由 C++ plan_blended_lift_return 一步直飞 T_pre_place
   place_tilt_sweep_deg: [0.0, 15.0, 25.0]
   object_height_m: 0.035
@@ -995,6 +1007,9 @@ pick_and_place:
     max_cycles: 12
     max_consecutive_failures: 2
     inter_cycle_settle_s: 0.25
+  container:                         # 20261201-05 Phase 2：圆筒容器（笔筒）投放（默认关闭；--place-container 开启）
+    enabled: false
+    hover_above_rim_m: 0.080         # 使杯口落在近口腕相机 z_cam > 0.24 m 且 x_tcp > 0.065 m，双隔离手内抠点
 
 # VLM 抓取策略顾问（20261128-02；utils/grasp_vlm_advisor.py）。默认关闭，
 # 仅显式传入 --vlm 时激活；未传 --vlm 时全流程与打分逐位不变。

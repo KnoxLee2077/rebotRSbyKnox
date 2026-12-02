@@ -484,5 +484,608 @@ class TestContainerDropPoses(unittest.TestCase):
         self.assertIn("PASS", res.stdout)
 
 
+def _make_realistic_hand_eye() -> np.ndarray:
+    """Wrist camera ~13 cm behind TCP looking forward along +X_tcp."""
+    # Camera +Z_cam -> +X_tcp; +X_cam -> -Y_tcp; +Y_cam -> -Z_tcp
+    R_cam2tcp = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R_cam2tcp
+    T[:3, 3] = np.array([-0.130, 0.000, 0.000], dtype=np.float64)
+    return T
+
+
+def _render_container_depth_mm(
+    T_tcp2base: np.ndarray,
+    T_hand_eye: np.ndarray,
+    K: np.ndarray,
+    rim_center_xy: tuple[float, float],
+    *,
+    radius_m: float = 0.043,
+    z_rim_m: float = 0.098,
+    include_rim: bool = True,
+    block_tcp_points: Optional[np.ndarray] = None,
+    width: int = 640,
+    height: int = 480,
+) -> np.ndarray:
+    """Render a synthetic pinhole depth image (mm) containing block + rim wall."""
+    T_cam2base = np.asarray(T_tcp2base, dtype=np.float64) @ np.asarray(T_hand_eye, dtype=np.float64)
+    T_base2cam = np.linalg.inv(T_cam2base)
+    T_tcp2cam = np.linalg.inv(np.asarray(T_hand_eye, dtype=np.float64))
+
+    pts_cam_chunks: list[np.ndarray] = []
+    if block_tcp_points is not None and len(block_tcp_points) > 0:
+        b_cam = (np.asarray(block_tcp_points, dtype=np.float64) @ T_tcp2cam[:3, :3].T) + T_tcp2cam[:3, 3]
+        pts_cam_chunks.append(b_cam)
+
+    if include_rim:
+        ang = np.linspace(0.0, 2.0 * math.pi, 180, endpoint=False)
+        zs = np.linspace(z_rim_m - 0.022, z_rim_m, 12)
+        aa, zz = np.meshgrid(ang, zs, indexing="ij")
+        rx = float(rim_center_xy[0]) + float(radius_m) * np.cos(aa.ravel())
+        ry = float(rim_center_xy[1]) + float(radius_m) * np.sin(aa.ravel())
+        rim_base = np.column_stack([rx, ry, zz.ravel()])
+        r_cam = (rim_base @ T_base2cam[:3, :3].T) + T_base2cam[:3, 3]
+        pts_cam_chunks.append(r_cam)
+
+    depth_m = np.full((height, width), np.inf, dtype=np.float64)
+    if not pts_cam_chunks:
+        return np.zeros((height, width), dtype=np.uint16)
+
+    pts_cam = np.vstack(pts_cam_chunks)
+    z = pts_cam[:, 2]
+    front = z > 0.05
+    pts_cam = pts_cam[front]
+    z = z[front]
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    u = np.rint(pts_cam[:, 0] * fx / z + cx).astype(np.int32)
+    v = np.rint(pts_cam[:, 1] * fy / z + cy).astype(np.int32)
+    for du in (-1, 0, 1):
+        for dv in (-1, 0, 1):
+            uu = u + du
+            vv = v + dv
+            ok = (uu >= 0) & (uu < width) & (vv >= 0) & (vv < height)
+            np.minimum.at(depth_m, (vv[ok], uu[ok]), z[ok])
+
+    out = np.zeros((height, width), dtype=np.uint16)
+    finite = np.isfinite(depth_m) & (depth_m > 0.05) & (depth_m < 2.0)
+    out[finite] = np.rint(depth_m[finite] * 1000.0).astype(np.uint16)
+    return out
+
+
+class _FakeContainerController:
+    def __init__(self, q_init: Optional[np.ndarray] = None) -> None:
+        self._running = True
+        self._n = 6
+        self._q_target = (
+            np.zeros(6, dtype=np.float64)
+            if q_init is None
+            else np.asarray(q_init, dtype=np.float64).copy()
+        )
+        self.move_to_traj_calls: list[tuple] = []
+
+    def move_to_traj(self, *args, **kwargs) -> bool:
+        self.move_to_traj_calls.append((args, kwargs))
+        return True
+
+
+class _FakeContainerDriver:
+    def __init__(self, T_tcp: np.ndarray, *, grip_rad: float = 1.8) -> None:
+        self.T_tcp = np.asarray(T_tcp, dtype=np.float64).copy()
+        self.grip_rad = float(grip_rad)
+        self.open_count = 0
+        self.trace_events: list[tuple[str, dict]] = []
+
+    def get_tcp_pose(self) -> np.ndarray:
+        return self.T_tcp.copy()
+
+    def get_gripper_position(self) -> float:
+        return self.grip_rad
+
+    def open_gripper(self) -> None:
+        self.open_count += 1
+
+    def record_trace(self, tag: str, **fields) -> None:
+        self.trace_events.append((tag, fields))
+
+
+class _FakeContainerCam:
+    def __init__(self, depth_fn) -> None:
+        self._depth_fn = depth_fn
+        self.calls: list[int] = []
+
+    def get_latest_frame(self):
+        idx = len(self.calls)
+        self.calls.append(idx)
+        depth = self._depth_fn(idx)
+        color = np.zeros((depth.shape[0], depth.shape[1], 3), dtype=np.uint8)
+        return color, depth
+
+    def get_frame(self):
+        return self.get_latest_frame()
+
+
+class TestContainerPlacePhase2Wiring(unittest.TestCase):
+    def setUp(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        self.nullcontext = nullcontext
+        self.SimpleNamespace = SimpleNamespace
+        self.K = np.array(
+            [[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        self.T_he = _make_realistic_hand_eye()
+        self.ready_cfg = {
+            "x": 0.25, "y": 0.0, "z": 0.35, "roll": 0.0, "pitch": 1.2, "yaw": 0.0,
+        }
+        self.grasp_cfg = {"table_z_m": 0.0, "max_reach_m": 0.65, "pregrasp_offset_m": 0.08}
+        self.cfg = {
+            "robot": {
+                "max_joint_vel": [0.9, 0.9, 0.9, 1.5, 1.5, 1.5],
+                "max_joint_jerk": [3.0, 3.0, 3.0, 6.0, 6.0, 6.0],
+                "gripper": {"rs": {"angle_open": 5.408}},
+            }
+        }
+
+    def _make_runtime(
+        self,
+        *,
+        rim_xy_fn,
+        block_present: bool = True,
+        block_x_center: float = 0.022,
+        rim_present_fn=None,
+        container_enabled: bool = True,
+        ready_depth_mm: Optional[np.ndarray] = None,
+        ready_T_cam2base: Optional[np.ndarray] = None,
+    ):
+        from utils.place_flow import PlaceSessionState
+        from utils.place_plan import DropZone, PlaceConfig, PlaceGraspContext
+
+        zone = DropZone(
+            name="pen_holder",
+            xy_base_m=(0.36, -0.18),
+            tray_wall_m=0.098,
+            tray_bottom_m=0.005,
+            exclude_radius_m=0.065,
+            grid_shape=(1, 1),
+            slot_spacing_m=0.0,
+            kind="cylinder_container",
+            container_radius_m=0.043,
+            container_height_m=0.098,
+        )
+        pcfg = PlaceConfig(
+            enabled=True,
+            mode="static",
+            default_zone="pen_holder",
+            zones={"pen_holder": zone},
+            container_enabled=container_enabled,
+            container=parse_container_place_config(None),
+        )
+        state = PlaceSessionState(pcfg, forced_zone="pen_holder")
+
+        T_init = np.eye(4, dtype=np.float64)
+        T_init[:3, 3] = np.array([0.28, -0.05, 0.12], dtype=np.float64)
+        ctrl = _FakeContainerController()
+        drv = _FakeContainerDriver(T_init, grip_rad=1.8)
+
+        blk = (
+            _block_grid(x_half=0.012, y_half=0.006, z_half=0.012, x_center=block_x_center)
+            if block_present else None
+        )
+        ptp_labels: list[tuple[str, np.ndarray]] = []
+        blended_labels: list[str] = []
+        ready_returns: list[bool] = []
+
+        def depth_fn(idx: int) -> np.ndarray:
+            inc_rim = True if rim_present_fn is None else bool(rim_present_fn(idx))
+            return _render_container_depth_mm(
+                drv.T_tcp,
+                self.T_he,
+                self.K,
+                rim_xy_fn(idx),
+                radius_m=0.043,
+                z_rim_m=0.098,
+                include_rim=inc_rim,
+                block_tcp_points=blk,
+            )
+
+        cam = _FakeContainerCam(depth_fn)
+
+        def fake_blended(_c, _d, T_target, *, log_prefix="", **_kw):
+            blended_labels.append(str(log_prefix))
+            drv.T_tcp = np.asarray(T_target, dtype=np.float64).copy()
+            return 0.08
+
+        def fake_ptp(_c, _d, T_target, *, label="", **_kw):
+            T_arr = np.asarray(T_target, dtype=np.float64).copy()
+            ptp_labels.append((str(label), T_arr))
+            drv.T_tcp = T_arr
+            return True
+
+        def fake_move_ready_g(_c, _d, _rcfg, *_args, **_kw):
+            ready_returns.append(True)
+            T_r = np.eye(4, dtype=np.float64)
+            T_r[:3, 3] = np.array([0.25, 0.0, 0.35], dtype=np.float64)
+            drv.T_tcp = T_r
+
+        ops = self.SimpleNamespace(
+            estop_ctx=lambda _label: self.nullcontext(),
+            blended_lift_to_pose=fake_blended,
+            pregrasp_ptp=fake_ptp,
+            wait_settle=lambda _s: None,
+            wait_arm_still=lambda *_a, **_k: None,
+            wait_motion=lambda *_a, **_k: None,
+            read_arm_joint_positions=lambda c: c._q_target.copy(),
+            move_ready_g=fake_move_ready_g,
+            ik_check=lambda _T, q: np.asarray(q, dtype=np.float64) + 0.01,
+        )
+        ctx = PlaceGraspContext(
+            grasp_tilt_deg=20.0,
+            jaw_width_m=0.030,
+            object_length_m=0.055,
+            live_table_z_m=0.0,
+            ready_depth_mm=ready_depth_mm,
+            ready_T_cam2base=ready_T_cam2base,
+        )
+        return state, ctrl, drv, cam, ops, ctx, ptp_labels, blended_labels, ready_returns
+
+    def test_zone_schema_roundtrip_and_default_yaml(self) -> None:
+        import tempfile
+        import yaml
+        from utils.place_plan import _parse_zone, load_taught_zones, parse_place_config, save_taught_zone
+        from utils.place_surface import DropZone
+
+        z_tray = _parse_zone("legacy", {"xy_base_m": [0.35, -0.20]})
+        self.assertEqual("tray", z_tray.kind)
+        self.assertIsNone(z_tray.container_radius_m)
+
+        with self.assertRaises(ValueError):
+            _parse_zone("bad", {"xy_base_m": [0.35, -0.20], "kind": "bucket"})
+        with self.assertRaises(ValueError):
+            _parse_zone("bad_r", {"xy_base_m": [0.35, -0.20], "kind": "cylinder_container", "container_radius_m": 0.9})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "place_zones.json"
+            # Legacy JSON without "kind" remains readable.
+            p.write_text(
+                '{"schema": "rebotrs-place-zones-1", "zones": {"right_tray": {"xy_base_m": [0.35, -0.22]}}}',
+                encoding="utf-8",
+            )
+            legacy_loaded = load_taught_zones(p)
+            self.assertEqual("tray", legacy_loaded["right_tray"].kind)
+
+            pen = DropZone(
+                name="pen_holder",
+                xy_base_m=(0.37, -0.17),
+                tray_wall_m=0.098,
+                kind="cylinder_container",
+                container_radius_m=0.043,
+                container_height_m=0.098,
+                surface_z_m=0.002,
+            )
+            save_taught_zone(p, pen)
+            reloaded = load_taught_zones(p)
+            self.assertEqual("cylinder_container", reloaded["pen_holder"].kind)
+            self.assertAlmostEqual(0.043, float(reloaded["pen_holder"].container_radius_m), places=9)
+            self.assertAlmostEqual(0.098, float(reloaded["pen_holder"].container_height_m), places=9)
+            self.assertAlmostEqual(0.002, float(reloaded["pen_holder"].surface_z_m), places=9)
+
+        raw_default = yaml.safe_load((GRASP / "config" / "default.yaml").read_text(encoding="utf-8"))
+        pcfg = parse_place_config(raw_default, project_root=GRASP)
+        self.assertFalse(pcfg.container_enabled)
+        self.assertEqual("right_tray", pcfg.default_zone)
+        self.assertIn("pen_holder", pcfg.zones)
+        self.assertEqual("cylinder_container", pcfg.zones["pen_holder"].kind)
+        self.assertAlmostEqual(0.043, float(pcfg.zones["pen_holder"].container_radius_m), places=9)
+
+    def test_cli_and_startup_fail_closed_gates(self) -> None:
+        import io
+        import yaml
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from scripts import main as main_mod
+        from utils import cpp_backend as _cppb
+        from utils.live_ui import prepare_live_startup
+
+        orig_planner = _cppb.active_planner_backend()
+        orig_rt = _cppb.active_rt_backend()
+
+        args = main_mod.parse_args(["--place-container"])
+        self.assertTrue(args.place_container)
+        self.assertTrue(args.place)
+        self.assertEqual("pen_holder", args.place_zone)
+
+        for conflict in ("--stop", "--teach", "--no-estop"):
+            with self.subTest(conflict=conflict):
+                with self.assertRaises(SystemExit) as ctx_err:
+                    main_mod.parse_args(["--place-container", conflict])
+                self.assertEqual(2, ctx_err.exception.code)
+
+        raw_default = yaml.safe_load((GRASP / "config" / "default.yaml").read_text(encoding="utf-8"))
+        cam_calls: list[bool] = []
+
+        def make_fake_ops():
+            return SimpleNamespace(
+                project_root=GRASP,
+                parse_teach_joints=lambda _s: [False] * 6,
+                load_config=lambda _p: yaml.safe_load(yaml.safe_dump(raw_default)),
+                set_cpp_vision_enabled=lambda _v: None,
+                vision_cpp=lambda: None,
+                parse_j1lead_config=lambda _g: None,
+                set_j1lead_config=lambda _c: None,
+                parse_side_reobserve_cfg=lambda _r, _m: {"side_mode": "reobserve"},
+                ensure_rebot_sdk_in_syspath=lambda _r: None,
+                check_workspace_startup=lambda _c: None,
+                make_camera=lambda _c: (cam_calls.append(True) or object()),
+            )
+
+        try:
+            bad_args = main_mod.parse_args(["--place-container", "--place-zone", "right_tray"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                res_bad = prepare_live_startup(bad_args, ops=make_fake_ops(), validate_side_gates_fn=lambda _a, _c: 0)
+            self.assertIsNone(res_bad)
+            self.assertEqual([], cam_calls)
+            self.assertIn("cylinder_container", buf.getvalue())
+
+            ok_args = main_mod.parse_args(["--place-container"])
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                res_ok = prepare_live_startup(ok_args, ops=make_fake_ops(), validate_side_gates_fn=lambda _a, _c: 0)
+            self.assertIsNotNone(res_ok)
+            self.assertTrue(res_ok["place_cfg"].container_enabled)
+            self.assertIn("[Place][Container] enabled", buf_ok.getvalue())
+        finally:
+            _cppb.set_planner_backend(orig_planner)
+            _cppb.set_rt_backend(orig_rt)
+
+    def test_e2e_container_converged_and_ready_stage0(self) -> None:
+        from utils.place_flow import execute_place_sequence
+
+        # Verify TCP +x gate excludes hover-distance rim points inside z_cam < 0.24 m.
+        cfg0 = parse_container_place_config(None)
+        T_rim_hover = build_container_drop_poses(
+            _rim_estimate((0.370, -0.175), z_rim=0.098),
+            _manual_in_hand(_block_grid()),
+            0.0,
+            cfg0,
+            target_tilt_deg=20.0,
+        ).T_hover
+        assert T_rim_hover is not None
+        rim_only_depth = _render_container_depth_mm(
+            T_rim_hover, self.T_he, self.K, (0.370, -0.175),
+            radius_m=0.043, z_rim_m=0.098, include_rim=True, block_tcp_points=None,
+        )
+        est_empty = inspect_in_hand_object(rim_only_depth, self.K, self.T_he, 0.030, cfg0, R_inner_m=0.041)
+        self.assertFalse(est_empty.present)
+        self.assertEqual("object_missing_or_slipped", est_empty.reason)
+
+        # Project a real cup rim at (0.370, -0.175) — 11 mm from rough zone prior —
+        # into the ready depth image so Stage 0 updates T_hover before moving.
+        T_ready_cam2base = np.eye(4, dtype=np.float64)
+        T_ready_cam2base[:3, :3] = np.array(
+            [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            dtype=np.float64,
+        )
+        T_ready_cam2base[:3, 3] = np.array([0.370, -0.175, 0.420], dtype=np.float64)
+        T_ready_tcp = T_ready_cam2base @ np.linalg.inv(self.T_he)
+        ready_depth = _render_container_depth_mm(
+            T_ready_tcp, self.T_he, self.K, (0.370, -0.175),
+            radius_m=0.043, z_rim_m=0.098, include_rim=True, block_tcp_points=None,
+        )
+
+        state, ctrl, drv, cam, ops, ctx, ptp_labels, blended_labels, _ = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.370, -0.175),
+            block_x_center=0.012,
+            ready_depth_mm=ready_depth,
+            ready_T_cam2base=T_ready_cam2base,
+        )
+        logs: list[str] = []
+        res = execute_place_sequence(
+            ctrl, drv, self.ready_cfg, self.cfg, self.grasp_cfg, state, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops,
+            wrist_cam=cam, K=self.K, T_hand_eye=self.T_he,
+            wrist_image_shape=(480, 640), grasp_context=ctx, log=logs.append,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["container"])
+        self.assertTrue(any("ready 帧定位成功 center=(+0.370,-0.175)m" in m for m in logs), logs)
+        self.assertEqual(1, drv.open_count)
+        self.assertEqual(1, state.slot_counts["pen_holder"])
+        self.assertEqual([], ctrl.move_to_traj_calls)
+        self.assertEqual(1, len(cam.calls))
+        self.assertEqual(["place-container-descend:pen_holder", "place-container-exit:pen_holder"],
+                         [lbl for lbl, _ in ptp_labels])
+        self.assertEqual(2, len(blended_labels))
+
+    def test_e2e_container_refine_once_and_reverify(self) -> None:
+        from utils.place_flow import execute_place_sequence
+
+        # Case A: ~6 mm offset -> refine_once -> 1 refine move, 1 camera frame, then descend & open
+        state_a, ctrl_a, drv_a, cam_a, ops_a, ctx_a, ptp_a, _, _ = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.366, -0.180),
+            block_x_center=0.012,
+        )
+        res_a = execute_place_sequence(
+            ctrl_a, drv_a, self.ready_cfg, self.cfg, self.grasp_cfg, state_a, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops_a,
+            wrist_cam=cam_a, K=self.K, T_hand_eye=self.T_he,
+            wrist_image_shape=(480, 640), grasp_context=ctx_a, log=lambda _s: None,
+        )
+        self.assertTrue(res_a["ok"], res_a)
+        self.assertEqual(1, drv_a.open_count)
+        self.assertEqual(1, len(cam_a.calls))
+        self.assertEqual(
+            ["place-container-refine:pen_holder", "place-container-descend:pen_holder", "place-container-exit:pen_holder"],
+            [lbl for lbl, _ in ptp_a],
+        )
+
+        # Case B: ~15 mm offset -> refine_and_reverify -> 2nd frame converged -> descend & open
+        state_b, ctrl_b, drv_b, cam_b, ops_b, ctx_b, ptp_b, _, _ = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.382, -0.175),
+        )
+        res_b = execute_place_sequence(
+            ctrl_b, drv_b, self.ready_cfg, self.cfg, self.grasp_cfg, state_b, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops_b,
+            wrist_cam=cam_b, K=self.K, T_hand_eye=self.T_he,
+            wrist_image_shape=(480, 640), grasp_context=ctx_b, log=lambda _s: None,
+        )
+        self.assertTrue(res_b["ok"], res_b)
+        self.assertEqual(1, drv_b.open_count)
+        self.assertEqual(2, len(cam_b.calls))
+        self.assertEqual(
+            ["place-container-refine:pen_holder", "place-container-descend:pen_holder", "place-container-exit:pen_holder"],
+            [lbl for lbl, _ in ptp_b],
+        )
+
+    def test_e2e_container_safety_aborts_never_open_gripper(self) -> None:
+        from utils.place_flow import execute_place_sequence
+
+        # 1) Missing/slipped in-hand block -> abort_no_release, open_count == 0
+        state1, ctrl1, drv1, cam1, ops1, ctx1, _, _, ret1 = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.360, -0.180), block_present=False,
+        )
+        res1 = execute_place_sequence(
+            ctrl1, drv1, self.ready_cfg, self.cfg, self.grasp_cfg, state1, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops1,
+            wrist_cam=cam1, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx1, log=lambda _s: None,
+        )
+        self.assertFalse(res1["ok"])
+        self.assertIn("object_missing_or_slipped", res1["reason"])
+        self.assertEqual(0, drv1.open_count)
+        self.assertTrue(res1["returned_ready"])
+        self.assertEqual([True], ret1)
+
+        # 2) Occluded/missing rim -> abort_no_release
+        state2, ctrl2, drv2, cam2, ops2, ctx2, _, _, _ = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.360, -0.180), rim_present_fn=lambda _i: False,
+        )
+        res2 = execute_place_sequence(
+            ctrl2, drv2, self.ready_cfg, self.cfg, self.grasp_cfg, state2, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops2,
+            wrist_cam=cam2, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx2, log=lambda _s: None,
+        )
+        self.assertFalse(res2["ok"])
+        self.assertIn("rim_unavailable", res2["reason"])
+        self.assertEqual(0, drv2.open_count)
+        self.assertTrue(res2["returned_ready"])
+
+        # 3) Reverify still > 10 mm on iter 1 (cup jumped further away between frames)
+        state3, ctrl3, drv3, cam3, ops3, ctx3, _, _, _ = self._make_runtime(
+            rim_xy_fn=lambda idx: (0.382, -0.175) if idx == 0 else (0.402, -0.175),
+        )
+        res3 = execute_place_sequence(
+            ctrl3, drv3, self.ready_cfg, self.cfg, self.grasp_cfg, state3, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops3,
+            wrist_cam=cam3, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx3, log=lambda _s: None,
+        )
+        self.assertFalse(res3["ok"])
+        self.assertEqual("container_align_reverify_large_offset_abort", res3["reason"])
+        self.assertEqual(0, drv3.open_count)
+        self.assertTrue(res3["returned_ready"])
+
+        # 4) Target zone is cylinder_container but container_enabled=False -> fail-closed
+        state4, ctrl4, drv4, cam4, ops4, ctx4, _, _, _ = self._make_runtime(
+            rim_xy_fn=lambda _i: (0.360, -0.180), container_enabled=False,
+        )
+        res4 = execute_place_sequence(
+            ctrl4, drv4, self.ready_cfg, self.cfg, self.grasp_cfg, state4, "wood block",
+            holding_at_grasp=True, table_z_m=0.0, ops=ops4,
+            wrist_cam=cam4, K=self.K, T_hand_eye=self.T_he, grasp_context=ctx4, log=lambda _s: None,
+        )
+        self.assertFalse(res4["ok"])
+        self.assertEqual("container_mode_disabled", res4["reason"])
+        self.assertEqual(0, drv4.open_count)
+
+    def test_p_key_teach_preserves_container_metadata_without_tray_depth(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        from utils.place_flow import PlaceSessionState, teach_drop_zone_key_p
+        from utils.place_plan import DropZone, PlaceConfig, load_taught_zones
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zones_file = Path(tmp) / "place_zones.json"
+            pen = DropZone(
+                name="pen_holder",
+                xy_base_m=(0.35, -0.19),
+                tray_wall_m=0.098,
+                grid_shape=(1, 1),
+                slot_spacing_m=0.0,
+                surface_z_m=0.004,
+                kind="cylinder_container",
+                container_radius_m=0.043,
+                container_height_m=0.098,
+            )
+            pcfg = PlaceConfig(
+                enabled=True,
+                zones_file=str(zones_file),
+                default_zone="pen_holder",
+                zones={"pen_holder": pen},
+                container_enabled=True,
+            )
+            state = PlaceSessionState(pcfg, forced_zone="pen_holder")
+
+            T_taught = np.eye(4, dtype=np.float64)
+            T_taught[:3, 3] = np.array([0.38, -0.16, 0.25], dtype=np.float64)
+            drv = _FakeContainerDriver(T_taught)
+            ctrl = _FakeContainerController()
+            fake_cv2 = self.SimpleNamespace(
+                FONT_HERSHEY_SIMPLEX=0,
+                INTER_AREA=0,
+                putText=lambda *_a, **_k: None,
+                resize=lambda img, *_a, **_k: img,
+                imshow=lambda *_a, **_k: None,
+                waitKey=lambda _ms: 13,
+            )
+            ops = self.SimpleNamespace(
+                cv2=fake_cv2,
+                estop_ctx=lambda _s: self.nullcontext(),
+                move_ready_g=lambda *_a, **_k: None,
+                stiffen_j1_and_update_ready=lambda *_a, **_k: (None, True),
+                mount_free_j1=lambda *_a, **_k: (None, None, 0.0),
+            )
+            with patch(
+                "utils.place_flow.analyze_place_depth",
+                side_effect=AssertionError("flat-tray analyze_place_depth must not run for cylinder_container"),
+            ):
+                res = teach_drop_zone_key_p(
+                    state,
+                    wrist_cam=_FakeContainerCam(lambda _i: np.zeros((480, 640), dtype=np.uint16)),
+                    controller=ctrl,
+                    grasp_driver=drv,
+                    cfg=self.cfg,
+                    ready_cfg=self.ready_cfg,
+                    grasp_cfg=self.grasp_cfg,
+                    need_ready=False,
+                    j1_soft_active=False,
+                    j1_teach_session=None,
+                    q_ready_orig=None,
+                    ready_override_data=None,
+                    project_root=Path(tmp),
+                    ops=ops,
+                    K=self.K,
+                    T_hand_eye=self.T_he,
+                    log=lambda _s: None,
+                )
+            self.assertTrue(res["saved"])
+            self.assertEqual("pen_holder", res["zone"])
+            loaded = load_taught_zones(zones_file)["pen_holder"]
+            self.assertEqual("cylinder_container", loaded.kind)
+            self.assertAlmostEqual(0.38, loaded.xy_base_m[0], places=6)
+            self.assertAlmostEqual(-0.16, loaded.xy_base_m[1], places=6)
+            self.assertAlmostEqual(0.043, float(loaded.container_radius_m), places=9)
+            self.assertAlmostEqual(0.098, float(loaded.container_height_m), places=9)
+            self.assertAlmostEqual(0.004, float(loaded.surface_z_m), places=9)
+
+
 if __name__ == "__main__":
     unittest.main()

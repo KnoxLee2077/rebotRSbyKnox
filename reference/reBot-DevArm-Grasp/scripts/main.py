@@ -405,6 +405,17 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
+    if getattr(args, "place_container", False):
+        if getattr(args, "stop", False) or getattr(args, "teach", False) or getattr(args, "no_estop", False):
+            _msg = "--place-container cannot be combined with --stop, --teach, or --no-estop"
+            if parser is not None:
+                parser.error(_msg)
+            print(_msg, file=sys.stderr)
+            raise SystemExit(2)
+        if not getattr(args, "auto_clear", False):
+            args.place = True
+        if getattr(args, "place_zone", None) is None:
+            args.place_zone = "pen_holder"
     if getattr(args, "chat_ui", False) and getattr(args, "scene_3d", False):
         _eff_chat_p = int(_chat_port) if _chat_port is not None else 8765
         _eff_s3d_p = int(_s3d_port) if _s3d_port is not None else 8766
@@ -728,6 +739,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--place-rust",
         action="store_true",
         help="only with --place/--auto-clear: enable rust_core kernels for closed-loop placement",
+    )
+    parser.add_argument(
+        "--place-container",
+        action="store_true",
+        help="Enable cylinder-container (pen-holder) drop placement (implies --place, default zone pen_holder)",
     )
     return _apply_launch_profile(parser.parse_args(argv), parser=parser)
 

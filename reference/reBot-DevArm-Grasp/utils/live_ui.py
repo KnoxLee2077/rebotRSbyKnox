@@ -797,11 +797,14 @@ def prepare_live_startup(
         return None
     if args.teach:
         args.stop = True
-    eff_place = bool(getattr(args, "place", False) or getattr(args, "auto_clear", False))
-    if getattr(args, "auto_clear", False) and hasattr(args, "place"):
+    place_container_arg = bool(getattr(args, "place_container", False))
+    eff_place = bool(
+        getattr(args, "place", False) or getattr(args, "auto_clear", False) or place_container_arg
+    )
+    if (getattr(args, "auto_clear", False) or place_container_arg) and hasattr(args, "place"):
         args.place = True
     if eff_place and (args.stop or args.teach):
-        print("[Error] --place / --auto-clear cannot be combined with --stop or --teach")
+        print("[Error] --place / --auto-clear / --place-container cannot be combined with --stop or --teach")
         return None
     try:
         teach_mask = ops.parse_teach_joints(args.teach_joints)
@@ -994,12 +997,29 @@ def prepare_live_startup(
     forced_zone = getattr(args, "place_zone", None)
     if eff_place:
         raw_pp["enabled"] = True
+    if place_container_arg:
+        _c_sec = dict(raw_pp.get("container") or {}) if isinstance(raw_pp.get("container"), dict) else {}
+        _c_sec["enabled"] = True
+        raw_pp["container"] = _c_sec
+        if forced_zone is None:
+            forced_zone = "pen_holder"
+            if hasattr(args, "place_zone"):
+                args.place_zone = forced_zone
+        raw_pp["default_zone"] = str(forced_zone)
     if place_mode_arg is not None:
         raw_pp["mode"] = str(place_mode_arg)
     if forced_zone is not None:
         raw_pp["default_zone"] = str(forced_zone)
-    if eff_place or place_mode_arg is not None or forced_zone is not None:
+    if eff_place or place_container_arg or place_mode_arg is not None or forced_zone is not None:
         cfg["pick_and_place"] = raw_pp
+    _container_sec = raw_pp.get("container")
+    if isinstance(_container_sec, dict) and _container_sec.get("enabled") is True:
+        _estop_off_c = bool(getattr(args, "no_estop", False)) or (
+            isinstance(_estop_sec, dict) and _estop_sec.get("enabled") is False
+        )
+        if _estop_off_c or args.stop or args.teach:
+            print("[Error] --place-container / pick_and_place.container cannot run with --stop, --teach, or --no-estop")
+            return None
     try:
         from utils.place_plan import parse_place_config
         place_cfg = parse_place_config(cfg, project_root=ops.project_root)
@@ -1012,6 +1032,22 @@ def prepare_live_startup(
             f"available zones: {sorted(place_cfg.zones)}"
         )
         return None
+    if place_cfg.container_enabled:
+        _tgt_name = str(forced_zone or place_cfg.default_zone)
+        _tgt_zone = place_cfg.zones.get(_tgt_name)
+        _tgt_kind = getattr(_tgt_zone, "kind", None) if _tgt_zone is not None else None
+        if _tgt_zone is None or _tgt_kind != "cylinder_container":
+            print(
+                f"[Error] --place-container target zone {_tgt_name!r} has kind={_tgt_kind!r}, "
+                "expected 'cylinder_container'"
+            )
+            return None
+        _r_mm = float(_tgt_zone.container_radius_m or 0.043) * 1000.0
+        _h_mm = float(_tgt_zone.container_height_m or 0.098) * 1000.0
+        print(
+            f"[Place][Container] enabled zone={_tgt_name} xy={_tgt_zone.xy_base_m} "
+            f"R={_r_mm:.1f}mm H={_h_mm:.1f}mm tilt={place_cfg.container.place_tilt_range_deg}"
+        )
 
     try:
         j1lead_cfg = ops.parse_j1lead_config(((cfg.get("grasp_pipeline") or {}).get("grasp") or {}))

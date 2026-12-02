@@ -19,6 +19,7 @@ from utils.base_frame_grasp import (
     resolve_reach_limits,
     select_grasp_within_reach,
 )
+from utils.camera_utils import compose_cam_to_base_transform
 from utils.estop import EStopAbort
 from utils.ordinary_grasp import select_best_grasp
 from utils.place_flow import (
@@ -1752,6 +1753,27 @@ def handle_grasp_trigger(
         vlm_ctrl.notify_round_done(g_res, phase_label="本轮抓取结束")
         return bool(g_res.get("should_break"))
 
+    ready_depth_snap: Optional[np.ndarray] = None
+    ready_T_cam2base_snap: Optional[np.ndarray] = None
+    if (
+        getattr(getattr(place_state, "place_cfg", None), "container_enabled", False)
+        and not args.dry_run
+        and not args.stop
+        and T_hand_eye is not None
+        and depth_mm is not None
+        and grasp_driver is not None
+    ):
+        try:
+            T_tcp_rdy = np.asarray(grasp_driver.get_tcp_pose(), dtype=np.float64)
+            if T_tcp_rdy.shape == (4, 4) and np.all(np.isfinite(T_tcp_rdy)):
+                ready_T_cam2base_snap = compose_cam_to_base_transform(
+                    T_tcp_rdy, np.asarray(T_hand_eye, dtype=np.float64), cfg,
+                )
+                ready_depth_snap = np.asarray(depth_mm).copy()
+        except Exception:
+            ready_depth_snap = None
+            ready_T_cam2base_snap = None
+
     g_res = run_round_fn(
         skip_return_ready=not args.dry_run and not args.stop,
         remount_free_j1_on_done=False,
@@ -1764,6 +1786,14 @@ def handle_grasp_trigger(
         and not args.stop
         and not g_res.get("held_low")
     ):
+        place_ctx = g_res.get("place_grasp_context")
+        if (
+            place_ctx is not None
+            and ready_depth_snap is not None
+            and ready_T_cam2base_snap is not None
+        ):
+            place_ctx.ready_depth_mm = ready_depth_snap
+            place_ctx.ready_T_cam2base = ready_T_cam2base_snap
         try:
             pres = execute_place_sequence(
                 controller, grasp_driver, ready_cfg, cfg, grasp_cfg,
@@ -1777,7 +1807,7 @@ def handle_grasp_trigger(
                 K=K,
                 T_hand_eye=T_hand_eye,
                 wrist_image_shape=(int(depth_mm.shape[0]), int(depth_mm.shape[1])),
-                grasp_context=g_res.get("place_grasp_context"),
+                grasp_context=place_ctx,
                 log=print,
             )
             if not pres.get("ok") and pres.get("held_low"):

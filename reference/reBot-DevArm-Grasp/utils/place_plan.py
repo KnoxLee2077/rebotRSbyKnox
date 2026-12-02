@@ -38,6 +38,7 @@ try:
     from .transforms import pose6d_to_mat4
     from .ik_geometry import FingerGeom
     from . import global_cam_bridge as gcb
+    from .container_place import parse_container_place_config
 except ImportError:  # scripts run with PROJECT_ROOT on sys.path
     from utils.common_utils import detection_count
     from utils.ordinary_grasp import _detection_meta
@@ -58,6 +59,7 @@ except ImportError:  # scripts run with PROJECT_ROOT on sys.path
     from utils.transforms import pose6d_to_mat4
     from utils.ik_geometry import FingerGeom
     from utils import global_cam_bridge as gcb
+    from utils.container_place import parse_container_place_config
 
 
 DEFAULT_TRAY_CLASSES: tuple[str, ...] = (
@@ -261,6 +263,22 @@ def _parse_zone(name: str, raw: dict[str, Any], *, source: str = "static") -> Dr
         None if surface_z_raw is None
         else _num(surface_z_raw, f"zones.{name}.surface_z_m", min_val=-0.20, max_val=0.50)
     )
+    kind_raw = raw.get("kind", "tray")
+    if not isinstance(kind_raw, str):
+        raise ValueError(f"pick_and_place.zones[{name!r}].kind must be 'tray' or 'cylinder_container', got {kind_raw!r}")
+    kind = kind_raw.strip().lower()
+    if kind not in ("tray", "cylinder_container"):
+        raise ValueError(f"pick_and_place.zones[{name!r}].kind must be 'tray' or 'cylinder_container', got {kind_raw!r}")
+    c_rad_raw = raw.get("container_radius_m")
+    c_rad = (
+        None if c_rad_raw is None
+        else _num(c_rad_raw, f"zones.{name}.container_radius_m", strict_pos=True, max_val=0.25)
+    )
+    c_h_raw = raw.get("container_height_m")
+    c_h = (
+        None if c_h_raw is None
+        else _num(c_h_raw, f"zones.{name}.container_height_m", strict_pos=True, max_val=0.50)
+    )
     return DropZone(
         name=str(name),
         xy_base_m=(zx, zy),
@@ -274,6 +292,9 @@ def _parse_zone(name: str, raw: dict[str, Any], *, source: str = "static") -> Dr
         match_keywords=kws,
         source=str(raw.get("source", source)),
         surface_z_m=surface_z,
+        kind=kind,
+        container_radius_m=c_rad,
+        container_height_m=c_h,
     )
 
 
@@ -327,6 +348,15 @@ def save_taught_zone(path: Path, zone: DropZone) -> Path:
         "match_keywords": list(zone.match_keywords),
         "source": "taught",
         "surface_z_m": None if zone.surface_z_m is None else float(zone.surface_z_m),
+        "kind": str(getattr(zone, "kind", "tray") or "tray"),
+        "container_radius_m": (
+            None if getattr(zone, "container_radius_m", None) is None
+            else float(zone.container_radius_m)
+        ),
+        "container_height_m": (
+            None if getattr(zone, "container_height_m", None) is None
+            else float(zone.container_height_m)
+        ),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     payload = {
@@ -558,6 +588,20 @@ def parse_place_config(
     if cl.max_depth_m <= cl.min_depth_m:
         raise ValueError("pick_and_place.closed_loop.max_depth_m must exceed min_depth_m")
 
+    c_raw = raw.get("container")
+    if c_raw is None:
+        container_enabled = False
+        container_cfg = parse_container_place_config(None)
+    elif not isinstance(c_raw, dict):
+        raise ValueError("pick_and_place.container must be a mapping")
+    else:
+        c_sub = dict(c_raw)
+        c_en = c_sub.pop("enabled", False)
+        if not isinstance(c_en, bool):
+            raise ValueError(f"pick_and_place.container.enabled must be bool, got {c_en!r}")
+        container_enabled = bool(c_en)
+        container_cfg = parse_container_place_config(c_sub)
+
     return PlaceConfig(
         enabled=enabled,
         mode=mode,
@@ -585,6 +629,8 @@ def parse_place_config(
         dynamic_vision=dv,
         auto_clear=ac,
         closed_loop=cl,
+        container_enabled=container_enabled,
+        container=container_cfg,
     )
 
 

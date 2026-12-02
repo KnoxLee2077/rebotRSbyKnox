@@ -37,6 +37,7 @@ _LOCKED_Z_BAND_M = 0.025
 _LOCKED_ANNULUS_HALF_WIDTH_M = 0.022
 _HUBER_DELTA_M = 0.004
 _MAX_OBJECT_POINTS = 2048
+_MAX_IN_HAND_TCP_X_M = 0.065
 
 
 @dataclass(frozen=True)
@@ -607,7 +608,8 @@ def inspect_in_hand_object(
     in_z = np.abs(pts_tcp[:, 2]) <= float(cfg.finger_z_half_m)
     finger = in_x & in_y & in_z
     palm = pts_tcp[:, 0] < -float(PALM_HOUSING_BACK_X_M)
-    keep = ~(finger | palm)
+    too_far = pts_tcp[:, 0] > float(_MAX_IN_HAND_TCP_X_M)
+    keep = ~(finger | palm | too_far)
     obj_tcp = pts_tcp[keep]
     obj_cam = pts_cam[keep]
     if len(obj_tcp) < int(cfg.min_in_hand_pts):

@@ -20,6 +20,7 @@ try:
         predict_pixel,
     )
     from .ik_geometry import FingerGeom
+    from .container_place import ContainerPlaceConfig
 except ImportError:  # pragma: no cover
     from utils.base_frame_grasp import (
         _points_m,
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover
         predict_pixel,
     )
     from utils.ik_geometry import FingerGeom
+    from utils.container_place import ContainerPlaceConfig
 
 
 DEFAULT_TRAY_CLASSES: tuple[str, ...] = (
@@ -60,6 +62,9 @@ class DropZone:
     match_keywords: tuple[str, ...] = ()
     source: str = "static"
     surface_z_m: Optional[float] = None
+    kind: str = "tray"
+    container_radius_m: Optional[float] = None
+    container_height_m: Optional[float] = None
 
 
 @dataclass
@@ -176,6 +181,8 @@ class PlaceGraspContext:
     jaw_width_m: Optional[float] = None
     object_length_m: Optional[float] = None
     q_grasp: Optional[tuple[float, ...]] = None
+    ready_depth_mm: Optional[np.ndarray] = None
+    ready_T_cam2base: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -256,6 +263,8 @@ class PlaceConfig:
     dynamic_vision: DynamicVisionConfig = field(default_factory=DynamicVisionConfig)
     auto_clear: AutoClearConfig = field(default_factory=AutoClearConfig)
     closed_loop: PlaceClosedLoopConfig = field(default_factory=PlaceClosedLoopConfig)
+    container_enabled: bool = False
+    container: ContainerPlaceConfig = field(default_factory=ContainerPlaceConfig)
 
 
 
