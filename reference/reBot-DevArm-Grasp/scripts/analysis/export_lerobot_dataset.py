@@ -27,6 +27,7 @@ import numpy as np
 
 DEVARM = Path(__file__).resolve().parents[2]
 REPO_ROOT = DEVARM.parents[1]
+DATASETS_ROOT = (REPO_ROOT.parent / "datasets") if REPO_ROOT.parent.is_dir() else (REPO_ROOT / "datasets")
 if str(DEVARM) not in sys.path:
     sys.path.insert(0, str(DEVARM))
 
@@ -53,7 +54,7 @@ def parse_image_size(spec: Optional[str]) -> Optional[tuple[int, int]]:
     if spec is None:
         return None
     text = str(spec).strip().lower()
-    if not text:
+    if not text or text == "native":
         return None
     if "x" in text:
         parts = text.split("x")
@@ -1338,8 +1339,8 @@ def parse_roi_norm(spec: Optional[str]) -> Optional[tuple[float, float, float, f
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Export rebotRS episodes to LeRobot v3.0 format.")
     p.add_argument("--selftest", action="store_true", help="run offline synthetic self-test")
-    p.add_argument("--input", default=str(REPO_ROOT / "datasets" / "grasp_episodes"), help="raw episodes root")
-    p.add_argument("--out", default=str(REPO_ROOT / "datasets" / "lerobot_v3"), help="output LeRobot dataset root")
+    p.add_argument("--input", default=str(DATASETS_ROOT / "grasp_episodes"), help="raw episodes root")
+    p.add_argument("--out", default=str(DATASETS_ROOT / "lerobot_v3"), help="output LeRobot dataset root")
     p.add_argument("--repo-id", default="local/rebot_grasp_v3", help="dataset repo_id metadata")
     p.add_argument("--fps", type=int, default=30, help="integer dataset FPS for LeRobot v3.0")
     p.add_argument("--phases", default="", help="comma-separated phase prefix filter (empty=all)")
@@ -1350,8 +1351,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--noop-grip-rad", type=float, default=0.02, help="anchor-cumulative min gripper delta (rad)")
     p.add_argument("--max-trace-dt-ms", type=float, default=50.0, help="max trace extrapolation slack (ms)")
     p.add_argument("--image-size", default=None, help="legacy shared output size WxH or square N")
-    p.add_argument("--wrist-size", default=None, help="wrist output size WxH or N (overrides --image-size)")
-    p.add_argument("--global-size", default=None, help="global output size WxH or N (overrides --image-size)")
+    p.add_argument("--wrist-size", default="320x240", help="wrist output size WxH, N, or 'native'")
+    p.add_argument("--global-size", default="320x240", help="global output size WxH, N, or 'native'")
     p.add_argument("--wrist-crop-mode", choices=("roi", "center", "stretch"), default="center")
     p.add_argument("--global-crop-mode", choices=("roi", "center", "stretch"), default="roi")
     p.add_argument("--wrist-roi", default=None, help="normalized x0,y0,x1,y1 wrist crop ROI")
@@ -1360,7 +1361,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-image-dt-ms", type=float, default=None, help="grid-to-image tolerance (default 0.5/fps)")
     p.add_argument("--trim-static-ends", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--trim-pad-frames", type=int, default=2)
-    p.add_argument("--split", choices=("all", "train", "val_holdout"), default="all")
+    p.add_argument("--split", choices=("all", "train", "val_holdout"), default="train")
     p.add_argument("--no-global", action="store_true", help="omit observation.images.global even if recorded")
     p.add_argument("--require-global", action="store_true", help="skip frames/episodes without global images")
     p.add_argument("--no-video", action="store_true", help="write PNG images instead of MP4 videos")

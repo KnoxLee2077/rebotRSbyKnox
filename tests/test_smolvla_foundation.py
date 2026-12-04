@@ -404,6 +404,246 @@ class ClientAndAblationTests(unittest.TestCase):
             msrv.shutdown()
             msrv.server_close()
 
+    def test_shared_handoff_cpp_collision_orchestrator_and_colab_kit(self):
+        import cv2
+        import cpp_core
+        from utils.base_frame_grasp import locate_tabletop_protrusion_base, plan_standard_handoff_pose
+        from utils.estop import EStopAbort
+        from utils.hand_servo_core import parse_hand_servo_config
+        from utils.hand_servo_flow import _RobotIkSafetyChecker, load_hand_eye
+        from utils.rs_kinematics.model import get_shared_robot_model
+        from utils.smolvla_hybrid_flow import SmolVlaLiveOrchestrator
+        import tools.colab_smolvla_kit as colab_kit
+
+        # 1. Colab kit self-test passes
+        self.assertEqual(colab_kit.main(["--selftest"]), 0)
+
+        # 2. Shared 12 cm handoff pose works on real URDF IkPlannerCore + hand_eye
+        cfg = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+        hcfg = parse_hand_servo_config(cfg.get("hand_servo"))
+        T_he = load_hand_eye()
+        ik_real = _RobotIkSafetyChecker(get_shared_robot_model(), cfg, hcfg, T_he)
+        T_h, q_h, hinfo = plan_standard_handoff_pose(
+            [0.35, 0.0, 0.03], seed_q=np.zeros(6), cpp_planner=ik_real._planner,
+            T_hand_eye=T_he, finger_pts=ik_real.finger_pts, housing_pts=ik_real.housing_pts,
+        )
+        self.assertIsNotNone(T_h, hinfo)
+        self.assertIsNotNone(q_h)
+        self.assertAlmostEqual(float(T_h[2, 3]), 0.15, places=3)
+
+        # Synthetic depth protrusion localization
+        K = np.array([[500.0, 0.0, 160.0], [0.0, 500.0, 120.0], [0.0, 0.0, 1.0]])
+        T_cam2base = np.array([
+            [1.0, 0.0, 0.0, 0.35],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        depth = np.full((240, 320), 400, dtype=np.uint16)  # z_base = 0.00 m
+        depth[100:140, 140:180] = 350                      # object z_top = 0.05 m
+        det = locate_tabletop_protrusion_base(depth, K, T_cam2base, table_z_m=0.0)
+        self.assertIsNotNone(det)
+        self.assertAlmostEqual(float(det["z_top"]), 0.05, delta=0.01)
+
+        # 3. C++ N4 ArmPlanner.check_collision_traj dispatch inside SmolVlaSafetyShield
+        scfg = parse_smolvla_hybrid_config({"horizon_steps": 8, "replan_steps": 4})
+        calls = []
+
+        class _FakeCppArmPl:
+            _col_enabled = True
+            _col_use_cpp = True
+
+            def check_collision_traj(self, pts, scene, block_mode="none", step_deg=None, *, fail_on_unchecked=False, interpolate=False, use_cpp=None):
+                calls.append((len(pts), use_cpp))
+                return False, {"hits": [("link4", "table")]}
+
+        shield_cpp = SmolVlaSafetyShield(
+            scfg, max_joint_vel=[0.9, 0.9, 0.9, 1.5, 1.5, 1.5],
+            joint_lo=[-2.9] * 6, joint_hi=[2.9] * 6, arm_planner=_FakeCppArmPl(),
+        )
+        h = np.zeros((8, 7)); h[:, 6] = 5.0
+        Q, V, A = build_vla_horizon_trajectory(h, np.zeros(6))
+        vcol = shield_cpp.validate_chunk(Q, V, A, actions7=h, q_start=np.zeros(6))
+        self.assertFalse(vcol.accepted)
+        self.assertEqual(vcol.reason, "self_collision")
+        self.assertTrue(calls and calls[0][1] is True)
+
+        # 4. SmolVlaLiveOrchestrator: Happy path (Stage 0 -> Stage 1 -> Stage 2) + empty-grasp recovery + slip recovery + estop
+        class _Stream:
+            def __init__(self):
+                self.active = False; self.loads = []; self.swaps = []; self.cuts = []
+            def eval_state_at(self, t): return None
+            def cancel_pending(self): pass
+            def schedule_swap(self, Q, V, A, dt, t_swap, gen, tol): self.swaps.append(Q); return gen + 1
+            def load(self, Q, dt, t0=0.0, V=None, A=None): self.loads.append(Q); self.active = False; return 1
+            def cut(self, t, s): self.cuts.append((t, s)); self.active = False
+
+        class _Gripper:
+            def __init__(self, scenario: str):
+                self.scenario = scenario; self.calls = 0; self.frozen = False; self.frozen_history = []
+                self.opened = 0; self.lift_polls = 0; self.pos = 5.0; self.target = 5.0
+            def is_teleop_holding(self):
+                if self.scenario == "happy": return self.calls >= 2
+                if self.scenario == "empty_then_ok": return self.calls >= 4
+                if self.scenario == "slip_then_ok": return self.calls >= 2
+                return False
+            def set_gripper_teleop_angle_async(self, ang, **k): self.calls += 1; self.target = float(ang)
+            def freeze_teleop_gripper_target(self, frozen=True): self.frozen = bool(frozen); self.frozen_history.append(bool(frozen)); return self.target
+            def open_gripper(self, wait=False): self.opened += 1; self.pos = 5.0
+            def get_gripper_snapshot(self): return {"pos": self.pos, "target_pos": self.target, "state": "teleop_impedance"}
+            def check_teleop_empty_grasp(self, empty_margin_rad=0.12):
+                return {"empty_grasp": (self.scenario == "empty_then_ok" and self.calls == 1)}
+            def check_holding_slip(self):
+                self.lift_polls += 1
+                slipped = (self.scenario == "slip_then_ok" and self.lift_polls == 1)
+                return {"supported": True, "slipped": slipped}
+            def get_holding_thermal_status(self, **k): return {"level": "ok"}
+
+        class _Cam:
+            def __init__(self):
+                self.K = K; self._i = 0; self.last_frame_meta = {}
+            def peek_latest(self):
+                self._i += 1
+                img = np.full((240, 320, 3), (self._i * 11) % 250, np.uint8)
+                meta = {"t_mono_exposure": float(self._i) * 0.04, "tap_seq": self._i}
+                return img, depth, meta, self._i
+
+        class _Client:
+            def __init__(self): self.reset_flags = []
+            def predict_chunk(self, bgr, state7, global_bgr=None, task="", reset_queue=False):
+                self.reset_flags.append(bool(reset_queue))
+                rows = [np.zeros(7, dtype=np.float64) for _ in range(8)]
+                for r in rows: r[6] = 1.8
+                return {"actions_array": np.vstack(rows)}
+
+        def _make_rt(scenario: str, estop_latched: bool = False):
+            gd = _Gripper(scenario)
+            st = _Stream()
+
+            class _Pl:
+                def solve_ik_checked(self, T, s, m): return np.array([0.0, 0.1, -0.1, 0.0, 0.0, 0.0]), "ok"
+                def margin_deg(self, q): return 20.0
+                def task_sv_min(self, q): return 0.25
+                def plan_phase_sync_ptp(self, T, qa, qs, c):
+                    return {"ok": True, "Q": np.zeros((5, 6)), "V": np.zeros((5, 6)), "A": np.zeros((5, 6)), "duration_s": 0.02}
+                def plan_blended_lift_return(self, T, qa, qs, c):
+                    return {"ok": True, "Q": np.zeros((5, 6)), "V": np.zeros((5, 6)), "A": np.zeros((5, 6)), "duration_s": 0.02}
+
+            return SimpleNamespace(
+                camera=_Cam(),
+                T_he=np.eye(4),
+                _max_jvel=[0.9] * 6,
+                _ready_cfg={"q_rad": [0.0] * 6},
+                _hw={"move_ready": lambda *a, **k: None},
+                estop=SimpleNamespace(latched=estop_latched),
+                controller=SimpleNamespace(_smooth_stream=st),
+                grasp_driver=gd,
+                ik=SimpleNamespace(lo=np.full(6, -2.9), hi=np.full(6, 2.9), fk_tcp=lambda q: T_cam2base, _planner=_Pl(), finger_pts=None, housing_pts=None),
+                _read_cached_q=lambda: np.zeros(6),
+                _wait_stream_cut=lambda *a, **k: None,
+            )
+
+        shield_ok = SmolVlaSafetyShield(scfg, max_joint_vel=[0.9, 0.9, 0.9, 1.5, 1.5, 1.5], joint_lo=[-2.9] * 6, joint_hi=[2.9] * 6)
+        # Happy path
+        rt_ok = _make_rt("happy")
+        t_tick = [0.0]
+        def _clk(): t_tick[0] += 0.04; return t_tick[0]
+        orch_ok = SmolVlaLiveOrchestrator(
+            runtime=rt_ok, client=_Client(), scfg=scfg, shield=shield_ok,
+            max_vla_steps=10, clock_fn=_clk, perf_fn=_clk, sleep_fn=lambda _s: None,
+        )
+        rep_ok = orch_ok.run_episode()
+        self.assertTrue(rep_ok["ok"], rep_ok)
+        self.assertEqual(rep_ok["stage"], "completed_at_ready")
+        self.assertTrue(rep_ok["used_cpp_lift"])
+        self.assertTrue(rt_ok.grasp_driver.frozen)
+
+        # Empty-grasp Stage 3 recovery -> Stage 1 -> Stage 2
+        rt_emp = _make_rt("empty_then_ok")
+        orch_emp = SmolVlaLiveOrchestrator(
+            runtime=rt_emp, client=_Client(), scfg=scfg, shield=shield_ok,
+            max_vla_steps=10, clock_fn=_clk, perf_fn=_clk, sleep_fn=lambda _s: None,
+        )
+        rep_emp = orch_emp.run_episode()
+        self.assertTrue(rep_emp["ok"], rep_emp)
+        self.assertEqual(rep_emp["retries_used"], 1)
+        self.assertIn("empty_grasp", rep_emp["t4_faults"])
+
+        # Mid-lift slip Stage 2 -> Stage 3 -> retry -> Stage 2
+        rt_slp = _make_rt("slip_then_ok")
+        orch_slp = SmolVlaLiveOrchestrator(
+            runtime=rt_slp, client=_Client(), scfg=scfg, shield=shield_ok,
+            max_vla_steps=10, clock_fn=_clk, perf_fn=_clk, sleep_fn=lambda _s: None,
+        )
+        rep_slp = orch_slp.run_episode()
+        self.assertTrue(rep_slp["ok"], rep_slp)
+        self.assertEqual(rep_slp["retries_used"], 1)
+        self.assertTrue(any("slip" in f for f in rep_slp["t4_faults"]), rep_slp["t4_faults"])
+
+        # EStop latched: never opens gripper
+        rt_es = _make_rt("happy", estop_latched=True)
+        orch_es = SmolVlaLiveOrchestrator(
+            runtime=rt_es, client=_Client(), scfg=scfg, shield=shield_ok,
+            max_vla_steps=5, clock_fn=_clk, perf_fn=_clk, sleep_fn=lambda _s: None,
+        )
+        rep_es = orch_es.run_episode()
+        self.assertFalse(rep_es["ok"])
+        self.assertEqual(rep_es["stage"], "estop_hold")
+        self.assertEqual(rt_es.grasp_driver.opened, 1)  # only Stage 0 pre-open, never opened on estop
+
+        # 5. smolvla_live.run_live end-to-end with injected hw_factories
+        msrv2, url2 = smolvla_live._start_mock_server()
+        try:
+            args_live = smolvla_live.build_parser().parse_args(["--live", "--server-url", url2, "--max-vla-steps", "8"])
+            cfg_live = dict(cfg)
+            scfg_live = parse_smolvla_hybrid_config({"server_url": url2, "horizon_steps": 8, "replan_steps": 4})
+            K_mat = K
+
+            class _LiveCam:
+                K = K_mat
+                def __init__(self): self._i = 0; self.last_frame_meta = {}
+                def get_frame(self):
+                    self._i += 1
+                    self.last_frame_meta = {"t_wall_arrival": time.time()}
+                    return np.full((240, 320, 3), (self._i * 9) % 240, np.uint8), depth
+                def close(self): pass
+
+            class _LiveRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera; self.T_he = np.eye(4); self.robot = None
+                    self._max_jvel = [0.9] * 6; self._ready_cfg = {"q_rad": [0.0] * 6}; self._hw = {"move_ready": lambda *a, **k: None}
+                    self.estop = SimpleNamespace(latched=False)
+                    gd = _Gripper("happy"); gd._trace = SimpleNamespace(dump=lambda *a, **k: None)
+                    self.grasp_driver = gd; self.controller = SimpleNamespace(_smooth_stream=_Stream())
+                    def _top_fk(_q):
+                        T_f = np.eye(4)
+                        T_f[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+                        T_f[:3, 3] = [0.35, 0.0, 0.25]
+                        return T_f
+                    self.ik = SimpleNamespace(lo=np.full(6, -2.9), hi=np.full(6, 2.9), fk_tcp=_top_fk, _planner=_make_rt("happy").ik._planner, finger_pts=None, housing_pts=None)
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self):
+                    if self.camera is not None: self.camera.close()
+
+            rc_live = smolvla_live.run_live(
+                cfg_live, scfg_live, args_live,
+                hw_factories={
+                    "check_can": lambda iface="can0": None,
+                    "resolve_backend": lambda *a: "cpp",
+                    "open_wrist_camera": lambda *a, **k: _LiveCam(),
+                    "load_hand_eye": lambda: np.eye(4),
+                    "LiveHandServoRunner": _LiveRunner,
+                    "ArmPlanner": lambda: SimpleNamespace(_col_enabled=True, _col_use_cpp=True, check_collision_traj=lambda *a, **k: (True, {"hits": []})),
+                    "target_locator_fn": lambda _rt: {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0},
+                },
+            )
+            self.assertEqual(rc_live, 0)
+        finally:
+            msrv2.shutdown()
+            msrv2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

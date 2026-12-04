@@ -1369,3 +1369,196 @@ def build_base_frame_grasp(
     info["pregrasp6d"] = pre6d
     info["target_xyz_m"] = p_grasp.tolist()
     return grasp6d, pre6d, info
+
+
+def locate_tabletop_protrusion_base(
+    depth_mm: np.ndarray,
+    K: np.ndarray,
+    T_cam2base: np.ndarray,
+    *,
+    table_z_m: float = 0.0,
+    min_height_m: float = 0.015,
+    max_height_m: float = 0.140,
+    min_reach_m: float = 0.14,
+    max_reach_m: float = 0.62,
+    band_m: float = 0.010,
+    min_points: int = 60,
+    seed_xy: Optional[Sequence[float]] = None,
+) -> Optional[dict[str, Any]]:
+    """Pure-3D tabletop object top-surface locator shared by teleop & SmolVLA handoff."""
+    if depth_mm is None or K is None or T_cam2base is None:
+        return None
+    mm = np.asarray(depth_mm, dtype=np.float32)
+    if mm.ndim != 2 or mm.size == 0:
+        return None
+    T = np.asarray(T_cam2base, dtype=np.float64)
+    K64 = np.asarray(K, dtype=np.float64)
+    if T.shape != (4, 4) or K64.shape != (3, 3):
+        return None
+    valid = np.isfinite(mm) & (mm >= 120.0) & (mm <= 950.0)
+    sel = valid & ~flying_pixels(mm, valid)
+    vs, us = np.nonzero(sel)
+    if len(us) < int(min_points):
+        return None
+    z_m = mm[vs, us].astype(np.float64) / 1000.0
+    pts_cam = _points_m(us, vs, z_m, K64)
+    pts_base = pts_cam @ T[:3, :3].T + T[:3, 3]
+    r_xy = np.hypot(pts_base[:, 0], pts_base[:, 1])
+    in_ws = (r_xy >= float(min_reach_m)) & (r_xy <= float(max_reach_m))
+    if int(np.count_nonzero(in_ws)) < int(min_points):
+        return None
+
+    ws_pts = pts_base[in_ws]
+    ws_vs = vs[in_ws]
+    ws_us = us[in_ws]
+    # Use low-quantile support plane near configured table_z_m.
+    z_q20 = float(np.quantile(ws_pts[:, 2], 0.20))
+    z_tbl = z_q20 if abs(z_q20 - float(table_z_m)) <= 0.06 else float(table_z_m)
+    prot = (ws_pts[:, 2] >= z_tbl + float(min_height_m)) & (ws_pts[:, 2] <= z_tbl + float(max_height_m))
+    if int(np.count_nonzero(prot)) < int(min_points):
+        return None
+
+    prot_img = np.zeros(mm.shape, dtype=np.uint8)
+    prot_img[ws_vs[prot], ws_us[prot]] = 1
+    prot_img = cv2.morphologyEx(prot_img, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(prot_img, connectivity=8)
+    if n_cc <= 1:
+        return None
+
+    best_score = -math.inf
+    best_res: Optional[dict[str, Any]] = None
+    for cid in range(1, n_cc):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < int(min_points):
+            continue
+        ys, xs = np.nonzero(labels == cid)
+        zc = mm[ys, xs].astype(np.float64) / 1000.0
+        pts_c = _points_m(xs, ys, zc, K64) @ T[:3, :3].T + T[:3, 3]
+        z_top = float(np.quantile(pts_c[:, 2], 0.90))
+        top_sel = np.abs(pts_c[:, 2] - z_top) <= float(band_m) * 0.5
+        if int(np.count_nonzero(top_sel)) < 5:
+            continue
+        top_xy = pts_c[top_sel, :2]
+        cx, cy = float(np.median(top_xy[:, 0])), float(np.median(top_xy[:, 1]))
+        score = float(area)
+        if seed_xy is not None:
+            dist = math.hypot(cx - float(seed_xy[0]), cy - float(seed_xy[1]))
+            score -= 200.0 * dist
+        if score > best_score:
+            best_score = score
+            best_res = {
+                "x": cx,
+                "y": cy,
+                "z_top": z_top,
+                "table_z_m": z_tbl,
+                "n_points": area,
+                "center_px": (float(np.mean(xs)), float(np.mean(ys))),
+            }
+    return best_res
+
+
+def plan_standard_handoff_pose(
+    obj_xyz_base: Sequence[float],
+    *,
+    seed_q: Sequence[float],
+    cpp_planner: Any,
+    T_hand_eye: Optional[np.ndarray] = None,
+    finger_pts: Optional[np.ndarray] = None,
+    housing_pts: Optional[np.ndarray] = None,
+    handoff_height_m: float = 0.12,
+    table_z_m: float = 0.0,
+    joint_margin_deg: float = 8.0,
+    min_sv: float = 0.025,
+    floor_extra_margin_m: float = 0.04,
+    camera_min_z_m: float = 0.08,
+    open_xy: Optional[Sequence[float]] = None,
+    tilt_candidates_deg: Sequence[float] = (0.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0),
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray], dict[str, Any]]:
+    """Shared standard 12 cm handoff pose & IK solver for teleop H-key and SmolVLA Stage 0."""
+    obj = np.asarray(obj_xyz_base, dtype=np.float64).reshape(-1)
+    if obj.shape != (3,) or not np.all(np.isfinite(obj)):
+        return None, None, {"ok": False, "reason": "invalid_obj_xyz"}
+    seed = np.asarray(seed_q, dtype=np.float64).reshape(-1)
+    if seed.shape != (6,) or not np.all(np.isfinite(seed)):
+        return None, None, {"ok": False, "reason": "invalid_seed_q"}
+    reach_xy = math.hypot(float(obj[0]), float(obj[1]))
+    if not (0.12 <= reach_xy <= 0.65):
+        return None, None, {"ok": False, "reason": f"reach_out_of_range({reach_xy:.3f}m)"}
+    if cpp_planner is None:
+        return None, None, {"ok": False, "reason": "no_cpp_planner"}
+
+    z_handoff = max(float(obj[2]) + float(handoff_height_m), float(table_z_m) + float(handoff_height_m))
+    p_handoff = np.array([float(obj[0]), float(obj[1]), z_handoff], dtype=np.float64)
+    az = math.atan2(float(obj[1]), float(obj[0]))
+    if open_xy is None:
+        open_vec = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
+    else:
+        ov = np.asarray(open_xy, dtype=np.float64).reshape(-1)[:2]
+        nrm = float(np.linalg.norm(ov))
+        if nrm < 1e-9 or not np.all(np.isfinite(ov)):
+            open_vec = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
+        else:
+            open_vec = np.array([float(ov[0]) / nrm, float(ov[1]) / nrm, 0.0], dtype=np.float64)
+
+    cand_rots: list[tuple[float, str, np.ndarray]] = []
+    for tdeg in tilt_candidates_deg:
+        tf = float(tdeg)
+        if abs(tf) <= 1e-3:
+            cand_rots.append((0.0, "top_down", _tcp_rotation_top_down(open_vec)))
+        else:
+            tr = math.radians(tf)
+            cand_rots.append((tf, "outward", _tilted_rotation(open_vec, tr, az)))
+            cand_rots.append((tf, "inward", _tilted_rotation(open_vec, tr, az + math.pi)))
+
+    margin_rad = math.radians(float(joint_margin_deg))
+    radial_seed = np.array([az, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    seeds = [seed, radial_seed]
+    last_reason = "no_ik"
+    T_he = np.eye(4) if T_hand_eye is None else np.asarray(T_hand_eye, dtype=np.float64)
+    table_plane = ("plane", np.array([0.0, 0.0, -1.0], dtype=np.float64), float(table_z_m))
+
+    for tilt_deg, dir_tag, R_cand in cand_rots:
+        T_cand = np.eye(4, dtype=np.float64)
+        T_cand[:3, :3] = R_cand
+        T_cand[:3, 3] = p_handoff
+        for s in seeds:
+            q_raw, reason = cpp_planner.solve_ik_checked(T_cand, s, margin_rad)
+            if q_raw is None:
+                last_reason = str(reason or "no_ik")
+                continue
+            q_sol = np.asarray(q_raw, dtype=np.float64).reshape(6)
+            if hasattr(cpp_planner, "margin_deg") and float(cpp_planner.margin_deg(q_sol)) < float(joint_margin_deg) - 1e-3:
+                last_reason = "joint_margin"
+                continue
+            if hasattr(cpp_planner, "task_sv_min") and float(cpp_planner.task_sv_min(q_sol)) < float(min_sv):
+                last_reason = "singular_sv"
+                continue
+            if finger_pts is not None and housing_pts is not None and hasattr(cpp_planner, "check_points_batch"):
+                qs = np.vstack([seed, 0.5 * (seed + q_sol), q_sol])
+                clr = np.asarray(
+                    cpp_planner.check_points_batch(
+                        qs, finger_pts, housing_pts, ("link5", "link6"), T_he, table_plane,
+                    ),
+                    dtype=np.float64,
+                )
+                fmin = float(clr[:, 0].min())
+                bmin = float(clr[:, 1].min())
+                cmin = float(clr[:, 2].min()) if clr.shape[1] >= 3 else math.inf
+                if fmin < float(floor_extra_margin_m) * 0.5:
+                    last_reason = f"finger_clr({fmin * 1000:.0f}mm)"
+                    continue
+                if bmin < float(floor_extra_margin_m) * 0.5:
+                    last_reason = f"body_clr({bmin * 1000:.0f}mm)"
+                    continue
+                if math.isfinite(cmin) and cmin < float(camera_min_z_m) * 0.5:
+                    last_reason = f"cam_clr({cmin * 1000:.0f}mm)"
+                    continue
+            return T_cand, q_sol, {
+                "ok": True,
+                "tilt_deg": float(tilt_deg),
+                "tilt_dir": dir_tag,
+                "p_handoff": p_handoff.tolist(),
+                "obj_xyz_base": obj.tolist(),
+                "table_z_m": float(table_z_m),
+            }
+    return None, None, {"ok": False, "reason": last_reason, "p_handoff": p_handoff.tolist()}

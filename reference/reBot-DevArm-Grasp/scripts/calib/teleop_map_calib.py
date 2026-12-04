@@ -170,12 +170,69 @@ def _selftest() -> None:
     print("TELEOP_MAP_CALIB_SELFTEST_OK")
 
 
+def _dry_run_sim(out_arg: str | None = None) -> None:
+    """Offline interactive-flow simulation using _FakeBus (never touches hardware)."""
+    import tempfile
+    bus = _FakeBus()
+    reader = LeaderArmReader("/dev/null", 1000000, JOINT_IDS, bus=bus)
+    reader.connect()
+    try:
+        print("[dry-run-sim] Step 1/4: sampling simulated leader neutral zero pose...", flush=True)
+        zero = np.array([1.0, -2.0, 0.5, 0.0, 1.5, -0.5, 6.0], dtype=np.float64)
+        for j in range(7):
+            bus.angles[j] = float(zero[j])
+        z_meas = _sample_positions(reader, seconds=0.12, hz=30.0)
+        moved = []
+        signs = [32.0, -28.0, 30.0, -35.0, 26.0, -30.0]
+        print("[dry-run-sim] Step 2/4: simulating +/-30 deg single-joint deflections J1..J6...", flush=True)
+        for j in range(6):
+            bus.angles[j] = float(zero[j] + signs[j])
+            sample_j = _sample_positions(reader, seconds=0.12, hz=30.0)
+            moved.append(sample_j[j : j + 1])
+            bus.angles[j] = float(zero[j])
+        print("[dry-run-sim] Step 3/4: sampling trigger closed=6.0 deg, open=52.0 deg...", flush=True)
+        bus.angles[6] = 6.0
+        closed = float(_sample_positions(reader, seconds=0.12, hz=30.0)[6])
+        bus.angles[6] = 52.0
+        open_ = float(_sample_positions(reader, seconds=0.12, hz=30.0)[6])
+        fz, fl = _load_follower_zero_from_config()
+        payload = build_map_payload(
+            z_meas, moved, closed, open_,
+            follower_zero_rad=fz, follower_limits_rad=fl,
+        )
+        default_out = "config/calibration/teleop/leader_102_map.json"
+        if out_arg and out_arg != default_out:
+            out_path = Path(out_arg)
+            if not out_path.is_absolute():
+                out_path = DEVARM / out_path
+            save_map_atomic(payload, out_path)
+            loaded = JointMapCalibration.load(out_path)
+        else:
+            with tempfile.TemporaryDirectory(prefix="rebot_teleop_calib_sim_") as td:
+                tmp_out = Path(td) / "leader_102_map.json"
+                save_map_atomic(payload, tmp_out)
+                loaded = JointMapCalibration.load(tmp_out)
+        q_chk, g_chk = loaded.map_leader([zero[0] + signs[0], zero[1], zero[2], zero[3], zero[4], zero[5], 52.0])
+        assert q_chk.shape == (6,) and np.all(np.isfinite(q_chk))
+        assert math.isfinite(g_chk) and g_chk > 2.5
+        assert not any(c[0] == "set_origin_point" for c in bus.calls)
+        print(
+            f"[dry-run-sim] Step 4/4: verified reload + map_leader (fingerprint={payload['calib_fingerprint']}, "
+            f"g_open={g_chk:.2f} rad)",
+            flush=True,
+        )
+        print("TELEOP_MAP_CALIB_DRY_RUN_SIM_OK", flush=True)
+    finally:
+        reader.close()
+
+
 def build_parser():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--leader-port",default="/dev/ttyUSB0")
     p.add_argument("--baudrate",type=int,default=1000000)
     p.add_argument("--out",default="config/calibration/teleop/leader_102_map.json")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--dry-run-sim",action="store_true",help="offline full calibration rehearsal with _FakeBus")
     p.add_argument("--follower-zero-from-config",action="store_true")
     p.add_argument("--selftest",action="store_true")
     return p
@@ -185,6 +242,8 @@ def main(argv=None) -> int:
     args=build_parser().parse_args(argv)
     if args.selftest:
         _selftest(); return 0
+    if args.dry_run_sim:
+        _dry_run_sim(args.out); return 0
     reader=LeaderArmReader(args.leader_port,args.baudrate,JOINT_IDS)
     try:
         reader.connect()

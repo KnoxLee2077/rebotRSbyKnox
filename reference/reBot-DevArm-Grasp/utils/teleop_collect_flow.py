@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Optional, Sequence
 
@@ -150,6 +151,12 @@ class TeleopCollectSession:
         self._last_exec_target: Optional[np.ndarray] = None
         self._stream_stopped = False
         self._binary_closed = False
+        self._record_lock = threading.RLock()
+        self._last_frame_seq: Optional[int] = None
+        self._last_cam_exp_mono: Optional[float] = None
+        self.auto_align_active = False
+        self._last_align_leader_deg: Optional[np.ndarray] = None
+        self._last_align_replan_t = 0.0
 
     def _cut_stream(self, stop_s: float = 0.12) -> None:
         if self._stream_stopped:
@@ -168,32 +175,161 @@ class TeleopCollectSession:
         self._stream_stopped = True
 
     def start_episode(self, *, placement_slot: str = "", split_tag: str = "train", task_text: str = "grasp the wooden block", is_recovery_demo: bool = False, extra_meta: Optional[dict] = None) -> str:
-        if self.episode_id is not None:
-            raise RuntimeError("an episode is already active")
-        meta = {
-            "episode_scope": self.tcfg.episode_scope,
-            "gripper_mode": self.tcfg.gripper_mode,
-            "placement_slot": placement_slot,
-            "split_tag": split_tag,
-            "task_text": task_text,
-            "is_recovery_demo": bool(is_recovery_demo),
-            "recording_started_from_offset": bool(is_recovery_demo),
-            "map_sha256_12": getattr(self.bridge.joint_map, "sha256_12", ""),
-        }
-        if extra_meta:
-            meta.update(extra_meta)
-        self._episode_start_mono = time.monotonic()
-        self.episode_id = self.recorder.begin_episode(task_mode="teleop", target_class="object", extra_meta=meta)
-        self.recording = False
-        self._last_record_t = 0.0
-        return self.episode_id
+        with self._record_lock:
+            if self.episode_id is not None:
+                raise RuntimeError("an episode is already active")
+            meta = {
+                "episode_scope": self.tcfg.episode_scope,
+                "gripper_mode": self.tcfg.gripper_mode,
+                "placement_slot": placement_slot,
+                "split_tag": split_tag,
+                "task_text": task_text,
+                "is_recovery_demo": bool(is_recovery_demo),
+                "recording_started_from_offset": bool(is_recovery_demo),
+                "map_sha256_12": getattr(self.bridge.joint_map, "sha256_12", ""),
+            }
+            if extra_meta:
+                meta.update(extra_meta)
+            self._episode_start_mono = time.monotonic()
+            self.episode_id = self.recorder.begin_episode(task_mode="teleop", target_class="object", extra_meta=meta)
+            self.recording = False
+            self._last_record_t = 0.0
+            self._last_frame_seq = None
+            self._last_cam_exp_mono = None
+            return self.episode_id
 
     def begin_recording(self) -> None:
-        if self.episode_id is None:
-            raise RuntimeError("start_episode first")
-        if getattr(self.bridge, "state", "") != "ACTIVE":
-            raise RuntimeError("ALIGNING/FAULT states must never record; ACTIVE required")
-        self.recording = True
+        with self._record_lock:
+            if self.episode_id is None:
+                raise RuntimeError("start_episode first")
+            if getattr(self.bridge, "state", "") != "ACTIVE":
+                raise RuntimeError("ALIGNING/FAULT states must never record; ACTIVE required")
+            self.recording = True
+
+    def enable_auto_align(self, leader_positions_deg: Optional[Sequence[float]] = None) -> bool:
+        if getattr(self.bridge, "state", "") != "ALIGNING":
+            self.auto_align_active = False
+            return False
+        self.auto_align_active = True
+        self._last_align_replan_t = 0.0
+        self._last_align_leader_deg = (
+            np.asarray(leader_positions_deg, dtype=np.float64).reshape(7).copy()
+            if leader_positions_deg is not None
+            else None
+        )
+        return True
+
+    def cancel_auto_align(self, *, cut_stream: bool = True) -> None:
+        was = self.auto_align_active
+        self.auto_align_active = False
+        self._last_align_leader_deg = None
+        if was and cut_stream:
+            self._cut_stream(0.12)
+
+    def step_auto_align(
+        self,
+        leader_positions_deg: Optional[Sequence[float]],
+        q_follower: Sequence[float],
+        *,
+        now: Optional[float] = None,
+    ) -> BridgeOutput:
+        """Smooth quintic auto-alignment while in ALIGNING until ACTIVE."""
+        tnow = time.monotonic() if now is None else float(now)
+        qf = np.asarray(q_follower, dtype=np.float64).reshape(6)
+        if np.all(np.isfinite(qf)):
+            with self._record_lock:
+                self._last_q_follower = qf.copy()
+        out = self.bridge.update(leader_positions_deg, qf, now=tnow)
+        with self._record_lock:
+            self.last_output = out
+        if out.state == "ACTIVE":
+            self.auto_align_active = False
+            self._last_align_leader_deg = None
+            return out
+        if not self.auto_align_active or out.state != "ALIGNING" or leader_positions_deg is None:
+            self.cancel_auto_align(cut_stream=False)
+            return out
+        leader_deg = np.asarray(leader_positions_deg, dtype=np.float64).reshape(7)
+        if not np.all(np.isfinite(leader_deg)):
+            self.cancel_auto_align(cut_stream=True)
+            return out
+        if self._last_align_leader_deg is None:
+            self._last_align_leader_deg = leader_deg.copy()
+        elif float(np.max(np.abs(leader_deg - self._last_align_leader_deg))) > 15.0:
+            self.cancel_auto_align(cut_stream=True)
+            out_mv = BridgeOutput(
+                "ALIGNING",
+                self.bridge.q_safe.copy() if self.bridge.q_safe is not None else qf.copy(),
+                self.bridge.grip_safe,
+                "auto_align_leader_moved",
+                out.align_err_deg,
+                False,
+            )
+            with self._record_lock:
+                self.last_output = out_mv
+            return out_mv
+        if (tnow - self._last_align_replan_t) < 0.095:
+            return out
+
+        try:
+            q_map, _ = self.bridge.joint_map.map_leader(leader_deg)
+            horizon_s = 0.30
+            stream_now = time.perf_counter()
+            t_swap = stream_now + float(getattr(self.hcfg, "swap_lead_s", 0.018))
+            ev = self.stream.eval_state_at(t_swap) if callable(getattr(self.stream, "eval_state_at", None)) else None
+            if ev is not None:
+                q0, qd0, qdd0, exp_gen = ev
+            else:
+                q0, qd0, qdd0, exp_gen = qf, np.zeros(6), np.zeros(6), 0
+            max_step = float(self.tcfg.align_vel_rad_s) * horizon_s
+            q_goal = q0 + np.clip(q_map - q0, -max_step, max_step)
+            viol_fn = getattr(self.bridge, "_q_safety_violations", None)
+            if callable(viol_fn):
+                viols = viol_fn(q_goal, now=tnow)
+                if viols:
+                    raise RuntimeError(",".join(viols))
+            align_scale = min(float(self.tcfg.vel_scale), max(0.05, float(self.tcfg.align_vel_rad_s) / 0.9))
+            ch = plan_hand_servo_quintic_chunk(
+                q0, qd0, qdd0, q_goal, dt=0.01, max_joint_vel=self.max_joint_vel,
+                max_joint_acc_vec=self.max_joint_acc_vec,
+                max_tcp_vel_m_s=getattr(self.hcfg, "max_tcp_vel_m_s", 0.30),
+                fk_fn=self.ik.fk_tcp,
+                min_duration_s=0.24, horizon_s=horizon_s,
+                vel_scale=align_scale,
+                j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
+                joint_lo=self.ik.lo, joint_hi=self.ik.hi,
+            )
+            if not ch.get("ok", True):
+                raise RuntimeError("quintic_limits")
+            ok, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
+            if not ok:
+                raise RuntimeError(why)
+            if callable(getattr(self.stream, "cancel_pending", None)):
+                self.stream.cancel_pending()
+            if ev is not None and callable(getattr(self.stream, "schedule_swap", None)):
+                gen = int(self.stream.schedule_swap(ch["Q"], ch["V"], ch["A"], float(ch["dt"]), float(t_swap), int(exp_gen), 0.015))
+                if gen < 0:
+                    return out
+            elif callable(getattr(self.stream, "load", None)):
+                self.stream.load(ch["Q"], float(ch["dt"]), t0=time.perf_counter() + 0.002, V=ch["V"], A=ch["A"])
+            self._stream_stopped = False
+            self.bridge.q_safe = q_goal.copy()
+            self._last_align_replan_t = tnow
+        except Exception as exc:
+            self.cancel_auto_align(cut_stream=True)
+            out_err = BridgeOutput(
+                self.bridge.state,
+                self.bridge.q_safe.copy() if self.bridge.q_safe is not None else qf.copy(),
+                self.bridge.grip_safe,
+                f"auto_align_reject:{exc}",
+                out.align_err_deg,
+                False,
+                (str(exc),),
+            )
+            with self._record_lock:
+                self.last_output = out_err
+            return out_err
+        return out
 
     def execute_sample(self, leader_positions_deg: Sequence[float], q_follower: Sequence[float], *, now: Optional[float] = None) -> BridgeOutput:
         tnow = time.monotonic() if now is None else float(now)
@@ -298,6 +434,7 @@ class TeleopCollectSession:
         q_meas: Optional[Sequence[float]] = None,
         grip_pos: Optional[float] = None,
         grip_state: Optional[str] = None,
+        frame_seq: Optional[int] = None,
         now: Optional[float] = None,
     ) -> bool:
         """Push one throttled raw frame only in ACTIVE recording state.
@@ -306,13 +443,33 @@ class TeleopCollectSession:
         runs the single canonical ``preprocess_vla_image`` crop/resize pass.
         """
         tnow = time.monotonic() if now is None else float(now)
-        if not self.recording or self.episode_id is None or self.last_output is None:
-            return False
-        if self.last_output.state != "ACTIVE" or not self.last_output.recording_allowed:
-            return False
-        if tnow - self._last_record_t < 1.0 / float(self.tcfg.record_fps) - 1e-6:
-            return False
-        self._last_record_t = tnow
+        with self._record_lock:
+            if not self.recording or self.episode_id is None or self.last_output is None:
+                return False
+            if self.last_output.state != "ACTIVE" or not self.last_output.recording_allowed:
+                return False
+            if frame_seq is not None and self._last_frame_seq is not None and int(frame_seq) == int(self._last_frame_seq):
+                return False
+            if (
+                t_cam_mono is not None
+                and math.isfinite(float(t_cam_mono))
+                and self._last_cam_exp_mono is not None
+                and float(t_cam_mono) <= float(self._last_cam_exp_mono) + 1e-6
+            ):
+                return False
+            if tnow - self._last_record_t < 1.0 / float(self.tcfg.record_fps) - 1e-6:
+                return False
+            self._last_record_t = tnow
+            if frame_seq is not None:
+                self._last_frame_seq = int(frame_seq)
+            if t_cam_mono is not None and math.isfinite(float(t_cam_mono)):
+                self._last_cam_exp_mono = float(t_cam_mono)
+
+            eid = self.episode_id
+            last_out = self.last_output
+            last_qf = None if self._last_q_follower is None else self._last_q_follower.copy()
+            last_exec = None if self._last_exec_target is None else self._last_exec_target.copy()
+            last_leader = None if self.last_leader_raw is None else self.last_leader_raw.copy()
 
         q_meas_arr: Optional[np.ndarray] = None
         q_ts = t_q_mono
@@ -331,21 +488,21 @@ class TeleopCollectSession:
                             q_ts = float(t_cam_mono)
             except Exception:
                 q_meas_arr = None
-        if q_meas_arr is None and self._last_q_follower is not None:
-            q_meas_arr = self._last_q_follower.copy()
+        if q_meas_arr is None and last_qf is not None:
+            q_meas_arr = last_qf
         if q_meas_arr is None:
-            q_meas_arr = np.asarray(self.last_output.q_cmd, dtype=np.float64).reshape(6)
+            q_meas_arr = np.asarray(last_out.q_cmd, dtype=np.float64).reshape(6)
 
         q_cmd_arr = (
-            self._last_exec_target.copy()
-            if self._last_exec_target is not None
-            else np.asarray(self.last_output.q_cmd, dtype=np.float64).reshape(6)
+            last_exec
+            if last_exec is not None
+            else np.asarray(last_out.q_cmd, dtype=np.float64).reshape(6)
         )
         g_pos_snap, _gtgt_snap, g_state_snap = read_gripper_telemetry(self.grasp_driver)
         g_pos_val = (
             float(grip_pos)
             if grip_pos is not None
-            else (float(g_pos_snap) if g_pos_snap is not None else float(self.last_output.grip_rad))
+            else (float(g_pos_snap) if g_pos_snap is not None else float(last_out.grip_rad))
         )
         g_state_val = str(
             grip_state or g_state_snap or (
@@ -353,12 +510,12 @@ class TeleopCollectSession:
             )
         )
         return bool(self.recorder.push_demo_frame(
-            self.episode_id,
+            eid,
             q_meas=q_meas_arr,
             q_cmd=q_cmd_arr,
             grip_pos=g_pos_val,
-            grip_target=float(self.last_output.grip_rad),
-            gripper_open=bool(float(self.last_output.grip_rad) > 2.65),
+            grip_target=float(last_out.grip_rad),
+            gripper_open=bool(float(last_out.grip_rad) > 2.65),
             phase=phase,
             color_bgr=wrist_bgr,
             depth_mm=depth,
@@ -366,7 +523,7 @@ class TeleopCollectSession:
             grip_state=g_state_val,
             t_cam_mono=t_cam_mono,
             t_q_mono=(tnow if q_ts is None else float(q_ts)),
-            leader_raw=self.last_leader_raw,
+            leader_raw=last_leader,
         ))
 
     def finish_episode(
@@ -376,13 +533,16 @@ class TeleopCollectSession:
         failure_code: Optional[str] = None,
         abort_reason: str = "",
     ) -> None:
-        eid = self.episode_id
-        if eid is None:
-            return
-        since = self._episode_start_mono
-        self.episode_id = None
-        self.recording = False
-        self._episode_start_mono = None
+        with self._record_lock:
+            eid = self.episode_id
+            if eid is None:
+                return
+            since = self._episode_start_mono
+            self.episode_id = None
+            self.recording = False
+            self._episode_start_mono = None
+            self._last_frame_seq = None
+            self._last_cam_exp_mono = None
         trace_dump_fn = None
         tr = getattr(self.grasp_driver, "_trace", None)
         if tr is not None and callable(getattr(tr, "dump", None)):
@@ -399,9 +559,13 @@ class TeleopCollectSession:
             self.recorder.push_control(eid, "end", {"ok": bool(ok), "abort_reason": abort_reason or ""})
 
     def discard_episode(self) -> None:
-        eid = self.episode_id
-        self.episode_id = None
-        self.recording = False
+        with self._record_lock:
+            eid = self.episode_id
+            self.episode_id = None
+            self.recording = False
+            self._episode_start_mono = None
+            self._last_frame_seq = None
+            self._last_cam_exp_mono = None
         if eid is not None and hasattr(self.recorder, "discard_episode"):
             self.recorder.discard_episode(eid)
         elif eid is not None and hasattr(self.recorder, "push_control"):

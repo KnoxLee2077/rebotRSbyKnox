@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 
 DEVARM = Path(__file__).resolve().parents[2]
+REPO_ROOT = DEVARM.parents[1]
+DATASETS_ROOT = (REPO_ROOT.parent / "datasets") if REPO_ROOT.parent.is_dir() else (REPO_ROOT / "datasets")
 if str(DEVARM) not in sys.path:
     sys.path.insert(0, str(DEVARM))
 
@@ -114,7 +116,7 @@ def markdown_table(plan: dict) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", default="datasets/teleop_plans/plan_80.json")
+    p.add_argument("--out", default=str(DATASETS_ROOT / "teleop_plans" / "plan_80.json"))
     p.add_argument("--markdown-out", default=None)
     p.add_argument("--task-text", default="grasp the wooden block")
     p.add_argument("--episode-scope", choices=("handoff_grasp", "full_pick_place"), default="handoff_grasp")

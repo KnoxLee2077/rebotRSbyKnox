@@ -325,6 +325,181 @@ class StartupGateTests(unittest.TestCase):
         bad["robot"]["rest_settle"] = {"allow_unfolded_poweroff": True}
         self.assertTrue(any("allow_unfolded_poweroff" in e for e in validate_teleop_startup(bad, live=False, project_root=DEVARM)))
 
+    def test_tap_name_peek_seq_dedup_auto_align_and_run_live_wiring(self):
+        import json, tempfile, time, yaml
+        from utils.dataset_recorder import ThreadedWristCamTap
+        from scripts.analysis.export_lerobot_dataset import build_arg_parser as exp_parser
+        from scripts.analysis.generate_placement_plan import build_parser as plan_parser
+        import scripts.calib.teleop_map_calib as tcalib
+
+        # 1. CLI defaults fixed for real pipeline
+        ea = exp_parser().parse_args([])
+        self.assertTrue(ea.input.endswith("/datasets/grasp_episodes"), ea.input)
+        self.assertEqual(ea.wrist_size, "320x240")
+        self.assertEqual(ea.global_size, "320x240")
+        self.assertEqual(ea.split, "train")
+        pa = plan_parser().parse_args([])
+        self.assertTrue(pa.out.endswith("/datasets/teleop_plans/plan_80.json"), pa.out)
+
+        # 2. calib dry-run-sim runs cleanly
+        self.assertEqual(tcalib.main(["--dry-run-sim"]), 0)
+
+        # 3. ThreadedWristCamTap(name=, peek_latest) + tap_seq dedup
+        class _RawCam:
+            def __init__(self):
+                self.K = np.array([[570.0, 0, 424.0], [0, 570.0, 240.0], [0, 0, 1.0]])
+                self.last_frame_meta = {"t_wall_arrival": time.time()}
+                self._i = 0
+
+            def get_frame(self):
+                self._i += 1
+                self.last_frame_meta = {"t_wall_arrival": time.time()}
+                return np.full((240, 320, 3), self._i % 200, np.uint8), np.full((240, 320), 400, np.uint16)
+
+            def close(self):
+                pass
+
+        tap = ThreadedWristCamTap(_RawCam(), poll_timeout_s=0.3, name="teleop-wrist-cam")
+        self.assertEqual(tap.name, "teleop-wrist-cam")
+        tap.open()
+        try:
+            deadline = time.monotonic() + 1.5
+            seq = 0
+            while time.monotonic() < deadline and seq < 1:
+                _c, _d, meta, seq = tap.peek_latest()
+                time.sleep(0.01)
+            self.assertGreaterEqual(seq, 1)
+            self.assertEqual(meta.get("tap_seq"), seq)
+        finally:
+            tap.close()
+
+        # 4. Auto-align smooth convergence + dedup in TeleopCollectSession
+        jm = JointMapCalibration(_map_payload())
+        tc = parse_teleop_config({})
+        stream = teleop_collect._FakeStream()
+        br = TeleopSafetyBridge(
+            tc, jm, joint_lo=np.full(6, -2.5), joint_hi=np.full(6, 2.5),
+            fk_tcp_fn=teleop_collect._FakeIK().fk_tcp, max_joint_vel=[0.9] * 6,
+        )
+        q_init = np.zeros(6)
+        br.arm(q_init)
+        rec = teleop_collect._FakeRecorder()
+        sess = TeleopCollectSession(bridge=br, recorder=rec, stream=stream, grasp_driver=teleop_collect._FakeGripper(), ik=teleop_collect._FakeIK(), teleop_cfg=tc)
+        leader_target = np.array([25.0, 0.0, 0.0, 0.0, 0.0, 0.0, 25.0])
+        self.assertTrue(sess.enable_auto_align(leader_target))
+        out1 = sess.step_auto_align(leader_target, q_init, now=1.0)
+        self.assertEqual(out1.state, "ALIGNING")
+        self.assertTrue(stream.loaded)
+        # Sudden >15 deg leader jerk cancels auto-align safely
+        out_mv = sess.step_auto_align(leader_target + np.array([20.0, 0, 0, 0, 0, 0, 0]), q_init, now=1.2)
+        self.assertEqual(out_mv.reason, "auto_align_leader_moved")
+        self.assertFalse(sess.auto_align_active)
+        # Normal convergence to ACTIVE + duplicate seq rejection
+        sess.execute_sample([0, 0, 0, 0, 0, 0, 25.0], q_init, now=2.0)
+        sess.start_episode()
+        sess.begin_recording()
+        img = np.zeros((240, 320, 3), np.uint8)
+        self.assertTrue(sess.handle_camera_frame(img, frame_seq=7, t_cam_mono=10.0, now=2.10))
+        self.assertFalse(sess.handle_camera_frame(img, frame_seq=7, t_cam_mono=10.05, now=2.20))
+        self.assertFalse(sess.handle_camera_frame(img, frame_seq=8, t_cam_mono=10.0, now=2.30))
+        self.assertTrue(sess.handle_camera_frame(img, frame_seq=8, t_cam_mono=10.04, now=2.40))
+        sess.finish_episode(ok=True)
+
+        # 5. teleop_collect.run_live full injected smoke (tap wraps cam, global_cam gets tap, H & A keys)
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps(_map_payload()), encoding="utf-8")
+            cfg = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+            cfg = dict(cfg)
+            cfg["teleop"] = {**dict(cfg.get("teleop") or {}), "map_path": str(mpath), "poll_hz": 50.0}
+            seen = {"global_cam_got_tap": False, "get_frame_in_loop": 0, "handoff_called": False, "tap_pushed": 0}
+
+            class _FakeTapCam(_RawCam):
+                def get_frame(self):
+                    seen["get_frame_in_loop"] += 1
+                    return super().get_frame()
+
+            class _FakeLeader:
+                def __init__(self, *a, **k): pass
+                def connect(self): pass
+                def close(self): pass
+                def read(self):
+                    return type("S", (), {"ok": True, "positions_deg": np.array([25.0, 0, 0, 0, 0, 0, 40.0])})()
+
+            class _FakePlanner:
+                lo = np.full(6, -2.5); hi = np.full(6, 2.5)
+                finger_pts = None; housing_pts = None
+                def fk_tcp(self, q): return teleop_collect._FakeIK().fk_tcp(q)
+                class _P:
+                    def solve_ik_checked(self, T, seed, m): return np.array([0.0, 0.1, -0.1, 0.0, 0.0, 0.0]), "ok"
+                    def margin_deg(self, q): return 20.0
+                    def task_sv_min(self, q): return 0.25
+                    def plan_phase_sync_ptp(self, T, qa, qs, c):
+                        return {"ok": True, "Q": np.zeros((5, 6)), "V": np.zeros((5, 6)), "A": np.zeros((5, 6)), "duration_s": 0.05}
+                _planner = _P()
+
+            class _FakeRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera
+                    self.ik = _FakePlanner()
+                    self.T_he = np.eye(4)
+                    self.robot = None
+                    self._max_jvel = [0.9] * 6
+                    self._ready_cfg = {}
+                    self.estop = type("E", (), {"latched": False})()
+                    gd = teleop_collect._FakeGripper()
+                    gd._trace = teleop_collect._FakeTrace()
+                    self.grasp_driver = gd
+                    self.controller = type("C", (), {"_smooth_stream": teleop_collect._FakeStream()})()
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self):
+                    if self.camera is not None:
+                        self.camera.close()
+
+            class _FakeRec:
+                def __init__(self, *a, **k): self.enabled = True; self.disabled_reason = ""; self.frames = []
+                def begin_episode(self, **k): return "ep_test"
+                def push_demo_frame(self, *a, **k): seen["tap_pushed"] += 1; return True
+                def end_episode(self, *a, **k): pass
+                def close(self, **k): pass
+
+            class _FakeArmPl:
+                def _ensure_collision_model(self): return True
+                def _collision_check_q(self, *a, **k): return []
+
+            def _fake_init_gc(cfg_, args_, wrist_cam, root_):
+                seen["global_cam_got_tap"] = isinstance(wrist_cam, ThreadedWristCamTap)
+                return type("GC", (), {"latest": lambda self, max_age_s=0.5: (np.zeros((240, 320, 3), np.uint8), time.monotonic(), None), "close": lambda self: None})()
+
+            def _locator(_rt):
+                seen["handoff_called"] = True
+                return {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0}
+
+            keys = {1: "h", 2: "a", 4: "q"}
+            args = teleop_collect.build_parser().parse_args(["--live", "--global-cam"])
+            rc = teleop_collect.run_live(
+                args, cfg, max_loops=5,
+                hw_factories={
+                    "check_can": lambda iface="can0": None,
+                    "resolve_backend": lambda *a: "cpp",
+                    "open_wrist_camera": lambda *a, **k: _FakeTapCam(),
+                    "load_hand_eye": lambda: np.eye(4),
+                    "init_global_cam_session": _fake_init_gc,
+                    "LiveHandServoRunner": _FakeRunner,
+                    "ArmPlanner": _FakeArmPl,
+                    "DatasetRecorder": _FakeRec,
+                    "LeaderArmReader": _FakeLeader,
+                    "target_locator_fn": _locator,
+                    "move_ready": lambda *a, **k: None,
+                    "read_key": lambda i: keys.get(i),
+                },
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(seen["global_cam_got_tap"])
+            self.assertTrue(seen["handoff_called"])
+
 
 if __name__ == "__main__":
     unittest.main()

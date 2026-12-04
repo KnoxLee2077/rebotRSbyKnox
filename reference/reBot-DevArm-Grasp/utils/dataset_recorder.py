@@ -1329,13 +1329,20 @@ class ThreadedWristCamTap:
     captured frame out-of-band.
     """
 
-    def __init__(self, cam: Any, *, poll_timeout_s: float = 0.5) -> None:
+    def __init__(
+        self,
+        cam: Any,
+        *,
+        poll_timeout_s: float = 0.5,
+        name: Optional[str] = None,
+    ) -> None:
         if isinstance(poll_timeout_s, bool) or not isinstance(poll_timeout_s, (int, float)):
             raise ValueError(f"poll_timeout_s must be finite positive, got {poll_timeout_s!r}")
         pts = float(poll_timeout_s)
         if not math.isfinite(pts) or pts <= 0.0:
             raise ValueError(f"poll_timeout_s must be finite positive, got {poll_timeout_s!r}")
         self._cam = cam
+        self.name = str(name).strip() if name else "wrist-cam-tap"
         self._poll_timeout_s = max(0.05, pts)
         self._cond = threading.Condition()
         self._tap_lock = threading.Lock()
@@ -1368,7 +1375,7 @@ class ThreadedWristCamTap:
             self._running = True
             self._fatal_exc = None
             self._thread = threading.Thread(
-                target=self._worker_loop, name="wrist-cam-tap", daemon=True
+                target=self._worker_loop, name=self.name, daemon=True
             )
             self._thread.start()
 
@@ -1426,6 +1433,7 @@ class ThreadedWristCamTap:
                 self._seq += 1
                 seq_now = self._seq
                 meta_copy.setdefault("seq", seq_now)
+                meta_copy["tap_seq"] = seq_now
                 meta_copy.setdefault("t_mono_arrival", t_arrival)
                 t_sample = float(meta_copy["t_mono_arrival"])
                 self._latest_color = color_bgr
@@ -1488,6 +1496,22 @@ class ThreadedWristCamTap:
             meta = copy.deepcopy(self._latest_meta)
         self.last_frame_meta = meta
         return color, depth
+
+    def peek_latest(
+        self,
+    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], dict[str, Any], int]:
+        """Non-blocking snapshot of the most recent frame & monotonic tap_seq."""
+        if not self._closed and getattr(self._cam, "_pipeline", True) is not None:
+            self._start_worker_if_needed()
+        with self._cond:
+            if self._fatal_exc is not None:
+                raise self._fatal_exc
+            color = self._latest_color
+            depth = self._latest_depth
+            meta = copy.deepcopy(self._latest_meta)
+            seq_now = int(self._seq)
+        self.last_frame_meta = meta
+        return color, depth, meta, seq_now
 
     def get_latest_frame(
         self, max_drain: int = 16, stale_wait_s: float = 0.002

@@ -24,7 +24,8 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 DEVARM = REPO / "reference" / "reBot-DevArm-Grasp"
-for p in (str(REPO), str(DEVARM), str(DEVARM / "utils")):
+TOOLS_DIR = REPO / "tools"
+for p in (str(REPO), str(DEVARM), str(DEVARM / "utils"), str(TOOLS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -32,7 +33,9 @@ from utils.smolvla_client import (  # noqa: E402
     CameraFreezeMonitor, SmolVlaClient, TemporalActionEnsembler,
     compute_border_fingerprint, is_border_stale, parse_smolvla_hybrid_config,
 )
-from utils.smolvla_hybrid_flow import SmolVlaSafetyShield, build_vla_horizon_trajectory  # noqa: E402
+from utils.smolvla_hybrid_flow import (  # noqa: E402
+    SmolVlaLiveOrchestrator, SmolVlaSafetyShield, build_vla_horizon_trajectory,
+)
 
 DEFAULT_YAML = DEVARM / "config" / "default.yaml"
 
@@ -351,20 +354,178 @@ def run_selftest() -> None:
     print("SMOLVLA_LIVE_SELFTEST_OK")
 
 
-def run_live(cfg: dict[str, Any], scfg: Any, args: argparse.Namespace) -> int:
-    # Full hardware orchestration deliberately starts with pre-power gates.
-    # Hardware activation is not attempted unless every hard gate passes.
-    if not can0_is_up():
+class _NullDetector:
+    """SmolVLA live mode does not use MediaPipe hand detection."""
+
+    def health(self) -> dict[str, Any]:
+        return {"ok": True, "smolvla_mode": True}
+
+    def close(self) -> None:
+        pass
+
+
+def run_live(
+    cfg: dict[str, Any],
+    scfg: Any,
+    args: argparse.Namespace,
+    *,
+    hw_factories: Optional[dict[str, Any]] = None,
+    client: Optional[SmolVlaClient] = None,
+) -> int:
+    """Full fail-closed hardware closed-loop runner (Stages 0->1->2->3)."""
+    hw = dict(hw_factories or {})
+    check_can = hw.get("check_can")
+    if callable(check_can):
+        check_can("can0")
+    elif not can0_is_up():
         raise StartupGateError("can0 is not UP")
-    client = SmolVlaClient(scfg)
-    health = startup_gates(cfg, scfg, args, client)
-    # The production runner wiring reuses LiveHandServoRunner in the same way
-    # as tools/teleop_collect.py.  It is intentionally not entered when any
-    # gate above fails; this hardware path is Stage-B only.
-    raise StartupGateError(
-        "live hardware orchestration is gated for Stage-B arm availability; "
-        f"pre-power contract gates passed (server={health.get('resolved_checkpoint', 'unknown')})"
-    )
+
+    client_eff = client if client is not None else SmolVlaClient(scfg)
+    health = startup_gates(cfg, scfg, args, client_eff)
+
+    from hand_servo_live import _open_wrist_camera
+    from utils import arm_planner as _ap, cpp_backend as _cppb
+    from utils.dataset_recorder import DatasetRecorder, ThreadedWristCamTap, parse_dataset_log_config
+    from utils.global_cam_flow import init_global_cam_session
+    from utils.hand_servo_core import parse_hand_servo_config
+    from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye
+    from utils.ik_geometry import FingerGeom
+
+    if "resolve_backend" in hw:
+        hw["resolve_backend"](cfg, "cpp", "rt")
+        hw["resolve_backend"](cfg, "cpp", "planner")
+    else:
+        _cppb.resolve_backend(cfg, "cpp", "rt")
+        _cppb.resolve_backend(cfg, "cpp", "planner")
+
+    runtime = None
+    recorder = None
+    cam_raw = None
+    camera = None
+    global_cam = None
+    try:
+        hcfg = parse_hand_servo_config(dict(cfg.get("hand_servo") or {}))
+        open_cam_fn = hw.get("open_wrist_camera", _open_wrist_camera)
+        cam_raw = open_cam_fn(cfg, required=True, live=True)
+        camera = (
+            cam_raw
+            if isinstance(cam_raw, ThreadedWristCamTap)
+            else ThreadedWristCamTap(cam_raw, name="smolvla-wrist-cam")
+        )
+        if callable(getattr(camera, "warm_up", None)):
+            camera.warm_up(10)
+        load_he_fn = hw.get("load_hand_eye", load_hand_eye)
+        T_he = load_he_fn()
+        if getattr(args, "global_cam", False):
+            init_gc_fn = hw.get("init_global_cam_session", init_global_cam_session)
+            global_cam = init_gc_fn(cfg, args, camera, DEVARM)
+
+        runner_cls = hw.get("LiveHandServoRunner", LiveHandServoRunner)
+        runtime = runner_cls(
+            cfg, hcfg, T_he, camera=camera, detector=_NullDetector(),
+            hw_factories=hw.get("runner_hw"), no_estop=False, log_enabled=True,
+        )
+        runtime.connect_and_ready()
+        if getattr(runtime.grasp_driver, "_trace", None) is None:
+            raise StartupGateError("500 Hz RtMotionTrace is required for live SmolVLA")
+        if getattr(getattr(runtime, "controller", None), "_smooth_stream", None) is None:
+            raise StartupGateError("RtStreamFacade is required for live SmolVLA")
+
+        gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+        ik_cfg = (gcfg.get("ik_candidates") or {})
+        tip_beyond = float(gcfg.get("fingertip_beyond_tcp_m", 0.005))
+        if "ArmPlanner" in hw:
+            arm_planner = hw["ArmPlanner"]()
+        else:
+            lim = _ap.MotionLimits(
+                finger_clearance_m=float(ik_cfg.get("finger_clearance_m", 0.015)),
+                body_clearance_m=float(ik_cfg.get("body_clearance_m", 0.03)),
+            )
+            col_cfg = {**(ik_cfg.get("collision") or {}), "enabled": True, "cpp_collision": True}
+            arm_planner = _ap.ArmPlanner(
+                T_he, lim, FingerGeom(beyond_tcp_m=tip_beyond),
+                lambda _x, _y: float(scfg.table_z_m),
+                model=getattr(runtime.robot, "model", runtime.robot),
+                collision_cfg=col_cfg,
+            )
+            if not arm_planner._ensure_collision_model():
+                raise StartupGateError(f"ArmPlanner collision init failed: {getattr(arm_planner, '_col_error', 'unknown')}")
+
+        shield = SmolVlaSafetyShield(
+            scfg,
+            max_joint_vel=getattr(runtime, "_max_jvel", [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]),
+            joint_lo=runtime.ik.lo,
+            joint_hi=runtime.ik.hi,
+            fk_tcp_fn=runtime.ik.fk_tcp,
+            T_hand_eye=T_he,
+            cpp_planner=getattr(runtime.ik, "_planner", None),
+            arm_planner=arm_planner,
+            corridor_grid=hw.get("corridor_grid"),
+            table_z_m=scfg.table_z_m,
+            fingertip_beyond_tcp_m=tip_beyond,
+            finger_pts=getattr(runtime.ik, "finger_pts", None),
+            housing_pts=getattr(runtime.ik, "housing_pts", None),
+        )
+        if getattr(args, "dataset_log", False):
+            dcfg = parse_dataset_log_config(
+                cfg.get("dataset_log"), cli_enabled=True, cli_stream=True, cli_stream_fps=scfg.control_hz,
+            )
+            recorder = hw.get("DatasetRecorder", DatasetRecorder)(dcfg, project_root=DEVARM, runtime_config=cfg)
+            if not recorder.enabled:
+                raise StartupGateError(f"dataset recorder disabled: {recorder.disabled_reason}")
+
+        orch = SmolVlaLiveOrchestrator(
+            runtime=runtime,
+            client=client_eff,
+            scfg=scfg,
+            shield=shield,
+            camera=camera,
+            global_cam=global_cam,
+            recorder=recorder,
+            arm_planner=arm_planner,
+            corridor_grid=hw.get("corridor_grid"),
+            target_locator_fn=hw.get("target_locator_fn"),
+            vision_monitor_fn=hw.get("vision_monitor_fn"),
+            task_text=str(getattr(args, "task_text", "grasp the wooden block")),
+            max_vla_steps=int(getattr(args, "max_vla_steps", 90)),
+        )
+        n_eps = max(1, int(getattr(args, "max_episodes", 1)))
+        ep_reports = [orch.run_episode() for _ in range(n_eps)]
+        summary = {
+            "ok": all(bool(r.get("ok")) for r in ep_reports),
+            "mode": "live",
+            "server_health": health,
+            "episodes": ep_reports,
+        }
+        text = json.dumps(summary, ensure_ascii=False, indent=2, default=str)
+        if getattr(args, "output_json", None):
+            Path(args.output_json).write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0 if summary["ok"] else 3
+    finally:
+        if recorder is not None:
+            try:
+                recorder.close(timeout_s=5.0)
+            except Exception:
+                pass
+        if global_cam is not None and hasattr(global_cam, "close"):
+            try:
+                global_cam.close()
+            except Exception:
+                pass
+        if runtime is not None:
+            try:
+                gd = getattr(runtime, "grasp_driver", None)
+                if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
+                    print("[smolvla_live][Exit] 夹爪处于持物状态——携物经 safe_exit 落座支撑位后才允许松爪", file=sys.stderr, flush=True)
+                runtime.close()
+            except Exception as exc:
+                print(f"[smolvla_live][WARN] runtime.close failed: {exc}", file=sys.stderr)
+        elif camera is not None and hasattr(camera, "close"):
+            try:
+                camera.close()
+            except Exception:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -379,6 +540,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--server-url", default=None)
     ap.add_argument("--allow-base-smoke", action="store_true")
     ap.add_argument("--max-replay-steps", type=int, default=12)
+    ap.add_argument("--task-text", default="grasp the wooden block")
+    ap.add_argument("--max-vla-steps", type=int, default=90)
+    ap.add_argument("--max-episodes", type=int, default=1)
+    ap.add_argument("--dataset-log", action="store_true")
     ap.add_argument("--output-json", default=None)
     return ap
 

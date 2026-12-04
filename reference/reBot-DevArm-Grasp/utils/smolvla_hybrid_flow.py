@@ -15,15 +15,37 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 try:
-    from .base_frame_grasp import fingertip_floor_drop_m, palm_housing_floor_drop_m
+    from .base_frame_grasp import (
+        fingertip_floor_drop_m, locate_tabletop_protrusion_base,
+        palm_housing_floor_drop_m, plan_standard_handoff_pose,
+    )
     from .camera_utils import compose_cam_to_base_transform
     from .corridor_audit import audit_trajectory_corridor
-    from .smolvla_client import SmolVlaHybridConfig, compute_max_step_joint_rad
+    from .cpp_backend import planner_has
+    from .dataset_recorder import read_global_cam_bgr, read_gripper_telemetry
+    from .estop import EStopAbort
+    from .hand_servo_core import plan_hand_servo_quintic_chunk
+    from .safe_exit import _move_ready
+    from .smolvla_client import (
+        CameraFreezeMonitor, SmolVlaHybridConfig, TemporalActionEnsembler,
+        compute_border_fingerprint, compute_max_step_joint_rad, is_border_stale,
+    )
 except ImportError:  # pragma: no cover
-    from base_frame_grasp import fingertip_floor_drop_m, palm_housing_floor_drop_m
+    from base_frame_grasp import (
+        fingertip_floor_drop_m, locate_tabletop_protrusion_base,
+        palm_housing_floor_drop_m, plan_standard_handoff_pose,
+    )
     from camera_utils import compose_cam_to_base_transform
     from corridor_audit import audit_trajectory_corridor
-    from smolvla_client import SmolVlaHybridConfig, compute_max_step_joint_rad
+    from cpp_backend import planner_has
+    from dataset_recorder import read_global_cam_bgr, read_gripper_telemetry
+    from estop import EStopAbort
+    from hand_servo_core import plan_hand_servo_quintic_chunk
+    from safe_exit import _move_ready
+    from smolvla_client import (
+        CameraFreezeMonitor, SmolVlaHybridConfig, TemporalActionEnsembler,
+        compute_border_fingerprint, compute_max_step_joint_rad, is_border_stale,
+    )
 
 
 def _as6(v: Sequence[float], name: str) -> np.ndarray:
@@ -315,19 +337,35 @@ class SmolVlaSafetyShield:
                         return self._reject("cpp_clearance", detail=detail)
             except Exception as exc:
                 return self._reject("cpp_clearance_error", error=str(exc))
-        if check_self_collision and self.arm_planner is not None and hasattr(self.arm_planner, "_collision_check_q"):
-            ens = getattr(self.arm_planner, "_ensure_collision_model", None)
-            if callable(ens) and getattr(self.arm_planner, "_cm", None) is None:
-                ens()
-            stride = max(1, int(round((1.0 / max(1.0, float(self.cfg.self_collision_check_hz))) / max(float(self.dt_stream), 1e-3))))
-            rows = sorted(set(list(range(0, len(Qa), stride)) + [len(Qa) - 1]))
-            for ri in rows:
+        if check_self_collision and self.arm_planner is not None:
+            use_cpp_col = (
+                hasattr(self.arm_planner, "check_collision_traj")
+                and bool(getattr(self.arm_planner, "_col_enabled", False))
+                and (bool(getattr(self.arm_planner, "_col_use_cpp", False)) or bool(planner_has("check_collision_traj_batch")))
+            )
+            if use_cpp_col:
                 try:
-                    hits = self.arm_planner._collision_check_q(Qa[ri], scene=None, block_mode="none")
+                    ok_col, col_info = self.arm_planner.check_collision_traj(
+                        Qa, None, block_mode="none", interpolate=False, use_cpp=True,
+                    )
                 except Exception as exc:
                     return self._reject("self_collision_error", error=str(exc))
-                if hits:
-                    return self._reject("self_collision", hits=list(hits)[:5])
+                if not ok_col:
+                    hits = list((col_info or {}).get("hits") or [])[:5]
+                    return self._reject("self_collision", hits=hits, skipped=(col_info or {}).get("skipped"))
+            elif hasattr(self.arm_planner, "_collision_check_q"):
+                ens = getattr(self.arm_planner, "_ensure_collision_model", None)
+                if callable(ens) and getattr(self.arm_planner, "_cm", None) is None:
+                    ens()
+                stride = max(1, int(round((1.0 / max(1.0, float(self.cfg.self_collision_check_hz))) / max(float(self.dt_stream), 1e-3))))
+                rows = sorted(set(list(range(0, len(Qa), stride)) + [len(Qa) - 1]))
+                for ri in rows:
+                    try:
+                        hits = self.arm_planner._collision_check_q(Qa[ri], scene=None, block_mode="none")
+                    except Exception as exc:
+                        return self._reject("self_collision_error", error=str(exc))
+                    if hits:
+                        return self._reject("self_collision", hits=list(hits)[:5])
         v = ShieldVerdict(True)
         self.consecutive_rejects = 0
         self.last_verdict = v
@@ -402,3 +440,720 @@ def plan_cpp_recovery_rehandoff(
         except Exception as exc:
             return RecoveryPlan(str(fault), int(retry_index), observation_q=qobs, redetect_ok=True, detail=f"handoff_audit_failed:{exc}")
     return RecoveryPlan(str(fault), int(retry_index), observation_q=qobs, handoff_q=qh, redetect_ok=True, detail="ok")
+
+
+def _read_wrist_frame(camera: Any) -> tuple[Optional[np.ndarray], Optional[np.ndarray], dict[str, Any], Optional[int]]:
+    if camera is None:
+        return None, None, {}, None
+    if callable(getattr(camera, "peek_latest", None)):
+        color, depth, meta, seq = camera.peek_latest()
+        if color is not None:
+            m = dict(meta or {})
+            return color, depth, m, int(seq)
+    if callable(getattr(camera, "get_latest_frame", None)):
+        out = camera.get_latest_frame()
+        if isinstance(out, tuple) and len(out) >= 2:
+            m = dict(getattr(camera, "last_frame_meta", {}) or {})
+            return out[0], out[1], m, m.get("tap_seq") or m.get("seq")
+    out = camera.get_frame()
+    if isinstance(out, tuple) and len(out) >= 2:
+        m = dict(getattr(camera, "last_frame_meta", {}) or {})
+        return out[0], out[1], m, m.get("tap_seq") or m.get("seq")
+    return None, None, {}, None
+
+
+def _cpp_ptp_cfg_from_runtime(
+    runtime: Any,
+    *,
+    vel_scale: float,
+    table_z_m: float,
+    max_line_dev_m: float = -1.0,
+) -> dict[str, Any]:
+    base_vel = np.asarray(getattr(runtime, "_max_jvel", [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]), dtype=np.float64)[:6]
+    caps = base_vel * max(0.05, float(vel_scale))
+    eff_step = max(math.radians(1.0), float(np.max(caps)) * 0.01 * 1.05)
+    finger_pts = getattr(getattr(runtime, "ik", None), "finger_pts", None)
+    housing_pts = getattr(getattr(runtime, "ik", None), "housing_pts", None)
+    T_he = getattr(runtime, "T_he", np.eye(4))
+    cfg: dict[str, Any] = {
+        "dt": 0.01,
+        "max_vel": caps,
+        "max_acc": 4.0,
+        "max_step_rad": eff_step,
+        "has_jerk_cap": False,
+        "jerk_cap": np.zeros(6, dtype=np.float64),
+        "phase_sync": True,
+        "v_escape": np.array([1.10, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        "min_phase_deg": 5.0,
+        "min_phase_dur_s": 0.55,
+        "phase_acc_cap": 2.2,
+        "short_min_dur_s": 0.45,
+        "max_line_dev_m": float(max_line_dev_m),
+        "check_clearance": bool(finger_pts is not None and housing_pts is not None),
+        "tz": np.array([0.0, 0.0, float(table_z_m)], dtype=np.float64),
+        "body_frames": ["link5", "link6"],
+        "T_he": np.asarray(T_he, dtype=np.float64),
+    }
+    if finger_pts is not None:
+        cfg["finger_pts"] = np.asarray(finger_pts, dtype=np.float64)
+    if housing_pts is not None:
+        cfg["housing_pts"] = np.asarray(housing_pts, dtype=np.float64)
+    return cfg
+
+
+def _stream_wait_done(
+    runtime: Any,
+    *,
+    duration_s: float,
+    perf_fn: Any = time.perf_counter,
+    sleep_fn: Any = time.sleep,
+    slip_watch_fn: Any = None,
+) -> str:
+    ctrl = getattr(runtime, "controller", None)
+    stream = getattr(ctrl, "_smooth_stream", None) if ctrl is not None else None
+    if stream is None:
+        return "no_stream"
+    deadline = float(perf_fn()) + max(0.15, float(duration_s) + 0.6)
+    while getattr(stream, "active", False) and float(perf_fn()) < deadline:
+        estop = getattr(runtime, "estop", None)
+        if estop is not None and getattr(estop, "latched", False):
+            raise EStopAbort("estop latched during trajectory")
+        if slip_watch_fn is not None and bool(slip_watch_fn()):
+            wait_cut = getattr(runtime, "_wait_stream_cut", None)
+            if callable(wait_cut):
+                wait_cut("slip_during_lift", stop_s=0.12, wait_s=0.25)
+            return "slip_during_lift"
+        sleep_fn(0.02)
+    return "ok"
+
+
+def _cut_runtime_stream(runtime: Any, tag: str, stop_s: float = 0.12) -> None:
+    wait_cut = getattr(runtime, "_wait_stream_cut", None)
+    if callable(wait_cut):
+        try:
+            wait_cut(tag, stop_s=stop_s, wait_s=0.20)
+            return
+        except Exception:
+            pass
+    ctrl = getattr(runtime, "controller", None)
+    stream = getattr(ctrl, "_smooth_stream", None) if ctrl is not None else None
+    if stream is not None and callable(getattr(stream, "cut", None)):
+        try:
+            stream.cut(time.perf_counter(), float(stop_s))
+        except Exception:
+            pass
+
+
+def move_to_standard_handoff(
+    runtime: Any,
+    *,
+    handoff_height_m: float = 0.12,
+    table_z_m: float = 0.0,
+    vel_scale: float = 0.45,
+    target_locator_fn: Any = None,
+    arm_planner: Any = None,
+    corridor_grid: Any = None,
+    joint_margin_deg: float = 8.0,
+    floor_extra_margin_m: float = 0.04,
+    camera_min_z_m: float = 0.08,
+    perf_fn: Any = time.perf_counter,
+    sleep_fn: Any = time.sleep,
+) -> dict[str, Any]:
+    """Shared standard 12 cm handoff entry for both teleop H-key and SmolVLA Stage 0."""
+    q_cur = runtime._read_cached_q() if callable(getattr(runtime, "_read_cached_q", None)) else None
+    if q_cur is None:
+        return {"ok": False, "reason": "follower_feedback_unavailable"}
+    q_cur = np.asarray(q_cur, dtype=np.float64).reshape(6)
+
+    if target_locator_fn is not None:
+        det = target_locator_fn(runtime)
+    else:
+        _c, depth, _m, _s = _read_wrist_frame(getattr(runtime, "camera", None))
+        K = getattr(getattr(runtime, "camera", None), "K", None)
+        if depth is None or K is None:
+            det = None
+        else:
+            T_tcp = runtime.ik.fk_tcp(q_cur)
+            T_cam2base = compose_cam_to_base_transform(T_tcp, getattr(runtime, "T_he", np.eye(4)), {})
+            det = locate_tabletop_protrusion_base(depth, K, T_cam2base, table_z_m=float(table_z_m))
+    if det is None:
+        return {"ok": False, "reason": "no_target_localized"}
+    if isinstance(det, (list, tuple, np.ndarray)):
+        darr = np.asarray(det, dtype=np.float64).reshape(3)
+        det = {"x": float(darr[0]), "y": float(darr[1]), "z_top": float(darr[2]), "table_z_m": float(table_z_m)}
+
+    eff_table_z = float(det.get("table_z_m", table_z_m))
+    ik = runtime.ik
+    planner = getattr(ik, "_planner", None)
+    T_handoff, q_handoff, info = plan_standard_handoff_pose(
+        [float(det["x"]), float(det["y"]), float(det["z_top"])],
+        seed_q=q_cur,
+        cpp_planner=planner,
+        T_hand_eye=getattr(runtime, "T_he", np.eye(4)),
+        finger_pts=getattr(ik, "finger_pts", None),
+        housing_pts=getattr(ik, "housing_pts", None),
+        handoff_height_m=float(handoff_height_m),
+        table_z_m=eff_table_z,
+        joint_margin_deg=float(joint_margin_deg),
+        floor_extra_margin_m=float(floor_extra_margin_m),
+        camera_min_z_m=float(camera_min_z_m),
+        open_xy=det.get("open_xy"),
+    )
+    if T_handoff is None or q_handoff is None:
+        return {"ok": False, "reason": str(info.get("reason", "handoff_ik_failed")), "detail": info, "target": det}
+
+    Q = V = A = None
+    dur_s = 1.0
+    if planner is not None and callable(getattr(planner, "plan_phase_sync_ptp", None)):
+        try:
+            pcfg = _cpp_ptp_cfg_from_runtime(runtime, vel_scale=vel_scale, table_z_m=eff_table_z)
+            res = planner.plan_phase_sync_ptp(np.asarray(T_handoff, dtype=np.float64), q_cur, q_cur, pcfg)
+            if res.get("ok"):
+                Q = np.asarray(res["Q"], dtype=np.float64)
+                V = np.asarray(res["V"], dtype=np.float64)
+                A = np.asarray(res["A"], dtype=np.float64)
+                dur_s = float(res.get("duration_s", max(0.02, len(Q) * 0.01)))
+        except Exception:
+            Q = None
+    if Q is None:
+        ch = plan_hand_servo_quintic_chunk(
+            q_cur, np.zeros(6), np.zeros(6), q_handoff,
+            dt=0.01,
+            max_joint_vel=getattr(runtime, "_max_jvel", [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]),
+            max_joint_acc_vec=[4.0] * 6,
+            max_tcp_vel_m_s=0.30,
+            fk_fn=getattr(ik, "fk_tcp", None),
+            min_duration_s=0.45,
+            horizon_s=2.5,
+            vel_scale=float(vel_scale),
+            joint_lo=getattr(ik, "lo", [-2.9] * 6),
+            joint_hi=getattr(ik, "hi", [2.9] * 6),
+        )
+        if not ch.get("ok", True):
+            return {"ok": False, "reason": "handoff_quintic_limits"}
+        Q = np.asarray(ch["Q"], dtype=np.float64)
+        V = np.asarray(ch["V"], dtype=np.float64)
+        A = np.asarray(ch["A"], dtype=np.float64)
+        dur_s = float(ch.get("duration_s", max(0.02, len(Q) * 0.01)))
+
+    if arm_planner is not None:
+        if hasattr(arm_planner, "check_collision_traj") and bool(getattr(arm_planner, "_col_enabled", False)):
+            ok_c, col_i = arm_planner.check_collision_traj(Q, None, block_mode="none", interpolate=False, use_cpp=bool(getattr(arm_planner, "_col_use_cpp", False)))
+            if not ok_c:
+                return {"ok": False, "reason": "handoff_self_collision", "hits": (col_i or {}).get("hits", [])}
+        elif hasattr(arm_planner, "_collision_check_q"):
+            for row in Q[::5]:
+                if arm_planner._collision_check_q(row, scene=None, block_mode="none"):
+                    return {"ok": False, "reason": "handoff_self_collision"}
+    if corridor_grid is not None and arm_planner is not None:
+        rep = audit_trajectory_corridor(Q, arm_planner, corridor_grid, table_z_m=eff_table_z)
+        if str(getattr(rep, "overall_verdict", "UNKNOWN")) != "PASS":
+            return {"ok": False, "reason": f"handoff_corridor_{getattr(rep, 'overall_verdict', 'BLOCKED')}"}
+
+    ctrl = getattr(runtime, "controller", None)
+    stream = getattr(ctrl, "_smooth_stream", None) if ctrl is not None else None
+    if stream is None:
+        return {"ok": False, "reason": "no_smooth_stream"}
+    _cut_runtime_stream(runtime, "handoff_preempt", stop_s=0.12)
+    stream.load(Q, 0.01, t0=float(perf_fn()) + 0.002, V=V, A=A)
+    wait_res = _stream_wait_done(runtime, duration_s=dur_s, perf_fn=perf_fn, sleep_fn=sleep_fn)
+    return {
+        "ok": wait_res == "ok",
+        "reason": wait_res,
+        "T_handoff": T_handoff,
+        "q_handoff": q_handoff,
+        "target": det,
+        "info": info,
+        "duration_s": dur_s,
+    }
+
+
+class SmolVlaLiveOrchestrator:
+    """4-stage closed-loop live orchestrator for isolated SmolVLA handoff grasp."""
+
+    def __init__(
+        self,
+        *,
+        runtime: Any,
+        client: Any,
+        scfg: SmolVlaHybridConfig,
+        shield: SmolVlaSafetyShield,
+        camera: Any = None,
+        global_cam: Any = None,
+        recorder: Any = None,
+        arm_planner: Any = None,
+        corridor_grid: Any = None,
+        target_locator_fn: Any = None,
+        vision_monitor_fn: Any = None,
+        task_text: str = "grasp the wooden block",
+        max_vla_steps: int = 90,
+        swap_lead_s: float = 0.018,
+        clock_fn: Any = time.monotonic,
+        perf_fn: Any = time.perf_counter,
+        sleep_fn: Any = time.sleep,
+    ) -> None:
+        self.runtime = runtime
+        self.client = client
+        self.scfg = scfg
+        self.shield = shield
+        self.camera = camera if camera is not None else getattr(runtime, "camera", None)
+        self.global_cam = global_cam
+        self.recorder = recorder
+        self.arm_planner = arm_planner if arm_planner is not None else shield.arm_planner
+        self.corridor_grid = corridor_grid if corridor_grid is not None else shield.corridor_grid
+        self.target_locator_fn = target_locator_fn
+        self.vision_monitor_fn = vision_monitor_fn
+        self.task_text = str(task_text)
+        self.max_vla_steps = max(1, int(max_vla_steps))
+        self.swap_lead_s = float(swap_lead_s)
+        self.clock_fn = clock_fn
+        self.perf_fn = perf_fn
+        self.sleep_fn = sleep_fn
+        rcfg = dict(getattr(runtime, "_ready_cfg", None) or {})
+        self._ready_cfg = rcfg
+        q_ready_raw = rcfg.get("q_rad") or rcfg.get("joints_rad")
+        if q_ready_raw is not None and len(q_ready_raw) >= 6:
+            self.ready_q = np.asarray(q_ready_raw, dtype=np.float64)[:6]
+        else:
+            q0 = runtime._read_cached_q() if callable(getattr(runtime, "_read_cached_q", None)) else None
+            self.ready_q = np.zeros(6, dtype=np.float64) if q0 is None else np.asarray(q0, dtype=np.float64).reshape(6)
+
+    def _angle_open(self) -> float:
+        gd = getattr(self.runtime, "grasp_driver", None)
+        return float(getattr(gd, "_angle_open", 5.30))
+
+    def _lookup_q_meas(self, t_exp: Optional[float]) -> Optional[np.ndarray]:
+        gd = getattr(self.runtime, "grasp_driver", None)
+        rt_core = getattr(gd, "_rt_core", None) if gd is not None else None
+        lk = getattr(rt_core, "lookup_q_meas", None) if rt_core is not None else None
+        if callable(lk) and t_exp is not None:
+            try:
+                res = lk(float(t_exp))
+                if res is not None:
+                    arr = np.asarray(res, dtype=np.float64).reshape(-1)[:6]
+                    if arr.size == 6 and np.all(np.isfinite(arr)):
+                        return arr
+            except Exception:
+                pass
+        q_cached = self.runtime._read_cached_q() if callable(getattr(self.runtime, "_read_cached_q", None)) else None
+        if q_cached is not None:
+            arr = np.asarray(q_cached, dtype=np.float64).reshape(-1)[:6]
+            if arr.size == 6 and np.all(np.isfinite(arr)):
+                return arr
+        return None
+
+    def _read_grip_pos(self, fallback: float = 0.0) -> float:
+        gp, _gt, _gs = read_gripper_telemetry(getattr(self.runtime, "grasp_driver", None))
+        return float(gp) if gp is not None and math.isfinite(float(gp)) else float(fallback)
+
+    def _move_to_ready_safe(self) -> Optional[str]:
+        ctrl = getattr(self.runtime, "controller", None)
+        _cut_runtime_stream(self.runtime, "smolvla_to_ready", stop_s=0.12)
+        hw_dict = getattr(self.runtime, "_hw", None)
+        move_fn = hw_dict.get("move_ready", _move_ready) if isinstance(hw_dict, dict) else _move_ready
+        return move_fn(ctrl, self._ready_cfg)
+
+    def _run_stage2_lift_return(self, *, slip_retries_left: int) -> dict[str, Any]:
+        gd = getattr(self.runtime, "grasp_driver", None)
+        if gd is not None and callable(getattr(gd, "freeze_teleop_gripper_target", None)):
+            gd.freeze_teleop_gripper_target(True)
+        _cut_runtime_stream(self.runtime, "vla_to_lift", stop_s=0.12)
+
+        def _slipped_now() -> bool:
+            if slip_retries_left <= 0 or gd is None or not callable(getattr(gd, "check_holding_slip", None)):
+                return False
+            st = gd.check_holding_slip()
+            return bool(st.get("supported") and st.get("slipped"))
+
+        ik = getattr(self.runtime, "ik", None)
+        planner = getattr(ik, "_planner", None) if ik is not None else None
+        ctrl = getattr(self.runtime, "controller", None)
+        stream = getattr(ctrl, "_smooth_stream", None) if ctrl is not None else None
+        q_cur = self._lookup_q_meas(None)
+        used_cpp_lift = False
+        if (
+            planner is not None
+            and callable(getattr(planner, "plan_blended_lift_return", None))
+            and callable(getattr(ik, "fk_tcp", None))
+            and stream is not None
+            and q_cur is not None
+        ):
+            try:
+                T_ready = np.asarray(ik.fk_tcp(self.ready_q), dtype=np.float64)
+                lcfg = _cpp_ptp_cfg_from_runtime(self.runtime, vel_scale=self.scfg.vel_scale, table_z_m=self.scfg.table_z_m)
+                lcfg.update({"pregrasp_offset_m": 0.062, "min_lift_m": 0.06, "fold_start_frac": 0.35})
+                res = planner.plan_blended_lift_return(T_ready, q_cur, q_cur, lcfg)
+                if res.get("ok"):
+                    Q = np.asarray(res["Q"], dtype=np.float64)
+                    V = np.asarray(res["V"], dtype=np.float64)
+                    A = np.asarray(res["A"], dtype=np.float64)
+                    dur_s = float(res.get("duration_s", max(0.05, len(Q) * 0.01)))
+                    stream.load(Q, 0.01, t0=float(self.perf_fn()) + 0.002, V=V, A=A)
+                    used_cpp_lift = True
+                    wres = _stream_wait_done(
+                        self.runtime, duration_s=dur_s, perf_fn=self.perf_fn,
+                        sleep_fn=self.sleep_fn, slip_watch_fn=_slipped_now,
+                    )
+                    if wres == "slip_during_lift":
+                        return {"ok": False, "slipped": True, "reason": "slip_during_lift", "used_cpp_lift": True}
+            except EStopAbort:
+                raise
+            except Exception:
+                used_cpp_lift = False
+        if not used_cpp_lift:
+            err = self._move_to_ready_safe()
+            if err:
+                return {"ok": False, "slipped": _slipped_now(), "reason": f"move_ready_failed:{err}", "used_cpp_lift": False}
+            if _slipped_now():
+                return {"ok": False, "slipped": True, "reason": "slip_during_lift", "used_cpp_lift": False}
+
+        slip_final = gd.check_holding_slip() if (gd is not None and callable(getattr(gd, "check_holding_slip", None))) else {"supported": False}
+        if slip_final.get("supported") and slip_final.get("slipped"):
+            return {"ok": False, "slipped": True, "reason": "slip_at_ready", "used_cpp_lift": used_cpp_lift, "slip_report": slip_final}
+        return {"ok": True, "slipped": False, "reason": "completed_at_ready", "used_cpp_lift": used_cpp_lift, "slip_report": slip_final}
+
+    def run_episode(self, *, placement_slot: str = "", split_tag: str = "eval") -> dict[str, Any]:
+        gd = getattr(self.runtime, "grasp_driver", None)
+        ctrl = getattr(self.runtime, "controller", None)
+        stream = getattr(ctrl, "_smooth_stream", None) if ctrl is not None else None
+        if stream is None:
+            return {"ok": False, "stage": "boot", "reason": "no_smooth_stream"}
+
+        ep_t0 = float(self.clock_fn())
+        ep_id: Optional[str] = None
+        if self.recorder is not None and getattr(self.recorder, "enabled", True):
+            ep_id = self.recorder.begin_episode(
+                task_mode="smolvla_hybrid",
+                target_class="object",
+                extra_meta={
+                    "episode_scope": self.scfg.episode_scope,
+                    "gripper_mode": self.scfg.gripper_mode,
+                    "action_mode": self.scfg.action_mode,
+                    "placement_slot": placement_slot,
+                    "split_tag": split_tag,
+                    "task_text": self.task_text,
+                },
+            )
+
+        def _finalize(ok_flag: bool, failure_code: Optional[str], abort_reason: str) -> None:
+            if self.recorder is None or ep_id is None:
+                return
+            tr = getattr(gd, "_trace", None)
+            trace_dump_fn = (lambda dst, _tr=tr, _s=ep_t0: _tr.dump(dst, since_t_mono=_s)) if (tr is not None and callable(getattr(tr, "dump", None))) else None
+            if hasattr(self.recorder, "end_episode"):
+                self.recorder.end_episode(
+                    ep_id, ok=bool(ok_flag), failure_code=(None if ok_flag else failure_code),
+                    abort_reason=("" if ok_flag else abort_reason), trace_dump_fn=trace_dump_fn,
+                )
+
+        retries_used = 0
+        t4_faults: list[str] = []
+        vla_steps_run = 0
+        chunks_accepted = 0
+        chunks_rejected = 0
+        thermal_warned = False
+
+        try:
+            # Stage 0: Unfreeze, open jaw (never if already holding), and fly to shared 12 cm handoff.
+            if gd is not None and callable(getattr(gd, "freeze_teleop_gripper_target", None)):
+                gd.freeze_teleop_gripper_target(False)
+            if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
+                lres = self._run_stage2_lift_return(slip_retries_left=0)
+                _finalize(bool(lres["ok"]), None if lres["ok"] else str(lres["reason"]), str(lres["reason"]))
+                return {"ok": bool(lres["ok"]), "stage": "stage2_existing_hold", "retries_used": 0, **lres}
+            if gd is not None and callable(getattr(gd, "open_gripper", None)):
+                gd.open_gripper(wait=False)
+
+            hres = move_to_standard_handoff(
+                self.runtime,
+                handoff_height_m=self.scfg.handoff_height_m,
+                table_z_m=self.scfg.table_z_m,
+                vel_scale=self.scfg.vel_scale,
+                target_locator_fn=self.target_locator_fn,
+                arm_planner=self.arm_planner,
+                corridor_grid=self.corridor_grid,
+                joint_margin_deg=self.scfg.joint_margin_deg,
+                floor_extra_margin_m=self.scfg.floor_extra_margin_m,
+                camera_min_z_m=self.scfg.camera_min_z_m,
+                perf_fn=self.perf_fn,
+                sleep_fn=self.sleep_fn,
+            )
+            if not hres.get("ok"):
+                reason = str(hres.get("reason", "stage0_handoff_failed"))
+                _finalize(False, reason, reason)
+                return {"ok": False, "stage": "stage0_handoff", "reason": reason, "handoff": hres}
+
+            fatal_faults = {"camera_frozen", "border_stale", "thermal_critical", "server_predict_failed", "estop"}
+
+            while True:
+                # Stage 1: Closed-loop SmolVLA execution from the standard 12 cm handoff pose.
+                ensembler = TemporalActionEnsembler(decay_m=self.scfg.ensemble_decay_m)
+                freeze_mon = CameraFreezeMonitor(
+                    max_repeat_frames=self.scfg.freeze_max_repeat_frames,
+                    max_ts_stall_s=self.scfg.freeze_max_ts_stall_s,
+                )
+                self.shield.reset_rejects()
+                fp0: Optional[np.ndarray] = None
+                hold_streak = 0
+                last_vis_t = -math.inf
+                stage1_fault: Optional[str] = None
+                stage1_outcome = "max_steps"
+                step_idx = 0
+
+                for cycle in range(self.max_vla_steps):
+                    estop = getattr(self.runtime, "estop", None)
+                    if estop is not None and getattr(estop, "latched", False):
+                        raise EStopAbort("estop latched in VLA loop")
+
+                    wrist_bgr, _depth, meta, _seq = _read_wrist_frame(self.camera)
+                    now_m = float(self.clock_fn())
+                    if wrist_bgr is None:
+                        _cut_runtime_stream(self.runtime, "wrist_frame_missing", stop_s=0.12)
+                        stage1_fault = "camera_frozen"
+                        stage1_outcome = "fault"
+                        break
+                    t_exp = meta.get("t_mono_exposure") or meta.get("t_mono_arrival") or now_m
+                    fz = freeze_mon.update(wrist_bgr, float(t_exp), now_mono=now_m)
+                    if fz.get("frozen"):
+                        _cut_runtime_stream(self.runtime, f"camera_{fz.get('reason', 'frozen')}", stop_s=0.12)
+                        stage1_fault = "camera_frozen"
+                        stage1_outcome = "fault"
+                        break
+                    if fp0 is None:
+                        fp0 = compute_border_fingerprint(wrist_bgr)
+                    elif self.scfg.border_stale_mode != "off":
+                        fp_cur = compute_border_fingerprint(wrist_bgr)
+                        stale, bdist = is_border_stale(fp0, fp_cur, self.scfg.border_stale_threshold)
+                        if stale and self.scfg.border_stale_mode == "enforce":
+                            _cut_runtime_stream(self.runtime, "border_stale", stop_s=0.12)
+                            stage1_fault = "border_stale"
+                            stage1_outcome = "fault"
+                            break
+
+                    if (
+                        self.vision_monitor_fn is not None
+                        and self.scfg.vision_monitor_hz > 0.0
+                        and (now_m - last_vis_t) >= (1.0 / float(self.scfg.vision_monitor_hz)) - 1e-6
+                    ):
+                        last_vis_t = now_m
+                        tv0 = float(self.perf_fn())
+                        try:
+                            vrep = self.vision_monitor_fn(wrist_bgr, meta)
+                            vis_dt = float(self.perf_fn()) - tv0
+                            if vis_dt > float(self.scfg.vision_timeout_s):
+                                stage1_fault = "vision_monitor_timeout"
+                                stage1_outcome = "fault"
+                                break
+                            if isinstance(vrep, dict) and vrep.get("lost"):
+                                stage1_fault = str(vrep.get("reason") or "vision_target_lost")
+                                stage1_outcome = "fault"
+                                break
+                        except Exception:
+                            stage1_fault = "vision_monitor_error"
+                            stage1_outcome = "fault"
+                            break
+
+                    q_meas = self._lookup_q_meas(float(t_exp))
+                    if q_meas is None:
+                        _cut_runtime_stream(self.runtime, "q_meas_missing", stop_s=0.12)
+                        stage1_fault = "follower_feedback_missing"
+                        stage1_outcome = "fault"
+                        break
+                    grip_pos = self._read_grip_pos(self._angle_open())
+                    state7 = np.concatenate([q_meas, [grip_pos]]).astype(np.float64)
+                    g_bgr = read_global_cam_bgr(self.global_cam) if self.global_cam is not None else None
+
+                    try:
+                        pred = self.client.predict_chunk(
+                            wrist_bgr, state7, global_bgr=g_bgr,
+                            task=self.task_text, reset_queue=(cycle == 0),
+                        )
+                        actions = np.asarray(pred["actions_array"], dtype=np.float64)
+                    except Exception:
+                        _cut_runtime_stream(self.runtime, "predict_failed", stop_s=0.12)
+                        stage1_fault = "server_predict_failed"
+                        stage1_outcome = "fault"
+                        break
+
+                    vla_steps_run += 1
+                    ensembler.add_chunk(step_idx, actions)
+                    horizon = ensembler.query_horizon(step_idx, self.scfg.horizon_steps)
+
+                    t_swap = float(self.perf_fn()) + self.swap_lead_s
+                    ev = stream.eval_state_at(t_swap) if callable(getattr(stream, "eval_state_at", None)) else None
+                    q0, qd0, qdd0 = eval_stream_state_or_current(stream, t_swap, q_meas)
+                    Q, V, A = build_vla_horizon_trajectory(horizon, q0, qd0, qdd0, control_hz=self.scfg.control_hz)
+                    verdict = self.shield.validate_chunk(
+                        Q, V, A, actions7=horizon, q_start=q0, gripper_seq=horizon[:, 6],
+                    )
+                    if not verdict.accepted:
+                        chunks_rejected += 1
+                        _cut_runtime_stream(self.runtime, f"shield_{verdict.reason}", stop_s=0.12)
+                        if self.shield.consecutive_rejects >= int(self.scfg.max_consecutive_rejects):
+                            stage1_fault = f"shield_consecutive_rejects:{verdict.reason}"
+                            stage1_outcome = "fault"
+                            break
+                    else:
+                        chunks_accepted += 1
+                        if callable(getattr(stream, "cancel_pending", None)):
+                            stream.cancel_pending()
+                        if ev is not None and callable(getattr(stream, "schedule_swap", None)):
+                            exp_gen = int(ev[3]) if len(ev) >= 4 else 0
+                            gen = int(stream.schedule_swap(Q, V, A, 0.01, t_swap, exp_gen, 0.020))
+                            if gen < 0:
+                                stream.load(Q, 0.01, t0=float(self.perf_fn()) + 0.002, V=V, A=A)
+                        else:
+                            stream.load(Q, 0.01, t0=float(self.perf_fn()) + 0.002, V=V, A=A)
+
+                        g_idx = min(len(horizon) - 1, max(0, int(self.scfg.replan_steps) - 1))
+                        g_tgt = float(horizon[g_idx, 6])
+                        if gd is not None and callable(getattr(gd, "set_gripper_teleop_angle_async", None)):
+                            gd.set_gripper_teleop_angle_async(g_tgt)
+                        if self.recorder is not None and ep_id is not None:
+                            self.recorder.push_demo_frame(
+                                ep_id, q_meas=q_meas, q_cmd=horizon[0, :6],
+                                grip_pos=grip_pos, grip_target=g_tgt,
+                                gripper_open=bool(g_tgt > 2.65),
+                                phase="handoff_grasp",
+                                color_bgr=wrist_bgr, global_bgr=g_bgr,
+                                t_cam_mono=float(t_exp), t_q_mono=float(t_exp),
+                            )
+
+                    if gd is not None and callable(getattr(gd, "get_holding_thermal_status", None)):
+                        th = gd.get_holding_thermal_status(
+                            warn_c=self.scfg.thermal_mos_warn_c,
+                            critical_c=self.scfg.thermal_mos_critical_c,
+                            fallback_warn_s=self.scfg.thermal_fallback_warn_s,
+                            fallback_critical_s=self.scfg.thermal_fallback_critical_s,
+                        )
+                        if th.get("level") == "warn":
+                            thermal_warned = True
+                        elif th.get("level") == "critical":
+                            _cut_runtime_stream(self.runtime, "thermal_critical", stop_s=0.12)
+                            stage1_fault = "thermal_critical"
+                            stage1_outcome = "holding" if (callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding()) else "fault"
+                            break
+
+                    if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
+                        hold_streak += 1
+                        if hold_streak >= 2:
+                            stage1_outcome = "holding"
+                            break
+                    else:
+                        hold_streak = 0
+                        if gd is not None and callable(getattr(gd, "check_teleop_empty_grasp", None)):
+                            emp = gd.check_teleop_empty_grasp(empty_margin_rad=self.scfg.empty_grasp_margin_rad)
+                            if emp.get("empty_grasp"):
+                                stage1_fault = "empty_grasp"
+                                stage1_outcome = "fault"
+                                break
+
+                    step_idx += int(self.scfg.replan_steps)
+                    self.sleep_fn(float(self.scfg.replan_steps) / float(self.scfg.control_hz))
+
+                # Stage 2: Object held -> freeze gripper target & C++ lift/return to ready.
+                if stage1_outcome == "holding" or (gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding()):
+                    lres = self._run_stage2_lift_return(slip_retries_left=int(self.scfg.max_retries) - retries_used)
+                    if lres.get("ok"):
+                        _finalize(True, None, "")
+                        return {
+                            "ok": True, "stage": "completed_at_ready", "retries_used": retries_used,
+                            "vla_steps_run": vla_steps_run, "chunks_accepted": chunks_accepted,
+                            "chunks_rejected": chunks_rejected, "t4_faults": t4_faults,
+                            "thermal_warned": thermal_warned, **lres,
+                        }
+                    if not lres.get("slipped") or retries_used >= int(self.scfg.max_retries):
+                        reason = str(lres.get("reason", "stage2_failed"))
+                        _finalize(False, reason, reason)
+                        return {
+                            "ok": False, "stage": "stage2_lift", "retries_used": retries_used,
+                            "vla_steps_run": vla_steps_run, "chunks_accepted": chunks_accepted,
+                            "chunks_rejected": chunks_rejected, "t4_faults": t4_faults, **lres,
+                        }
+                    stage1_fault = str(lres.get("reason") or "slip_during_lift")
+
+                # Stage 3: Non-holding fault -> recovery or fail-safe return to ready.
+                fault = str(stage1_fault or "max_steps_without_grasp")
+                t4_faults.append(fault)
+                base_fault = fault.split(":", 1)[0]
+                if base_fault in fatal_faults or retries_used >= int(self.scfg.max_retries):
+                    self._move_to_ready_safe()
+                    _finalize(False, fault, fault)
+                    return {
+                        "ok": False, "stage": "stage3_abort", "reason": fault,
+                        "retries_used": retries_used, "vla_steps_run": vla_steps_run,
+                        "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
+                        "t4_faults": t4_faults,
+                    }
+
+                retries_used += 1
+                if gd is not None and callable(getattr(gd, "freeze_teleop_gripper_target", None)):
+                    gd.freeze_teleop_gripper_target(False)
+                if gd is not None and callable(getattr(gd, "open_gripper", None)):
+                    gd.open_gripper(wait=False)
+
+                r_state: dict[str, Any] = {}
+
+                def _retreat(_qc: np.ndarray) -> np.ndarray:
+                    err = self._move_to_ready_safe()
+                    if err:
+                        raise RuntimeError(err)
+                    return self.ready_q.copy()
+
+                def _redetect() -> Any:
+                    if self.target_locator_fn is not None:
+                        return self.target_locator_fn(self.runtime)
+                    _c2, dep2, _m2, _s2 = _read_wrist_frame(self.camera)
+                    K2 = getattr(self.camera, "K", None)
+                    q_now = self._lookup_q_meas(None)
+                    if dep2 is None or K2 is None or q_now is None:
+                        return None
+                    T2 = compose_cam_to_base_transform(self.runtime.ik.fk_tcp(q_now), getattr(self.runtime, "T_he", np.eye(4)), {})
+                    return locate_tabletop_protrusion_base(dep2, K2, T2, table_z_m=self.scfg.table_z_m)
+
+                def _handoff_q(det_obj: Any) -> np.ndarray:
+                    h2 = move_to_standard_handoff(
+                        self.runtime,
+                        handoff_height_m=self.scfg.handoff_height_m,
+                        table_z_m=self.scfg.table_z_m,
+                        vel_scale=self.scfg.vel_scale,
+                        target_locator_fn=(lambda _rt, _d=det_obj: _d),
+                        arm_planner=self.arm_planner,
+                        corridor_grid=self.corridor_grid,
+                        joint_margin_deg=self.scfg.joint_margin_deg,
+                        floor_extra_margin_m=self.scfg.floor_extra_margin_m,
+                        camera_min_z_m=self.scfg.camera_min_z_m,
+                        perf_fn=self.perf_fn,
+                        sleep_fn=self.sleep_fn,
+                    )
+                    if not h2.get("ok") or h2.get("q_handoff") is None:
+                        raise RuntimeError(str(h2.get("reason", "rehandoff_failed")))
+                    r_state["handoff"] = h2
+                    return np.asarray(h2["q_handoff"], dtype=np.float64)
+
+                q_now_r = self._lookup_q_meas(None)
+                rplan = plan_cpp_recovery_rehandoff(
+                    fault, retries_used,
+                    current_q=(self.ready_q if q_now_r is None else q_now_r),
+                    retreat_q_fn=_retreat, redetect_fn=_redetect, handoff_q_fn=_handoff_q,
+                )
+                if rplan.detail != "ok":
+                    self._move_to_ready_safe()
+                    _finalize(False, rplan.detail, rplan.detail)
+                    return {
+                        "ok": False, "stage": "stage3_recovery_failed", "reason": rplan.detail,
+                        "retries_used": retries_used, "vla_steps_run": vla_steps_run,
+                        "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
+                        "t4_faults": t4_faults,
+                    }
+        except EStopAbort as exc:
+            # Physical safety invariant: hold current position and NEVER open gripper on estop!
+            _cut_runtime_stream(self.runtime, "smolvla_estop", stop_s=0.12)
+            t4_faults.append("estop")
+            _finalize(False, "estop", str(exc))
+            return {
+                "ok": False, "stage": "estop_hold", "reason": str(exc) or "estop",
+                "retries_used": retries_used, "vla_steps_run": vla_steps_run,
+                "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
+                "t4_faults": t4_faults,
+            }
