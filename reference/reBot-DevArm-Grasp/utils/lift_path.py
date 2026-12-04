@@ -1,4 +1,4 @@
-"""Measured fold/return path helpers for safe_exit.
+"""Measured fold/return path helpers for safe_exit (L2).
 
 Ported verbatim (same numbers, same checks) from
 ``backup/pre-purge-20261107`` — the tag's ``src/rebot_rs/route_latch.py``
@@ -19,6 +19,7 @@ import numpy as np
 ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 POSITION_LIMIT_RAD = 3.0 * math.pi
 TICK_S = 0.01
+_DT = TICK_S
 FADE_S = 0.6
 SEGMENT_MIN_S = 0.5
 
@@ -200,21 +201,111 @@ def _scurve_eval(phases: list, ts: np.ndarray, L: float) -> np.ndarray:
     return np.minimum(su, L)
 
 
+def _min_jerk_s(tau: np.ndarray) -> np.ndarray:
+    return 10 * tau ** 3 - 15 * tau ** 4 + 6 * tau ** 5
+
+
+def _resample(P: np.ndarray, ds: float) -> np.ndarray:
+    d = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(d)])
+    L = float(s[-1])
+    if L < 1e-9:
+        return P[:1].copy()
+    m = max(2, int(math.ceil(L / ds)) + 1)
+    su = np.linspace(0.0, L, m)
+    return np.stack([np.interp(su, s, P[:, j]) for j in range(P.shape[1])], axis=1)
+
+
+def _corner_cuts(R: np.ndarray, corner_deg: float, w: int = 5) -> list[int]:
+    n = len(R)
+    if n < 2 * w + 2:
+        return []
+    cos_lim = math.cos(math.radians(corner_deg))
+    cuts = []
+    k = w
+    while k < n - w:
+        a = R[k] - R[k - w]
+        b = R[k + w] - R[k]
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        if na > 1e-9 and nb > 1e-9 and float(a @ b) / (na * nb) < cos_lim:
+            cuts.append(k)
+            k += w
+        else:
+            k += 1
+    return cuts
+
+
+def _vel_acc(Q: np.ndarray, stride: int = 5) -> tuple[float, float]:
+    if len(Q) < 2:
+        return 0.0, 0.0
+    v = np.diff(Q, axis=0) / _DT
+    vpk = float(np.max(np.abs(v)))
+    if len(Q) <= 2 * stride:
+        return vpk, 0.0
+    vs = (Q[stride:] - Q[:-stride]) / (stride * _DT)
+    a = (vs[stride:] - vs[:-stride]) / (stride * _DT)
+    return vpk, float(np.max(np.abs(a))) if len(a) else 0.0
+
+
+def _time_segment(R: np.ndarray, vel: float, acc: float, profile: str = "minjerk",
+                  jerk: Optional[float] = None) -> np.ndarray:
+    """Arc-length playback of a resampled piece (rest→rest).
+
+    ``profile="minjerk"`` (default) is the original quintic — every existing
+    caller (retrace planning included) gets bit-identical output.
+    ``profile="scurve"`` uses the jerk-limited S-curve with cruise from
+    :func:`scurve_time_scale`; ``jerk`` is the joint-space jerk limit in
+    rad/s³ (None → acc / 0.3 s).
+    """
+    if len(R) < 2:
+        return R[:1].copy()
+    d = np.linalg.norm(np.diff(R, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(d)])
+    L = float(s[-1])
+    if L < 1e-6:
+        return R[[0, -1]].copy()
+    dq_ds = np.max(np.abs(np.diff(R, axis=0)), axis=1) / np.maximum(d, 1e-12)
+    m1 = float(np.max(dq_ds)) if len(dq_ds) else 1.0
+    if profile == "scurve":
+        jrk = float(jerk) if jerk is not None else float(acc) / 0.3
+        V, Ac = float(vel), float(acc)
+        for _ in range(10):
+            _, su = scurve_time_scale(L, m1, V, Ac, jrk)
+            Q = np.stack([np.interp(su, s, R[:, j]) for j in range(R.shape[1])], axis=1)
+            vpk, apk = _vel_acc(Q)
+            f = max(1.0, vpk / vel, math.sqrt(max(apk, 0.0) / acc))
+            if f <= 1.0 + 1e-6:
+                return Q
+            V /= f
+            Ac /= f
+            jrk /= f
+    Tseg = max(1.875 * L * m1 / vel, math.sqrt(5.7735 * L * m1 / acc), 0.3)
+    for _ in range(12):
+        n = max(2, int(math.ceil(Tseg / _DT)) + 1)
+        tau = np.linspace(0.0, 1.0, n)
+        su = L * _min_jerk_s(tau)
+        Q = np.stack([np.interp(su, s, R[:, j]) for j in range(R.shape[1])], axis=1)
+        vpk, apk = _vel_acc(Q)
+        f = max(1.0, vpk / vel, math.sqrt(max(apk, 0.0) / acc))
+        if f <= 1.0 + 1e-6:
+            return Q
+        Tseg *= f * 1.02
+    return Q
+
+
 def scurve_time_scale(L: float, m1: float, vel: float, acc: float, jerk: float) -> tuple[float, np.ndarray]:
     """Jerk-limited S-curve arc-length profile (the fast replacement for the
     min-jerk quintic on long straight shots: cruise at the speed cap instead
     of a symmetric slow ramp).
 
     ``L`` arc length, ``m1`` = max |dq/ds| joint-per-arc factor (same
-    convention as estop._time_segment), ``vel``/``acc``/``jerk`` are the
+    convention as :func:`_time_segment`), ``vel``/``acc``/``jerk`` are the
     JOINT-space limits (rad/s, rad/s², rad/s³) — they are divided by m1 to
     get arc-domain limits exactly like the min-jerk path does for vel/acc.
 
     Returns ``(T_seconds, su)`` where ``su`` samples the arc position at
     ``ceil(T/_DT)+1`` uniform times spanning [0, T] — drop-in for
-    ``estop._time_segment``'s ``L * _min_jerk_s(tau)``."""
-    from utils.estop import _DT
-
+    :func:`_time_segment`'s ``L * _min_jerk_s(tau)``."""
     m1c = max(float(m1), 1e-9)
     V = max(float(vel), 1e-6) / m1c
     A = max(float(acc), 1e-6) / m1c
@@ -280,12 +371,10 @@ def plan_fold_descent(
     "minjerk" (default, unchanged) or "scurve" (jerk-limited S-curve with
     cruise — ``jerk`` is the joint-space jerk limit rad/s³).
 
-    Returns ``(trajectory at estop._DT (10 ms), max_dev_deg)`` — the max
+    Returns ``(trajectory at _DT (10 ms), max_dev_deg)`` — the max
     per-joint deviation of the (smoothed) played polyline from the taught
     route, measured on arc-length-resampled polylines — or ``(None, 0.0)``
     on empty input."""
-    from utils.estop import _DT, _corner_cuts, _resample, _time_segment
-
     P = np.asarray(route, dtype=np.float64)
     if len(P) < 2:
         return (P.copy() if len(P) else None), 0.0

@@ -4,14 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import json
-import math
-from pathlib import Path
-import struct
 import threading
 import time
 from typing import Any, Optional, Sequence
 
-import cv2
 import numpy as np
 
 try:
@@ -213,6 +209,14 @@ class Scene3DWorker:
         self._empty_ref = EmptyTableReference()
         self._tracker = Object3DTracker()
         self._force_keyframe = False
+        self._prev_q_speed_sample: Optional[tuple[float, np.ndarray]] = None
+        self._live_map: Optional[Any] = None
+        if self._cfg.persistent_map_enabled:
+            from utils.live_world_map import PersistentWorldMap  # noqa: PLC0415
+
+            self._live_map = PersistentWorldMap(
+                self._cfg.persistent_map, use_rust=bool(getattr(self._cfg, "rust_backend", False))
+            )
 
         self._logger = Scene3DLogger(
             self._cfg.log_dir,
@@ -257,6 +261,7 @@ class Scene3DWorker:
             "mesh_shade_mode": str(self._cfg.mesh_shade_mode),
             "edge_filter_mode": str(self._cfg.edge_filter_mode),
             "hide_unconfirmed_tracks": bool(self._cfg.hide_unconfirmed_tracks),
+            "persistent_map_enabled": bool(self._cfg.persistent_map_enabled),
             "log_enabled": bool(self._logger.active),
             "log_frames": int(self._logger.frames_count),
             "log_keyframes": int(self._logger.keyframes_count),
@@ -344,6 +349,17 @@ class Scene3DWorker:
                 if not isinstance(patch["hide_unconfirmed_tracks"], bool):
                     raise ValueError("hide_unconfirmed_tracks must be bool")
                 new_cfg.hide_unconfirmed_tracks = bool(patch["hide_unconfirmed_tracks"])
+            if "persistent_map_enabled" in patch:
+                if not isinstance(patch["persistent_map_enabled"], bool):
+                    raise ValueError("persistent_map_enabled must be bool")
+                pm_on = bool(patch["persistent_map_enabled"])
+                new_cfg.persistent_map = replace(new_cfg.persistent_map, enabled=pm_on)
+                if pm_on and self._live_map is None:
+                    from utils.live_world_map import PersistentWorldMap  # noqa: PLC0415
+
+                    self._live_map = PersistentWorldMap(
+                        new_cfg.persistent_map, use_rust=bool(getattr(new_cfg, "rust_backend", False))
+                    )
             self._cfg = new_cfg
             self._show_raw = show_raw
             if self._cached_frame is not None and not self._paused:
@@ -450,6 +466,14 @@ class Scene3DWorker:
                 self._reprocess_requested = True
             self._cv.notify_all()
 
+    def clear_persistent_map(self) -> None:
+        with self._cv:
+            if self._live_map is not None:
+                self._live_map.reset()
+            if self._cached_frame is not None and not self._paused:
+                self._reprocess_requested = True
+            self._cv.notify_all()
+
     def submit(
         self,
         color_bgr: np.ndarray,
@@ -461,11 +485,21 @@ class Scene3DWorker:
         grasps: Optional[Sequence[Any]] = None,
         T_hand_eye: Optional[np.ndarray] = None,
         force: bool = False,
+        q_speed_rad_s: Optional[float] = None,
     ) -> bool:
         """Capacity-1 non-blocking submission; drops older unconsumed frame."""
         if color_bgr is None or depth_mm is None or K is None:
             return False
         now = time.monotonic()
+        q_arr = None if q6 is None else np.asarray(q6, dtype=np.float64).copy()
+        eff_qd = q_speed_rad_s
+        if eff_qd is None and q_arr is not None and q_arr.size >= 6 and np.all(np.isfinite(q_arr[:6])):
+            if self._prev_q_speed_sample is not None:
+                prev_t, prev_q = self._prev_q_speed_sample
+                dt = now - prev_t
+                if dt > 1e-4:
+                    eff_qd = float(np.max(np.abs(q_arr[:6] - prev_q[:6])) / dt)
+            self._prev_q_speed_sample = (now, q_arr[:6].copy())
         with self._cv:
             if self._closed or self._paused:
                 return False
@@ -478,9 +512,10 @@ class Scene3DWorker:
                 np.asarray(depth_mm).copy(),
                 np.asarray(K, dtype=np.float64).copy(),
                 None if T_cam2base is None else np.asarray(T_cam2base, dtype=np.float64).copy(),
-                None if q6 is None else np.asarray(q6, dtype=np.float64).copy(),
+                q_arr,
                 list(grasps) if grasps is not None else None,
                 None if T_hand_eye is None else np.asarray(T_hand_eye, dtype=np.float64).copy(),
+                eff_qd,
             )
             self._cv.notify_all()
             return True
@@ -575,10 +610,15 @@ class Scene3DWorker:
 
     def _process_item(self, item: tuple[Any, ...]) -> Scene3DSnapshot:
         t0 = time.perf_counter()
-        color_bgr, depth_mm, K_full, T_cb, q6, grasps, T_he = item
+        if len(item) >= 8:
+            color_bgr, depth_mm, K_full, T_cb, q6, grasps, T_he, q_speed = item[:8]
+        else:
+            color_bgr, depth_mm, K_full, T_cb, q6, grasps, T_he = item
+            q_speed = None
         with self._cv:
             cfg = replace(self._cfg)
             show_raw = self._show_raw
+            live_map = self._live_map
             self._seq += 1
             seq = self._seq
             opts = self._options_dict_locked()
@@ -834,6 +874,27 @@ class Scene3DWorker:
                 T_level = T_corr @ np.linalg.inv(T_in)
             except Exception:
                 T_level = None
+
+        live_map_state: dict[str, Any] = {"enabled": False}
+        if cfg.persistent_map_enabled and live_map is not None:
+            try:
+                lm_res = live_map.integrate_frame(
+                    med_mm_s, bgr_s, K_s, T_in, self_mask=self_mask, max_qd_rad_s=q_speed,
+                )
+                lm_disp = live_map.export_display(
+                    cfg.esdf_slice_z_m, T_level=T_level, min_height_m=eff_min_h,
+                )
+                vox["occ_xyzrgb"] = lm_disp["occ_xyzrgb"]
+                vox["unk_xyz"] = lm_disp["unk_xyz"]
+                vox["esdf_slice"] = lm_disp["esdf_slice"]
+                vox["esdf_slice_z_m"] = lm_disp["esdf_slice_z_m"]
+                live_map_state = live_map.stats()
+                live_map_state["enabled"] = True
+                live_map_state["mode"] = lm_res.get("mode", "still")
+            except Exception as exc:  # noqa: BLE001 - fail-safe isolation
+                warnings_list.append(f"活体3D地图异常降级: {exc}")
+                live_map_state = {"enabled": True, "error": str(exc)}
+
         robot_vis = build_robot_visual_state(
             q6, T_he, T_corr, K_full, (int(color_bgr.shape[0]), int(color_bgr.shape[1])),
             cfg, robot_model=self._robot_model, T_level=T_level,
@@ -908,6 +969,7 @@ class Scene3DWorker:
             },
             "objects": objects,
             "robot": robot_vis,
+            "persistent_map": live_map_state,
             "options": opts,
             "warnings": warnings_list,
         }

@@ -24,10 +24,10 @@ flowchart TB
 | 层 | 职责 | 登记成员 |
 |---|---|---|
 | L0 上游与硬件适配 | 只读真源或已登记本机改动；硬件/相机/标定/上游基础工具 | `reference/reBotArm_control_py/**`、`drivers/camera/**`、`calibration/**`、`utils/{__init__,camera_utils,common_utils,graspnet_utils,ordinary_grasp,transforms,yolo_utils}.py` |
-| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体，含线程安全共享 `get_shared_robot_model`）、`utils/payload.py`、`utils/ik_geometry.py`、`utils/scene_3d_ref.py`（统一 `backproject_pixels`、网格/ESDF/自遮挡）、`rust_core/`（PyO3+NumPy+rayon 扩展 `_rebot_rust_core` + 惰性门面 `rust_core/__init__.py`；20261129-03/20261130-03） |
-| L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact,dataset_recorder}.py` |
-| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、放物路由/坐标/三态走廊/腕部 RGB-D 表面与占位决策、空爪扫描缓存、圆筒容器投放、视觉伺服、相机桥、手眼核验、只读持续观测、实时 3D 桌面建模 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,lift_path,base_frame_grasp,place_plan,place_scan,container_place,corridor_audit,place_surface,visual_servo,visual_servo_cfg,global_cam_bridge,handeye_verify,handeye_solvers,joint_offset_calib,continuous_obs,grasp_vlm_advisor,scene_3d,scene_3d_calib,scene_3d_nbv_core,grasp_cfg}.py` |
-| L4 流程编排 | 抓取/放物/示教/VLM 状态机、重试、触碰测试、本地 Web UI 底座、上游入口脚本 | `utils/{grasp_flow,grasp_traj_exec,grasp_retry_exec,place_flow,teach_flow,grasp_retry,touch_test,side_session,side_session_stages,live_ui,global_cam_flow,http_ui_base,vlm_chat_ui,vlm_flow,scene_3d_ui,scene_3d_nbv_flow}.py`、`utils/web_assets/**`、`scripts/*.py` 根目录 7 个锁定脚本 |
+| L1 数值内核 | 纯计算、无 IO、无状态机；C++/Python 数值实现与对拍基准 | `cpp_core/**`、`utils/cpp_backend.py`、`utils/rs_kinematics/`（包整体，含线程安全共享 `get_shared_robot_model`）、`utils/payload.py`、`utils/ik_geometry.py`、`utils/scene_3d_ref.py`（统一 `backproject_pixels`、网格/ESDF/自遮挡）、`utils/live_world_map.py`（多视角 Log-Odds 活体地图基准与门面）、`utils/vision_cloud_math.py`（点云/桌面平面/旋转规整 L1 核与 C++ 视觉分发；`scene_3d_ref` 20261202-03 起含默认关闭 `include_link_poses` 8-DOF 位姿微扩）、`rust_core/`（PyO3+NumPy+rayon 扩展 `_rebot_rust_core` + 惰性门面 `rust_core/__init__.py`；20261129-03/20261130-03/Batch 3） |
+| L2 实时控制与安全 | 500 Hz 环、电机帧、急停、示教锁、trace、安全退出、夹爪接触 | `drivers/robot/grasp_driver.py`、`utils/{smooth_motion,rt_backend,rt_state_proxy,motion_trace,safe_exit,estop,teach_lock,gripper_contact,dataset_recorder,lift_path,runtime_ctx}.py` |
+| L3 规划与感知 | IK/姿态候选、桌面/截面门禁、抓取位姿、放物路由/坐标/三态走廊/腕部 RGB-D 表面与占位决策、空爪扫描缓存、圆筒容器投放、视觉伺服、相机桥、手眼核验、只读持续观测、实时 3D 桌面建模 | `utils/{arm_planner,ik_candidates,ik_plan,ik_session,attitude_candidates,side_gates,base_frame_grasp,place_plan,place_scan,container_place,corridor_audit,place_surface,visual_servo,visual_servo_cfg,global_cam_bridge,handeye_verify,handeye_solvers,joint_offset_calib,continuous_obs,grasp_vlm_advisor,scene_3d,scene_3d_calib,scene_3d_nbv_core,grasp_cfg,urdf_mesh_assets,hand_servo_core,teleop_bridge,smolvla_client}.py` |
+| L4 流程编排 | 抓取/放物/示教/VLM 状态机、重试、触碰测试、本地 Web UI 底座、上游入口脚本 | `utils/{grasp_flow,grasp_traj_exec,grasp_retry_exec,place_flow,place_container_flow,place_teach_flow,teach_flow,grasp_retry,touch_test,side_session,side_session_stages,live_ui,global_cam_flow,http_ui_base,vlm_chat_ui,vlm_flow,live_loop,scene_3d_ui,scene_3d_nbv_flow,hand_servo_ui,hand_servo_flow,teleop_collect_flow,smolvla_hybrid_flow}.py`、`utils/web_assets/**`、`scripts/*.py` 根目录 7 个锁定脚本 |
 | L5 离线工具 | 只读分析、标定、检查、测试、工具；禁止被运行时代码反向依赖 | `scripts/{analysis,calib,checks}/`、`tests/`、`tools/` |
 
 ### 当前冻结例外
@@ -36,10 +36,7 @@ flowchart TB
 **历史事实被冻结**，不代表方向正确；删除反向 import 时必须同步删除例外，
 清单只能缩小不能变陈旧。当前例外：
 
-- `estop -> lift_path`：急停恢复复用折叠位几何，搬迁是独立高风险重构；
-- `ik_geometry -> base_frame_grasp`：共享 erosion/flying-pixel/MAD 点云前缀，
-  复制会造成 C++/Python 对拍分叉；
-- `safe_exit -> base_frame_grasp/ik_candidates/lift_path`：安全退出仍复用
+- `safe_exit -> base_frame_grasp/ik_candidates`：安全退出仍复用
   规划层几何与 IK 检查，变更需实机分级验证。
 
 ## 2. 新代码放哪里
@@ -98,6 +95,8 @@ flowchart TB
 | `direct_return_blended_arc` | `true` | C++ 先垂直脱桌再三合一融合回位已默认开启 | 20261124-04；20261126-01 |
 | `base_frame_grasp._USE_CPP_VISION` | `false` | C++ `vision_cloud_core`（`mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base`）由 `--cpp-vision` / `--fast` 或 `main.py` 默认融合启动预设（`--legacy` 回退）开启；缺失/过旧时上电前 fail-closed | 20261125-02；20261125-04 T4；20261128-01 |
 | `payload.enabled` | `true`（配置化） | Python/C++ 模型必须在上电前 `g/rnea <1e-9` 对拍，不一致即拒绝上电 | 20261125-03；20261125-04 T2 |
+| `teleop.enabled` / CLI `tools/teleop_collect.py` | `false` | reBot Arm 102 主从遥操作采集：L3 `teleop_bridge` 接管门禁/整段轨迹间隙/低频自碰/断线保位 + L4 `teleop_collect_flow` ACTIVE-only 录制；`--live` 与 `--no-estop`/`--sim-only`、缺映射表/Trace 上电前 exit 2 | 20261203-01 Rev.1 |
+| `smolvla_hybrid.enabled` / CLI `tools/smolvla_live.py` | `false` | 隔离回环 SmolVLA：L3 `smolvla_client` 7D 契约/时间集成/相机冻结门禁 + L4 `smolvla_hybrid_flow` H=8 连续轨迹整块校验、体素走廊、C++ 回退重交接；`--live` 互斥/契约/Trace 任一失败上电前 exit 2 | 20261204-01 Rev.1 |
 | `reobserve.side_mode` | `reobserve` | `j1_aim_direct` / `continuous_retarget` 为灰度（`--side-mode`、`--fast` 或 `main.py` 默认融合启动预设自动展开为 `continuous_retarget`，`--legacy` 回退）；`continuous_retarget` 要求双 C++ 后端，未收敛/门禁拒批/错峰无缝回退 S6+S7 | 20261126-01；20261128-01 |
 | `scene_3d.rust_backend` / CLI `--scene-3d-rust` | `false` | Rust 建图核（体素/EDT/成网/时序/邻域/反投影）；须 `--scene-3d`，与 `--no-estop`/`estop.enabled:false` 不兼容；离线原型期 `main.py` 显式启用即上电前 exit 2 | 20261129-03 |
 | `pick_and_place.closed_loop.rust_backend` / CLI `--place-rust` | `false` | Rust 放置表面栅格/多 yaw/批量 OBB/三态体素核；须 `--place`/`--auto-clear` 闭环，另拒 `--IK`/`--stop`/`--teach` 与急停关闭组合；缺失/不兼容上电前 fail-closed | 20261129-03；20261130-03 T4 |
@@ -106,6 +105,15 @@ flowchart TB
 | `estop.rust_guard.enabled` | `false` | `rebot-estop-guard` 离线热键代理原型；仅 `estop_offline_check.py --rust-guard` 可用，`main.py` 遇 true 一律上电前 exit 2 | 20261129-03 T3 |
 | `pick_and_place.container.enabled` / CLI `--place-container` | `false` | 圆筒容器（笔筒）木块投放：`ready` 帧零额外动作定粗位 → 单弧直飞 `T_hover` → 同帧手内体检 + 锁半径口沿纠偏（`min_radial_clearance_m=0.001`，软视觉门禁警告放行）→ 准纵向口上双约束松爪；禁配 `--stop`/`--teach`/`--no-estop`，非 `cylinder_container` 区 fail-closed | 20261201-05 Phase 1/2 |
 | CLI `--place-teach` | `false` | `G` 抓取回 `ready` 后按 `T` 全关节柔顺示教放入，按 `Enter` 自动退回 `ready` 再按示教轨迹最小加加速度快速复现放入、开爪并退回 `ready`；兼容 `--dataset-log` 连续帧入库；禁配 `--stop`/`--teach`/`--dry-run`/`--no-estop` | 20261202 |
+| `ArmPlanner` `collision_cfg.cpp_collision` (N4) | `false` | C++ Pinocchio+Coal `checkCollisionTrajBatch`（含 world-AABB 粗剔除、支架包络与手持物豁免，缺失能力 fail-closed）；Python `_collision_check_q`/`check_collision_traj` 保留逐位对拍基准 | 2026-12-02 Batch 2 N4 |
+| `resample_taught_joint_trajectory(..., use_cpp=True)` (N6) | `false` | C++ `IkPlannerCore::planMultiWaypointC2`（N-D RDP + odd-reflect 平滑 + 夹持端 C² 三次样条 + 五次时间律 + `gate_limits`/`gate_clearance`），`0.033 ms` / 100 航点 | 2026-12-02 Batch 2 N6 |
+| `RtLoopCore` `native_owned_branch` (N3) | `false` | C++ 原生零 GIL 急停四次柔刹/回溯与柔顺示教引擎（含 `SCHED_FIFO` 状态字与 `gil_acquires()==0` 门禁，默认关保留 Python `owned_cb_` 基准） | 2026-12-02 Batch 2 N3 |
+| `pick_and_place.container.rust_backend` (N7) | `false` | Rust `container_rim`（`inspect_in_hand_object_core`、`fit_cylinder_rim_core`、`fit_rim_locked_radius_core`），`use_rust` opt-in + fail-closed（`require_rust_container_rim`），保留 Python 逐位/1e-9 对拍基准 | 2026-12-02 Batch 3 N7 |
+| `evaluate_two_view_overlap(..., rust_backend=True)` (N8) | `false` | Rust `symmetric_nn_stats_core`（并行 `KdTree3::build` + `nn_batch`，配对原有 `trimmed_icp_rigid`）；默认关闭，缺失能力 fail-closed | 2026-12-02 Batch 3 N8 |
+| `scene_3d.persistent_map.enabled` / CLI `--scene-3d-live-map` (N9) | `false` | 多视角 Log-Odds 活体持久 3D 地图（`PyPersistentWorldMap` Python 基准 + Rust `PersistentWorldMapCore` 无 GIL 并行积分/表面保护带/惰性 3D EDT + `occ_connected_components_stats_core`）；严格只读、`S3D1` 零破坏、禁配 `--no-estop` | 20261201-02；Batch 3 N9 |
+| `OnlineTargetFuser(..., extra_latency_ms=)` | `0.0` | `continuous_obs` 曝光查表提前量校准常数（`[0, 100] ms` 校验，默认 `0.0` 逐位不变） | 20261201-02 T3 |
+| `dataset_log.stream_fps` / CLI `--dataset-stream` | `0.0` / `false` | 双视角连续流式采数与 L2 单生产者防抢帧代理（`ThreadedWristCamTap` + `EpisodeStreamSampler`，须搭配 `--dataset-log`；默认 `0.0` 不包裹 `cam`，`export_lerobot_dataset.py` 在隔离 `rebot-vla` 导出 LeRobot v3.0） | 20261202-02 |
+| `hand_servo.enabled` / CLI `tools/hand_servo_live.py` | `false` | 纯 3D 视觉腕部追手伺服与 1:1 URDF/STL 数字孪生：独立 `rebot-hand` 回环 MediaPipe 微服、`--sim-only` 静止相机零正反馈预演、HOLDING/CLOSING 夹爪写回硬拒绝；`--live` 要求双 C++ 后端、有效手眼与微服健康，任一缺失上电前 exit 2 | 20261202-03 Rev.1 |
 
 ## 5. 变更登记三件套
 

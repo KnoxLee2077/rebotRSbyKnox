@@ -65,6 +65,7 @@ class ContainerPlaceConfig:
     block_low_percentile: float = 1.0
     cavity_warn_high_frac: float = 0.25
     cavity_warn_below_rim_m: float = 0.030
+    rust_backend: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,13 @@ def _finite_number(raw: dict[str, Any], key: str, default: float) -> float:
     return out
 
 
+def _finite_bool(raw: dict[str, Any], key: str, default: bool) -> bool:
+    val = raw.get(key, default)
+    if not isinstance(val, (bool, np.bool_)):
+        raise _fail_value(key, f"must be a bool, got {val!r}")
+    return bool(val)
+
+
 def _finite_int(raw: dict[str, Any], key: str, default: int) -> int:
     val = raw.get(key, default)
     if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
@@ -206,6 +214,7 @@ def parse_container_place_config(raw: Any) -> ContainerPlaceConfig:
         block_low_percentile=_finite_number(raw_d, "block_low_percentile", ContainerPlaceConfig.block_low_percentile),
         cavity_warn_high_frac=_finite_number(raw_d, "cavity_warn_high_frac", ContainerPlaceConfig.cavity_warn_high_frac),
         cavity_warn_below_rim_m=_finite_number(raw_d, "cavity_warn_below_rim_m", ContainerPlaceConfig.cavity_warn_below_rim_m),
+        rust_backend=_finite_bool(raw_d, "rust_backend", ContainerPlaceConfig.rust_backend),
     )
 
     def require(cond: bool, key: str, msg: str) -> None:
@@ -366,6 +375,22 @@ def _validate_rim_result(points: np.ndarray, q_in: np.ndarray, center: np.ndarra
     return CylinderRimEstimate(ok=True, reason="ok", **common)
 
 
+def _rim_from_dict(d: dict[str, Any]) -> CylinderRimEstimate:
+    cxy = d["center_xy_m"]
+    return CylinderRimEstimate(
+        ok=bool(d["ok"]),
+        reason=str(d["reason"]),
+        center_xy_m=(float(cxy[0]), float(cxy[1])),
+        radius_m=float(d["radius_m"]),
+        z_rim_m=float(d["z_rim_m"]),
+        inlier_count=int(d["inlier_count"]),
+        arc_span_deg=float(d["arc_span_deg"]),
+        residual_mad_m=float(d["residual_mad_m"]),
+        cavity_high_frac=float(d["cavity_high_frac"]),
+        cavity_fill_warn=bool(d["cavity_fill_warn"]),
+    )
+
+
 def fit_cylinder_rim(
     points_base: np.ndarray,
     rough_xy_m: tuple[float, float],
@@ -374,6 +399,7 @@ def fit_cylinder_rim(
     *,
     prior_radius_m: Optional[float] = None,
     prior_height_m: Optional[float] = None,
+    use_rust: Optional[bool] = None,
 ) -> CylinderRimEstimate:
     """Stage-0 free 3-DOF rim fit ``(cx, cy, R)`` from base-frame points.
 
@@ -388,12 +414,32 @@ def fit_cylinder_rim(
     if prior_radius_m is not None:
         if not math.isfinite(float(prior_radius_m)) or float(prior_radius_m) <= 0.0:
             raise ValueError("prior_radius_m must be positive and finite when provided")
+    if prior_height_m is not None:
+        if not math.isfinite(float(prior_height_m)) or float(prior_height_m) <= 0.0:
+            raise ValueError("prior_height_m must be positive and finite when provided")
+    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
+    if rust_on:
+        from rust_core import require_rust_container_rim  # noqa: PLC0415
+
+        rc = require_rust_container_rim()
+        res = rc.fit_cylinder_rim_core(
+            np.ascontiguousarray(pts, dtype=np.float64),
+            (float(rough[0]), float(rough[1])),
+            float(table_z_m),
+            int(cfg.min_rim_inliers),
+            float(cfg.min_arc_span_deg),
+            float(cfg.max_residual_mad_m),
+            float(cfg.cavity_warn_high_frac),
+            float(cfg.cavity_warn_below_rim_m),
+            None if prior_radius_m is None else float(prior_radius_m),
+            None if prior_height_m is None else float(prior_height_m),
+        )
+        return _rim_from_dict(dict(res))
+    if prior_radius_m is not None:
         radial_window = float(prior_radius_m) + 0.040
     else:
         radial_window = 0.085
     if prior_height_m is not None:
-        if not math.isfinite(float(prior_height_m)) or float(prior_height_m) <= 0.0:
-            raise ValueError("prior_height_m must be positive and finite when provided")
         z_top = float(table_z_m) + float(prior_height_m)
     else:
         r0 = np.hypot(pts[:, 0] - rough[0], pts[:, 1] - rough[1]) if len(pts) else np.array([])
@@ -448,6 +494,8 @@ def fit_rim_locked_radius(
     fixed_radius_m: float,
     z_rim_hint_m: float,
     cfg: ContainerPlaceConfig,
+    *,
+    use_rust: Optional[bool] = None,
 ) -> CylinderRimEstimate:
     """Stage-4 locked-radius Huber/IRLS rim-centre fit.
 
@@ -460,6 +508,23 @@ def fit_rim_locked_radius(
         raise ValueError("fixed_radius_m must be finite and inside [0.015, 0.120] m")
     if not math.isfinite(float(z_rim_hint_m)):
         raise ValueError("z_rim_hint_m must be finite")
+    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
+    if rust_on:
+        from rust_core import require_rust_container_rim  # noqa: PLC0415
+
+        rc = require_rust_container_rim()
+        res = rc.fit_rim_locked_radius_core(
+            np.ascontiguousarray(pts, dtype=np.float64),
+            (float(init[0]), float(init[1])),
+            float(fixed_radius_m),
+            float(z_rim_hint_m),
+            int(cfg.min_rim_inliers),
+            float(cfg.min_arc_span_deg),
+            float(cfg.max_residual_mad_m),
+            float(cfg.cavity_warn_high_frac),
+            float(cfg.cavity_warn_below_rim_m),
+        )
+        return _rim_from_dict(dict(res))
     radius = float(fixed_radius_m)
     if len(pts) == 0:
         return _rim_failure("no_rim_band_points", center_xy_m=(float(init[0]), float(init[1])), radius_m=radius,
@@ -566,6 +631,7 @@ def inspect_in_hand_object(
     cfg: ContainerPlaceConfig,
     *,
     R_inner_m: Optional[float] = None,
+    use_rust: Optional[bool] = None,
 ) -> InHandObjectEstimate:
     """Extract the held block in TCP coordinates while subtracting finger boxes.
 
@@ -583,6 +649,39 @@ def inspect_in_hand_object(
         raise ValueError("jaw_gap_m must be a finite non-negative number")
     if R_inner_m is not None and (not math.isfinite(float(R_inner_m)) or float(R_inner_m) <= 0.0):
         raise ValueError("R_inner_m must be positive and finite when provided")
+
+    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
+    if rust_on:
+        from rust_core import require_rust_container_rim  # noqa: PLC0415
+
+        rc = require_rust_container_rim()
+        res = rc.inspect_in_hand_object_core(
+            np.ascontiguousarray(depth, dtype=np.float32),
+            np.ascontiguousarray(K_arr, dtype=np.float64),
+            np.ascontiguousarray(T, dtype=np.float64),
+            float(jaw_gap_m),
+            (float(cfg.in_hand_depth_range_m[0]), float(cfg.in_hand_depth_range_m[1])),
+            (float(cfg.finger_box_x_range_m[0]), float(cfg.finger_box_x_range_m[1])),
+            float(cfg.finger_pad_thickness_m),
+            float(cfg.finger_z_half_m),
+            float(PALM_HOUSING_BACK_X_M),
+            float(_MAX_IN_HAND_TCP_X_M),
+            int(cfg.min_in_hand_pts),
+            float(cfg.min_radial_clearance_m),
+            None if R_inner_m is None else float(R_inner_m),
+            int(_MAX_OBJECT_POINTS),
+        )
+        return InHandObjectEstimate(
+            present=bool(res["present"]),
+            reason=str(res["reason"]),
+            n_pts=int(res["n_pts"]),
+            points_tcp_m=np.asarray(res["points_tcp_m"], dtype=np.float32),
+            center_tcp_m=np.asarray(res["center_tcp_m"], dtype=np.float64),
+            protrusion_below_tcp_m=float(res["protrusion_below_tcp_m"]),
+            horiz_radius_m=float(res["horiz_radius_m"]),
+            clearance_m=float(res["clearance_m"]),
+            center_cam_m=np.asarray(res["center_cam_m"], dtype=np.float64),
+        )
 
     lo, hi = (float(cfg.in_hand_depth_range_m[0]), float(cfg.in_hand_depth_range_m[1]))
     z_m = depth.astype(np.float64) * 0.001

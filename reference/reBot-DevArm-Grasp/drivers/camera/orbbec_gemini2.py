@@ -71,9 +71,9 @@ class OrbbecGemini2(CameraDriver):
         self._align_mode: str = "sw"
         self.set_align_mode(align_mode)
         self._frame_sync: bool = bool(frame_sync)
-        # 20261130-02 T3: 默认关。现役 hand_eye.npz 在 D=0 下标定，开启会
-        # 与 ArUco PnP（drivers/camera/base.py 用 self.D）失配；仅在
-        # collect_handeye_eih.py --sdk-distortion（Stage A 重标）显式启用。
+        # 20261130-02 T3 / 2026-12-01 baseline: 默认关（仅 --sdk-distortion 显式开启）。
+        # 2026-12-01 现役 hand_eye.npz 已在 --sdk-distortion 下重标定为
+        # ARUCO+DEPTH_PLANE_J5_ZERO；运行时仍以显式 sdk_distortion 开关门控 D 来源。
         self._sdk_distortion: bool = bool(sdk_distortion)
         self._distortion_source: str = "zero"  # "sdk" | "file" | "zero"
         self._depth_filters_enabled: bool = bool(depth_filters)

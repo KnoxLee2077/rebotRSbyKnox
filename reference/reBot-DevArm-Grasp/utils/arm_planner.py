@@ -246,6 +246,8 @@ class ArmPlanner:
         self._col_enabled = bool(cc.get("enabled", False))
         self._col_bracket = cc.get("camera_bracket")          # None = UNMEASURED
         self._col_step_deg = float(cc.get("sample_step_deg", 1.0))
+        self._col_use_cpp = bool(cc.get("cpp_collision", False))
+        self._col_cpp_core: Any = None
         self._cm = None           # CollisionModel once built
         self._col_robot = None    # RobotModel behind it
         self._col_error: Optional[str] = None
@@ -563,11 +565,64 @@ class ArmPlanner:
                         hits.append(f"{name}<->{gn}")
         return hits
 
+    @staticmethod
+    def _scene_to_cpp_specs(scene: Any) -> list[dict[str, Any]]:
+        """Convert rs_kinematics.Scene objects to C++ Coal collision specs (fail-closed)."""
+        if scene is None:
+            return []
+        specs: list[dict[str, Any]] = []
+        for name, obj, T in getattr(scene, "objects", ()):
+            T_mat = np.asarray(T, dtype=np.float64)
+            if T_mat.shape != (4, 4) or not np.all(np.isfinite(T_mat)):
+                raise ValueError(f"scene object {name!r} transform must be finite 4x4")
+            if hasattr(obj, "halfSide"):
+                half = np.asarray(obj.halfSide, dtype=np.float64)
+                if half.shape != (3,) or np.any(half <= 0) or not np.all(np.isfinite(half)):
+                    raise ValueError(f"scene box {name!r} has invalid halfSide")
+                specs.append({"name": str(name), "kind": "box", "size_m": 2.0 * half, "T": T_mat})
+            elif hasattr(obj, "radius"):
+                rad = float(obj.radius)
+                if not math.isfinite(rad) or rad <= 0.0:
+                    raise ValueError(f"scene sphere {name!r} has invalid radius {rad!r}")
+                specs.append({"name": str(name), "kind": "sphere", "radius": rad, "T": T_mat})
+            else:
+                raise ValueError(f"unsupported FCL scene object type for {name!r}: {type(obj).__name__}")
+        return specs
+
+    def _ensure_cpp_collision_model(self) -> Any:
+        """Lazily build and cache C++ IkPlannerCore with Pinocchio+Coal collision geometry."""
+        if self._col_cpp_core is not None:
+            return self._col_cpp_core
+        from utils import cpp_backend as _cppb
+        if not _cppb.is_available() or not _cppb.planner_has("check_collision_traj_batch"):
+            raise RuntimeError(
+                "cpp_collision=True requested, but cpp_core._rebot_cpp_core lacks "
+                "check_collision_traj_batch (rebuild cpp_core; fail-closed)"
+            )
+        from cpp_core import _rebot_cpp_core as C
+        from reBotArm_control_py.kinematics.robot_model import get_end_effector_frame
+        try:
+            from .rs_kinematics.model import resolve_urdf
+        except ImportError:  # pragma: no cover - flat import inside utils/
+            from rs_kinematics.model import resolve_urdf
+
+        urdf_path, pkg_dirs, _ = resolve_urdf(getattr(self, "_model_path", None) or None)
+        core = C.IkPlannerCore(str(urdf_path), str(get_end_effector_frame()), self.n, {}, 0.0)
+        bracket_spec = dict(self._col_bracket) if self._col_bracket else None
+        core.init_collision_model(
+            list(pkg_dirs),
+            np.array([0.04, 0.04], dtype=np.float64),
+            bracket_spec,
+        )
+        self._col_cpp_core = core
+        return core
+
     def check_collision_traj(self, pts: np.ndarray, scene: Any,
                              block_mode: str = "none",
                              step_deg: Optional[float] = None,
                              *, fail_on_unchecked: bool = False,
-                             interpolate: bool = False) -> tuple[bool, dict[str, Any]]:
+                             interpolate: bool = False,
+                             use_cpp: Optional[bool] = None) -> tuple[bool, dict[str, Any]]:
         """Mesh-collision gate over a generated trajectory.
 
         Backward-compatible default: sample every config within ~step_deg of
@@ -576,12 +631,29 @@ class ArmPlanner:
         the path and then checks every densified sample, closing the sparse-
         endpoint gap; ``fail_on_unchecked=True`` makes disabled/missing/
         incomplete collision geometry an explicit failure instead of an
-        unchecked pass."""
+        unchecked pass. ``use_cpp=True`` (or ``collision_cfg['cpp_collision']=True``)
+        dispatches the trajectory sweep to C++ ``IkPlannerCore.check_collision_traj_batch``.
+        """
+        want_cpp = self._col_use_cpp if use_cpp is None else bool(use_cpp)
         info: dict[str, Any] = {"checked": 0, "hits": []}
         if not self._col_enabled:
             info["skipped"] = "collision check disabled"
             info["unchecked"] = True
             return (False, info) if fail_on_unchecked else (True, info)
+        if want_cpp:
+            pts_arr = np.asarray(pts, dtype=np.float64)
+            if pts_arr.ndim != 2 or len(pts_arr) == 0 or not np.all(np.isfinite(pts_arr)):
+                raise ValueError("collision trajectory must be a finite (N, nq) array")
+            core = self._ensure_cpp_collision_model()
+            if fail_on_unchecked and core.collision_missing_geometry:
+                info["skipped"] = "incomplete collision geometry: wrist camera + bracket geometry not in URDF"
+                info["unchecked"] = True
+                return False, info
+            step_deg_val = self._col_step_deg if step_deg is None else float(step_deg)
+            scene_specs = self._scene_to_cpp_specs(scene)
+            return core.check_collision_traj_batch(
+                pts_arr, scene_specs, block_mode, step_deg_val, bool(interpolate),
+            )
         if not self._ensure_collision_model():
             info["skipped"] = self._col_error
             info["unchecked"] = True
@@ -771,27 +843,6 @@ class ArmPlanner:
             return None, info
         info.update(method="joint_fallback", duration_s=len(pts) * self.lim.dt)
         return pts, info
-
-    def retime(self, pts: np.ndarray, vel: float, acc: float) -> np.ndarray:
-        """Re-time a geometric joint path with a minimum-jerk profile over its
-        joint-space arc length (starts and ends at rest) — used for abort
-        retreats that begin mid-path."""
-        pts = np.asarray(pts, dtype=np.float64)
-        if len(pts) < 2:
-            return pts.copy()
-        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        s = np.concatenate([[0.0], np.cumsum(seg)])
-        L = float(s[-1])
-        if L < 1e-9:
-            return pts[[0, -1]].copy()
-        T = max(self.lim.min_segment_s * 0.5, 1.875 * L / vel, math.sqrt(5.774 * L / acc))
-        n = max(2, int(math.ceil(T / self.lim.dt)) + 1)
-        tau = np.linspace(0.0, 1.0, n)
-        sig = L * (10 * tau ** 3 - 15 * tau ** 4 + 6 * tau ** 5)
-        out = np.empty((n, pts.shape[1]))
-        for j in range(pts.shape[1]):
-            out[:, j] = np.interp(sig, s, pts[:, j])
-        return out
 
     # -- verification -----------------------------------------------------
     def verify(self, pts: np.ndarray, *, finger_clear: Optional[float] = None,

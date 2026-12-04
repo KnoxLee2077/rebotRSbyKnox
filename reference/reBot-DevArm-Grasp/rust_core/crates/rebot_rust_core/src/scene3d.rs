@@ -4,14 +4,14 @@
 //! f32 bit-exact or <=1 ULP. libm calls (cos/sin/hypot/sqrt) match CPython's
 //! math module; np.rint -> f64::round_ties_even.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
+use numpy::{ndarray::Array2, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
 pub const ABI_VERSION: u32 = 1;
-pub const API_VERSION: &str = "rebot_rust_core/0.2.0";
+pub const API_VERSION: &str = "rebot_rust_core/0.3.0";
 
 pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -2410,6 +2410,324 @@ pub(crate) fn nbv_visibility_gain_batch(
         })
     });
     Ok(PyArray1::from_vec(py, counts).into())
+}
+
+// ---------------------------------------------------------------------------
+// N8: symmetric_nn_stats_core — parallel KD-tree mutual NN 3D/XY/Z residuals
+// ---------------------------------------------------------------------------
+
+fn uniform_downsample_pts3(pts: &[f64], max_n: usize) -> Vec<f64> {
+    let n = pts.len() / 3;
+    if max_n == 0 || n <= max_n {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_n * 3);
+    if max_n == 1 {
+        out.extend_from_slice(&pts[0..3]);
+        return out;
+    }
+    let step = ((n - 1) as f64) / ((max_n - 1) as f64);
+    for i in 0..max_n {
+        let idx = if i + 1 == max_n {
+            n - 1
+        } else {
+            ((i as f64) * step).floor() as usize
+        };
+        out.extend_from_slice(&pts[idx * 3..idx * 3 + 3]);
+    }
+    out
+}
+
+#[pyfunction]
+#[pyo3(signature = (pts1, pts2, max_pts=8000, max_dist_m=0.050))]
+pub(crate) fn symmetric_nn_stats_core(
+    py: Python<'_>,
+    pts1: PyReadonlyArray2<'_, f64>,
+    pts2: PyReadonlyArray2<'_, f64>,
+    max_pts: usize,
+    max_dist_m: f64,
+) -> PyResult<Py<PyDict>> {
+    let a1 = pts1.as_array();
+    let a2 = pts2.as_array();
+    if a1.ndim() != 2 || a1.shape()[1] != 3 || a2.ndim() != 2 || a2.shape()[1] != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "pts1 and pts2 must have shape (N, 3)",
+        ));
+    }
+    if !max_dist_m.is_finite() || max_dist_m <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "max_dist_m must be finite and > 0",
+        ));
+    }
+    let s1 = a1.as_standard_layout();
+    let s2 = a2.as_standard_layout();
+    let v1: Vec<f64> = s1.iter().copied().collect();
+    let v2: Vec<f64> = s2.iter().copied().collect();
+    if v1.iter().any(|x| !x.is_finite()) || v2.iter().any(|x| !x.is_finite()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "pts1 and pts2 must contain finite coordinates",
+        ));
+    }
+
+    let stats = py.detach(|| -> Option<(usize, [f64; 7])> {
+        let p1 = uniform_downsample_pts3(&v1, max_pts);
+        let p2 = uniform_downsample_pts3(&v2, max_pts);
+        let n1 = p1.len() / 3;
+        let n2 = p2.len() / 3;
+        if n1 < 20 || n2 < 20 {
+            return Some((0, [0.0; 7]));
+        }
+        let (t1, t2) = pool().install(|| rayon::join(|| KdTree3::build(&p1), || KdTree3::build(&p2)));
+        let ((d12, i12), (d21, i21)) = pool().install(|| {
+            rayon::join(
+                || nn_batch(&t2, &p1, max_dist_m),
+                || nn_batch(&t1, &p2, max_dist_m),
+            )
+        });
+        let c12 = d12.iter().zip(i12.iter()).filter(|(&d, &i)| d.is_finite() && i < n2).count();
+        let c21 = d21.iter().zip(i21.iter()).filter(|(&d, &i)| d.is_finite() && i < n1).count();
+        let n_ov = c12.min(c21);
+        if c12 < 20 || c21 < 20 {
+            return Some((n_ov, [f64::NAN; 7]));
+        }
+        let tot = c12 + c21;
+        let mut d3 = Vec::with_capacity(tot);
+        let mut dxy = Vec::with_capacity(tot);
+        let mut dz = Vec::with_capacity(tot);
+        let mut sq_sum = 0.0f64;
+        for j in 0..n1 {
+            if d12[j].is_finite() && i12[j] < n2 {
+                let k = i12[j];
+                let vx = (p2[k * 3] - p1[j * 3]) * 1000.0;
+                let vy = (p2[k * 3 + 1] - p1[j * 3 + 1]) * 1000.0;
+                let vz = (p2[k * 3 + 2] - p1[j * 3 + 2]) * 1000.0;
+                let norm2 = vx * vx + vy * vy + vz * vz;
+                d3.push(norm2.sqrt());
+                dxy.push(vx.hypot(vy));
+                dz.push(vz.abs());
+                sq_sum += norm2;
+            }
+        }
+        for j in 0..n2 {
+            if d21[j].is_finite() && i21[j] < n1 {
+                let k = i21[j];
+                let vx = (p1[k * 3] - p2[j * 3]) * 1000.0;
+                let vy = (p1[k * 3 + 1] - p2[j * 3 + 1]) * 1000.0;
+                let vz = (p1[k * 3 + 2] - p2[j * 3 + 2]) * 1000.0;
+                let norm2 = vx * vx + vy * vy + vz * vz;
+                d3.push(norm2.sqrt());
+                dxy.push(vx.hypot(vy));
+                dz.push(vz.abs());
+                sq_sum += norm2;
+            }
+        }
+        let med3 = median_1d(&d3);
+        let p90_3 = percentile_dist(&d3, 90.0);
+        let rms3 = (sq_sum / (tot as f64)).sqrt();
+        let med_xy = median_1d(&dxy);
+        let p90_xy = percentile_dist(&dxy, 90.0);
+        let med_z = median_1d(&dz);
+        let p90_z = percentile_dist(&dz, 90.0);
+        Some((n_ov, [med3, p90_3, rms3, med_xy, p90_xy, med_z, p90_z]))
+    });
+
+    let out = PyDict::new(py);
+    let (n_ov, vals) = stats.unwrap_or((0, [f64::NAN; 7]));
+    out.set_item("n_overlap", n_ov)?;
+    if n_ov >= 20 && vals[0].is_finite() {
+        out.set_item("median_3d_mm", vals[0])?;
+        out.set_item("p90_3d_mm", vals[1])?;
+        out.set_item("rms_3d_mm", vals[2])?;
+        out.set_item("median_xy_mm", vals[3])?;
+        out.set_item("p90_xy_mm", vals[4])?;
+        out.set_item("median_z_mm", vals[5])?;
+        out.set_item("p90_z_mm", vals[6])?;
+    }
+    Ok(out.into())
+}
+
+// ---------------------------------------------------------------------------
+// N9 helper: occ_connected_components_stats_core — 8-CC + per-blob voxel counts
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (occ, min_voxels))]
+pub(crate) fn occ_connected_components_stats_core(
+    py: Python<'_>,
+    occ: PyReadonlyArray3<'_, bool>,
+    min_voxels: usize,
+) -> PyResult<Py<PyDict>> {
+    let oa = occ.as_array();
+    let (nx, ny, nz) = (oa.shape()[0], oa.shape()[1], oa.shape()[2]);
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("occ must be non-empty"));
+    }
+    let o_std = oa.as_standard_layout();
+    let o_slice = o_std.as_slice().unwrap();
+
+    let (labels, blob_vox, blob_bounds) = py.detach(|| {
+        let nxy = nx * ny;
+        let mut fg_xy = vec![false; nxy];
+        let mut col_cnt = vec![0usize; nxy];
+        let mut col_zmin = vec![nz; nxy];
+        let mut col_zmax = vec![0usize; nxy];
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let xy = ix * ny + iy;
+                let base = xy * nz;
+                let mut cnt = 0usize;
+                let mut zmin = nz;
+                let mut zmax = 0usize;
+                for iz in 0..nz {
+                    if o_slice[base + iz] {
+                        cnt += 1;
+                        if iz < zmin {
+                            zmin = iz;
+                        }
+                        if iz > zmax {
+                            zmax = iz;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    fg_xy[xy] = true;
+                    col_cnt[xy] = cnt;
+                    col_zmin[xy] = zmin;
+                    col_zmax[xy] = zmax;
+                }
+            }
+        }
+
+        // Two-pass 8-connected components on fg_xy (nx, ny)
+        let mut raw_lab = vec![0u32; nxy];
+        let mut parent: Vec<u32> = vec![0];
+        let find = |par: &mut Vec<u32>, mut x: u32| -> u32 {
+            while par[x as usize] != x {
+                let p = par[x as usize];
+                par[x as usize] = par[p as usize];
+                x = par[x as usize];
+            }
+            x
+        };
+        let unite = |par: &mut Vec<u32>, a: u32, b: u32| {
+            let ra = find(par, a);
+            let rb = find(par, b);
+            if ra < rb {
+                par[rb as usize] = ra;
+            } else if rb < ra {
+                par[ra as usize] = rb;
+            }
+        };
+
+        let mut next_id = 1u32;
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let xy = ix * ny + iy;
+                if !fg_xy[xy] {
+                    continue;
+                }
+                let mut nbrs = [0u32; 4];
+                let mut nn = 0usize;
+                if ix > 0 && iy > 0 {
+                    let l = raw_lab[(ix - 1) * ny + (iy - 1)];
+                    if l > 0 {
+                        nbrs[nn] = l;
+                        nn += 1;
+                    }
+                }
+                if ix > 0 {
+                    let l = raw_lab[(ix - 1) * ny + iy];
+                    if l > 0 {
+                        nbrs[nn] = l;
+                        nn += 1;
+                    }
+                }
+                if ix > 0 && iy + 1 < ny {
+                    let l = raw_lab[(ix - 1) * ny + (iy + 1)];
+                    if l > 0 {
+                        nbrs[nn] = l;
+                        nn += 1;
+                    }
+                }
+                if iy > 0 {
+                    let l = raw_lab[ix * ny + (iy - 1)];
+                    if l > 0 {
+                        nbrs[nn] = l;
+                        nn += 1;
+                    }
+                }
+                if nn == 0 {
+                    let id = next_id;
+                    next_id += 1;
+                    parent.push(id);
+                    raw_lab[xy] = id;
+                } else {
+                    let mut root = find(&mut parent, nbrs[0]);
+                    for &k in &nbrs[1..nn] {
+                        unite(&mut parent, root, k);
+                        root = find(&mut parent, root);
+                    }
+                    raw_lab[xy] = root;
+                }
+            }
+        }
+
+        let num_raw = next_id as usize;
+        let mut root_vox = vec![0usize; num_raw];
+        let mut root_bounds = vec![[nx, ny, nz, 0usize, 0usize, 0usize]; num_raw];
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let xy = ix * ny + iy;
+                if raw_lab[xy] == 0 {
+                    continue;
+                }
+                let r = find(&mut parent, raw_lab[xy]) as usize;
+                raw_lab[xy] = r as u32;
+                root_vox[r] += col_cnt[xy];
+                let b = &mut root_bounds[r];
+                b[0] = b[0].min(ix);
+                b[1] = b[1].min(iy);
+                b[2] = b[2].min(col_zmin[xy]);
+                b[3] = b[3].max(ix);
+                b[4] = b[4].max(iy);
+                b[5] = b[5].max(col_zmax[xy]);
+            }
+        }
+
+        let mut remap = vec![0i32; num_raw];
+        let mut kept_vox = Vec::new();
+        let mut kept_bounds: Vec<[usize; 6]> = Vec::new();
+        for r in 1..num_raw {
+            if root_vox[r] >= min_voxels {
+                kept_vox.push(root_vox[r] as i64);
+                kept_bounds.push(root_bounds[r]);
+                remap[r] = kept_vox.len() as i32;
+            }
+        }
+        let mut out_lab = vec![0i32; nxy];
+        for i in 0..nxy {
+            let r = raw_lab[i] as usize;
+            if r > 0 {
+                out_lab[i] = remap[r];
+            }
+        }
+        (out_lab, kept_vox, kept_bounds)
+    });
+
+    let out = PyDict::new(py);
+    let lab_arr = Array2::from_shape_vec((nx, ny), labels)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("label reshape failed"))?;
+    let nb = blob_bounds.len();
+    let bounds_flat: Vec<i64> = blob_bounds
+        .into_iter()
+        .flat_map(|b| b.into_iter().map(|x| x as i64))
+        .collect();
+    let bounds_arr = Array2::from_shape_vec((nb, 6), bounds_flat)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("bounds reshape failed"))?;
+    out.set_item("labels", PyArray2::from_owned_array(py, lab_arr))?;
+    out.set_item("n_voxels", PyArray1::from_vec(py, blob_vox))?;
+    out.set_item("bounds_ixyz", PyArray2::from_owned_array(py, bounds_arr))?;
+    Ok(out.into())
 }
 
 #[cfg(test)]

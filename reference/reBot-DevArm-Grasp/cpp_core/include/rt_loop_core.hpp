@@ -51,6 +51,8 @@ namespace rebot {
 struct RtMotorState {
   bool has_value{false};
   float pos{0}, vel{0}, torq{0};
+  uint8_t status_code{0};
+  float t_mos{0.0f};
 };
 
 // What the loop needs from the CAN layer. `i` is the joint index
@@ -153,6 +155,9 @@ class MockMotorAbi {
   // ---- test instrumentation ----
   void set_state(int i, double pos, double vel, double torq, bool has_value);
   void set_fault(int i, int status_code);
+  void set_t_mos(int i, float t_mos);
+  void set_sdo_override(int i, bool enabled, float val);
+  void set_freeze_plant(bool freeze);
   void set_plant(int i, double stiffness, double damping, double mass);
   void tick_plant(double dt);              // integrate the 2nd-order plant
   int sent_count(int i) const;
@@ -431,6 +436,9 @@ enum RtEventType : int {
   EV_MONITOR_FIRE = 0,   // payload: joint, viol_deg, meas_deg, err_deg, kind
   EV_ES_RECORD = 1,      // payload: t + 6 cmd values
   EV_GRIPPER_TICK = 2,   // latest-wins slot, payload: dt
+  EV_ESTOP_FROZEN = 3,   // native estop freeze captured: v[0..5]=q_hold, v[6]=Tr, v[7]=vmax
+  EV_ESTOP_DONE = 4,     // native estop finished retrace: v[0..5]=q_end
+  EV_TEACH_EVENT = 5,    // v[0]=code (1=active, 2=stiffen_done, 3=finish, 4=abort), v[1..6]=q
 };
 
 struct RtEvent {
@@ -500,6 +508,59 @@ struct RtLoopConfig {
   double mon_track_err_rad = 0.2094, mon_track_hold_s = 0.25;
   double mon_limit_overshoot_rad = 0.0698, mon_active_tail_s = 0.6;
   Eigen::VectorXd lo, hi;          // joint limits (n)
+  // N3: zero-GIL native estop/teach engine switch (default OFF).
+  bool native_owned_branch = false;
+  struct RtEstopConfig {
+    double freeze_decel_rad_s2 = 20.0;
+    double freeze_max_ramp_s = 0.08;
+    double pause_ramp_s = 0.15;
+    double resume_ramp_s = 0.5;
+    double retrace_dt = 0.01;
+  } estop;
+};
+
+struct RtTeachConfig {
+  int n = 6;
+  Eigen::VectorXd hold_kp;
+  Eigen::VectorXd hold_kd;
+  Eigen::VectorXd comp_kp;
+  Eigen::VectorXd comp_kd;
+  std::array<bool, 6> mask{true, true, true, true, true, true};
+  Eigen::VectorXd tau_scale;
+  Eigen::VectorXd joint_lo;
+  Eigen::VectorXd joint_hi;
+  double ki = 1.0;
+  double integral_limit = 0.3;
+  double transition_duration = 0.5;
+  double lin_release = 0.04;
+  double ang_release = 0.08;
+  double lin_lock = 0.02;
+  double ang_lock = 0.04;
+  double lock_settle_s = 0.15;
+  double vel_filter_tau = 0.03;
+  double max_valid_sample_dt = 0.1;
+  double integral_clamp_dt = 0.02;
+  double overspeed_rad_s = 2.0943951023931953;  // 120 deg/s
+  double overspeed_sustain_s = 0.05;
+  bool always_follow = false;
+  int deep_check_period_ticks = 0;  // <=0 disables SDO check
+};
+
+enum NativeEstopState : int {
+  ES_IDLE = 0,
+  ES_PENDING = 1,
+  ES_FREEZE = 2,
+  ES_HOLD = 3,
+  ES_RETRACE = 4,
+  ES_DONE = 5,
+  ES_FAILED = 6,
+};
+
+enum NativeTeachState : int {
+  TEACH_OFF = 0,
+  TEACH_SOFTEN = 1,
+  TEACH_ACTIVE = 2,
+  TEACH_STIFFEN = 3,
 };
 
 class RtLoopCore {
@@ -532,7 +593,49 @@ class RtLoopCore {
     fade_.store(1.0);
     estop_active_.store(true);
     estop_latched_.store(true);
+    if (cfg_.native_owned_branch) on_native_estop_triggered();
   }
+
+  // --- N3 zero-GIL native estop / teach controls -------------------------
+  bool native_owned_branch() const { return cfg_.native_owned_branch; }
+  uint64_t gil_acquires() const { return gil_acquires_.load(); }
+  bool rt_sched_applied() const { return rt_sched_applied_.load(); }
+  int rt_sched_errno() const { return rt_sched_errno_.load(); }
+
+  void load_estop_retrace(const Eigen::MatrixXd& Q, bool ok);
+  void set_estop_paused(bool paused) { es_paused_.store(paused); }
+  void force_finish_estop() { es_force_finish_.store(true); }
+  void release_native_estop();
+  void forget_native_velocity();
+
+  int estop_state() const { return es_state_.load(); }
+  bool estop_paused() const { return es_paused_.load(); }
+  Eigen::VectorXd estop_q_hold() const { return es_q_hold_; }
+  Eigen::VectorXd estop_q_out() const { return es_q_out_; }
+  Eigen::VectorXd estop_qd_out() const { return es_qd_out_; }
+  Eigen::VectorXd estop_qdd_out() const { return es_qdd_out_; }
+  Eigen::VectorXd estop_q_end() const { return es_q_end_; }
+  Eigen::VectorXd estop_v0() const { return es_v0_; }
+  double estop_T_ramp() const { return es_T_ramp_; }
+  double estop_progress() const;
+
+  void configure_native_teach(const RtTeachConfig& cfg);
+  bool native_teach_begin();
+  void native_teach_stiffen();
+  int native_teach_finish();  // 0=accepted, 1=inactive, 2=not_locked
+  void native_teach_abort(int code = 1);
+  int teach_state() const { return teach_state_.load(); }
+  bool teach_following() const { return tl_following_.load(); }
+  bool teach_temp_warn() const { return tl_temp_warn_.load(); }
+  bool teach_limit_warn() const { return tl_limit_warn_.load(); }
+  int teach_abort_code() const { return tl_abort_code_.load(); }
+  std::optional<Eigen::VectorXd> teach_q_taught() const;
+  std::optional<Eigen::VectorXd> teach_q_stiff() const;
+  Eigen::VectorXd teach_q_freeze() const { return tl_q_freeze_; }
+  Eigen::VectorXd teach_last_cmd() const { return tl_last_cmd_; }
+
+  // Deterministic offline tick step (refuses while run_loop() is active).
+  void step_once_for_test(double now);
 
   // --- python callbacks (registered once, called under GIL) ---
   // owned-branch tick: the python estop/teach branch (full python tick).
@@ -605,6 +708,11 @@ class RtLoopCore {
  private:
   void tick(double now);
   void tick_normal(double now, double q_meas[6], bool meas_ok);
+  void on_native_estop_triggered();
+  bool native_teach_wants_arm() const;
+  void push_es_ring(double now, const double* q_src);
+  void tick_native_estop(double now, double q_meas[6], bool meas_ok);
+  void tick_native_teach(double now);
   void record_q_meas(double now, const double q_meas[6], bool meas_ok);
   void monitor_tick(double now, const RtStream::Desc& sd,
                     const double q_meas[6], bool meas_ok);
@@ -663,6 +771,69 @@ class RtLoopCore {
   float v_meas_[6]{}, tau_meas_[6]{};
   bool meas_ok_[6]{};
   double tau_extra0_ = 0.0;
+
+  // SCHED_FIFO & GIL counters
+  std::atomic<uint64_t> gil_acquires_{0};
+  std::atomic<bool> rt_sched_applied_{false};
+  std::atomic<int> rt_sched_errno_{0};
+
+  // N3 Native E-stop engine state
+  struct EsRingSlot {
+    double t = 0.0;
+    double q[6]{};
+  };
+  std::array<EsRingSlot, 64> es_ring_{};
+  size_t es_ring_head_ = 0;
+  size_t es_ring_count_ = 0;
+  double es_last_sent_[6]{};
+  bool es_has_last_sent_ = false;
+  std::atomic<bool> es_ring_reset_req_{false};
+  std::atomic<bool> estop_after_teach_{false};
+
+  std::atomic<int> es_state_{ES_IDLE};
+  std::atomic<bool> es_plan_ready_{false};
+  std::atomic<bool> es_plan_ok_{false};
+  std::atomic<bool> es_paused_{false};
+  std::atomic<bool> es_force_finish_{false};
+  Eigen::MatrixXd es_retrace_bufs_[2];
+  std::atomic<int> es_retrace_idx_{-1};
+  int es_retrace_wr_ = 0;
+
+  Eigen::VectorXd es_q0_, es_v0_, es_q_hold_, es_q_end_;
+  Eigen::VectorXd es_q_out_, es_qd_out_, es_qdd_out_;
+  double es_t0_ = 0.0, es_T_ramp_ = 0.0;
+  double es_ts_ = 0.0, es_scale_ = 1.0, es_last_tick_ = -1.0;
+
+  // N3 Native Teach engine state
+  RtTeachConfig tl_cfg_;
+  bool tl_configured_ = false;
+  std::atomic<int> teach_state_{TEACH_OFF};
+  std::atomic<bool> tl_pend_begin_{false};
+  std::atomic<bool> tl_pend_stiffen_{false};
+  std::atomic<bool> tl_pend_finish_{false};
+  std::atomic<int> tl_pend_abort_code_{0};
+  std::atomic<bool> tl_following_{false};
+  std::atomic<bool> tl_temp_warn_{false};
+  std::atomic<bool> tl_limit_warn_{false};
+  std::atomic<int> tl_abort_code_{0};
+
+  double tl_t_begin_ = 0.0, tl_t_stiffen_ = 0.0;
+  Eigen::VectorXd tl_q_hold_, tl_masked_hold_, tl_q_freeze_;
+  Eigen::VectorXd tl_kp_trig_, tl_kd_trig_, tl_kp_now_, tl_kd_now_;
+  Eigen::VectorXd tl_integral_freeze_, tl_integral_, tl_q_target_;
+  Eigen::VectorXd tl_last_valid_q_, tl_prev_snap_q_, tl_q_prev_, tl_qd_filt_;
+  Eigen::VectorXd tl_q_taught_, tl_q_stiff_, tl_last_cmd_;
+  bool tl_has_last_valid_ = false, tl_has_prev_snap_ = false, tl_has_q_prev_ = false;
+  bool tl_has_q_taught_ = false, tl_has_q_stiff_ = false;
+  double tl_sample_t_prev_ = -1.0, tl_last_tick_t_ = -1.0;
+  double tl_bit_frozen_since_ = -1.0, tl_overspeed_since_ = -1.0;
+  double tl_quiet_since_ = -1.0;
+  int tl_tick_index_ = 0;
+
+  // Actual commanded target per tick (used by trace when native estop/teach active)
+  double native_trace_q_[6]{};
+  double native_trace_qd_[6]{};
+  bool native_trace_active_ = false;
 };
 
 }  // namespace rebot

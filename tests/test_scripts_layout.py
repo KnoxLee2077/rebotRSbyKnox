@@ -25,15 +25,16 @@ CALIB = {
     "cam_gil_probe.py", "estop_hotkey.py", "gemini305_hw_probe.py",
     "measure_gripper_limit.py", "scan_object_360.py", "sdo_latency_probe.py",
     "table_span_measure.py", "tcp_touch_calib.py", "tcp_touch_marker.py",
-    "two_view_overlap.py", "verify_handeye.py",
+    "two_view_overlap.py", "verify_handeye.py", "teleop_map_calib.py",
 }
 ANALYSIS = {
-    "container_rim_offline_check.py", "continuous_obs_report.py", "friction_identify.py",
+    "container_rim_offline_check.py", "continuous_obs_report.py", "export_lerobot_dataset.py", "friction_identify.py",
+    "generate_placement_plan.py",
     "motion_trace_report.py", "offline_candidate_check.py", "payload_gravity_fit.py",
     "phase4_direct_gate_audit.py", "place_path_shadow_audit.py", "place_session_report.py",
     "profile_cpp_candidates.py", "reach_tilt_sweep.py",
     "scene_3d_nbv.py", "scene_3d_nbv_live.py", "scene_3d_offline_viewer.py", "teach_bias_analysis.py", "teach_report.py",
-    "vlm_grasp_advisor_eval.py", "z_track_stats.py",
+    "vlm_grasp_advisor_eval.py", "z_track_stats.py", "smolvla_ablation_report.py",
 }
 CHECKS = {
     "attitude_feasibility_offline_check.py", "estop_offline_check.py",
@@ -148,7 +149,7 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 13, "analysis": 18,
+                             {"calib": 14, "analysis": 21,
                               "checks": 23}[d])
 
     def test_all_moved_compile(self):

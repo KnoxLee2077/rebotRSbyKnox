@@ -1,0 +1,408 @@
+"""L4 orchestration for 30 Hz handoff_grasp teleop data collection."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+try:
+    from .dataset_recorder import DatasetRecorder, read_gripper_telemetry
+    from .hand_servo_core import HandServoConfig, apply_j1_deadzone, plan_hand_servo_quintic_chunk
+    from .teleop_bridge import BridgeOutput, JointMapCalibration, TeleopConfig, parse_teleop_config
+except ImportError:  # pragma: no cover
+    from dataset_recorder import DatasetRecorder, read_gripper_telemetry
+    from hand_servo_core import HandServoConfig, apply_j1_deadzone, plan_hand_servo_quintic_chunk
+    from teleop_bridge import BridgeOutput, JointMapCalibration, TeleopConfig, parse_teleop_config
+
+
+class StartupGateError(RuntimeError):
+    """Raised for fail-closed teleop startup validation failures."""
+
+
+def _find_key(obj: Any, key: str) -> Any:
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def validate_teleop_startup(
+    cfg: dict[str, Any],
+    *,
+    live: bool,
+    no_estop: bool = False,
+    sim_only: bool = False,
+    project_root: Path | str,
+    require_trace: bool = False,
+    grasp_driver: Any = None,
+) -> list[str]:
+    """Pre-power fail-closed gate.  Returns ordered error strings."""
+    errors: list[str] = []
+    if live and no_estop:
+        errors.append("--live and --no-estop are mutually exclusive")
+    if live and sim_only:
+        errors.append("--live and --sim-only are mutually exclusive")
+    estop_cfg = (cfg.get("estop") or {}) if isinstance(cfg, dict) else {}
+    if live and (no_estop or estop_cfg.get("enabled", True) is False):
+        errors.append("live teleop requires estop.enabled=true")
+    rs = (((cfg.get("robot") or {}).get("rest_settle") or {}) if isinstance(cfg, dict) else {})
+    if rs.get("allow_unfolded_poweroff", False) is True:
+        errors.append("robot.rest_settle.allow_unfolded_poweroff=true is forbidden")
+    teleop_raw = cfg.get("teleop") if isinstance(cfg, dict) else {}
+    try:
+        tc = TeleopConfig(**{})  # validates defaults structurally
+        raw = dict(teleop_raw or {})
+        tc = parse_teleop_config(raw)
+    except Exception as exc:
+        errors.append(f"invalid teleop config: {exc}")
+        tc = None
+    if tc is not None:
+        mp = Path(tc.map_path)
+        if not mp.is_absolute():
+            mp = Path(project_root) / mp
+        if live and not mp.is_file():
+            errors.append(f"leader map missing: {mp}")
+        elif mp.is_file():
+            try:
+                JointMapCalibration.load(mp)
+            except Exception as exc:
+                errors.append(f"leader map invalid: {exc}")
+    if live:
+        try:
+            import motorbridge_smart_servo  # noqa: F401
+        except Exception:
+            errors.append("motorbridge_smart_servo missing in rebot environment")
+        try:
+            st = Path("/sys/class/net/can0/operstate").read_text().strip()
+            if st not in ("up", "unknown"):
+                errors.append(f"can0 is not UP (operstate={st})")
+        except Exception:
+            errors.append("can0 interface is missing")
+    if require_trace and grasp_driver is not None and getattr(grasp_driver, "_trace", None) is None:
+        errors.append("500 Hz RtMotionTrace is required but grasp_driver._trace is None")
+    return errors
+
+
+class TeleopCollectSession:
+    """Small injectable execution/record orchestrator used by tools/teleop_collect.
+
+    ``stream`` is the already-running RtStreamFacade-like object; ``ik`` needs
+    ``lo/hi/fk_tcp``.  Camera preprocessing is deliberately the same L2 helper
+    consumed by the LeRobot exporter.
+    """
+
+    def __init__(
+        self,
+        *,
+        bridge: Any,
+        recorder: DatasetRecorder,
+        stream: Any,
+        grasp_driver: Any,
+        ik: Any,
+        teleop_cfg: TeleopConfig,
+        hand_cfg: Optional[HandServoConfig] = None,
+        max_joint_vel: Optional[Sequence[float]] = None,
+        max_joint_acc_vec: Optional[Sequence[float]] = None,
+        wrist_target_wh: Optional[tuple[int, int]] = (320, 240),
+        global_target_wh: Optional[tuple[int, int]] = None,
+        wrist_crop_mode: str = "center",
+        global_crop_mode: str = "roi",
+        wrist_roi: Optional[tuple[float, float, float, float]] = None,
+        global_roi: Optional[tuple[float, float, float, float]] = (0.15, 0.20, 0.85, 0.90),
+        lookup_q_fn: Optional[Any] = None,
+    ) -> None:
+        self.bridge = bridge
+        self.recorder = recorder
+        self.stream = stream
+        self.grasp_driver = grasp_driver
+        self.ik = ik
+        self.tcfg = teleop_cfg
+        self.hcfg = hand_cfg or HandServoConfig()
+        self.max_joint_vel = list(max_joint_vel or [0.9, 0.9, 0.9, 1.5, 1.5, 1.5])
+        self.max_joint_acc_vec = list(max_joint_acc_vec or [4.0] * 6)
+        self.wrist_target_wh = wrist_target_wh
+        self.global_target_wh = global_target_wh
+        self.wrist_crop_mode = wrist_crop_mode
+        self.global_crop_mode = global_crop_mode
+        self.wrist_roi = wrist_roi
+        self.global_roi = global_roi
+        if lookup_q_fn is None and grasp_driver is not None:
+            rt_core = getattr(grasp_driver, "_rt_core", None)
+            lk = getattr(rt_core, "lookup_q_meas", None)
+            if callable(lk):
+                lookup_q_fn = lk
+        self.lookup_q_fn = lookup_q_fn
+        self.episode_id: Optional[str] = None
+        self.recording = False
+        self.last_output: Optional[BridgeOutput] = None
+        self.last_leader_raw: Optional[np.ndarray] = None
+        self._last_q_follower: Optional[np.ndarray] = None
+        self._last_record_t = 0.0
+        self._episode_start_mono: Optional[float] = None
+        self._last_exec_target: Optional[np.ndarray] = None
+        self._stream_stopped = False
+        self._binary_closed = False
+
+    def _cut_stream(self, stop_s: float = 0.12) -> None:
+        if self._stream_stopped:
+            return
+        cut_fn = getattr(self.stream, "cut", None)
+        if callable(cut_fn):
+            try:
+                cut_fn(time.perf_counter(), float(stop_s))
+            except TypeError:
+                try:
+                    cut_fn(float(stop_s))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        self._stream_stopped = True
+
+    def start_episode(self, *, placement_slot: str = "", split_tag: str = "train", task_text: str = "grasp the wooden block", is_recovery_demo: bool = False, extra_meta: Optional[dict] = None) -> str:
+        if self.episode_id is not None:
+            raise RuntimeError("an episode is already active")
+        meta = {
+            "episode_scope": self.tcfg.episode_scope,
+            "gripper_mode": self.tcfg.gripper_mode,
+            "placement_slot": placement_slot,
+            "split_tag": split_tag,
+            "task_text": task_text,
+            "is_recovery_demo": bool(is_recovery_demo),
+            "recording_started_from_offset": bool(is_recovery_demo),
+            "map_sha256_12": getattr(self.bridge.joint_map, "sha256_12", ""),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        self._episode_start_mono = time.monotonic()
+        self.episode_id = self.recorder.begin_episode(task_mode="teleop", target_class="object", extra_meta=meta)
+        self.recording = False
+        self._last_record_t = 0.0
+        return self.episode_id
+
+    def begin_recording(self) -> None:
+        if self.episode_id is None:
+            raise RuntimeError("start_episode first")
+        if getattr(self.bridge, "state", "") != "ACTIVE":
+            raise RuntimeError("ALIGNING/FAULT states must never record; ACTIVE required")
+        self.recording = True
+
+    def execute_sample(self, leader_positions_deg: Sequence[float], q_follower: Sequence[float], *, now: Optional[float] = None) -> BridgeOutput:
+        tnow = time.monotonic() if now is None else float(now)
+        qf = np.asarray(q_follower, dtype=np.float64).reshape(6)
+        if np.all(np.isfinite(qf)):
+            self._last_q_follower = qf.copy()
+        pre_qsafe = None if self.bridge.q_safe is None else np.asarray(self.bridge.q_safe, dtype=np.float64).copy()
+        pre_grip = float(self.bridge.grip_safe)
+        pre_state = self.bridge.state
+        out = self.bridge.update(leader_positions_deg, qf, now=tnow)
+        arr = np.asarray(leader_positions_deg, dtype=np.float64).reshape(7)
+        self.last_leader_raw = arr.copy()
+        if out.state != "ACTIVE" or not out.recording_allowed:
+            if out.state in ("FAULT_HOLD", "ESTOP_HOLD") or out.violations:
+                self._cut_stream(0.12)
+            self.last_output = out
+            return out
+        # Reuse hand_servo_flow's proven execution contract: eval at swap time,
+        # J1 anti-stick deadzone, short quintic chunk, then schedule_swap/load.
+        try:
+            stream_now = time.perf_counter()
+            t_swap = stream_now + float(getattr(self.hcfg, "swap_lead_s", 0.018))
+            ev = self.stream.eval_state_at(t_swap) if callable(getattr(self.stream, "eval_state_at", None)) else None
+            if ev is not None:
+                q0, qd0, qdd0, exp_gen = ev
+            else:
+                q0, qd0, qdd0, exp_gen = qf, np.zeros(6), np.zeros(6), 0
+            qgoal = np.asarray(out.q_cmd, dtype=np.float64).reshape(6).copy()
+            j1_moving = ev is not None and abs(float(qd0[0])) >= 0.03
+            if not j1_moving:
+                qgoal = apply_j1_deadzone(qgoal, q0, self.hcfg)
+            ch = plan_hand_servo_quintic_chunk(
+                q0, qd0, qdd0, qgoal, dt=0.01, max_joint_vel=self.max_joint_vel,
+                max_joint_acc_vec=self.max_joint_acc_vec,
+                max_tcp_vel_m_s=getattr(self.hcfg, "max_tcp_vel_m_s", 0.30),
+                fk_fn=self.ik.fk_tcp,
+                min_duration_s=getattr(self.hcfg, "min_chunk_duration_s", 0.24),
+                horizon_s=getattr(self.hcfg, "chunk_horizon_s", 0.30),
+                vel_scale=float(self.tcfg.vel_scale),
+                j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
+                joint_lo=self.ik.lo, joint_hi=self.ik.hi,
+            )
+            if not ch.get("ok", True):
+                raise RuntimeError("quintic_limits")
+            ok, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
+            if not ok:
+                raise RuntimeError(why)
+            if callable(getattr(self.stream, "cancel_pending", None)):
+                self.stream.cancel_pending()
+            if ev is not None and callable(getattr(self.stream, "schedule_swap", None)):
+                gen = int(self.stream.schedule_swap(ch["Q"], ch["V"], ch["A"], float(ch["dt"]), float(t_swap), int(exp_gen), 0.015))
+                if gen < 0:
+                    # Transient late swap: keep ACTIVE & prior q_safe rather than
+                    # dropping the operator out of teleop.
+                    self.bridge.q_safe = pre_qsafe if pre_qsafe is not None else qf.copy()
+                    self.bridge.grip_safe = pre_grip
+                    self.bridge.last_reason = "swap_late"
+                    out = BridgeOutput("ACTIVE", self.bridge.q_safe.copy(), self.bridge.grip_safe, "swap_late", out.align_err_deg, True)
+                    self.last_output = out
+                    return out
+            elif callable(getattr(self.stream, "load", None)):
+                self.stream.load(ch["Q"], float(ch["dt"]), t0=time.perf_counter() + 0.002, V=ch["V"], A=ch["A"])
+            self._stream_stopped = False
+            # q_safe recorded downstream is exactly the guard-approved target.
+            self._last_exec_target = qgoal.copy()
+            if self.tcfg.gripper_mode == "impedance" and self.grasp_driver is not None:
+                self.grasp_driver.set_gripper_teleop_angle_async(
+                    float(out.grip_rad),
+                    move_tau_limit_nm=self.tcfg.gripper_move_tau_limit_nm,
+                    hold_tau_limit_nm=self.tcfg.gripper_hold_tau_limit_nm,
+                    kp=self.tcfg.gripper_kp,
+                    kd=self.tcfg.gripper_kd,
+                    hold_err_rad=self.tcfg.gripper_hold_err_rad,
+                    open_stall_ticks=self.tcfg.gripper_open_stall_ticks,
+                )
+            elif self.tcfg.gripper_mode == "binary_grasp" and self.grasp_driver is not None:
+                if float(out.grip_rad) < 2.10 and not self._binary_closed:
+                    self._binary_closed = bool(self.grasp_driver.grasp())
+                elif float(out.grip_rad) > 3.20 and self._binary_closed:
+                    self.grasp_driver.open_gripper(wait=False)
+                    self._binary_closed = False
+        except Exception as exc:
+            # Roll back bridge acceptance and soft-brake stream on real rejects.
+            self._cut_stream(0.12)
+            self.bridge.q_safe = pre_qsafe if pre_qsafe is not None else qf.copy()
+            self.bridge.grip_safe = pre_grip
+            self.bridge.state = "ALIGNING" if pre_state == "ACTIVE" else pre_state
+            self.bridge.last_reason = f"execute_reject:{exc}"
+            out = BridgeOutput(self.bridge.state, self.bridge.q_safe.copy(), self.bridge.grip_safe, self.bridge.last_reason, out.align_err_deg, False, (str(exc),))
+        self.last_output = out
+        return out
+
+    def handle_camera_frame(
+        self,
+        wrist_bgr: np.ndarray,
+        *,
+        depth: Optional[np.ndarray] = None,
+        global_bgr: Optional[np.ndarray] = None,
+        phase: str = "teleop_active",
+        t_cam_mono: Optional[float] = None,
+        t_q_mono: Optional[float] = None,
+        q_meas: Optional[Sequence[float]] = None,
+        grip_pos: Optional[float] = None,
+        grip_state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Push one throttled raw frame only in ACTIVE recording state.
+
+        Raw camera frames are stored unmodified so ``export_lerobot_dataset.py``
+        runs the single canonical ``preprocess_vla_image`` crop/resize pass.
+        """
+        tnow = time.monotonic() if now is None else float(now)
+        if not self.recording or self.episode_id is None or self.last_output is None:
+            return False
+        if self.last_output.state != "ACTIVE" or not self.last_output.recording_allowed:
+            return False
+        if tnow - self._last_record_t < 1.0 / float(self.tcfg.record_fps) - 1e-6:
+            return False
+        self._last_record_t = tnow
+
+        q_meas_arr: Optional[np.ndarray] = None
+        q_ts = t_q_mono
+        if q_meas is not None:
+            cand = np.asarray(q_meas, dtype=np.float64).reshape(-1)[:6]
+            if cand.size == 6 and np.all(np.isfinite(cand)):
+                q_meas_arr = cand
+        if q_meas_arr is None and callable(self.lookup_q_fn) and t_cam_mono is not None:
+            try:
+                res = self.lookup_q_fn(float(t_cam_mono))
+                if res is not None:
+                    cand = np.asarray(res, dtype=np.float64).reshape(-1)[:6]
+                    if cand.size == 6 and np.all(np.isfinite(cand)):
+                        q_meas_arr = cand
+                        if q_ts is None:
+                            q_ts = float(t_cam_mono)
+            except Exception:
+                q_meas_arr = None
+        if q_meas_arr is None and self._last_q_follower is not None:
+            q_meas_arr = self._last_q_follower.copy()
+        if q_meas_arr is None:
+            q_meas_arr = np.asarray(self.last_output.q_cmd, dtype=np.float64).reshape(6)
+
+        q_cmd_arr = (
+            self._last_exec_target.copy()
+            if self._last_exec_target is not None
+            else np.asarray(self.last_output.q_cmd, dtype=np.float64).reshape(6)
+        )
+        g_pos_snap, _gtgt_snap, g_state_snap = read_gripper_telemetry(self.grasp_driver)
+        g_pos_val = (
+            float(grip_pos)
+            if grip_pos is not None
+            else (float(g_pos_snap) if g_pos_snap is not None else float(self.last_output.grip_rad))
+        )
+        g_state_val = str(
+            grip_state or g_state_snap or (
+                "teleop_impedance" if self.tcfg.gripper_mode == "impedance" else "position"
+            )
+        )
+        return bool(self.recorder.push_demo_frame(
+            self.episode_id,
+            q_meas=q_meas_arr,
+            q_cmd=q_cmd_arr,
+            grip_pos=g_pos_val,
+            grip_target=float(self.last_output.grip_rad),
+            gripper_open=bool(float(self.last_output.grip_rad) > 2.65),
+            phase=phase,
+            color_bgr=wrist_bgr,
+            depth_mm=depth,
+            global_bgr=global_bgr,
+            grip_state=g_state_val,
+            t_cam_mono=t_cam_mono,
+            t_q_mono=(tnow if q_ts is None else float(q_ts)),
+            leader_raw=self.last_leader_raw,
+        ))
+
+    def finish_episode(
+        self,
+        *,
+        ok: bool,
+        failure_code: Optional[str] = None,
+        abort_reason: str = "",
+    ) -> None:
+        eid = self.episode_id
+        if eid is None:
+            return
+        since = self._episode_start_mono
+        self.episode_id = None
+        self.recording = False
+        self._episode_start_mono = None
+        trace_dump_fn = None
+        tr = getattr(self.grasp_driver, "_trace", None)
+        if tr is not None and callable(getattr(tr, "dump", None)):
+            trace_dump_fn = lambda dst, _tr=tr, _s=since: _tr.dump(dst, since_t_mono=_s)
+        if hasattr(self.recorder, "end_episode"):
+            self.recorder.end_episode(
+                eid,
+                ok=bool(ok),
+                failure_code=(None if ok else failure_code),
+                abort_reason=("" if ok else (abort_reason or "operator_discard")),
+                trace_dump_fn=trace_dump_fn,
+            )
+        elif hasattr(self.recorder, "push_control"):
+            self.recorder.push_control(eid, "end", {"ok": bool(ok), "abort_reason": abort_reason or ""})
+
+    def discard_episode(self) -> None:
+        eid = self.episode_id
+        self.episode_id = None
+        self.recording = False
+        if eid is not None and hasattr(self.recorder, "discard_episode"):
+            self.recorder.discard_episode(eid)
+        elif eid is not None and hasattr(self.recorder, "push_control"):
+            self.recorder.push_control(eid, "end", {"ok": False, "abort_reason": "operator_discard"})

@@ -27,15 +27,10 @@ from utils.estop import EStopAbort
 from utils.place_plan import UNKNOWN_SHADOW, UNKNOWN_UNSEEN
 from utils.scene_3d import Scene3DWorker, parse_scene_3d_config
 from utils.scene_3d_nbv_core import (
-    CAND_DELTA_DEG,
-    CAND_DIST_M,
-    CAND_ROLL_DEG,
-    CAND_TILT_DEG,
     DEFAULT_NBV_MODE,
     MODE_NAMES,
     NBV_MODES,
     CapturedView,
-    _alignment,
     _first_grid,
     _get_robot_model,
     _hint_rays,

@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""reBot Arm 102 teleop collection entry point (fail-closed before power-up)."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import signal
+import sys
+import termios
+import time
+import tty
+
+import numpy as np
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEVARM = REPO_ROOT / "reference" / "reBot-DevArm-Grasp"
+TOOLS_DIR = REPO_ROOT / "tools"
+for _p in (str(DEVARM), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from utils.teleop_bridge import (  # noqa: E402
+    JointMapCalibration,
+    LeaderArmReader,
+    TeleopSafetyBridge,
+    parse_teleop_config,
+)
+from utils.teleop_collect_flow import (  # noqa: E402
+    StartupGateError,
+    TeleopCollectSession,
+    validate_teleop_startup,
+)
+
+
+def load_cfg(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _print_gate_errors(errors: list[str]) -> None:
+    for e in errors:
+        print(f"[teleop][FATAL] {e}", file=sys.stderr)
+
+
+class _NullDetector:
+    """Teleop does not use MediaPipe; satisfies LiveHandServoRunner contract."""
+
+    def health(self) -> dict:
+        return {"ok": True, "teleop_mode": True}
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeIK:
+    lo = np.array([-2.9, -1.9, -1.9, -2.9, -1.9, -2.9]) * 0.8
+    hi = -lo
+
+    def fk_tcp(self, q):
+        T = np.eye(4)
+        T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+        T[2, 3] = 0.30
+        return T
+
+
+class _FakeStream:
+    def __init__(self):
+        self.loaded = []
+        self.cuts = []
+
+    def eval_state_at(self, t):
+        return (np.zeros(6), np.zeros(6), np.zeros(6), 0)
+
+    def cancel_pending(self):
+        pass
+
+    def schedule_swap(self, Q, V, A, dt, t_swap, exp_gen, late_tol):
+        self.loaded.append(Q.copy())
+        return exp_gen + 1
+
+    def load(self, Q, dt, t0=0.0, V=None, A=None):
+        self.loaded.append(Q.copy())
+        return 1
+
+    def cut(self, now, stop_s):
+        self.cuts.append((float(now), float(stop_s)))
+
+
+class _FakeTrace:
+    def __init__(self):
+        self.dumped = []
+
+    def dump(self, dst, since_t_mono=None):
+        p = Path(dst)
+        np.savez_compressed(str(p), t=np.array([0.0, 0.002]), q_meas_0=np.array([0.0, 0.0]))
+        self.dumped.append((p, since_t_mono))
+        return p
+
+
+class _FakeGripper:
+    def __init__(self):
+        self.targets = []
+        self._trace = _FakeTrace()
+
+    def set_gripper_teleop_angle_async(self, angle, **kw):
+        self.targets.append((float(angle), dict(kw)))
+        return float(angle)
+
+    def is_teleop_holding(self):
+        return False
+
+    def get_gripper_snapshot(self):
+        return {"pos": 2.5, "target_pos": 2.5, "state": "teleop_impedance"}
+
+
+class _FakeRecorder:
+    def __init__(self):
+        self.episodes = []
+        self.frames = []
+        self.ctrl = []
+        self.discarded = []
+
+    def begin_episode(self, **kw):
+        self.episodes.append(kw)
+        return f"ep_sim_{len(self.episodes):03d}"
+
+    def push_demo_frame(self, episode_id, **kw):
+        self.frames.append((episode_id, kw))
+        return True
+
+    def end_episode(self, episode_id, **kw):
+        self.ctrl.append((episode_id, "end", kw))
+
+    def discard_episode(self, episode_id):
+        self.discarded.append(episode_id)
+        return True
+
+
+def _selftest() -> int:
+    cfg = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")) or {}
+    assert validate_teleop_startup(cfg, live=True, no_estop=True, project_root=DEVARM)
+    assert validate_teleop_startup(cfg, live=True, sim_only=True, project_root=DEVARM)
+    bad = json.loads(json.dumps(cfg))
+    bad["robot"]["rest_settle"]["allow_unfolded_poweroff"] = True
+    assert any("allow_unfolded_poweroff" in e for e in validate_teleop_startup(bad, live=False, project_root=DEVARM))
+
+    class G:
+        _trace = None
+
+    assert any("RtMotionTrace" in e for e in validate_teleop_startup(cfg, live=False, project_root=DEVARM, require_trace=True, grasp_driver=G()))
+    payload = {
+        "schema_version": 1,
+        "joints": [
+            *[{"leader_id": i, "direction": 1.0, "scale": 1.0, "leader_zero_deg": 0.0, "follower_zero_rad": 0.0, "leader_range_deg": [-120, 120], "follower_limit_rad": [-1, 1]} for i in range(6)],
+            {"leader_id": 6, "direction": 1.0, "scale": 1.0, "leader_zero_deg": 5.0, "follower_zero_rad": 0.0, "leader_range_deg": [-10, 70], "follower_limit_rad": [0, 5.3], "leader_closed_deg": 5.0, "leader_open_deg": 50.0},
+        ],
+    }
+    cal = JointMapCalibration(payload)
+    assert cal.leader_ids() == [0, 1, 2, 3, 4, 5, 6]
+    tc = parse_teleop_config({"enabled": True})
+    bridge = TeleopSafetyBridge(tc, cal, joint_lo=_FakeIK.lo, joint_hi=_FakeIK.hi, fk_tcp_fn=_FakeIK().fk_tcp)
+    bridge.arm(np.zeros(6))
+    stream = _FakeStream()
+    grip = _FakeGripper()
+    rec = _FakeRecorder()
+    sess = TeleopCollectSession(bridge=bridge, recorder=rec, stream=stream, grasp_driver=grip, ik=_FakeIK(), teleop_cfg=tc)
+    sess.start_episode(placement_slot="G1")
+    out = sess.execute_sample([80, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+    assert out.state == "ALIGNING" and not sess.handle_camera_frame(np.zeros((480, 848, 3), np.uint8), now=1.01)
+    q_meas_in = np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
+    out = sess.execute_sample([4.0, 0, 0, 0, 0, 0, 30], q_meas_in, now=1.04)
+    assert out.state == "ACTIVE"
+    sess.begin_recording()
+    raw_img = np.zeros((480, 848, 3), np.uint8)
+    assert sess.handle_camera_frame(raw_img, now=1.10)
+    fr = rec.frames[-1][1]
+    assert np.allclose(fr["q_meas"], q_meas_in)
+    assert np.allclose(fr["q_cmd"], sess._last_exec_target)
+    assert fr["color_bgr"].shape == (480, 848, 3)
+    assert fr["leader_raw"].shape == (7,)
+    sess.finish_episode(ok=True)
+    assert rec.ctrl[-1][2]["trace_dump_fn"] is not None
+    print("TELEOP_COLLECT_SELFTEST_OK")
+    return 0
+
+
+def run_live(args, cfg: dict) -> int:
+    """Powered runtime: reuse the already-validated hand-servo hardware boot
+    (C++ RtLoopCore, EStop hold_only, safe_exit) with ThreadedWristCamTap,
+    ArmPlanner rigid-body self-collision, and optional GlobalCamSession."""
+    import select
+    from hand_servo_live import _check_can_interface, _open_wrist_camera
+    from utils import arm_planner as _ap, cpp_backend as _cppb
+    from utils.dataset_recorder import (
+        DatasetRecorder,
+        ThreadedWristCamTap,
+        parse_dataset_log_config,
+        read_global_cam_bgr,
+    )
+    from utils.global_cam_flow import init_global_cam_session
+    from utils.hand_servo_core import parse_hand_servo_config
+    from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye
+    from utils.ik_geometry import FingerGeom
+    from utils.safe_exit import _move_ready
+
+    runtime = None
+    leader = None
+    recorder = None
+    cam_raw = None
+    camera = None
+    global_cam = None
+    stdin_fd = None
+    orig_term = None
+    quit_requested = False
+
+    def _sig_stop(_signum, _frame):
+        nonlocal quit_requested
+        quit_requested = True
+
+    prev_handlers = {}
+    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _sig_stop)
+
+    try:
+        _check_can_interface("can0")
+        _cppb.resolve_backend(cfg, "cpp", "rt")
+        _cppb.resolve_backend(cfg, "cpp", "planner")
+        tc = parse_teleop_config(cfg.get("teleop") or {})
+        mp = Path(tc.map_path)
+        if not mp.is_absolute():
+            mp = DEVARM / mp
+        joint_map = JointMapCalibration.load(mp)
+        hcfg = parse_hand_servo_config(dict(cfg.get("hand_servo") or {}))
+        cam_raw = _open_wrist_camera(cfg, required=True, live=True)
+        camera = ThreadedWristCamTap(cam_raw, name="teleop-wrist-cam")
+        camera.warm_up(10)
+        T_he = load_hand_eye()
+        if args.global_cam:
+            global_cam = init_global_cam_session(cfg, args, cam_raw, DEVARM)
+        runtime = LiveHandServoRunner(
+            cfg, hcfg, T_he, camera=camera, detector=_NullDetector(), no_estop=False, log_enabled=True,
+        )
+        runtime.connect_and_ready()
+        if getattr(runtime.grasp_driver, "_trace", None) is None:
+            raise StartupGateError("500 Hz RtMotionTrace is required but unavailable")
+
+        gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+        ik_cfg = (gcfg.get("ik_candidates") or {})
+        tip_beyond = float(gcfg.get("fingertip_beyond_tcp_m", 0.005))
+        arm_planner = None
+        try:
+            lim = _ap.MotionLimits(
+                finger_clearance_m=float(ik_cfg.get("finger_clearance_m", 0.015)),
+                body_clearance_m=float(ik_cfg.get("body_clearance_m", 0.03)),
+            )
+            arm_planner = _ap.ArmPlanner(
+                T_he, lim, FingerGeom(beyond_tcp_m=tip_beyond),
+                lambda _x, _y: float(tc.table_z_m),
+                model=getattr(runtime.robot, "model", runtime.robot),
+                collision_cfg=ik_cfg.get("collision"),
+            )
+            if not arm_planner._ensure_collision_model():
+                raise StartupGateError(f"collision model build failed: {getattr(arm_planner, '_col_error', 'unknown')}")
+        except Exception as exc:
+            raise StartupGateError(f"ArmPlanner rigid-body self-collision init failed: {exc}") from exc
+
+        bridge = TeleopSafetyBridge(
+            tc, joint_map, joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
+            fk_tcp_fn=runtime.ik.fk_tcp, full_cfg=cfg, T_hand_eye=T_he,
+            cpp_planner=runtime.ik._planner, arm_planner=arm_planner,
+            finger_pts=runtime.ik.finger_pts, housing_pts=runtime.ik.housing_pts,
+            fingertip_beyond_tcp_m=tip_beyond, max_joint_vel=runtime._max_jvel,
+        )
+        q0 = runtime._read_cached_q()
+        if q0 is None:
+            raise StartupGateError("follower feedback unavailable before arming")
+        bridge.arm(q0)
+        dcfg = parse_dataset_log_config(
+            cfg.get("dataset_log"), cli_enabled=True, cli_stream=True, cli_stream_fps=tc.record_fps,
+        )
+        recorder = DatasetRecorder(dcfg, project_root=DEVARM, runtime_config=cfg)
+        if not recorder.enabled:
+            raise StartupGateError(f"dataset recorder disabled: {recorder.disabled_reason}")
+        stream = getattr(runtime.controller, "_smooth_stream", None)
+        if stream is None:
+            raise StartupGateError("RtStreamFacade missing")
+        sess = TeleopCollectSession(
+            bridge=bridge, recorder=recorder, stream=stream,
+            grasp_driver=runtime.grasp_driver, ik=runtime.ik, teleop_cfg=tc,
+        )
+        leader = LeaderArmReader(tc.leader_port, tc.leader_baudrate, joint_map.leader_ids())
+        leader.connect()
+
+        plan_episodes = []
+        plan_idx = 0
+        if args.plan:
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            plan_episodes = list(plan.get("episodes") or [])
+        if sys.stdin.isatty():
+            stdin_fd = sys.stdin.fileno()
+            orig_term = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+
+        print(
+            "[teleop] LIVE ACTIVE. Keys: H=handoff/ready, A=slow-align, S=start/record, "
+            "Y/Enter=save-ok, F=save-fail, X=discard, R=re-align, Q=safe-exit. ALIGNING 不录帧。",
+            flush=True,
+        )
+        period = 1.0 / float(tc.poll_hz)
+        while not quit_requested:
+            t0 = time.monotonic()
+            if runtime.estop is not None and getattr(runtime.estop, "latched", False):
+                bridge.estop()
+            elif bridge.state == "ESTOP_HOLD":
+                bridge.clear_estop()
+            sample = leader.read()
+            q_follower = runtime._read_cached_q()
+            if q_follower is None:
+                bridge.update(None, bridge.q_safe if bridge.q_safe is not None else np.zeros(6))
+                sess._cut_stream(0.12)
+            elif sample.ok and sample.positions_deg is not None:
+                sess.execute_sample(sample.positions_deg, q_follower)
+            else:
+                bridge.update(None, q_follower)
+                if bridge.state in ("FAULT_HOLD", "ESTOP_HOLD"):
+                    sess._cut_stream(0.12)
+
+            try:
+                if select.select([sys.stdin], [], [], 0.0)[0]:
+                    ch = sys.stdin.read(1).lower()
+                    if ch == "h" and not sess.recording:
+                        bridge.disarm()
+                        runtime._wait_stream_cut("teleop_handoff", stop_s=0.15, wait_s=0.35)
+                        _move_ready(runtime.controller, runtime._ready_cfg)
+                        q_after = runtime._read_cached_q()
+                        if q_after is not None:
+                            bridge.arm(q_after)
+                        print("[teleop] moved to ready/handoff staging pose; align leader to engage", flush=True)
+                    elif ch == "a" and bridge.state == "ALIGNING" and sample.ok and sample.positions_deg is not None and q_follower is not None:
+                        q_step = bridge.plan_align_step(sample.positions_deg, q_follower, dt=period)
+                        if q_step is not None:
+                            stream.load(np.vstack([q_follower, q_step]), period, t0=time.perf_counter() + 0.002)
+                            bridge.q_safe = q_step.copy()
+                    elif ch == "s" and sess.episode_id is None:
+                        meta = plan_episodes[plan_idx] if plan_idx < len(plan_episodes) else {}
+                        if meta:
+                            print(
+                                f"[teleop] plan #{meta.get('episode_seq')} slot={meta.get('placement_slot')} "
+                                f"split={meta.get('split_tag')} rec={meta.get('is_recovery_demo')} "
+                                f"note={meta.get('operator_note', '')}",
+                                flush=True,
+                            )
+                        sess.start_episode(
+                            placement_slot=str(meta.get("placement_slot", "")),
+                            split_tag=str(meta.get("split_tag", "train")),
+                            task_text=str(meta.get("task_text", "grasp the wooden block")),
+                            is_recovery_demo=bool(meta.get("is_recovery_demo", False)),
+                        )
+                        if bridge.state == "ACTIVE":
+                            sess.begin_recording()
+                            print(f"[teleop] recording {sess.episode_id}", flush=True)
+                        else:
+                            print("[teleop] episode created in ALIGNING; recording starts only after ACTIVE + S", flush=True)
+                    elif ch == "s" and sess.episode_id is not None and not sess.recording and bridge.state == "ACTIVE":
+                        sess.begin_recording()
+                        print(f"[teleop] recording {sess.episode_id}", flush=True)
+                    elif ch in ("y", "\n", "\r") and sess.episode_id is not None:
+                        sess.finish_episode(ok=True)
+                        plan_idx += 1
+                        print("[teleop] episode marked ok", flush=True)
+                        if tc.episode_scope == "handoff_grasp":
+                            bridge.disarm()
+                            runtime._wait_stream_cut("teleop_lift", stop_s=0.15, wait_s=0.35)
+                            _move_ready(runtime.controller, runtime._ready_cfg)
+                            q_after = runtime._read_cached_q()
+                            if q_after is not None:
+                                bridge.arm(q_after)
+                            print("[teleop] C++ lifted held object to ready (no mid-air release); confirm clear before next episode", flush=True)
+                    elif ch == "f" and sess.episode_id is not None:
+                        sess.finish_episode(ok=False, failure_code="operator_failed")
+                        plan_idx += 1
+                        print("[teleop] episode marked failed", flush=True)
+                    elif ch == "x" and sess.episode_id is not None:
+                        sess.discard_episode()
+                        print("[teleop] episode discarded (.partial queued for removal)", flush=True)
+                    elif ch == "r":
+                        bridge.disarm()
+                        runtime._wait_stream_cut("teleop_realign", stop_s=0.15, wait_s=0.35)
+                        _move_ready(runtime.controller, runtime._ready_cfg)
+                        q_after = runtime._read_cached_q()
+                        bridge.arm(q_after if q_after is not None else bridge.q_safe)
+                        print("[teleop] moved ready & re-armed ALIGNING", flush=True)
+                    elif ch == "q":
+                        quit_requested = True
+            except Exception as exc:
+                print(f"[teleop][WARN] key action error: {exc}", file=sys.stderr, flush=True)
+
+            if sess.recording:
+                color, depth = camera.get_frame()
+                if color is not None:
+                    meta = getattr(camera, "last_frame_meta", {}) or {}
+                    g_bgr = read_global_cam_bgr(global_cam) if global_cam is not None else None
+                    t_exp = meta.get("t_mono_exposure") or meta.get("t_mono_arrival")
+                    sess.handle_camera_frame(
+                        color, depth=depth, global_bgr=g_bgr, phase="teleop_active",
+                        t_cam_mono=t_exp,
+                    )
+            rem = period - (time.monotonic() - t0)
+            if rem > 0.0:
+                time.sleep(rem)
+
+        if sess.episode_id is not None:
+            sess.finish_episode(ok=False, abort_reason="operator_quit")
+        return 0
+    except Exception as exc:
+        print(f"[teleop][FATAL] live startup/runtime failed: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if stdin_fd is not None and orig_term is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_term)
+            except Exception:
+                pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+        if leader is not None:
+            leader.close()
+        if recorder is not None:
+            try:
+                recorder.close(timeout_s=5.0)
+            except Exception:
+                pass
+        if global_cam is not None and hasattr(global_cam, "close"):
+            try:
+                global_cam.close()
+            except Exception:
+                pass
+        if runtime is not None:
+            try:
+                if getattr(runtime, "grasp_driver", None) is not None and runtime.grasp_driver.is_teleop_holding():
+                    print("[teleop][Exit] 夹爪处于阻抗持物状态——携物经 safe_exit 落座支撑位后才允许松爪", file=sys.stderr, flush=True)
+                runtime.close()
+            except Exception as exc:
+                print(f"[teleop][WARN] runtime.close failed: {exc}", file=sys.stderr)
+        elif camera is not None and hasattr(camera, "close"):
+            try:
+                camera.close()
+            except Exception:
+                pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--live", action="store_true", help="powered hardware run (fail-closed startup gates)")
+    p.add_argument("--sim-only", action="store_true")
+    p.add_argument("--no-estop", action="store_true")
+    p.add_argument("--leader-port", default=None)
+    p.add_argument("--plan", default=None)
+    p.add_argument("--vel-scale", type=float, default=None)
+    p.add_argument("--episode-scope", choices=("handoff_grasp", "full_pick_place"), default=None)
+    p.add_argument("--gripper-mode", choices=("impedance", "binary_grasp"), default=None)
+    p.add_argument("--global-cam", action="store_true")
+    p.add_argument("--config", default=str(DEVARM / "config" / "default.yaml"))
+    p.add_argument("--selftest", action="store_true")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.selftest:
+        return _selftest()
+    cfg = load_cfg(Path(args.config))
+    terr = dict(cfg.get("teleop") or {})
+    if args.leader_port:
+        terr["leader_port"] = args.leader_port
+    if args.vel_scale is not None:
+        terr["vel_scale"] = float(args.vel_scale)
+    if args.episode_scope is not None:
+        terr["episode_scope"] = args.episode_scope
+    if args.gripper_mode is not None:
+        terr["gripper_mode"] = args.gripper_mode
+    cfg["teleop"] = terr
+    errors = validate_teleop_startup(
+        cfg, live=bool(args.live), no_estop=bool(args.no_estop), sim_only=bool(args.sim_only),
+        project_root=DEVARM, require_trace=False,
+    )
+    if errors:
+        _print_gate_errors(errors)
+        return 2
+    if args.sim_only:
+        print("[teleop] sim-only startup gates passed; use --selftest for the offline closed-loop contract")
+        return 0
+    if args.live:
+        return run_live(args, cfg)
+    print("teleop_collect: specify --live, --sim-only, or --selftest", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

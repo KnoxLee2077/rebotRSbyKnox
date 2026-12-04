@@ -357,7 +357,7 @@ def check_scatter(cam, T_hand_eye, grasp_driver, controller, cfg, manual, on_fir
                 first_pose_done = True
                 if on_first_pose is not None:
                     on_first_pose()
-            positions.append(_marker_base(grasp_driver, T_hand_eye, pose))
+            positions.append(_marker_base(grasp_driver, T_hand_eye, pose, cfg))
             print(f"  sample {len(positions)}: {np.round(positions[-1], 4)}")
     else:
         poses = list(SCATTER_POSES)
@@ -393,7 +393,7 @@ def check_scatter(cam, T_hand_eye, grasp_driver, controller, cfg, manual, on_fir
             if pose is None:
                 print("    marker not visible, skipped")
                 continue
-            positions.append(_marker_base(grasp_driver, T_hand_eye, pose))
+            positions.append(_marker_base(grasp_driver, T_hand_eye, pose, cfg))
             print(f"    marker base = {np.round(positions[-1], 4)} m")
     if len(positions) < 3:
         print(f"[Scatter] too few samples ({len(positions)}); no verdict")
@@ -404,9 +404,10 @@ def check_scatter(cam, T_hand_eye, grasp_driver, controller, cfg, manual, on_fir
     return stats
 
 
-def _marker_base(grasp_driver, T_hand_eye, pose):
+def _marker_base(grasp_driver, T_hand_eye, pose, cfg=None):
     T_g2b = grasp_driver.get_tcp_pose()
-    return (T_g2b @ T_hand_eye @ pose.T_marker2cam)[:3, 3]
+    T_cam2base = compose_cam_to_base_transform(T_g2b, T_hand_eye, cfg or {})
+    return (T_cam2base @ pose.T_marker2cam)[:3, 3]
 
 
 def main() -> int:

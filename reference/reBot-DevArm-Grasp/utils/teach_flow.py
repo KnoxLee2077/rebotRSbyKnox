@@ -24,7 +24,7 @@ from utils.base_frame_grasp import (
 from utils.ordinary_grasp import estimate_grasps
 from utils.teach_lock import TeachKinematics, TeachLock
 from utils.transforms import mat4_to_pose6d
-from utils.estop import EStopAbort, check_active as _estop_check
+from utils.estop import check_active as _estop_check
 from utils.estop import get_active as _estop_get
 from utils import safe_exit as _safe_exit_mod
 from utils.safe_exit import _feasible_lift6d, _lift_ik_check, _move_ready, _update_ready_cfg_for_j1

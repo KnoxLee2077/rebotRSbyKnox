@@ -11,7 +11,6 @@ from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
-import scipy.ndimage as ndi
 
 try:
     from .base_frame_grasp import (
@@ -596,14 +595,28 @@ def extract_3d_objects(
             h_xy = np.where(tmp_h > 0.0, tmp_h, h_xy)
 
     h_xy_mm = h_xy * 1000.0
-    n_cc, lab_cc, _, _ = cv2.connectedComponentsWithStats(fg_xy.astype(np.uint8), connectivity=8)
+    rust_on = bool(getattr(cfg, "rust_backend", False))
+    raw_blobs_info: list[tuple[np.ndarray, int, bool]] = []
+    if rust_on:
+        from rust_core import require_rust_live_map  # noqa: PLC0415
 
-    raw_blobs: list[tuple[np.ndarray, bool]] = []
-    for cid in range(1, n_cc):
-        comp = lab_cc == cid
-        if int(occ[comp].sum()) < int(cfg.object_min_voxels):
-            continue
-        raw_blobs.append((comp, False))
+        rc_cc = require_rust_live_map().occ_connected_components_stats_core(
+            np.ascontiguousarray(occ, dtype=bool),
+            int(cfg.object_min_voxels),
+        )
+        lab_cc = np.asarray(rc_cc["labels"], dtype=np.int32)
+        n_vox_arr = np.asarray(rc_cc["n_voxels"], dtype=np.int64)
+        for cid_0 in range(len(n_vox_arr)):
+            comp = lab_cc == (cid_0 + 1)
+            raw_blobs_info.append((comp, int(n_vox_arr[cid_0]), False))
+    else:
+        n_cc, lab_cc, _, _ = cv2.connectedComponentsWithStats(fg_xy.astype(np.uint8), connectivity=8)
+        for cid in range(1, n_cc):
+            comp = lab_cc == cid
+            nv = int(occ[comp].sum())
+            if nv < int(cfg.object_min_voxels):
+                continue
+            raw_blobs_info.append((comp, nv, False))
 
     # Build metric summaries for each blob.
     items: list[dict[str, Any]] = []
@@ -611,8 +624,7 @@ def extract_3d_objects(
     cents_xy: list[tuple[float, float]] = []
 
     pt_flat_xy = pt_ix * ny + pt_iy if len(pt_ix) > 0 else np.zeros((0,), dtype=np.int32)
-    for mask_xy, multi_suspect in raw_blobs:
-        n_vox = int(occ[mask_xy].sum())
+    for mask_xy, n_vox, multi_suspect in raw_blobs_info:
         if n_vox < int(cfg.object_min_voxels):
             continue
         blob_flat = np.nonzero(mask_xy.ravel())[0]

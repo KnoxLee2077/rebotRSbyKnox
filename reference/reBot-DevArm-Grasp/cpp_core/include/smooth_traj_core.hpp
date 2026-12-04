@@ -147,4 +147,31 @@ struct C2RetargetResult {
   Eigen::MatrixXd Q, V, A;
 };
 
+// ---- engine D: general multi-waypoint RDP + clamped C2 spline ---------
+struct MultiWaypointC2Config {
+  MultiWaypointC2Config() { table.check_clearance = false; }
+  double dt = 0.01;
+  Eigen::VectorXd max_vel;           // (n_ctrl) rad/s, per axis
+  double max_acc = 4.0;              // rad/s^2
+  double max_step_rad = 0.0174533;   // 1 deg inter-row step
+  bool has_jerk_cap = false;
+  Eigen::VectorXd jerk_cap;          // (n_ctrl) rad/s^3
+  double vel_scale = 1.0;            // >= 0.1
+  double min_step_rad = 0.004;
+  double rdp_eps_rad = 0.006;
+  double smooth_sigma = 1.5;
+  double min_duration_s = 0.45;
+  int stretch_iters = 6;
+  bool enforce_limits_gate = true;
+  TableGateCtx table;                // check_clearance=false by default
+};
+
+struct MultiWaypointC2Result {
+  bool ok = false;
+  std::string reason;
+  double duration_s = 0.0;
+  int n_knots = 0;
+  Eigen::MatrixXd Q, V, A;           // (rows, n_ctrl)
+};
+
 }  // namespace rebot

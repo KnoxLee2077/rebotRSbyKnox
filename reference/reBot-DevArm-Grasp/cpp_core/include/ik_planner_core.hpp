@@ -25,13 +25,16 @@
 #pragma once
 
 #include <Eigen/Dense>
+#include <pinocchio/geometry.hpp>
 #include <pinocchio/multibody/data.hpp>
 #include <pinocchio/multibody/model.hpp>
 #include <pinocchio/spatial/se3.hpp>
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rebot {
@@ -40,6 +43,8 @@ struct C2RetargetConfig;
 struct C2RetargetResult;
 struct LiftReturnConfig;
 struct LiftReturnResult;
+struct MultiWaypointC2Config;
+struct MultiWaypointC2Result;
 struct PtpPlanConfig;
 struct PtpPlanResult;
 
@@ -140,6 +145,29 @@ struct CorridorKinematicsResult {
   double table_min_z = std::numeric_limits<double>::infinity();
 };
 
+// -- N4 native coal collision structs -------------------------------------
+struct CollisionBoxSpec {
+  Eigen::Vector3d size_m = Eigen::Vector3d::Zero();
+  Eigen::Vector3d xyz_m = Eigen::Vector3d::Zero();
+  Eigen::Vector3d rpy = Eigen::Vector3d::Zero();
+};
+
+struct CollisionSceneObj {
+  std::string name;
+  std::string kind;  // "box" | "sphere"
+  Eigen::Vector3d size_m = Eigen::Vector3d::Zero();
+  double radius = 0.0;
+  pinocchio::SE3 pose = pinocchio::SE3::Identity();
+};
+
+struct CollisionTrajResult {
+  bool ok = true;
+  int checked = 0;
+  int densified = 0;
+  int first_sample = -1;
+  std::vector<std::string> hits;
+};
+
 class IkPlannerCore {
  public:
   IkPlannerCore(const std::string& urdf_path, const std::string& ee_frame,
@@ -212,6 +240,8 @@ class IkPlannerCore {
   Eigen::VectorXd gravity(const Eigen::VectorXd& q);
   Eigen::VectorXd rnea(const Eigen::VectorXd& q, const Eigen::VectorXd& qd,
                        const Eigen::VectorXd& qdd);
+  std::pair<double, double> eeSpeed(const Eigen::VectorXd& q,
+                                    const Eigen::VectorXd& qd);
 
   // -- smooth_traj (task book 20261124-04 T1) ----------------------------
   // Closed-form quintic (Q,V,A) planners with the full-path native gates
@@ -232,6 +262,9 @@ class IkPlannerCore {
                                   const Eigen::VectorXd& v0,
                                   const Eigen::VectorXd& a0,
                                   const C2RetargetConfig& cfg);
+  // N6: general multi-waypoint RDP + clamped C2 spline planner.
+  MultiWaypointC2Result planMultiWaypointC2(const Eigen::MatrixXd& waypoints,
+                                            const MultiWaypointC2Config& cfg);
 
   // 20261130-03 T5: batched candidate validation + swept corridor FK.
   std::vector<CandEvalOutput> evaluateCandidatesBatch(
@@ -245,8 +278,33 @@ class IkPlannerCore {
       double max_swept_disp_m,
       double table_z_m);
 
+  // N4: native Pinocchio+Coal mesh/primitive collision checking.
+  void initCollisionModel(
+      const std::vector<std::string>& package_dirs,
+      const Eigen::VectorXd& gripper_q,
+      const std::optional<CollisionBoxSpec>& camera_bracket = std::nullopt);
+  bool collisionReady() const { return col_initialized_; }
+  bool collisionMissingGeometry() const { return col_missing_geometry_; }
+  int attachHeldObjectBox(
+      const Eigen::Vector3d& size_m,
+      const pinocchio::SE3& T_obj_in_gripper,
+      const std::vector<std::string>& exempt_geom_names);
+  void clearHeldObjects();
+  std::vector<std::string> checkCollisionQ(
+      const Eigen::VectorXd& q,
+      const std::vector<CollisionSceneObj>& scene,
+      const std::string& block_mode);
+  CollisionTrajResult checkCollisionTrajBatch(
+      const Eigen::MatrixXd& pts,
+      const std::vector<CollisionSceneObj>& scene,
+      const std::string& block_mode,
+      double step_deg,
+      bool interpolate);
+
  private:
   Eigen::VectorXd padQ(const Eigen::VectorXd& q) const;
+  Eigen::VectorXd padCollisionQ(const Eigen::VectorXd& q) const;
+  void rebuildCollisionWorkingCaches();
   Eigen::VectorXd clampConfig(const Eigen::VectorXd& q) const;
   double computeError(const pinocchio::SE3& target, const Eigen::VectorXd& q,
                       bool position_only, Eigen::VectorXd& err_out);
@@ -255,6 +313,7 @@ class IkPlannerCore {
                              const Eigen::VectorXd& err, double lam,
                              double step);
 
+  std::string urdf_path_;
   pinocchio::Model model_;
   pinocchio::Data data_;
   pinocchio::FrameIndex fid_;
@@ -266,6 +325,18 @@ class IkPlannerCore {
   // not allocate on the heap beyond these).
   Eigen::VectorXd dq_buf_;
   std::vector<Eigen::Index> free_idx_;
+
+  // N4 collision state
+  bool col_initialized_ = false;
+  bool col_missing_geometry_ = true;
+  Eigen::VectorXd col_gripper_q_;
+  pinocchio::GeometryModel col_geom_base_;
+  pinocchio::GeometryModel col_geom_;
+  pinocchio::GeometryData col_gdata_;
+  std::vector<pinocchio::PairIndex> col_active_base_;
+  std::vector<pinocchio::PairIndex> col_active_;
+  std::vector<uint8_t> col_scene_skip_;
+  std::vector<uint8_t> col_is_finger_;
 };
 
 // SE3 geodesic: T0 * exp6(log6(T0^-1 * T1) * u) — same expression

@@ -10,15 +10,9 @@ import numpy as np
 
 from drivers.robot.grasp_driver import GraspDriver
 from reBotArm_control_py.controllers import RebotArmEndPose
-from utils.base_frame_grasp import make_controller_ik_check
 from utils.estop import EStopAbort
-from utils.grasp_cfg import parse_j1lead_config
 from utils.safe_exit import (
-    _exit_clearance_planner,
-    _feasible_lift6d,
     _home_leg_clearance,
-    _lift_ik_check,
-    _make_watchdog,
     _minjerk_traj,
     _move_ready,
     _run_path,

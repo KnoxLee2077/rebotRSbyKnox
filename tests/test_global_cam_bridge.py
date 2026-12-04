@@ -1389,6 +1389,38 @@ class GlobalDualViewAndDiagTests(unittest.TestCase):
                 self.assertGreaterEqual(len(loaded["evals"]), 1)
                 self.assertIn("intrinsics", loaded)
 
+    def test_bridge_staleness_warning_against_wrist_handeye(self):
+        import os
+        import tempfile
+        from utils import global_cam_flow as gcf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            he_dir = root / "config" / "calibration" / "orbbec_gemini2"
+            gc_dir = root / "config" / "calibration" / "insta360"
+            he_dir.mkdir(parents=True)
+            gc_dir.mkdir(parents=True)
+            he_path = he_dir / "hand_eye.npz"
+            br_path = gc_dir / "bridge_extrinsics.npz"
+            he_path.write_bytes(b"he")
+            br_path.write_bytes(b"br")
+            cfg = {"camera": {"type": "orbbec_gemini2"}}
+
+            # Fresh bridge (newer than wrist hand_eye) -> no warning
+            os.utime(he_path, (1_700_000_000, 1_700_000_000))
+            os.utime(br_path, (1_700_000_100, 1_700_000_100))
+            logs_fresh: list[str] = []
+            self.assertFalse(gcf._warn_if_bridge_older_than_handeye(
+                br_path, cfg, project_root=root, log=logs_fresh.append))
+            self.assertEqual(logs_fresh, [])
+
+            # Stale bridge (older than wrist hand_eye) -> emits [GlobalCam][WARN]
+            os.utime(br_path, (1_699_000_000, 1_699_000_000))
+            logs_stale: list[str] = []
+            self.assertTrue(gcf._warn_if_bridge_older_than_handeye(
+                br_path, cfg, project_root=root, log=logs_stale.append))
+            self.assertTrue(any("[GlobalCam][WARN]" in s and "B 键" in s for s in logs_stale))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,6 @@ from typing import Any, Optional
 
 import numpy as np
 
-from utils.camera_utils import load_config
 from utils.ordinary_grasp import GraspPose
 from utils.smooth_motion import EASE_OUT_MAX_ALPHA, _as_joint_vel_limits
 from utils.transforms import canonicalize_parallel_gripper_tcp_rotation, pose6d_to_mat4, rotation_matrix_to_euler_zyx

@@ -657,6 +657,15 @@ function updateUIState(st) {
   document.getElementById('oPlane').checked = !!opt.enable_plane_correction;
   document.getElementById('oTrack').checked = !!opt.track_enabled;
   document.getElementById('oHideUnc').checked = !!opt.hide_unconfirmed_tracks;
+  const oLiveEl = document.getElementById('oLiveMap');
+  if (oLiveEl) oLiveEl.checked = !!opt.persistent_map_enabled;
+  const lm = st.persistent_map || {};
+  const lmEl = document.getElementById('liveMapState');
+  if (lmEl) {
+    lmEl.textContent = lm.enabled
+      ? (lm.error ? `异常: ${lm.error}` : `${lm.mode || 'still'} | occ=${lm.occ ?? 0} free=${lm.free ?? 0} | ${lm.backend || 'py'} (${(lm.last_integrate_ms ?? 0).toFixed(1)}ms)`)
+      : 'off';
+  }
   document.getElementById('oMesh').checked = opt.mesh_enabled !== false;
   if (opt.mesh_stride) document.getElementById('oStride').value = String(opt.mesh_stride);
   const shade = document.getElementById('dShade');

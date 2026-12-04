@@ -40,6 +40,12 @@
   单次 GIL 释放内完成 Pinocchio 批量 FK、自适应扫掠顶点位移加密（`<=10` 轮迭代）及全部扫掠部件世界 OBB `(r_mats, centers, sizes)` 输出，可直喂 `rust_core::obb_grid_counts_batch`；由 `pick_and_place.closed_loop.corridor_native_backend` 显式开启（默认 `false`，fail-closed）。
 - 对拍门禁见 `tests/test_cpp_ik_planner_parity.py::T5BatchAndCorridorParityTests` 与 `tests/test_place_path_shadow_audit.py::test09_corridor_native_plus_rust_parity`。
 
+## 2026-12-02 Batch 2 内核扩展（N4 / N6 / N3，均默认关闭）
+
+- **N4 批量碰撞检测 (`IkPlannerCore`)**：新增 `init_collision_model`、`attach_held_object_box`、`clear_held_objects`、`check_collision_q`、`check_collision_traj_batch`（Pinocchio+Coal + world-AABB 粗剔除，支持 `camera_bracket` 与窄手持物豁免，释放 GIL）；由 `ArmPlanner(..., collision_cfg={"cpp_collision": True})` 显式启用（默认 `false`，缺失 fail-closed）。对拍见 `tests/test_cpp_collision_parity.py`。
+- **N6 通用多航点 C² 样条 (`smooth_traj_core`)**：在 `IkPlannerCore` 新增 `plan_multi_waypoint_c2`（N-D RDP + odd-reflect 高斯平滑 + 夹持端 C² 三次样条 + 五次时间律 + `gate_limits`/`gate_clearance`，释放 GIL）；由 `utils/place_teach_flow.py::resample_taught_joint_trajectory(..., use_cpp=True)` 显式启用（默认 `false`）。对拍见 `tests/test_cpp_multi_waypoint_c2.py`。
+- **N3 零 GIL 原生急停/示教与 `SCHED_FIFO` 诊断 (`RtLoopCore`)**：新增 `native_owned_branch=False` 默认关闭原生接管分支、`gil_acquires()` 零 GIL 计数器、`rt_sched_applied`/`rt_sched_errno` 调度器反馈与 `step_once_for_test` 确定性单拍接口；重力关节（J2/J3/J5）在 `configure_native_teach` 时硬拒绝 `kp <= 0`。对拍与零 GIL 验证见 `tests/test_rt_native_owned.py`。
+
 ## 绑定拆分规则
 
 - `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及

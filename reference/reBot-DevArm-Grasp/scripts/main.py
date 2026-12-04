@@ -59,26 +59,19 @@ from utils.base_frame_grasp import (  # noqa: F401 — re-exports for tests/scri
     apply_plane_correction,
     build_base_frame_grasp,
     centroid_to_base_xy,
-    check_ik_templates_j1,
     check_workspace_startup,
     fit_table_plane_base,
-    get_branch_tol_deg,
     get_end_margin_deg,
     j1_needed_rad,
-    j1_reach_margin_rad,
     make_controller_ik_check,
-    measure_local_table_z,
     measure_top_surface_base,
     observe_pose_for,
     filter_grasps_within_reach,
-    grasp_reach_xy,
     plane_height_at,
     predict_pixel,
     reassociate_grasp,
-    resolve_reach_limits,
     select_grasp_within_reach,
     set_cpp_vision_enabled,
-    side_observe_pose_for,
 )
 from utils.camera_utils import compose_cam_to_base_transform, load_config, load_hand_eye
 from utils.continuous_obs import ContinuousObsRecorder  # noqa: F401
@@ -97,21 +90,10 @@ from utils.visual_servo import (  # noqa: F401
     wrap_check,
 )
 from utils.transforms import (  # noqa: F401
-    canonicalize_parallel_gripper_tcp_rotation,
     mat4_to_pose6d,
     pose6d_to_mat4,
     rotation_matrix_to_euler_zyx,
     transform_grasp_pose_to_base,
-)
-from utils.grasp_retry import (  # noqa: F401
-    FULL_OPEN_M,
-    RetryConfig,
-    RetryState,
-    cap_retry_offset,
-    next_action,
-    parse_retry_config,
-    plan_jaw_opening,
-    tilt_raise_m,
 )
 from utils.yolo_utils import load_yolo
 from utils.estop import EStopAbort, check_active as _estop_check, get_active as _estop_get
@@ -134,29 +116,23 @@ _safe_exit_mod._wait_motion_impl = lambda *a, **k: _wait_motion(*a, **k)
 
 from utils.grasp_flow import (  # noqa: F401 — re-export: tests/scripts patch scripts.main.*
     _cam_to_base, _ik_chain_for_plan, _retreat_to_ready, _attempt_close,
-    _wait_retry_confirm, _retry_grasp, _execute_grasp, _pregrasp_ptp, _reobserve,
+    _retry_grasp, _execute_grasp, _pregrasp_ptp, _reobserve,
     _wait_arm_still, _blended_lift_to_pose, _wait_settle,
     _reobserve_public, _fit_plane_and_correct, _read_arm_joint_positions, _render_display,
     get_max_joint_vel, get_max_joint_jerk,
     _print_best_grasp, _tracking_report, _to_jsonable,
     _move_ready_g, parse_j1lead_config, set_j1lead_config, _trace_mark,
     rotate_j1_to_rad, _j1_aim_at_ready, parse_side_reobserve_cfg,
-    parse_descend_lin_vel_m_s, parse_to_pregrasp_lin_vel_m_s,
-    parse_to_pregrasp_scales,
-    parse_descend_min_duration_s, parse_descend_ease_out_alpha,
-    parse_settle_s, parse_side_descend, parse_side_descend_scales,
 )
 import utils.global_cam_bridge as gcb  # noqa: F401 — 2026-11-23-06: global desk cam bridge
 from utils.side_gates import build_side_env, side_confirm_prompt  # --side safety layer
 from utils.teach_flow import (  # noqa: F401
     _parse_teach_joints, _create_free_j1_teach_lock, _mount_free_j1,
-    _stiffen_teach_lock, _stiffen_j1_and_update_ready, _decompose_teach_delta,
-    _teach_retreat6d, _write_stop_info, _compute_alt_modes, _pick_taught_object,
-    _teach_close_grasp, _teach_carry_to_ready, _teach_release, _stop_inspection,
-    prepare_stop_inspection_hook,
+    _stiffen_teach_lock, _stiffen_j1_and_update_ready,
+    _teach_retreat6d, _write_stop_info, _teach_carry_to_ready, _teach_release, _stop_inspection,
 )
 from utils.attitude_candidates import (  # noqa: F401 — attitude_select (scored mode)
-    apply_side_preset, compute_direct_landing_backoff_m, kinematics_for,
+    apply_side_preset, kinematics_for,
     lift_after_grasp, parse_attitude_config,
     select_attitude_grasp, servo_allowed,
 )
@@ -170,7 +146,6 @@ from utils.live_ui import (  # noqa: F401 — T1-c UI/worker/estop/shutdown re-e
     _scale_servo_px_for_camera,
     _waitkey_pumps_real_events,
     inspect_opened_camera,
-    log_free_j1_periodic,
     make_live_infer_fns,
     prepare_live_startup,
     print_no_valid_grasp_diag,
@@ -188,30 +163,19 @@ from utils.side_session import (  # noqa: F401 — T1-b + --side orchestration r
     _side_write_images,
     _side_write_rejected,
     _trace_dump_normal,
-    attach_ready_observation,
-    begin_side_stop_record,
-    build_retarget_ctx,
     build_servo_adjust_hook,
-    capture_ready_observation,
-    compute_direct_land_backoff,
     confirm_side_execution,
     execute_planned_grasp_stage,
     init_side_env_with_log,
     parse_grasp_runtime_params,
-    prepare_grasp_execution_prep,
-    run_attitude_select_for_frame,
     run_direct_aim_stage,
-    run_legacy_select_stage,
-    run_side_reobserve_preplan,
     start_continuous_obs_session,
     validate_side_startup_gates,
 )
 from utils.global_cam_flow import (  # noqa: F401 — T2 global cam orchestration
     GlobalCamSession,
-    compose_dual_live_preview,
     init_global_cam_session,
     predict_global_frame,
-    run_bridge_calibration_key_b,
     try_global_blindspot_resnap,
 )
 from utils.place_flow import (  # noqa: F401 — T2/T3/T4 pick-and-place orchestration
@@ -222,24 +186,15 @@ from utils.place_flow import (  # noqa: F401 — T2/T3/T4 pick-and-place orchest
     teach_drop_zone_key_p,
 )
 from utils.place_plan import PlaceGraspContext, grasp_tilt_from_pose6d  # noqa: F401
-from utils.vlm_flow import (  # noqa: F401 — T7 VLM/UI/round orchestration
+from utils.live_loop import (  # noqa: F401 — D2 live event loop & UI servers
     LiveSessionState,
-    VlmRuntimeController,
     close_live_ui_servers,
-    enter_motion_ui,
-    handle_auto_clear_key,
-    handle_grasp_trigger,
-    handle_nbv_request,
-    handle_open_gripper_key,
-    handle_place_key_p,
-    leave_motion_ui,
-    remount_free_j1,
     run_live_event_loop,
     run_single_grasp_round,
-    start_chat_ui_server,
     start_scene_3d_server,
     warmup_global_cam_yolo,
 )
+from utils.vlm_flow import start_chat_ui_server  # noqa: F401
 
 
 def _side_session_ops(show_scaled_fn: Callable[..., None]) -> SimpleNamespace:
@@ -397,6 +352,12 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
+    if getattr(args, "scene_3d_live_map", False) and not getattr(args, "scene_3d", False):
+        _msg = "--scene-3d-live-map only applies together with --scene-3d"
+        if parser is not None:
+            parser.error(_msg)
+        print(_msg, file=sys.stderr)
+        raise SystemExit(2)
     if getattr(args, "place_rust", False) and not (
         getattr(args, "place", False) or getattr(args, "auto_clear", False)
     ):
@@ -470,6 +431,13 @@ def _apply_launch_profile(
         if parser is not None:
             parser.error(_msg)
         print(_msg, file=sys.stderr)
+        raise SystemExit(2)
+    if getattr(args, "dataset_stream_fps", None) is not None:
+        args.dataset_stream = True
+    if getattr(args, "dataset_stream", False) and not getattr(args, "dataset_log", False):
+        _msg = "--dataset-stream/--dataset-stream-fps only apply together with --dataset-log"
+        if parser is not None:
+            parser.error(_msg)
         raise SystemExit(2)
     if getattr(args, "dataset_log", False) and (
         getattr(args, "dry_run", False) or getattr(args, "stop", False) or getattr(args, "teach", False)
@@ -578,6 +546,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         metavar="PATH",
         help="only with --dataset-log: override dataset_log.root_dir for this run",
     )
+    parser.add_argument("--dataset-stream", action="store_true", help="with --dataset-log: enable threaded dual-view stream tap")
+    parser.add_argument("--dataset-stream-fps", type=float, default=None, metavar="HZ", help="with --dataset-log: override continuous stream fps (0, 60]")
     parser.add_argument(
         "--global-cam",
         action="store_true",
@@ -746,6 +716,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--scene-3d-rust",
         action="store_true",
         help="only with --scene-3d: enable rust_core kernels for 3D scene modeling",
+    )
+    parser.add_argument(
+        "--scene-3d-live-map",
+        action="store_true",
+        help="only with --scene-3d: enable read-only multi-view Log-Odds PersistentWorldMap (default off)",
     )
     parser.add_argument(
         "--place-rust",

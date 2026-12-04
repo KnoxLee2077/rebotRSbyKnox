@@ -1166,6 +1166,39 @@ class TestPlaceTeachAndReplay(unittest.TestCase):
         v_lim = np.asarray(mjv) * 1.45
         self.assertTrue(np.all(v <= v_lim + 0.05), f"peak v={v} exceeded {v_lim}")
 
+    def test_resample_taught_rdp_c2_spline_denoises_hand_tremor(self) -> None:
+        from utils.place_flow import resample_taught_joint_trajectory
+
+        rng = np.random.default_rng(2026)
+        n = 120
+        t = np.linspace(0.0, 1.0, n)
+        q0 = np.array([0.0, 0.7, 1.1, -0.9, 0.1, 0.0], dtype=np.float64)
+        q1 = np.array([0.5, 1.0, 1.4, -1.1, -0.2, 0.3], dtype=np.float64)
+        clean = q0[None, :] + (q1 - q0)[None, :] * t[:, None]
+        clean[:, 1] += 0.12 * np.sin(np.pi * t)
+        clean[:, 2] -= 0.10 * np.sin(np.pi * t)
+        # Inject realistic +/- 2 mmrad hand tremor on interior points
+        noisy = clean.copy()
+        noisy[1:-1] += rng.normal(0.0, 0.0025, size=(n - 2, 6))
+
+        mjv = [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]
+        Q = resample_taught_joint_trajectory(
+            noisy, max_joint_vel=mjv, vel_scale=1.45, dt=0.01, rdp_eps_rad=0.006,
+        )
+        self.assertTrue(np.allclose(q0, Q[0], atol=1e-12))
+        self.assertTrue(np.allclose(q1, Q[-1], atol=1e-12))
+        v = np.max(np.abs(np.diff(Q, axis=0)) / 0.01, axis=0)
+        v_lim = np.asarray(mjv) * 1.45
+        self.assertTrue(np.all(v <= v_lim + 1e-6), f"peak v={v} exceeded {v_lim}")
+        # Smooth C2 spline should have dramatically lower second-difference jitter than raw noisy path
+        raw_d2 = float(np.max(np.abs(np.diff(noisy, n=2, axis=0))))
+        out_d2 = float(np.max(np.abs(np.diff(Q, n=2, axis=0))))
+        self.assertLess(out_d2, 0.25 * raw_d2)
+
+        # Zero-motion edge case
+        Q_zero = resample_taught_joint_trajectory([q0, q0], max_joint_vel=mjv, dt=0.01)
+        self.assertTrue(np.allclose(Q_zero, q0[None, :], atol=1e-12))
+
     def test_place_teach_cli_gates_and_grasp_returns_ready(self) -> None:
         import io
         import yaml

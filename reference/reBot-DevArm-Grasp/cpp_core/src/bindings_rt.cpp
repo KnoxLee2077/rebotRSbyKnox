@@ -187,6 +187,9 @@ void register_rt(py::module_& m) {
            py::arg("pos"), py::arg("vel"), py::arg("torq"),
            py::arg("has_value") = true)
       .def("set_fault", &rebot::MockMotorAbi::set_fault)
+      .def("set_t_mos", &rebot::MockMotorAbi::set_t_mos)
+      .def("set_sdo_override", &rebot::MockMotorAbi::set_sdo_override)
+      .def("set_freeze_plant", &rebot::MockMotorAbi::set_freeze_plant)
       .def("set_plant", &rebot::MockMotorAbi::set_plant)
       .def("tick_plant", &rebot::MockMotorAbi::tick_plant)
       .def("sent_count", &rebot::MockMotorAbi::sent_count)
@@ -292,6 +295,24 @@ void register_rt(py::module_& m) {
              }
              if (d.contains("lo")) c.lo = py::cast<Eigen::VectorXd>(d["lo"]);
              if (d.contains("hi")) c.hi = py::cast<Eigen::VectorXd>(d["hi"]);
+             if (d.contains("native_owned_branch"))
+               c.native_owned_branch =
+                   py::cast<bool>(d["native_owned_branch"]);
+             if (d.contains("estop") && !d["estop"].is_none()) {
+               const py::dict ed = py::cast<py::dict>(d["estop"]);
+               if (ed.contains("freeze_decel_rad_s2"))
+                 c.estop.freeze_decel_rad_s2 =
+                     py::cast<double>(ed["freeze_decel_rad_s2"]);
+               if (ed.contains("freeze_max_ramp_s"))
+                 c.estop.freeze_max_ramp_s =
+                     py::cast<double>(ed["freeze_max_ramp_s"]);
+               if (ed.contains("pause_ramp_s"))
+                 c.estop.pause_ramp_s = py::cast<double>(ed["pause_ramp_s"]);
+               if (ed.contains("resume_ramp_s"))
+                 c.estop.resume_ramp_s = py::cast<double>(ed["resume_ramp_s"]);
+               if (ed.contains("retrace_dt"))
+                 c.estop.retrace_dt = py::cast<double>(ed["retrace_dt"]);
+             }
              if (c.iner_tau_clip.size() == 0)
                c.iner_tau_clip = Eigen::VectorXd::Constant(c.n, 1.5);
              return std::make_shared<rebot::RtLoopCore>(urdf_path, ee_frame,
@@ -496,5 +517,123 @@ void register_rt(py::module_& m) {
       .def("n", &rebot::RtLoopCore::n)
       .def("gravity", &rebot::RtLoopCore::gravity, py::arg("q"))
       .def("rnea", &rebot::RtLoopCore::rnea, py::arg("q"), py::arg("qd"),
-           py::arg("qdd"));
+           py::arg("qdd"))
+      // --- N3 zero-GIL native estop / teach & SCHED_FIFO diagnostics -------
+      .def_property_readonly("native_owned_branch",
+                             &rebot::RtLoopCore::native_owned_branch)
+      .def("gil_acquires", &rebot::RtLoopCore::gil_acquires)
+      .def_property_readonly("rt_sched_applied",
+                             &rebot::RtLoopCore::rt_sched_applied)
+      .def_property_readonly("rt_sched_errno",
+                             &rebot::RtLoopCore::rt_sched_errno)
+      .def("load_estop_retrace", &rebot::RtLoopCore::load_estop_retrace,
+           py::arg("Q"), py::arg("ok") = true)
+      .def("set_estop_paused", &rebot::RtLoopCore::set_estop_paused,
+           py::arg("paused"))
+      .def("force_finish_estop", &rebot::RtLoopCore::force_finish_estop)
+      .def("release_native_estop", &rebot::RtLoopCore::release_native_estop)
+      .def("forget_native_velocity",
+           &rebot::RtLoopCore::forget_native_velocity)
+      .def("native_estop_status",
+           [](const rebot::RtLoopCore& self) {
+             return py::dict(
+                 py::arg("state") = self.estop_state(),
+                 py::arg("paused") = self.estop_paused(),
+                 py::arg("q_hold") = self.estop_q_hold(),
+                 py::arg("q_out") = self.estop_q_out(),
+                 py::arg("qd_out") = self.estop_qd_out(),
+                 py::arg("qdd_out") = self.estop_qdd_out(),
+                 py::arg("q_end") = self.estop_q_end(),
+                 py::arg("v0") = self.estop_v0(),
+                 py::arg("T_ramp") = self.estop_T_ramp(),
+                 py::arg("progress") = self.estop_progress());
+           })
+      .def(
+          "configure_native_teach",
+          [](rebot::RtLoopCore& self, const py::dict& d) {
+            rebot::RtTeachConfig tc;
+            tc.n = self.n();
+            tc.hold_kp = py::cast<Eigen::VectorXd>(d["hold_kp"]);
+            tc.hold_kd = py::cast<Eigen::VectorXd>(d["hold_kd"]);
+            tc.comp_kp = py::cast<Eigen::VectorXd>(d["comp_kp"]);
+            tc.comp_kd = py::cast<Eigen::VectorXd>(d["comp_kd"]);
+            if (d.contains("mask")) {
+              const auto mk = py::cast<std::vector<bool>>(d["mask"]);
+              if (mk.size() != size_t(tc.n))
+                throw py::value_error("mask length must be n");
+              for (size_t i = 0; i < mk.size() && i < 6; ++i)
+                tc.mask[i] = mk[i];
+            }
+            tc.tau_scale = d.contains("tau_scale")
+                               ? py::cast<Eigen::VectorXd>(d["tau_scale"])
+                               : Eigen::VectorXd::Ones(tc.n);
+            if (d.contains("joint_lo") && !d["joint_lo"].is_none())
+              tc.joint_lo = py::cast<Eigen::VectorXd>(d["joint_lo"]);
+            if (d.contains("joint_hi") && !d["joint_hi"].is_none())
+              tc.joint_hi = py::cast<Eigen::VectorXd>(d["joint_hi"]);
+            if (d.contains("ki")) tc.ki = py::cast<double>(d["ki"]);
+            if (d.contains("integral_limit"))
+              tc.integral_limit = py::cast<double>(d["integral_limit"]);
+            if (d.contains("transition_duration"))
+              tc.transition_duration =
+                  py::cast<double>(d["transition_duration"]);
+            if (d.contains("lin_release"))
+              tc.lin_release = py::cast<double>(d["lin_release"]);
+            if (d.contains("ang_release"))
+              tc.ang_release = py::cast<double>(d["ang_release"]);
+            if (d.contains("lin_lock"))
+              tc.lin_lock = py::cast<double>(d["lin_lock"]);
+            if (d.contains("ang_lock"))
+              tc.ang_lock = py::cast<double>(d["ang_lock"]);
+            if (d.contains("lock_settle_s"))
+              tc.lock_settle_s = py::cast<double>(d["lock_settle_s"]);
+            if (d.contains("vel_filter_tau"))
+              tc.vel_filter_tau = py::cast<double>(d["vel_filter_tau"]);
+            if (d.contains("max_valid_sample_dt"))
+              tc.max_valid_sample_dt =
+                  py::cast<double>(d["max_valid_sample_dt"]);
+            if (d.contains("integral_clamp_dt"))
+              tc.integral_clamp_dt = py::cast<double>(d["integral_clamp_dt"]);
+            if (d.contains("overspeed_rad_s"))
+              tc.overspeed_rad_s = py::cast<double>(d["overspeed_rad_s"]);
+            if (d.contains("overspeed_sustain_s"))
+              tc.overspeed_sustain_s =
+                  py::cast<double>(d["overspeed_sustain_s"]);
+            if (d.contains("always_follow"))
+              tc.always_follow = py::cast<bool>(d["always_follow"]);
+            if (d.contains("deep_check_period_ticks"))
+              tc.deep_check_period_ticks =
+                  py::cast<int>(d["deep_check_period_ticks"]);
+            self.configure_native_teach(tc);
+          },
+          py::arg("cfg"))
+      .def("native_teach_begin", &rebot::RtLoopCore::native_teach_begin)
+      .def("native_teach_stiffen", &rebot::RtLoopCore::native_teach_stiffen)
+      .def("native_teach_finish", &rebot::RtLoopCore::native_teach_finish)
+      .def("native_teach_abort", &rebot::RtLoopCore::native_teach_abort,
+           py::arg("code") = 1)
+      .def("native_teach_status",
+           [](const rebot::RtLoopCore& self) {
+             const auto qt = self.teach_q_taught();
+             const auto qs = self.teach_q_stiff();
+             return py::dict(
+                 py::arg("state") = self.teach_state(),
+                 py::arg("following") = self.teach_following(),
+                 py::arg("temp_warn") = self.teach_temp_warn(),
+                 py::arg("limit_warn") = self.teach_limit_warn(),
+                 py::arg("abort_code") = self.teach_abort_code(),
+                 py::arg("q_taught") =
+                     qt ? py::cast(*qt) : py::object(py::none()),
+                 py::arg("q_stiff") =
+                     qs ? py::cast(*qs) : py::object(py::none()),
+                 py::arg("q_freeze") = self.teach_q_freeze(),
+                 py::arg("last_cmd") = self.teach_last_cmd());
+           })
+      .def(
+          "step_once_for_test",
+          [](rebot::RtLoopCore& self, double now) {
+            py::gil_scoped_release g;
+            self.step_once_for_test(now);
+          },
+          py::arg("now"));
 }

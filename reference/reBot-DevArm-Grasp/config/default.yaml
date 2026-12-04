@@ -699,7 +699,6 @@ grasp_pipeline:
     # candidate at its raised pregrasp pose, then 1/2/3 = grasp with it.
     ik_candidates:
       demo_raise_m: 0.05          # demo pose = pregrasp raised this much (+Z)
-      demo_hold_s: 2.0
       lift_m: 0.08                # straight-up lift after closing (largest feasible)
       min_lift_m: 0.02
       stop_time_s: 0.4            # Esc: speed ramps to zero over this time
@@ -720,9 +719,6 @@ grasp_pipeline:
         camera_bracket: null      # UNMEASURED: {size_m:[x,y,z], xyz_m:[..], rpy:[..]}
                                 # in the link6 frame; null keeps the
                                 # MISSING_GEOMETRY warning + UI notice.
-      demo_enabled: false       # code default is true. false: G skips the motion demo;
-                                # D still runs it. 1/2/3 grasp from the printed candidate.
-      demo_top_n: 3             # only the top-N ranked candidates are demonstrated
       max_retries: 1            # empty-grasp retries: new snapshot + penalised
                                 # variant, human still confirms every attempt
       scoring:
@@ -756,10 +752,9 @@ grasp_pipeline:
         # What the main thread does DURING a streamed motion (camera+GUI load
         # vs the control thread — tremor suspect #1 experiment, 20261111):
         #   live      = get_frame + imshow every poll (status quo)
-        #   throttled = live frame every motion_view_period_s, keys otherwise
+        #   throttled = live frame every period, keys otherwise
         #   static    = one overlay render per segment, keys only between
         motion_view: "live"
-        motion_view_period_s: 0.1   # throttled mode frame period (~3x 30 fps)
         exec_joint_vel: 0.9     # grasp joint moves
         exec_joint_acc: 2.5
         approach_lin_vel: 0.10   # m/s peak, raised->pregrasp->grasp
@@ -1104,6 +1099,8 @@ scene_3d:
   camera_box_tcp:                   # Gemini 305 + 支架初始防撞包络盒（TCP 系，可在 3D UI 实时微调）
     size_m: [0.045, 0.098, 0.042]   # [沿tool_x厚, 沿tool_y宽, 沿tool_z高] 含支架与保护余量
     center_offset_from_cam_m: [-0.008, 0.0, 0.004]  # 相对 T_hand_eye 光心的盒心偏置 (m)
+  persistent_map:                   # 20261201-02 / Batch 3 N9: 活体持久 3D 世界地图（默认关闭；仅 --scene-3d-live-map 只读开启）
+    enabled: false
 
 # 20261201-04 Phase 1: 抓取数据飞轮异步录制（默认关闭，仅 --dataset-log 启用）
 dataset_log:
@@ -1116,3 +1113,125 @@ dataset_log:
   save_global_cam: true
   upgrade_on_failure: true
   save_trace: true
+  stream_fps: 0.0
+  stream_save_depth: false
+  stream_jpeg_quality: 85
+
+# 纯 3D 视觉腕部追手伺服与 1:1 数字孪生（20261202-03 Rev.1；tools/hand_servo_live.py）。
+# 默认关闭且零改动抓取/放置生产参数；仅显式运行独立入口时在内存中启用。
+hand_servo:
+  enabled: false
+  ui_host: "127.0.0.1"
+  ui_port: 8768
+  landmark_url: "http://127.0.0.1:8769"
+  model_path: "/mnt/rebot/vla_cache/mediapipe/hand_landmarker.task"
+  cam_keep_distance_m: 0.34       # 相机光心距人手心目标距离（[0.28,0.55] m）
+  min_tip_hand_dist_m: 0.18       # TCP/指尖距人手心安全球约束（硬下界 0.18 m）
+  look_pitch_deg: 38.0            # 相机光轴相对水平面的下俯角（[15,65]°，38° 更近 ready_pose J4 且增大高/侧向可达域）
+  enable_roll_follow: false       # 默认不跟随手腕滚转，防 J6 甩腕
+  max_roll_deg: 60.0
+  j1_deadzone_deg: 1.2            # 仅静止起动时小偏差冻结 J1，运动中不重锁死
+  j1_min_active_vel_rad_s: 0.45   # 超死区后 J1 独立安全跨粘滞峰速（仅缩短单轴 J1 时长，严守总限速）
+  max_tcp_vel_m_s: 0.30           # 末端笛卡尔限速（硬上限 0.35 m/s）
+  vel_scale: 0.65                 # 关节限速整体缩放
+  min_sv: 0.025                   # C++ IkPlannerCore 最小奇异值门限
+  joint_margin_deg: 8.0           # 关节限位最小安全裕度
+  workspace_r_min_m: 0.12
+  workspace_r_max_m: 0.58
+  workspace_z_max_m: 0.72
+  floor_extra_margin_m: 0.04      # 在指尖/掌壳底板硬下界上额外加的安全净空
+  camera_min_z_m: 0.08            # 相机光心离桌最小高度
+  table_z_m: 0.0                  # 默认桌面参考高度（基座系，Stage B/C 可实测/传入）
+  clamp_hysteresis_m: 0.015       # CLAMPED 解除滞回带
+  lost_timeout_s: 0.35            # 丢手超过 350 ms 柔刹保位
+  reacquire_frames: 2             # 重新捕获只需 2 帧连续检出
+  reacquire_stable_m: 0.12        # 允许手在正常滑动中重捕获（不再木头人惩罚）
+  reacquire_vel_scale: 0.60       # 重捕获软启动系数
+  reacquire_ramp_s: 0.15          # 重捕获软启动持续窗（s）
+  max_target_jump_m: 0.25         # 单帧跳变容忍 1 帧深度毛刺；连续 2 帧一致即跟随
+  deadzone_pos_m: 0.006
+  deadzone_grip_m: 0.002
+  retarget_hz: 30.0
+  swap_lead_s: 0.018
+  min_chunk_duration_s: 0.24      # 五次分段最小时长（兼顾跟手性与 500 Hz 平滑换段）
+  chunk_horizon_s: 0.30
+  vel_lead_s: 0.0                 # 默认关闭前瞻以消除静止手噪点放大；手移动可按需手动调高
+  vel_lead_max_m: 0.06            # 前瞻最大位移限幅（m），防止猛甩过冲
+  extra_cam_latency_ms: 0.0
+  sim_cam_pose: "ready"           # --sim-only 静止相机位姿：ready/home 或 6 个 rad 值
+
+# 20261203-01 Rev.1: reBot Arm 102 leader→follower teleoperation.  Default
+# disabled; tools/teleop_collect.py is the only entry point that enables it.
+teleop:
+  enabled: false
+  episode_scope: "handoff_grasp"
+  gripper_mode: "impedance"
+  leader_port: "/dev/ttyUSB0"
+  leader_baudrate: 1000000
+  map_path: "config/calibration/teleop/leader_102_map.json"
+  poll_hz: 50.0
+  record_fps: 30.0
+  vel_scale: 0.35
+  engage_tol_deg: 8.0
+  align_vel_rad_s: 0.35
+  disconnect_timeout_s: 0.10
+  table_z_m: 0.0
+  floor_extra_margin_m: 0.04
+  camera_min_z_m: 0.08
+  max_tilt_deg: 75.0
+  joint_margin_deg: 5.0
+  self_collision_check_hz: 10.0
+  j1_min_active_vel_rad_s: 0.25
+  gripper_move_tau_limit_nm: 1.50
+  gripper_hold_tau_limit_nm: 0.80
+  gripper_kp: 4.0
+  gripper_kd: 0.20
+  gripper_hold_err_rad: 0.15
+  gripper_open_stall_ticks: 10
+
+# 20261204-01 Rev.1: isolated-loopback SmolVLA handoff grasp.  Default is
+# hard-disabled; only tools/smolvla_live.py enables this section in memory.
+smolvla_hybrid:
+  enabled: false
+  episode_scope: "handoff_grasp"
+  gripper_mode: "impedance"
+  action_mode: "abs_joint"
+  server_url: "http://127.0.0.1:8778"
+  timeout_s: 0.60
+  control_hz: 30.0
+  horizon_steps: 8
+  replan_steps: 4
+  ensemble_decay_m: 0.35
+  vel_scale: 0.45
+  step_vel_tol_factor: 1.15
+  max_step_grip_rad: 0.35
+  max_consecutive_rejects: 3
+  handoff_height_m: 0.12
+  retreat_obs_dist_m: 0.30
+  max_retries: 2
+  slip_drop_rad_cap: 0.25
+  slip_rel_ratio: 0.60
+  slip_min_rad: 0.06
+  empty_grasp_margin_rad: 0.12
+  thermal_mos_warn_c: 60.0
+  thermal_mos_critical_c: 72.0
+  thermal_fallback_warn_s: 20.0
+  thermal_fallback_critical_s: 45.0
+  freeze_max_repeat_frames: 6
+  freeze_max_ts_stall_s: 0.35
+  border_stale_mode: "warn_only"   # off|warn_only|enforce；曝光/白平衡锁定与本机标定前严禁 enforce
+  border_stale_threshold: 18.0
+  vision_monitor_hz: 0.0           # 默认与 SmolVLA 分时互斥；可选 <=2 Hz
+  vision_timeout_s: 0.20
+  wrist_size: [320, 240]
+  wrist_crop_mode: "center"
+  wrist_roi: null
+  global_size: [320, 240]
+  global_crop_mode: "roi"
+  global_roi: [0.15, 0.20, 0.85, 0.90]
+  table_z_m: 0.0
+  floor_extra_margin_m: 0.04
+  camera_min_z_m: 0.08
+  max_tilt_deg: 75.0
+  joint_margin_deg: 5.0
+  self_collision_check_hz: 10.0

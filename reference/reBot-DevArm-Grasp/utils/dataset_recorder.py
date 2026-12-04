@@ -9,6 +9,7 @@ must never propagate into the grasp/control chain.
 from __future__ import annotations
 
 import copy
+from collections import deque
 import dataclasses
 import hashlib
 import json
@@ -35,6 +36,109 @@ FAILURE_CODES = frozenset((
 ABORT_REASONS = frozenset(("estop", "esc", "ctrl_c", "operator_abort"))
 
 
+def _valid_ts_us(v: Any) -> bool:
+    try:
+        x = float(v)
+    except Exception:
+        return False
+    return math.isfinite(x) and x > 0.0
+
+
+def estimate_cam_exposure_mono(meta: Any, mono_minus_wall: float) -> Optional[float]:
+    """Hardware exposure timestamp in CLOCK_MONOTONIC seconds, or None reject.
+
+    L2 owner of the camera clock conversion.  ``mono_minus_wall`` is the
+    sliding median of CLOCK_MONOTONIC minus CLOCK_REALTIME arrival times.
+    Orbbec global timestamps are already in the realtime clock domain; the
+    system timestamp path carries the measured 13.5 ms offset used by the
+    existing hand-servo and continuous-observation pipelines.
+    """
+    if not isinstance(meta, dict) or not math.isfinite(float(mono_minus_wall)):
+        return None
+    off = float(mono_minus_wall)
+    if _valid_ts_us(meta.get("color_global_ts_us")):
+        return float(meta["color_global_ts_us"]) * 1e-6 + off
+    if _valid_ts_us(meta.get("color_sys_ts_us")):
+        return float(meta["color_sys_ts_us"]) * 1e-6 + off - 0.0135
+    return None
+
+
+def preprocess_vla_image(
+    img_bgr: np.ndarray,
+    *,
+    target_wh: Optional[tuple[int, int]] = None,
+    crop_mode: str = "roi",
+    roi_norm: Optional[tuple[float, float, float, float]] = None,
+    output_rgb: bool = True,
+) -> np.ndarray:
+    """Crop without geometric stretching, then resize for VLA train/inference.
+
+    ``crop_mode``:
+      * ``"roi"`` — crop the normalized ``roi_norm`` rectangle first (default
+        full frame), then crop centrally inside it to the target aspect ratio;
+      * ``"center"`` — largest centered crop with the target aspect ratio;
+      * ``"stretch"`` — legacy direct resize, retained only as an explicit
+        ablation switch.
+
+    ROI coordinates are normalized ``(x0, y0, x1, y1)`` and clamped to the
+    image.  The function is shared by online collection and offline export so
+    both see pixel-identical geometry (modulo the documented <=1 LSB OpenCV
+    version resize tolerance).
+    """
+    arr = np.asarray(img_bgr)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"img_bgr must be HxWx3, got shape {arr.shape!r}")
+    mode = str(crop_mode or "roi").strip().lower()
+    if mode not in ("roi", "center", "stretch"):
+        raise ValueError(f"crop_mode must be one of ('roi','center','stretch'), got {crop_mode!r}")
+    h0, w0 = arr.shape[:2]
+    if h0 <= 0 or w0 <= 0:
+        raise ValueError("img_bgr must be non-empty")
+    tw = th = None
+    if target_wh is not None:
+        if len(target_wh) != 2:
+            raise ValueError(f"target_wh must be (width,height), got {target_wh!r}")
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        if tw <= 0 or th <= 0:
+            raise ValueError(f"target_wh dimensions must be positive, got {target_wh!r}")
+
+    work = arr
+    if mode != "stretch":
+        x0n, y0n, x1n, y1n = (0.0, 0.0, 1.0, 1.0)
+        if mode == "roi" and roi_norm is not None:
+            if len(roi_norm) != 4:
+                raise ValueError(f"roi_norm must be (x0,y0,x1,y1), got {roi_norm!r}")
+            vals = tuple(float(v) for v in roi_norm)
+            if not all(math.isfinite(v) for v in vals):
+                raise ValueError(f"roi_norm values must be finite, got {roi_norm!r}")
+            x0n, y0n, x1n, y1n = vals
+        x0 = int(np.clip(math.floor(min(x0n, x1n) * w0), 0, w0 - 1))
+        x1 = int(np.clip(math.ceil(max(x0n, x1n) * w0), x0 + 1, w0))
+        y0 = int(np.clip(math.floor(min(y0n, y1n) * h0), 0, h0 - 1))
+        y1 = int(np.clip(math.ceil(max(y0n, y1n) * h0), y0 + 1, h0))
+        work = arr[y0:y1, x0:x1]
+        if tw is not None and th is not None:
+            # Aspect-preserving center crop inside the selected ROI.  Integer
+            # rounding favours keeping one extra pixel over discarding content.
+            ch, cw = work.shape[:2]
+            target_aspect = float(tw) / float(th)
+            cur_aspect = float(cw) / float(ch)
+            if cur_aspect > target_aspect:
+                new_w = max(1, int(round(ch * target_aspect)))
+                dx = max(0, (cw - new_w) // 2)
+                work = work[:, dx:dx + new_w]
+            elif cur_aspect < target_aspect:
+                new_h = max(1, int(round(cw / target_aspect)))
+                dy = max(0, (ch - new_h) // 2)
+                work = work[dy:dy + new_h, :]
+    if tw is not None and th is not None and (work.shape[1] != tw or work.shape[0] != th):
+        interp = cv2.INTER_AREA if (tw < work.shape[1] or th < work.shape[0]) else cv2.INTER_LINEAR
+        work = cv2.resize(work, (tw, th), interpolation=interp)
+    if output_rgb:
+        work = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
+    return np.asarray(work, dtype=np.uint8)
+
+
 @dataclasses.dataclass(frozen=True)
 class DatasetLogConfig:
     enabled: bool = False
@@ -46,6 +150,9 @@ class DatasetLogConfig:
     save_global_cam: bool = True
     upgrade_on_failure: bool = True
     save_trace: bool = True
+    stream_fps: float = 0.0
+    stream_save_depth: bool = False
+    stream_jpeg_quality: int = 85
 
 
 def _strict_bool(raw: dict[str, Any], key: str, default: bool) -> bool:
@@ -70,6 +177,8 @@ def parse_dataset_log_config(
     *,
     cli_enabled: bool = False,
     cli_dir: Optional[str] = None,
+    cli_stream: bool = False,
+    cli_stream_fps: Optional[float] = None,
 ) -> DatasetLogConfig:
     """Validate ``dataset_log`` YAML + CLI overrides fail-closed.
 
@@ -113,6 +222,27 @@ def parse_dataset_log_config(
     if isinstance(require_mount_root, str):
         require_mount_root = require_mount_root.strip()
 
+    if not isinstance(cli_stream, bool):
+        raise ValueError(f"cli_stream must be bool, got {cli_stream!r}")
+    stream_fps = _finite_float(raw, "stream_fps", DatasetLogConfig.stream_fps)
+    if not 0.0 <= stream_fps <= 60.0:
+        raise ValueError(f"dataset_log.stream_fps must be in [0, 60], got {stream_fps!r}")
+    if cli_stream_fps is not None:
+        if isinstance(cli_stream_fps, bool) or not isinstance(cli_stream_fps, (int, float)):
+            raise ValueError(f"cli_stream_fps must be a finite number, got {cli_stream_fps!r}")
+        stream_fps = float(cli_stream_fps)
+        if not math.isfinite(stream_fps) or not (0.0 < stream_fps <= 60.0):
+            raise ValueError(f"cli_stream_fps must be in (0, 60], got {cli_stream_fps!r}")
+    elif cli_stream and stream_fps <= 0.0:
+        stream_fps = 15.0
+
+    stream_save_depth = _strict_bool(raw, "stream_save_depth", DatasetLogConfig.stream_save_depth)
+    stream_jq = raw.get("stream_jpeg_quality", DatasetLogConfig.stream_jpeg_quality)
+    if isinstance(stream_jq, bool) or not isinstance(stream_jq, int):
+        raise ValueError(f"dataset_log.stream_jpeg_quality must be int, got {stream_jq!r}")
+    if not 50 <= stream_jq <= 100:
+        raise ValueError(f"dataset_log.stream_jpeg_quality must be in [50, 100], got {stream_jq!r}")
+
     return DatasetLogConfig(
         enabled=enabled,
         root_dir=root_dir,
@@ -123,6 +253,9 @@ def parse_dataset_log_config(
         save_global_cam=_strict_bool(raw, "save_global_cam", DatasetLogConfig.save_global_cam),
         upgrade_on_failure=_strict_bool(raw, "upgrade_on_failure", DatasetLogConfig.upgrade_on_failure),
         save_trace=_strict_bool(raw, "save_trace", DatasetLogConfig.save_trace),
+        stream_fps=stream_fps,
+        stream_save_depth=stream_save_depth,
+        stream_jpeg_quality=int(stream_jq),
     )
 
 
@@ -364,6 +497,9 @@ class DatasetRecorder:
         self._dropped_total = 0
         self._episode_dropped: dict[str, int] = {}
         self._open_episode_ids: set[str] = set()
+        self._discarded_ids: set[str] = set()
+        self._last_ep_stamp = ""
+        self._ep_stamp_seq = 0
         self._active: dict[str, _EpisodeState] = {}
         self._pending_frames: dict[str, list[dict[str, Any]]] = {}
         self._pending_demo_frames: dict[str, list[dict[str, Any]]] = {}
@@ -419,10 +555,15 @@ class DatasetRecorder:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         episode_id = ""
         for _ in range(8):
-            candidate = f"ep_{stamp}_{secrets.token_hex(2)}"
-            day = self.root_dir / candidate.split("_")[1]
             with self._lock:
+                if stamp != self._last_ep_stamp:
+                    self._last_ep_stamp = stamp
+                    self._ep_stamp_seq = 0
+                seq = self._ep_stamp_seq % 256
+                self._ep_stamp_seq += 1
+                candidate = f"ep_{stamp}_{seq:02x}{secrets.token_hex(1)}"
                 already_open = candidate in self._open_episode_ids
+            day = self.root_dir / candidate.split("_")[1]
             if not already_open and not (day / candidate).exists() and not (day / f"{candidate}.partial").exists():
                 episode_id = candidate
                 break
@@ -526,6 +667,12 @@ class DatasetRecorder:
         gripper_open: bool = False,
         phase: str = "place_teach",
         t_mono: Optional[float] = None,
+        q_cmd: Optional[np.ndarray] = None,
+        grip_target: Optional[float] = None,
+        grip_state: str = "",
+        t_cam_mono: Optional[float] = None,
+        t_q_mono: Optional[float] = None,
+        leader_raw: Optional[np.ndarray] = None,
     ) -> bool:
         """Deep-copy one continuous teleop/teach demo frame without blocking."""
         if not self.enabled or self._close_requested:
@@ -546,6 +693,12 @@ class DatasetRecorder:
             "gripper_open": bool(gripper_open),
             "phase": str(phase or "place_teach"),
             "t_mono": float(time.monotonic() if t_mono is None else t_mono),
+            "q_cmd": self._arr_copy(q_cmd),
+            "grip_target": (None if grip_target is None else float(grip_target)),
+            "grip_state": str(grip_state or ""),
+            "t_cam_mono": (None if t_cam_mono is None else float(t_cam_mono)),
+            "t_q_mono": (None if t_q_mono is None else float(t_q_mono)),
+            "leader_raw": self._arr_copy(leader_raw),
         }
         try:
             self._demo_q.put_nowait(frame)
@@ -557,6 +710,43 @@ class DatasetRecorder:
             return False
         except Exception:
             return False
+
+    def discard_episode(self, episode_id: str) -> bool:
+        """Abort and delete an unfinished ``.partial`` episode without indexing.
+
+        Queued onto ``_ctrl_q`` in FIFO order after already-queued frames so
+        the writer thread never races with the caller thread on ``_active`` or
+        ``.partial`` directory removal.  No manifest or ``index.jsonl`` row is
+        ever written.
+        """
+        ep_id = str(episode_id)
+        with self._lock:
+            was_open = ep_id in self._open_episode_ids
+            self._open_episode_ids.discard(ep_id)
+            self._discarded_ids.add(ep_id)
+        if self._thread is None or self._close_requested:
+            return self._handle_discard({"episode_id": ep_id}) or bool(was_open)
+        try:
+            self._ctrl_q.put({"kind": "discard", "episode_id": ep_id}, block=False)
+        except Exception:
+            return False
+        return bool(was_open)
+
+    def _handle_discard(self, ctrl: dict[str, Any]) -> bool:
+        ep_id = str(ctrl.get("episode_id") or "")
+        ep = self._active.pop(ep_id, None)
+        self._pending_frames.pop(ep_id, None)
+        self._pending_demo_frames.pop(ep_id, None)
+        self._episode_dropped.pop(ep_id, None)
+        if ep is None:
+            return False
+        try:
+            pd = Path(ep.partial_dir)
+            if pd.name.endswith(".partial") and pd.is_dir():
+                shutil.rmtree(str(pd))
+        except Exception:
+            pass
+        return True
 
     def end_episode(
         self,
@@ -652,6 +842,9 @@ class DatasetRecorder:
                 kind = ctrl.get("kind")
                 if kind == "begin":
                     self._safe_call(lambda: self._handle_begin(ctrl))
+                elif kind == "discard":
+                    self._drain_frames()
+                    self._safe_call(lambda: self._handle_discard(ctrl))
                 elif kind == "end":
                     # Frames were enqueued before the end control message by the
                     # producer; drain them first so a full frame queue can never
@@ -727,6 +920,9 @@ class DatasetRecorder:
 
     def _write_demo_frame(self, frame: dict[str, Any]) -> None:
         ep_id = str(frame.get("episode_id") or "")
+        with self._lock:
+            if ep_id in self._discarded_ids:
+                return
         ep = self._active.get(ep_id)
         if ep is None:
             pend = self._pending_demo_frames.setdefault(ep_id, [])
@@ -742,7 +938,8 @@ class DatasetRecorder:
         ep.demo_frame_count = idx + 1
         demo_dir = ep.partial_dir / "demo_frames"
         demo_dir.mkdir(parents=True, exist_ok=True)
-        jpg_params = [int(getattr(self.cv2, "IMWRITE_JPEG_QUALITY", 1)), 90]
+        jq = int(getattr(self.config, "stream_jpeg_quality", 85))
+        jpg_params = [int(getattr(self.cv2, "IMWRITE_JPEG_QUALITY", 1)), jq]
 
         wrist_rel = ""
         color = frame.get("color_bgr")
@@ -772,12 +969,18 @@ class DatasetRecorder:
         ep.demo_traj.append({
             "t_mono": float(frame.get("t_mono") or 0.0),
             "q_meas": frame.get("q_meas"),
+            "q_cmd": frame.get("q_cmd"),
             "qd_meas": frame.get("qd_meas"),
             "tcp_mat4": frame.get("tcp_mat4"),
             "T_cam2base": frame.get("T_cam2base"),
             "grip_pos": frame.get("grip_pos"),
+            "grip_target": frame.get("grip_target"),
+            "grip_state": str(frame.get("grip_state") or ""),
             "gripper_open": bool(frame.get("gripper_open", False)),
             "phase": str(frame.get("phase") or "place_teach"),
+            "t_cam_mono": frame.get("t_cam_mono"),
+            "t_q_mono": frame.get("t_q_mono"),
+            "leader_raw": frame.get("leader_raw"),
             "wrist_file": wrist_rel,
             "depth_file": depth_rel,
             "global_file": global_rel,
@@ -785,6 +988,9 @@ class DatasetRecorder:
 
     def _write_frame(self, frame: dict[str, Any]) -> None:
         ep_id = str(frame.get("episode_id") or "")
+        with self._lock:
+            if ep_id in self._discarded_ids:
+                return
         ep = self._active.get(ep_id)
         if ep is None:
             # Buffer frames that drained from _frame_q ahead of their "begin"
@@ -1005,17 +1211,35 @@ class DatasetRecorder:
         if ep.demo_traj:
             n_d = len(ep.demo_traj)
             t_arr = np.array([float(r["t_mono"]) for r in ep.demo_traj], dtype=np.float64)
-            q_dim = max((len(np.asarray(r["q_meas"]).ravel()) for r in ep.demo_traj if r["q_meas"] is not None), default=6)
+            q_dim = max(
+                [len(np.asarray(r[k]).ravel()) for r in ep.demo_traj for k in ("q_meas", "q_cmd") if r.get(k) is not None],
+                default=6,
+            )
             q_arr = np.full((n_d, q_dim), np.nan, dtype=np.float64)
+            q_cmd_arr = np.full((n_d, q_dim), np.nan, dtype=np.float64)
             qd_arr = np.full((n_d, q_dim), np.nan, dtype=np.float64)
             tcp_arr = np.full((n_d, 4, 4), np.nan, dtype=np.float64)
             tcb_arr = np.full((n_d, 4, 4), np.nan, dtype=np.float64)
             grip_arr = np.full(n_d, np.nan, dtype=np.float64)
+            grip_tgt_arr = np.full(n_d, np.nan, dtype=np.float64)
+            t_cam_arr = np.full(n_d, np.nan, dtype=np.float64)
+            t_q_arr = np.full(n_d, np.nan, dtype=np.float64)
+            leader_dim = max(
+                [len(np.asarray(r.get("leader_raw")).ravel()) for r in ep.demo_traj if r.get("leader_raw") is not None],
+                default=0,
+            )
+            leader_arr = (
+                np.full((n_d, leader_dim), np.nan, dtype=np.float64)
+                if leader_dim > 0 else None
+            )
             open_arr = np.array([bool(r["gripper_open"]) for r in ep.demo_traj], dtype=bool)
             for i, r in enumerate(ep.demo_traj):
                 if r["q_meas"] is not None:
                     v = np.asarray(r["q_meas"], dtype=np.float64).ravel()
                     q_arr[i, : len(v)] = v[:q_dim]
+                if r.get("q_cmd") is not None:
+                    v = np.asarray(r["q_cmd"], dtype=np.float64).ravel()
+                    q_cmd_arr[i, : len(v)] = v[:q_dim]
                 if r["qd_meas"] is not None:
                     v = np.asarray(r["qd_meas"], dtype=np.float64).ravel()
                     qd_arr[i, : len(v)] = v[:q_dim]
@@ -1025,20 +1249,38 @@ class DatasetRecorder:
                     tcb_arr[i] = np.asarray(r["T_cam2base"], dtype=np.float64)
                 if r["grip_pos"] is not None:
                     grip_arr[i] = float(r["grip_pos"])
-            np.savez_compressed(
-                str(ep.partial_dir / "demo_trajectory.npz"),
+                if r.get("grip_target") is not None:
+                    grip_tgt_arr[i] = float(r["grip_target"])
+                if r.get("t_cam_mono") is not None:
+                    t_cam_arr[i] = float(r["t_cam_mono"])
+                if r.get("t_q_mono") is not None:
+                    t_q_arr[i] = float(r["t_q_mono"])
+                if leader_arr is not None and r.get("leader_raw") is not None:
+                    lv = np.asarray(r["leader_raw"], dtype=np.float64).ravel()
+                    leader_arr[i, : min(len(lv), leader_dim)] = lv[:leader_dim]
+            dt_cam_q_ms = (t_cam_arr - t_q_arr) * 1000.0
+            demo_arrays = dict(
                 t_mono=t_arr,
                 q_meas=q_arr,
+                q_cmd=q_cmd_arr,
                 qd_meas=qd_arr,
                 tcp_mat4=tcp_arr,
                 T_cam2base=tcb_arr,
                 grip_pos=grip_arr,
+                grip_target=grip_tgt_arr,
+                grip_state=np.asarray([str(r.get("grip_state") or "") for r in ep.demo_traj]),
                 gripper_open=open_arr,
                 phase=np.asarray([str(r["phase"]) for r in ep.demo_traj]),
+                t_cam_mono=t_cam_arr,
+                t_q_mono=t_q_arr,
+                dt_cam_q_ms=dt_cam_q_ms,
                 wrist_files=np.asarray([str(r["wrist_file"]) for r in ep.demo_traj]),
                 depth_files=np.asarray([str(r["depth_file"]) for r in ep.demo_traj]),
                 global_files=np.asarray([str(r["global_file"]) for r in ep.demo_traj]),
             )
+            if leader_arr is not None:
+                demo_arrays["leader_raw"] = leader_arr
+            np.savez_compressed(str(ep.partial_dir / "demo_trajectory.npz"), **demo_arrays)
             demo_rel = "demo_trajectory.npz"
         ep.dropped_frames = int(self._episode_dropped.get(ep_id, ep.dropped_frames))
         end_mono = float(ctrl.get("end_mono") or time.monotonic())
@@ -1073,3 +1315,369 @@ class DatasetRecorder:
         os.replace(ep.partial_dir, ep.final_dir)
         self._completed += 1
         self._append_index(ep, manifest)
+
+
+class ThreadedWristCamTap:
+    """Single-producer camera proxy that prevents concurrent ``wait_for_frames``.
+
+    The wrapped camera's ``get_latest_frame()`` / ``get_frame()`` is invoked
+    exclusively from one daemon worker thread started lazily on ``open()`` (or on
+    first frame read when an already-open test stub omits ``open()``).
+    Foreground consumers (``live_loop``, S6, ``continuous_obs``) receive the
+    latest atomic ``(color_bgr, depth_mm)`` alongside a matched copy of
+    ``last_frame_meta``, while an optional throttled tap callback receives every
+    captured frame out-of-band.
+    """
+
+    def __init__(self, cam: Any, *, poll_timeout_s: float = 0.5) -> None:
+        if isinstance(poll_timeout_s, bool) or not isinstance(poll_timeout_s, (int, float)):
+            raise ValueError(f"poll_timeout_s must be finite positive, got {poll_timeout_s!r}")
+        pts = float(poll_timeout_s)
+        if not math.isfinite(pts) or pts <= 0.0:
+            raise ValueError(f"poll_timeout_s must be finite positive, got {poll_timeout_s!r}")
+        self._cam = cam
+        self._poll_timeout_s = max(0.05, pts)
+        self._cond = threading.Condition()
+        self._tap_lock = threading.Lock()
+        self._tap_cb: Optional[
+            Callable[[np.ndarray, Optional[np.ndarray], dict[str, Any], float], None]
+        ] = None
+        self._seq = 0
+        self._last_served_seq = 0
+        self._latest_color: Optional[np.ndarray] = None
+        self._latest_depth: Optional[np.ndarray] = None
+        self._latest_meta: dict[str, Any] = {}
+        self._latest_t_mono: float = 0.0
+        self._clock_offsets: deque[float] = deque(maxlen=31)
+        self._fatal_exc: Optional[BaseException] = None
+        self._running = False
+        self._closed = False
+        self._thread: Optional[threading.Thread] = None
+        self._last_err_log_t = 0.0
+        init_meta = getattr(cam, "last_frame_meta", None)
+        self.last_frame_meta: dict[str, Any] = (
+            copy.deepcopy(init_meta) if isinstance(init_meta, dict) else {}
+        )
+
+    def _start_worker_if_needed(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._running = True
+            self._fatal_exc = None
+            self._thread = threading.Thread(
+                target=self._worker_loop, name="wrist-cam-tap", daemon=True
+            )
+            self._thread.start()
+
+    def _worker_loop(self) -> None:
+        get_fn = getattr(self._cam, "get_latest_frame", None)
+        if not callable(get_fn):
+            get_fn = self._cam.get_frame
+        while True:
+            with self._cond:
+                if not self._running:
+                    break
+            try:
+                res = get_fn()
+            except Exception as exc:
+                with self._cond:
+                    if self._running:
+                        self._fatal_exc = exc
+                        self._running = False
+                        self._cond.notify_all()
+                break
+            t_arrival = time.monotonic()
+            if isinstance(res, tuple) and len(res) >= 2:
+                color_bgr, depth_mm = res[0], res[1]
+            else:
+                color_bgr, depth_mm = None, None
+            if color_bgr is None:
+                time.sleep(0.002)
+                continue
+            raw_meta = getattr(self._cam, "last_frame_meta", None)
+            meta_copy = copy.deepcopy(raw_meta) if isinstance(raw_meta, dict) else {}
+            try:
+                tw = meta_copy.get("t_wall_arrival")
+                if tw is not None:
+                    with self._cond:
+                        self._clock_offsets.append(float(t_arrival) - float(tw))
+                        offsets = list(self._clock_offsets)
+                    mono_minus_wall = float(np.median(np.asarray(offsets, dtype=np.float64))) if offsets else float("nan")
+                else:
+                    with self._cond:
+                        offsets = list(self._clock_offsets)
+                    mono_minus_wall = float(np.median(np.asarray(offsets, dtype=np.float64))) if offsets else float("nan")
+                t_exp = estimate_cam_exposure_mono(meta_copy, mono_minus_wall)
+                if t_exp is not None:
+                    meta_copy["t_mono_exposure"] = float(t_exp)
+                    meta_copy["t_ts_source"] = (
+                        "hw_global" if _valid_ts_us(meta_copy.get("color_global_ts_us"))
+                        else "hw_sys" if _valid_ts_us(meta_copy.get("color_sys_ts_us"))
+                        else "arrival_fallback"
+                    )
+                else:
+                    meta_copy["t_ts_source"] = "arrival_fallback"
+            except Exception:
+                meta_copy.setdefault("t_ts_source", "arrival_fallback")
+            with self._cond:
+                self._seq += 1
+                seq_now = self._seq
+                meta_copy.setdefault("seq", seq_now)
+                meta_copy.setdefault("t_mono_arrival", t_arrival)
+                t_sample = float(meta_copy["t_mono_arrival"])
+                self._latest_color = color_bgr
+                self._latest_depth = depth_mm
+                self._latest_meta = meta_copy
+                self._latest_t_mono = t_sample
+                self._cond.notify_all()
+            with self._tap_lock:
+                cb = self._tap_cb
+            if cb is not None:
+                try:
+                    cb(color_bgr, depth_mm, meta_copy, t_sample)
+                except Exception as exc:
+                    now_log = time.monotonic()
+                    if now_log - self._last_err_log_t >= 2.0:
+                        self._last_err_log_t = now_log
+                        print(f"[Dataset][ThreadedWristCamTap] tap callback error: {exc!r}")
+
+    def open(self) -> Any:
+        self._closed = False
+        open_fn = getattr(self._cam, "open", None)
+        ret = open_fn() if callable(open_fn) else None
+        self._start_worker_if_needed()
+        return ret
+
+    def warm_up(self, n_frames: int = 20) -> None:
+        if not self._closed and getattr(self._cam, "_pipeline", True) is not None:
+            self._start_worker_if_needed()
+        for _ in range(max(0, int(n_frames))):
+            self.get_frame()
+
+    def set_tap(
+        self,
+        callback: Optional[
+            Callable[[np.ndarray, Optional[np.ndarray], dict[str, Any], float], None]
+        ],
+    ) -> None:
+        with self._tap_lock:
+            self._tap_cb = callback
+
+    def get_frame(self) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if not self._closed and getattr(self._cam, "_pipeline", True) is not None:
+            self._start_worker_if_needed()
+        deadline = time.monotonic() + self._poll_timeout_s
+        with self._cond:
+            while self._seq <= self._last_served_seq:
+                if self._fatal_exc is not None:
+                    raise self._fatal_exc
+                if not self._running:
+                    return None, None
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return None, None
+                self._cond.wait(timeout=rem)
+            if self._fatal_exc is not None:
+                raise self._fatal_exc
+            self._last_served_seq = self._seq
+            color = self._latest_color
+            depth = self._latest_depth
+            meta = copy.deepcopy(self._latest_meta)
+        self.last_frame_meta = meta
+        return color, depth
+
+    def get_latest_frame(
+        self, max_drain: int = 16, stale_wait_s: float = 0.002
+    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        del max_drain, stale_wait_s
+        return self.get_frame()
+
+    def close(self) -> None:
+        self.set_tap(None)
+        self._closed = True
+        with self._cond:
+            self._running = False
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        self._cam.close()
+
+    def __getattr__(self, name: str) -> Any:
+        cam = object.__getattribute__(self, "_cam")
+        return getattr(cam, name)
+
+
+class EpisodeStreamSampler:
+    """Rate-limited per-episode sampler feeding ``DatasetRecorder.push_demo_frame``."""
+
+    def __init__(
+        self,
+        recorder: DatasetRecorder,
+        episode_id: str,
+        fps: float,
+        *,
+        save_depth: bool = False,
+        read_robot_fn: Optional[Callable[[float], dict[str, Any]]] = None,
+        read_global_fn: Optional[Callable[[], Optional[np.ndarray]]] = None,
+        read_phase_fn: Optional[Callable[[], str]] = None,
+        extra_cam_latency_ms: float = 0.0,
+    ) -> None:
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)):
+            raise ValueError(f"fps must be finite positive, got {fps!r}")
+        fps_f = float(fps)
+        if not math.isfinite(fps_f) or fps_f <= 0.0:
+            raise ValueError(f"fps must be finite positive, got {fps!r}")
+        self._recorder = recorder
+        self._episode_id = str(episode_id)
+        self._fps = fps_f
+        self._min_dt = 1.0 / fps_f
+        self._save_depth = bool(save_depth)
+        self._read_robot_fn = read_robot_fn
+        self._read_global_fn = read_global_fn
+        self._read_phase_fn = read_phase_fn
+        lat = float(extra_cam_latency_ms)
+        if not math.isfinite(lat) or not (0.0 <= lat <= 100.0):
+            raise ValueError(f"extra_cam_latency_ms must be finite in [0, 100], got {extra_cam_latency_ms!r}")
+        self._extra_cam_latency_ms = lat
+        self._lock = threading.Lock()
+        self._last_sample_t: Optional[float] = None
+        self.pushed_frames: int = 0
+        self.skipped_throttle: int = 0
+        self.dropped_frames: int = 0
+        self.errors: int = 0
+
+    def on_frame(
+        self,
+        color_bgr: Optional[np.ndarray],
+        depth_mm: Optional[np.ndarray],
+        meta: dict[str, Any],
+        t_mono: float,
+    ) -> bool:
+        if color_bgr is None:
+            return False
+        raw_arr = meta.get("t_mono_arrival") if isinstance(meta, dict) else None
+        t_exp = meta.get("t_mono_exposure") if isinstance(meta, dict) else None
+        if t_exp is not None and math.isfinite(float(t_exp)):
+            t_cam = float(t_exp) - 1e-3 * float(self._extra_cam_latency_ms)
+        else:
+            t_cam = float(t_mono if raw_arr is None else raw_arr)
+        with self._lock:
+            if self._last_sample_t is not None and (t_cam - self._last_sample_t) < (self._min_dt - 1e-4):
+                self.skipped_throttle += 1
+                return False
+            self._last_sample_t = t_cam
+        try:
+            robot: dict[str, Any] = {}
+            if self._read_robot_fn is not None:
+                res = self._read_robot_fn(t_cam)
+                if isinstance(res, dict):
+                    robot = res
+        except Exception:
+            self.errors += 1
+            return False
+
+        global_bgr: Optional[np.ndarray] = None
+        if self._read_global_fn is not None:
+            try:
+                global_bgr = self._read_global_fn()
+            except Exception:
+                self.errors += 1
+                global_bgr = None
+
+        phase = "motion"
+        if self._read_phase_fn is not None:
+            try:
+                p = self._read_phase_fn()
+                if isinstance(p, str) and p.strip():
+                    phase = p.strip()
+            except Exception:
+                self.errors += 1
+
+        try:
+            grip_state = str(robot.get("grip_state") or "")
+            grip_tgt = robot.get("grip_target")
+            if "gripper_open" in robot and robot["gripper_open"] is not None:
+                g_open = bool(robot["gripper_open"])
+            else:
+                g_open = grip_state.upper() == "OPEN" or (
+                    grip_tgt is not None and float(grip_tgt) > 4.0
+                )
+            ok = self._recorder.push_demo_frame(
+                self._episode_id,
+                color_bgr=color_bgr,
+                depth_mm=(depth_mm if self._save_depth else None),
+                global_bgr=global_bgr,
+                q_meas=robot.get("q_meas"),
+                qd_meas=robot.get("qd_meas"),
+                tcp_mat4=robot.get("tcp_mat4"),
+                T_cam2base=robot.get("T_cam2base"),
+                grip_pos=robot.get("grip_pos"),
+                gripper_open=g_open,
+                phase=phase,
+                t_mono=t_cam,
+                q_cmd=robot.get("q_cmd"),
+                grip_target=grip_tgt,
+                grip_state=grip_state,
+                t_cam_mono=t_cam,
+                t_q_mono=robot.get("t_q_mono"),
+            )
+            if ok:
+                self.pushed_frames += 1
+            else:
+                self.dropped_frames += 1
+            return bool(ok)
+        except Exception:
+            self.errors += 1
+            return False
+
+
+def read_global_cam_bgr(
+    global_cam_session: Any,
+    *,
+    max_age_s: float = 0.5,
+) -> Optional[np.ndarray]:
+    """Read the latest global-camera BGR frame with duck-typed test fallbacks."""
+    if global_cam_session is None:
+        return None
+    try:
+        cam_obj = getattr(global_cam_session, "cam", None)
+        latest_fn = getattr(cam_obj, "latest", None)
+        if callable(latest_fn):
+            pair = latest_fn(max_age_s=max_age_s)
+            if isinstance(pair, tuple) and len(pair) >= 1 and pair[0] is not None:
+                return pair[0]
+        direct_latest = getattr(global_cam_session, "latest", None)
+        if callable(direct_latest):
+            pair = direct_latest(max_age_s=max_age_s)
+            if isinstance(pair, tuple) and len(pair) >= 1 and pair[0] is not None:
+                return pair[0]
+        legacy_fn = getattr(global_cam_session, "get_latest_frame", None)
+        if callable(legacy_fn):
+            pair = legacy_fn()
+            if isinstance(pair, tuple) and len(pair) >= 1 and pair[0] is not None:
+                return pair[0]
+    except Exception:
+        pass
+    return None
+
+
+def read_gripper_telemetry(grasp_driver: Any) -> tuple[Optional[float], Optional[float], str]:
+    """Read ``(grip_pos, grip_target, grip_state)`` without CAN bus polling."""
+    if grasp_driver is None:
+        return None, None, ""
+    try:
+        snap_fn = getattr(grasp_driver, "get_gripper_snapshot", None)
+        if callable(snap_fn):
+            snap = snap_fn()
+            if isinstance(snap, dict):
+                return snap.get("pos"), snap.get("target_pos"), str(snap.get("state") or "")
+        pos_fn = getattr(grasp_driver, "get_gripper_position", None)
+        if callable(pos_fn):
+            return pos_fn(), None, ""
+    except Exception:
+        pass
+    return None, None, ""

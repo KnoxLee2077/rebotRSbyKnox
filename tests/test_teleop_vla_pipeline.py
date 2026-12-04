@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+DEVARM = ROOT / "reference" / "reBot-DevArm-Grasp"
+sys.path.insert(0, str(DEVARM))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from drivers.robot.grasp_driver import GraspDriver  # noqa: E402
+from utils import rt_backend  # noqa: E402
+from utils.dataset_recorder import (  # noqa: E402
+    DatasetRecorder,
+    estimate_cam_exposure_mono,
+    parse_dataset_log_config,
+    preprocess_vla_image,
+)
+from utils.teleop_bridge import JointMapCalibration, TeleopSafetyBridge, parse_teleop_config  # noqa: E402
+from utils.teleop_collect_flow import TeleopCollectSession, validate_teleop_startup  # noqa: E402
+import teleop_collect  # noqa: E402
+
+
+def _map_payload():
+    return {"schema_version": 1, "joints": [
+        *[{"leader_id": i, "direction": 1.0, "scale": 1.0,
+           "leader_zero_deg": 0.0, "follower_zero_rad": 0.0,
+           "leader_range_deg": [-120.0, 120.0], "follower_limit_rad": [-1.0, 1.0]}
+          for i in range(6)],
+        {"leader_id": 6, "direction": 1.0, "scale": 1.0, "leader_zero_deg": 5.0,
+         "follower_zero_rad": 0.0, "leader_range_deg": [-10.0, 70.0],
+         "follower_limit_rad": [0.0, 5.30], "leader_closed_deg": 5.0, "leader_open_deg": 50.0},
+    ]}
+
+
+def _fk(q):
+    T = np.eye(4)
+    T[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    T[2, 3] = 0.30
+    return T
+
+
+def _bare_gripper():
+    d = GraspDriver.__new__(GraspDriver)
+    d._state_lock = threading.Lock()
+    d._state = d._STATE_IDLE
+    d._target_pos = 0.0
+    d._position_reached = False
+    d._grasp_result = None
+    d._open_lo = 0.0
+    d._open_hi = 5.30
+    d._angle_open = 5.30
+    d._open_sign = 1.0
+    d._tau_max = 1.5
+    d._last_gripper_state = None
+    d._grip_cmd_pos = None
+    d._grip_locked = None
+    d._grip_offset = 0.0
+    d._gripper_state_fresh = True
+    d._teleop_move_tau_limit_nm = 1.5
+    d._teleop_hold_tau_limit_nm = 0.8
+    d._teleop_kp = 4.0
+    d._teleop_kd = 0.2
+    d._teleop_hold_err_rad = 0.15
+    d._teleop_open_stall_ticks = 3
+    d._teleop_open_stall_count = 0
+    d._ensure_running = lambda: None
+    d._estop_check = lambda: None
+    d._gripper_ready_check = lambda: None
+    d.sent = []
+    d._send_gripper_mit = lambda pos, vel=0.0, kp=0.0, kd=0.0, tau=0.0: d.sent.append((pos, vel, kp, kd, tau))
+    d._meas = [0.0, 0.0, 0.0]
+    d._read_gripper_state_cached = lambda: (d._meas[0], d._meas[1], d._meas[2])
+    return d
+
+
+class PreprocessAndExposureTests(unittest.TestCase):
+    def test_preprocess_roi_no_stretch(self):
+        img = np.zeros((480, 848, 3), np.uint8)
+        img[:, 400:448] = 255
+        out = preprocess_vla_image(img, target_wh=(320, 240), crop_mode="center", output_rgb=True)
+        self.assertEqual(out.shape, (240, 320, 3))
+        # 4:3 center crop keeps the full vertical field and does not stretch.
+        self.assertEqual(out.dtype, np.uint8)
+        roi = preprocess_vla_image(img, target_wh=(320, 240), crop_mode="roi", roi_norm=(0.15, 0.2, 0.85, 0.9), output_rgb=True)
+        self.assertEqual(roi.shape, (240, 320, 3))
+        with self.assertRaises(ValueError):
+            preprocess_vla_image(img, crop_mode="bad")
+
+    def test_exposure_owner(self):
+        meta = {"color_global_ts_us": 2_000_000}
+        t = estimate_cam_exposure_mono(meta, 0.01)
+        self.assertAlmostEqual(t, 2.01)
+        self.assertIsNone(estimate_cam_exposure_mono({}, 0.01))
+
+
+class TeleopBridgeTests(unittest.TestCase):
+    def test_align_active_fault_contracts(self):
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({"enabled": True})
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-1] * 6, joint_hi=[1] * 6, fk_tcp_fn=_fk)
+        br.arm(np.zeros(6))
+        out = br.update([80, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+        self.assertEqual(out.state, "ALIGNING")
+        self.assertFalse(out.recording_allowed)
+        out = br.update([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.02)
+        self.assertEqual(out.state, "ACTIVE")
+        self.assertTrue(out.recording_allowed)
+        out = br.update(None, np.zeros(6), now=1.05)
+        self.assertNotEqual(out.state, "FAULT_HOLD")
+        out = br.update(None, np.zeros(6), now=1.20)
+        self.assertEqual(out.state, "FAULT_HOLD")
+        self.assertTrue(np.all(np.isfinite(out.q_cmd)))
+
+    def test_trajectory_self_collision_and_map_gripper(self):
+        cal = JointMapCalibration(_map_payload())
+        q, grip = cal.map_leader([0, 0, 0, 0, 0, 0, 50.0])
+        self.assertTrue(np.allclose(q, 0.0))
+        self.assertAlmostEqual(grip, 5.30)
+
+        class Planner:
+            def _collision_check_q(self, q, scene=None, block_mode="none"):
+                return ["link3-link5"] if q[0] > 0.2 else []
+        cfg = parse_teleop_config({"enabled": True})
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-1] * 6, joint_hi=[1] * 6, fk_tcp_fn=_fk, arm_planner=Planner())
+        Q = np.tile(np.linspace(0, 0.5, 10)[:, None], (1, 6))
+        ok, why = br.validate_quintic_chunk(Q, dt=0.01)
+        self.assertFalse(ok)
+        self.assertIn("self_collision", why)
+
+    def test_quintic_cpp_batch_and_slew_and_post_clamp_realign(self):
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({"enabled": True, "vel_scale": 0.35, "engage_tol_deg": 8.0})
+
+        class FakeCppPlanner:
+            def check_points_batch(self, arr, finger_pts, housing_pts, body_names, T_he, plane):
+                out = np.full((len(arr), 3), 0.10, dtype=np.float64)
+                out[len(arr) // 2, 0] = 0.005  # mid-trajectory floor dip
+                return out
+
+        def fk_cond(q):
+            T = _fk(q)
+            if abs(float(q[1])) > 0.002:
+                T[2, 3] = 0.01  # trigger z_floor clamp on slew step
+            return T
+
+        br = TeleopSafetyBridge(
+            cfg, cal, joint_lo=[-1] * 6, joint_hi=[1] * 6, fk_tcp_fn=fk_cond,
+            cpp_planner=FakeCppPlanner(), finger_pts=np.zeros((2, 3)), housing_pts=np.zeros((2, 3)),
+        )
+        ok, why = br.validate_quintic_chunk(np.zeros((6, 6)), dt=0.01)
+        self.assertFalse(ok)
+        self.assertEqual(why, "traj_finger_clearance")
+
+        br.arm(np.zeros(6))
+        out = br.update([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+        self.assertEqual(out.state, "ACTIVE")
+        # Slew limit should prevent an instant 7 deg jump in one 20 ms tick.
+        out = br.update([7.0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.02)
+        self.assertEqual(out.state, "ACTIVE")
+        self.assertLess(abs(float(out.q_cmd[0])), math.radians(2.0))
+        # Driving J2 deep pulls leader >8 deg from frozen q_safe -> return ALIGNING.
+        out = br.update([0, 20.0, 0, 0, 0, 0, 30], np.zeros(6), now=1.04)
+        self.assertEqual(out.state, "ALIGNING")
+        self.assertFalse(out.recording_allowed)
+
+
+class TeleopGripperTests(unittest.TestCase):
+    def test_pure_torque_impedance_limits_and_holding_guards(self):
+        d = _bare_gripper()
+        target = d.set_gripper_teleop_angle_async(0.0, hold_err_rad=0.15, open_stall_ticks=3)
+        self.assertIsNotNone(target)
+        self.assertEqual(d._state, GraspDriver._STATE_TELEOP_IMPEDANCE)
+        # Near target: kp must be 0.0 and torque proportional (no bang-bang chatter).
+        d._meas[:] = [0.01, 0.0, 0.0]
+        d.gripper_tick(0.002)
+        pos_cmd, _vel_cmd, kp_cmd, kd_cmd, tau_cmd = d.sent[-1]
+        self.assertEqual(pos_cmd, 0.0)
+        self.assertEqual(kp_cmd, 0.0)
+        self.assertLessEqual(kd_cmd, 0.25)
+        self.assertAlmostEqual(tau_cmd, -0.04, places=4)
+        # High velocity uses move_tau_limit_nm (1.5 N.m).
+        d._meas[:] = [2.0, -0.5, 0.0]
+        d.gripper_tick(0.002)
+        self.assertLessEqual(abs(d.sent[-1][4]), 1.50 + 1e-9)
+        self.assertGreater(abs(d.sent[-1][4]), 0.80)
+        # Blocked close near 0 velocity uses hold_tau_limit_nm (0.80 N.m) & marks holding.
+        d._meas[:] = [float(target) + 0.30, 0.0, 0.0]
+        d._last_gripper_state = tuple(d._meas)
+        d.gripper_tick(0.002)
+        self.assertEqual(d.sent[-1][2], 0.0)
+        self.assertLessEqual(abs(d.sent[-1][4]), 0.80 + 1e-9)
+        self.assertTrue(d.is_teleop_holding())
+        self.assertIsNone(d.set_gripper_opening_async(5.3))
+        with self.assertRaises(RuntimeError):
+            d.open_gripper()
+        d._estop_freeze_gripper()
+        self.assertEqual(d._state, GraspDriver._STATE_TELEOP_IMPEDANCE)
+        self.assertEqual(d._target_pos, 0.0)
+        self.assertEqual(rt_backend._GRIP_CODES["teleop_impedance"], 4)
+
+    def test_open_stall_persists_across_50hz_updates_and_feedback_loss(self):
+        d = _bare_gripper()
+        d._meas[:] = [0.0, 0.0, 0.0]
+        for _ in range(3):
+            d.set_gripper_teleop_angle_async(5.0, open_stall_ticks=3)
+            d.gripper_tick(0.002)
+        self.assertEqual(d.sent[-1][2], 0.0)
+        self.assertEqual(d.sent[-1][4], 0.0)
+        d._read_gripper_state_cached = lambda: None
+        d.gripper_tick(0.002)
+        self.assertEqual(d.sent[-1], (0.0, 0.0, 0.0, 0.25, 0.0))
+
+
+class FlowAndCalibAndRecorderTests(unittest.TestCase):
+    def test_calib_ids_zero_to_six_and_unit_scale(self):
+        sys.path.insert(0, str(DEVARM / "scripts" / "calib"))
+        import teleop_map_calib as calib
+        self.assertEqual(calib.JOINT_IDS, [0, 1, 2, 3, 4, 5, 6])
+        payload = calib.build_map_payload([0] * 7, [[30], [-30], [30], [-30], [30], [-30]], 5.0, 50.0)
+        cal = JointMapCalibration(payload)
+        self.assertEqual(cal.leader_ids(), [0, 1, 2, 3, 4, 5, 6])
+        q, g = cal.map_leader([30, 0, 0, 0, 0, 0, 50.0])
+        self.assertAlmostEqual(float(q[0]), math.radians(30.0), places=9)
+        self.assertAlmostEqual(g, 5.30, places=9)
+
+    def test_threaded_discard_episode_leaves_no_partial_or_index(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "datasets"
+            dcfg = parse_dataset_log_config(
+                {"root_dir": str(root), "require_mount_root": None, "save_trace": False},
+                cli_enabled=True, cli_stream=True, cli_stream_fps=30.0,
+            )
+            rec = DatasetRecorder(dcfg, project_root=Path(td))
+            ep = rec.begin_episode(task_mode="teleop", target_class="object")
+            self.assertIsNotNone(ep)
+            rec.push_demo_frame(ep, color_bgr=np.zeros((24, 32, 3), np.uint8), q_meas=np.zeros(6))
+            self.assertTrue(rec.discard_episode(ep))
+            res = rec.close(timeout_s=3.0)
+            self.assertTrue(res["completed"])
+            partials = list(root.rglob("*.partial"))
+            self.assertEqual(partials, [])
+            idx = root.parent / "manifests" / "index.jsonl"
+            self.assertFalse(idx.exists() and idx.read_text().strip())
+
+    def test_flow_records_real_q_meas_raw_image_and_cuts_on_fault(self):
+        cal = JointMapCalibration(_map_payload())
+        tc = parse_teleop_config({"enabled": True, "disconnect_timeout_s": 0.05})
+        br = TeleopSafetyBridge(tc, cal, joint_lo=teleop_collect._FakeIK.lo, joint_hi=teleop_collect._FakeIK.hi, fk_tcp_fn=teleop_collect._FakeIK().fk_tcp)
+        br.arm(np.zeros(6))
+        stream = teleop_collect._FakeStream()
+        grip = teleop_collect._FakeGripper()
+        rec = teleop_collect._FakeRecorder()
+        sess = TeleopCollectSession(bridge=br, recorder=rec, stream=stream, grasp_driver=grip, ik=teleop_collect._FakeIK(), teleop_cfg=tc)
+        sess.start_episode(placement_slot="G1")
+        q_meas = np.array([0.04, 0.0, 0.0, 0.0, 0.0, 0.0])
+        out = sess.execute_sample([2.0, 0, 0, 0, 0, 0, 30], q_meas, now=1.0)
+        self.assertEqual(out.state, "ACTIVE")
+        sess.begin_recording()
+        raw = np.zeros((480, 848, 3), np.uint8)
+        self.assertTrue(sess.handle_camera_frame(raw, now=1.10))
+        fr = rec.frames[-1][1]
+        self.assertTrue(np.allclose(fr["q_meas"], q_meas))
+        self.assertFalse(np.allclose(fr["q_meas"], fr["q_cmd"]))
+        self.assertEqual(fr["color_bgr"].shape, (480, 848, 3))
+        # swap_late does not break ACTIVE.
+        stream.schedule_swap = lambda *a, **k: -1
+        out_late = sess.execute_sample([2.1, 0, 0, 0, 0, 0, 30], q_meas, now=1.12)
+        self.assertEqual(out_late.state, "ACTIVE")
+        # Fault hold cuts the live stream.
+        br.update(None, q_meas, now=1.20)
+        sess.execute_sample([2.1, 0, 0, 0, 0, 0, 30], np.full(6, np.nan), now=1.25)
+        self.assertTrue(stream.cuts)
+        sess.finish_episode(ok=True)
+        self.assertIsNotNone(rec.ctrl[-1][2]["trace_dump_fn"])
+
+    def test_cross_env_preprocess_max_diff_le_1(self):
+        vla_py = Path("/home/knox/miniforge3/envs/rebot-vla/bin/python")
+        if not vla_py.is_file():
+            self.skipTest("rebot-vla env missing")
+        import subprocess
+        import tempfile
+        rng = np.random.default_rng(7)
+        bgr = rng.integers(0, 256, (480, 848, 3), dtype=np.uint8)
+        ref = preprocess_vla_image(bgr, target_wh=(320, 240), crop_mode="roi", roi_norm=(0.15, 0.2, 0.85, 0.9), output_rgb=True)
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "in.npy"
+            outp = Path(td) / "out.npy"
+            np.save(inp, bgr)
+            code = (
+                "import sys, numpy as np; "
+                f"sys.path.insert(0, {str(DEVARM)!r}); "
+                "from utils.dataset_recorder import preprocess_vla_image; "
+                f"arr = np.load({str(inp)!r}); "
+                "res = preprocess_vla_image(arr, target_wh=(320, 240), crop_mode='roi', roi_norm=(0.15, 0.2, 0.85, 0.9), output_rgb=True); "
+                f"np.save({str(outp)!r}, res)"
+            )
+            subprocess.run([str(vla_py), "-c", code], check=True)
+            other = np.load(outp)
+            diff = np.abs(ref.astype(np.int16) - other.astype(np.int16))
+            self.assertLessEqual(int(diff.max()), 1)
+            self.assertLess(float(diff.mean()), 0.05)
+
+
+class StartupGateTests(unittest.TestCase):
+    def test_cli_selftest_and_no_lerobot_import(self):
+        self.assertEqual(teleop_collect._selftest(), 0)
+        text = (ROOT / "tools" / "teleop_collect.py").read_text(encoding="utf-8")
+        self.assertNotIn("import lerobot", text)
+
+    def test_gate_rejects_unsafe_combinations(self):
+        import yaml
+        cfg = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(validate_teleop_startup(cfg, live=True, no_estop=True, project_root=DEVARM))
+        self.assertTrue(validate_teleop_startup(cfg, live=True, sim_only=True, project_root=DEVARM))
+        bad = dict(cfg)
+        bad["robot"] = dict(cfg.get("robot") or {})
+        bad["robot"]["rest_settle"] = {"allow_unfolded_poweroff": True}
+        self.assertTrue(any("allow_unfolded_poweroff" in e for e in validate_teleop_startup(bad, live=False, project_root=DEVARM)))
+
+
+if __name__ == "__main__":
+    unittest.main()

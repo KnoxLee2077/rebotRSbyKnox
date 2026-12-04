@@ -107,7 +107,7 @@ class MotionTrace:
     """Preallocated ring written once per control tick from ``_loop_cb``."""
 
     RATE_HZ = 500.0
-    _GRIP_CODES = {"idle": 0.0, "position": 1.0, "closing": 2.0, "holding": 3.0}
+    _GRIP_CODES = {"idle": 0.0, "position": 1.0, "closing": 2.0, "holding": 3.0, "teleop_impedance": 4.0}
 
     def __init__(self, capacity_s: float = 600.0, rate_hz: float = RATE_HZ, n: int = 6) -> None:
         self.n = n

@@ -12,7 +12,6 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
-from utils.ik_geometry import FingerGeom
 from utils.ordinary_grasp import draw_grasp
 
 

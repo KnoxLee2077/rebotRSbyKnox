@@ -74,6 +74,7 @@ IDLE, PENDING, FREEZE, HOLD, RETRACE, DONE, FAILED = (
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
+    "recovery_mode": "retrace",              # retrace | hold_only
     "backends": ["evdev", "gnome", "udp"],   # gnome only if evdev has no keyboard
     "gnome_shortcut": "auto",                # auto | always | never
     "udp_port": 47811,
@@ -95,8 +96,26 @@ DEFAULTS: dict[str, Any] = {
     "max_path_points": 200000,
 }
 
+try:
+    from utils.lift_path import (
+        _DT,
+        _corner_cuts,
+        _min_jerk_s,
+        _resample,
+        _time_segment,
+        _vel_acc,
+    )
+except ImportError:  # pragma: no cover - flat import when run from utils/
+    from lift_path import (
+        _DT,
+        _corner_cuts,
+        _min_jerk_s,
+        _resample,
+        _time_segment,
+        _vel_acc,
+    )
+
 UDP_TOKEN = b"REBOT_ESTOP"
-_DT = 0.01
 _ACTIVE: Optional["EStop"] = None
 
 
@@ -112,11 +131,8 @@ def check_active() -> None:
 
 
 # ---------------------------------------------------------------------------
-# retrace planning (pure numpy)
+# retrace planning (pure numpy; timing helpers live in L2 utils/lift_path.py)
 # ---------------------------------------------------------------------------
-
-def _min_jerk_s(tau: np.ndarray) -> np.ndarray:
-    return 10 * tau ** 3 - 15 * tau ** 4 + 6 * tau ** 5
 
 
 def _smooth_runs(P: np.ndarray, T: np.ndarray, meas: np.ndarray, win_s: float) -> np.ndarray:
@@ -169,98 +185,6 @@ def _split_points(P: np.ndarray, T: np.ndarray, v_stop: float = 0.02) -> list[in
             k += 1
     cuts.append(n - 1)
     return sorted(set(cuts))
-
-
-def _resample(P: np.ndarray, ds: float) -> np.ndarray:
-    d = np.linalg.norm(np.diff(P, axis=0), axis=1)
-    s = np.concatenate([[0.0], np.cumsum(d)])
-    L = float(s[-1])
-    if L < 1e-9:
-        return P[:1].copy()
-    m = max(2, int(math.ceil(L / ds)) + 1)
-    su = np.linspace(0.0, L, m)
-    return np.stack([np.interp(su, s, P[:, j]) for j in range(P.shape[1])], axis=1)
-
-
-def _corner_cuts(R: np.ndarray, corner_deg: float, w: int = 5) -> list[int]:
-    n = len(R)
-    if n < 2 * w + 2:
-        return []
-    cos_lim = math.cos(math.radians(corner_deg))
-    cuts = []
-    k = w
-    while k < n - w:
-        a = R[k] - R[k - w]
-        b = R[k + w] - R[k]
-        na, nb = np.linalg.norm(a), np.linalg.norm(b)
-        if na > 1e-9 and nb > 1e-9 and float(a @ b) / (na * nb) < cos_lim:
-            cuts.append(k)
-            k += w
-        else:
-            k += 1
-    return cuts
-
-
-def _time_segment(R: np.ndarray, vel: float, acc: float, profile: str = "minjerk",
-                  jerk: Optional[float] = None) -> np.ndarray:
-    """Arc-length playback of a resampled piece (rest→rest).
-
-    ``profile="minjerk"`` (default) is the original quintic — every existing
-    caller (retrace planning included) gets bit-identical output.
-    ``profile="scurve"`` uses the jerk-limited S-curve with cruise from
-    utils.lift_path.scurve_time_scale; ``jerk`` is the joint-space jerk
-    limit in rad/s³ (None → acc / 0.3 s, the motion_smoothing
-    start_blend_s-derived estimate, pending real-trace measurement)."""
-    if len(R) < 2:
-        return R[:1].copy()
-    d = np.linalg.norm(np.diff(R, axis=0), axis=1)
-    s = np.concatenate([[0.0], np.cumsum(d)])
-    L = float(s[-1])
-    if L < 1e-6:
-        return R[[0, -1]].copy()
-    dq_ds = np.max(np.abs(np.diff(R, axis=0)), axis=1) / np.maximum(d, 1e-12)
-    m1 = float(np.max(dq_ds)) if len(dq_ds) else 1.0
-    if profile == "scurve":
-        from utils.lift_path import scurve_time_scale
-        jrk = float(jerk) if jerk is not None else float(acc) / 0.3
-        V, Ac = float(vel), float(acc)
-        for _ in range(10):
-            _, su = scurve_time_scale(L, m1, V, Ac, jrk)
-            Q = np.stack([np.interp(su, s, R[:, j]) for j in range(R.shape[1])], axis=1)
-            vpk, apk = _vel_acc(Q)
-            f = max(1.0, vpk / vel, math.sqrt(max(apk, 0.0) / acc))
-            if f <= 1.0 + 1e-6:
-                return Q
-            V /= f
-            Ac /= f
-            jrk /= f
-        # Non-converged (e.g. a corner residual the slow S-curve launch
-        # resolves into a real joint-acc spike): fall through to the
-        # proven min-jerk quintic instead of returning a violating plan.
-    Tseg = max(1.875 * L * m1 / vel, math.sqrt(5.7735 * L * m1 / acc), 0.3)
-    for _ in range(12):
-        n = max(2, int(math.ceil(Tseg / _DT)) + 1)
-        tau = np.linspace(0.0, 1.0, n)
-        su = L * _min_jerk_s(tau)
-        Q = np.stack([np.interp(su, s, R[:, j]) for j in range(R.shape[1])], axis=1)
-        vpk, apk = _vel_acc(Q)
-        f = max(1.0, vpk / vel, math.sqrt(max(apk, 0.0) / acc))
-        if f <= 1.0 + 1e-6:
-            return Q
-        Tseg *= f * 1.02
-    return Q
-
-
-def _vel_acc(Q: np.ndarray, stride: int = 5) -> tuple[float, float]:
-    if len(Q) < 2:
-        return 0.0, 0.0
-    v = np.diff(Q, axis=0) / _DT
-    vpk = float(np.max(np.abs(v)))
-    if len(Q) <= 2 * stride:
-        return vpk, 0.0
-    vs = (Q[stride:] - Q[:-stride]) / (stride * _DT)
-    a = (vs[stride:] - vs[:-stride]) / (stride * _DT)
-    return vpk, float(np.max(np.abs(a))) if len(a) else 0.0
 
 
 def plan_retrace(
@@ -344,6 +268,10 @@ class EStop:
                  joint_lo: Optional[np.ndarray] = None, joint_hi: Optional[np.ndarray] = None,
                  log_root: Optional[Path] = None, log: Callable[[str], None] = print) -> None:
         self.cfg = {**DEFAULTS, **(cfg or {})}
+        mode = str(self.cfg.get("recovery_mode", "retrace")).strip().lower()
+        if mode not in ("retrace", "hold_only"):
+            raise ValueError(f"estop.recovery_mode must be 'retrace' or 'hold_only', got {mode!r}")
+        self.recovery_mode: str = mode
         self.n = n
         self.lo = None if joint_lo is None else np.asarray(joint_lo, float)[:n]
         self.hi = None if joint_hi is None else np.asarray(joint_hi, float)[:n]
@@ -419,6 +347,12 @@ class EStop:
 
     def status_text(self) -> str:
         s = self._state
+        if self.recovery_mode == "hold_only":
+            if s in (PENDING, FREEZE, HOLD):
+                return "E-STOP: FREEZING (hold_only)"
+            if s == DONE:
+                return "E-STOP: FROZEN & HOLDING IN PLACE"
+            return ""
         if s == RETRACE:
             return f"E-STOP: RETRACING {100 * self.progress():.0f}%" + (" [PAUSED - Ctrl+Space resumes]" if self._paused else " (Ctrl+Space = pause)")
         if s in (PENDING, FREEZE, HOLD):
@@ -489,6 +423,8 @@ class EStop:
         q = np.array(q[: self.n], dtype=np.float64)
         self._last_sent = q
         self._ring.append((t, q))
+        if self.recovery_mode == "hold_only":
+            return
         if not self._P or float(np.max(np.abs(q - self._P[-1]))) > self._eps:
             self._P.append(q)
             self._T.append(t)
@@ -546,15 +482,28 @@ class EStop:
                                ramp_s=Tr, ramp_travel_deg=math.degrees(float(np.max(np.abs(v0))) * Tr / 2.0),
                                q_hold=self._q_hold.tolist(), path_points=len(self._P))
             self._state = st = FREEZE
-            self._worker = threading.Thread(target=self._plan_worker, name="estop-plan", daemon=True)
-            self._worker.start()
+            if self.recovery_mode == "retrace":
+                self._worker = threading.Thread(target=self._plan_worker, name="estop-plan", daemon=True)
+                self._worker.start()
         qd = None
         qdd = None
         if st == FREEZE:
             tau = now - self._t0
             if tau >= self._T_ramp:
                 q = self._q_hold
-                self._state = HOLD
+                if self.recovery_mode == "hold_only":
+                    self._q_end = self._q_hold.copy()
+                    self._state = DONE
+                    self.report.update(
+                        end_kind="hold_only",
+                        q_end=self._q_end.tolist(),
+                        verified=True,
+                        error=None,
+                    )
+                    self._event("hold_done")
+                    self._log("[E-STOP] frozen & holding in place (recovery_mode=hold_only — no retrace)")
+                else:
+                    self._state = HOLD
             else:
                 # 2026-11-23 Phase-2 T4: quartic soft-brake (same polynomial
                 # as smooth_motion.stop_profile) — q = q0 + v0*T*(s - s^3 +

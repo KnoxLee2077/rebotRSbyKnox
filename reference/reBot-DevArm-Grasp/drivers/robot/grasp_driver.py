@@ -169,6 +169,7 @@ class GraspDriver:
     _STATE_POSITION = "position"
     _STATE_CLOSING = "closing"
     _STATE_HOLDING = "holding"
+    _STATE_TELEOP_IMPEDANCE = "teleop_impedance"
 
     def __init__(
         self,
@@ -292,6 +293,9 @@ class GraspDriver:
         # motor read (vs a cached replay). A hint only — the contact
         # estimator's own exact-repeat check is the real freshness test.
         self._gripper_state_fresh = False
+        self._gripper_state_seq = 0
+        self._empty_grasp_last_seq = -1
+        self._slip_last_seq = -1
         # Gripper frame safety (20261110): every command is an ABSOLUTE motor
         # angle, so an encoder that powers up one turn off (-6.255 = -2pi +
         # 0.028) turned "close to 0" into +6.26 rad of OPENING. Feedback and
@@ -308,6 +312,27 @@ class GraspDriver:
             gcfg.get("open_vel_ff"), "open_vel_ff",
             DEFAULT_GRIPPER_OPEN_VEL_FF)
         self._grip_cmd_pos: Optional[float] = None
+        # Teleop impedance defaults (only used by the opt-in teleop bridge;
+        # the legacy POSITION/CLOSING/HOLDING state machine is unchanged).
+        self._teleop_move_tau_limit_nm = 1.50
+        self._teleop_hold_tau_limit_nm = 0.80
+        self._teleop_kp = 4.0
+        self._teleop_kd = 0.20
+        self._teleop_hold_err_rad = 0.15
+        self._teleop_open_stall_ticks = 10
+        self._teleop_open_stall_count = 0
+        # 20261204-01 Rev.1 read-only teleop-hold instrumentation.  These
+        # fields never alter the MIT command computation; they only expose
+        # dynamic slip/empty-grasp/thermal verdicts to the L4 hybrid flow.
+        self._teleop_target_frozen = False
+        self._hold_anchor_pos: Optional[float] = None
+        self._hold_anchor_target: Optional[float] = None
+        self._hold_started_mono: Optional[float] = None
+        self._holding_slipped = False
+        self._slip_candidate_count = 0
+        self._slip_candidate_since_mono: Optional[float] = None
+        self._empty_grasp_count = 0
+        self._last_gripper_temp_c: tuple[Optional[float], Optional[float]] = (None, None)
         self._grip_win_lo = -0.15
         self._grip_win_hi = abs(self._angle_open) + 0.25
         self._teach_lock: Any = None
@@ -738,6 +763,13 @@ class GraspDriver:
             if self._state == self._STATE_POSITION and not self._position_reached and st is not None:
                 self._target_pos = float(st[0])
                 self._position_reached = True
+            elif self._state == self._STATE_TELEOP_IMPEDANCE and st is not None:
+                if not self._is_teleop_holding_locked(st):
+                    # Empty jaw in motion: freeze in place.  A confirmed
+                    # impedance-held object intentionally keeps its target and
+                    # torque-limited clamp — e-stop must never release mid-air.
+                    self._target_pos = float(st[0])
+                self._teleop_open_stall_count = 0
 
     @staticmethod
     def _estop_hold_teach(tl: Any) -> None:
@@ -1499,7 +1531,20 @@ class GraspDriver:
             self._lock_gripper(f"gripper reading jumped to {float(st.pos):+.3f} rad raw "
                                f"({pos:+.3f} logical), outside the calibrated range")
         self._last_gripper_state = (pos, float(st.vel), float(st.torq))
+        # 20261204-01: cache hardware temperature fields already present in
+        # this very same MotorState read (zero extra CAN I/O).  Fake motors
+        # without the attributes naturally degrade to None.
+        try:
+            t_mos = getattr(st, "t_mos", None)
+            t_rotor = getattr(st, "t_rotor", None)
+            self._last_gripper_temp_c = (
+                None if t_mos is None else float(t_mos),
+                None if t_rotor is None else float(t_rotor),
+            )
+        except Exception:
+            self._last_gripper_temp_c = (None, None)
         self._gripper_state_fresh = True
+        self._gripper_state_seq = int(getattr(self, "_gripper_state_seq", 0)) + 1
         return self._last_gripper_state
 
     def _lock_gripper(self, why: str) -> None:
@@ -1535,24 +1580,28 @@ class GraspDriver:
             raise RuntimeError("Gripper feedback is not ready")
         return state
 
+    def _set_position_target_locked(self, target: float) -> float:
+        if self._state != self._STATE_POSITION:
+            self._grip_cmd_pos = None   # slew starts at the measured pos
+        tgt = float(np.clip(target, self._open_lo, self._open_hi))
+        # 20261130-04 T1: a repeat open_gripper(wait=False) for the SAME
+        # already-reached target must not blink _position_reached — the
+        # 2 ms False window would stall wait_gripper_open needlessly.
+        same_arrived = (
+            self._state == self._STATE_POSITION
+            and abs(tgt - self._target_pos) < 1e-6
+            and self._position_reached
+        )
+        self._target_pos = tgt
+        self._state = self._STATE_POSITION
+        self._position_reached = bool(same_arrived)
+        self._grasp_result = None
+        return tgt
+
     def _set_position_target(self, target: float) -> None:
         self._gripper_ready_check()
         with self._state_lock:
-            if self._state != self._STATE_POSITION:
-                self._grip_cmd_pos = None   # slew starts at the measured pos
-            tgt = float(np.clip(target, self._open_lo, self._open_hi))
-            # 20261130-04 T1: a repeat open_gripper(wait=False) for the SAME
-            # already-reached target must not blink _position_reached — the
-            # 2 ms False window would stall wait_gripper_open needlessly.
-            same_arrived = (
-                self._state == self._STATE_POSITION
-                and abs(tgt - self._target_pos) < 1e-6
-                and self._position_reached
-            )
-            self._target_pos = tgt
-            self._state = self._STATE_POSITION
-            self._position_reached = bool(same_arrived)
-            self._grasp_result = None
+            self._set_position_target_locked(target)
 
     def _wait_until(self, predicate, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -1572,12 +1621,334 @@ class GraspDriver:
         with self._state_lock:
             return self._grasp_result is not None
 
+    def _teleop_angle_to_target(self, angle_rad: float) -> float:
+        """Convert nonnegative teleop opening magnitude [0, angle_open] to the
+        signed logical motor target used by this rig."""
+        if isinstance(angle_rad, bool) or not isinstance(angle_rad, (int, float)) or not math.isfinite(float(angle_rad)):
+            raise ValueError(f"teleop gripper angle must be finite, got {angle_rad!r}")
+        travel = abs(float(self._angle_open))
+        if travel <= 1e-9:
+            raise ValueError("teleop gripper requires nonzero angle_open")
+        a = float(angle_rad)
+        if a < -1e-9 or a > travel + 1e-9:
+            raise ValueError(f"teleop gripper angle must be in [0, {travel:.3f}] rad, got {angle_rad!r}")
+        a = float(np.clip(a, 0.0, travel))
+        target = float(self._angle_open) * (a / travel)
+        return float(np.clip(target, self._open_lo, self._open_hi))
+
+    def _is_teleop_holding_locked(self, pos_vel_torq: Optional[tuple[float, float, float]]) -> bool:
+        """Lock-held impedance grasp test; caller must hold ``_state_lock``."""
+        if self._state != self._STATE_TELEOP_IMPEDANCE or pos_vel_torq is None:
+            return False
+        try:
+            pos = float(pos_vel_torq[0])
+            target = float(self._target_pos)
+        except Exception:
+            return False
+        if not (math.isfinite(pos) and math.isfinite(target)):
+            return False
+        # In opening-positive coordinates, pos-target means the object blocked
+        # part of the commanded closing stroke while the impedance target keeps
+        # applying a closing force.
+        holding = bool(self._open_sign * (pos - target) > float(getattr(self, "_teleop_hold_err_rad", 0.15)))
+        if holding and getattr(self, "_hold_anchor_pos", None) is None:
+            # First confirmed clamp: anchor both measured position and target
+            # so slip can be judged relative to THIS object's actual blocked
+            # stroke rather than by a fixed 0.25 rad travel.
+            self._hold_anchor_pos = pos
+            self._hold_anchor_target = target
+            self._hold_started_mono = time.monotonic()
+            self._holding_slipped = False
+            self._slip_candidate_count = 0
+            self._slip_candidate_since_mono = None
+        return holding
+
+    def is_teleop_holding(self) -> bool:
+        """Read-only True when teleop impedance mode is clamped on an object."""
+        with self._state_lock:
+            return bool(self._is_teleop_holding_locked(self._last_gripper_state))
+
+    def set_gripper_teleop_angle_async(
+        self,
+        angle_rad: float,
+        *,
+        move_tau_limit_nm: float = 1.50,
+        hold_tau_limit_nm: float = 0.80,
+        kp: float = 4.0,
+        kd: float = 0.20,
+        hold_err_rad: float = 0.15,
+        open_stall_ticks: int = 10,
+        allow_release_holding: bool = False,
+    ) -> Optional[float]:
+        """Update the opt-in torque-limited impedance jaw target.
+
+        Returns the signed logical motor target, or ``None`` when a legacy
+        HOLDING/CLOSING grasp is protected.  All torque/gain parameters are
+        validated before changing state so bad teleop configuration fails
+        closed before powered motion.
+        """
+        self._ensure_running()
+        self._estop_check()
+        self._gripper_ready_check()
+        vals = (move_tau_limit_nm, hold_tau_limit_nm, kp, kd, hold_err_rad)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in vals):
+            raise ValueError("teleop impedance torque/gain parameters must be finite numbers")
+        move_lim = float(move_tau_limit_nm)
+        hold_lim = float(hold_tau_limit_nm)
+        tau_cap = min(3.50, abs(float(self._tau_max)))
+        if not (0.30 <= hold_lim <= move_lim <= tau_cap):
+            raise ValueError(
+                f"require 0.30 <= hold_tau_limit_nm <= move_tau_limit_nm <= {tau_cap:.2f}, "
+                f"got hold={hold_tau_limit_nm!r}, move={move_tau_limit_nm!r}"
+            )
+        if not (0.1 <= float(kp) <= 15.0):
+            raise ValueError(f"teleop gripper kp must be in [0.1, 15.0], got {kp!r}")
+        if not (0.0 <= float(kd) <= 2.0):
+            raise ValueError(f"teleop gripper kd must be in [0.0, 2.0], got {kd!r}")
+        if not (0.01 <= float(hold_err_rad) <= 1.0):
+            raise ValueError(f"teleop hold_err_rad must be in [0.01, 1.0], got {hold_err_rad!r}")
+        if isinstance(open_stall_ticks, bool) or not isinstance(open_stall_ticks, int) or not (1 <= open_stall_ticks <= 100):
+            raise ValueError(f"teleop open_stall_ticks must be int in [1, 100], got {open_stall_ticks!r}")
+        target = self._teleop_angle_to_target(angle_rad)
+        with self._state_lock:
+            if (self._state in (self._STATE_HOLDING, self._STATE_CLOSING)
+                    and not bool(allow_release_holding)):
+                return None
+            if bool(getattr(self, "_teleop_target_frozen", False)):
+                # Stage-2 C++ lift owns the gripper.  The frozen target is a
+                # hard write lock for stale VLA commands, not merely a hint.
+                return None
+            old_target = float(self._target_pos) if self._target_pos is not None else None
+            self._teleop_move_tau_limit_nm = move_lim
+            self._teleop_hold_tau_limit_nm = hold_lim
+            self._teleop_kp = float(kp)
+            self._teleop_kd = float(kd)
+            self._teleop_hold_err_rad = float(hold_err_rad)
+            self._teleop_open_stall_ticks = int(open_stall_ticks)
+            if (self._state != self._STATE_TELEOP_IMPEDANCE
+                    or self._open_sign * (target - float(self._target_pos)) < -1e-3):
+                self._teleop_open_stall_count = 0
+            if old_target is None or abs(float(target) - old_target) > 1e-9 or self._state != self._STATE_TELEOP_IMPEDANCE:
+                self._hold_anchor_pos = None
+                self._hold_anchor_target = None
+                self._hold_started_mono = None
+                self._holding_slipped = False
+                self._slip_candidate_count = 0
+                self._slip_candidate_since_mono = None
+                self._empty_grasp_count = 0
+            self._target_pos = target
+            self._state = self._STATE_TELEOP_IMPEDANCE
+            self._position_reached = False
+            self._grasp_result = None
+            self._grip_cmd_pos = None
+            return float(target)
+
+    def _dynamic_slip_drop_rad_locked(
+        self,
+        *,
+        slip_min_rad: float = 0.06,
+        slip_drop_rad_cap: float = 0.25,
+        slip_rel_ratio: float = 0.60,
+    ) -> float:
+        anchor = getattr(self, "_hold_anchor_pos", None)
+        anchor_target = getattr(self, "_hold_anchor_target", None)
+        if anchor is None or anchor_target is None:
+            return float(slip_drop_rad_cap)
+        blocked_stroke = max(0.0, float(self._open_sign) * (float(anchor) - float(anchor_target)))
+        return float(max(slip_min_rad, min(slip_drop_rad_cap, slip_rel_ratio * blocked_stroke)))
+
+    def _teleop_at_hard_stop_locked(self, pos: float) -> bool:
+        hard_stop = getattr(self, "_hard_stop_angle", 0.0)
+        return bool(self._open_sign * float(pos) < self._open_sign * float(hard_stop))
+
+    def _update_teleop_slip_locked(self, pos_vel_torq: Optional[tuple[float, float, float]]) -> None:
+        """Read-only dynamic slip detector for teleop impedance holding.
+
+        This updates only instrumentation metadata.  It is deliberately not
+        part of the MIT torque calculation and never acts on stale feedback.
+        """
+        if self._state != self._STATE_TELEOP_IMPEDANCE or pos_vel_torq is None:
+            return
+        # Ensure 500 Hz gripper_tick automatically latches the clamp anchor as
+        # soon as holding engages, even if callers do not poll is_teleop_holding().
+        self._is_teleop_holding_locked(pos_vel_torq)
+        anchor = getattr(self, "_hold_anchor_pos", None)
+        if anchor is None or bool(getattr(self, "_holding_slipped", False)):
+            return
+        if not bool(getattr(self, "_gripper_state_fresh", False)):
+            return
+        seq = int(getattr(self, "_gripper_state_seq", 0))
+        if seq > 0:
+            if seq == int(getattr(self, "_slip_last_seq", -1)):
+                return
+            self._slip_last_seq = seq
+        pos = float(pos_vel_torq[0])
+        drop = max(0.0, float(self._open_sign) * (float(anchor) - pos))
+        eff_drop = self._dynamic_slip_drop_rad_locked()
+        at_hard_stop = self._teleop_at_hard_stop_locked(pos)
+        if drop >= eff_drop or at_hard_stop:
+            self._slip_candidate_count = int(getattr(self, "_slip_candidate_count", 0)) + 1
+            now = time.monotonic()
+            if getattr(self, "_slip_candidate_since_mono", None) is None:
+                self._slip_candidate_since_mono = now
+            persistent = (now - float(self._slip_candidate_since_mono)) >= 0.04
+            if self._slip_candidate_count >= 3 and persistent:
+                self._holding_slipped = True
+        else:
+            self._slip_candidate_count = 0
+            self._slip_candidate_since_mono = None
+
+    def check_holding_slip(self) -> dict[str, Any]:
+        """Read-only dynamic slip verdict for the post-lift grasp check.
+
+        Legacy positional HOLDING cannot support this test: with its low clamp
+        torque the jaw travels only about 0.06 rad after a drop, far below any
+        safe slip threshold.  It therefore reports supported=False instead of
+        a misleading slipped=False.
+        """
+        with self._state_lock:
+            pos_vel_torq = self._last_gripper_state
+            pos = None if pos_vel_torq is None else float(pos_vel_torq[0])
+            at_hard_stop = bool(pos is not None and self._teleop_at_hard_stop_locked(pos))
+            if self._state == self._STATE_HOLDING:
+                return {
+                    "supported": False,
+                    "reason": "legacy_holding_low_travel_unsupported",
+                    "slipped": None,
+                    "at_hard_stop": at_hard_stop,
+                    "holding": bool(self._grasp_result),
+                    "eff_drop_rad": None,
+                }
+            if self._state != self._STATE_TELEOP_IMPEDANCE:
+                return {
+                    "supported": False,
+                    "reason": f"state_{self._state}_unsupported",
+                    "slipped": None,
+                    "at_hard_stop": at_hard_stop,
+                    "holding": False,
+                    "eff_drop_rad": None,
+                }
+            anchor = getattr(self, "_hold_anchor_pos", None)
+            return {
+                "supported": bool(anchor is not None),
+                "reason": "ok" if anchor is not None else "no_confirmed_teleop_hold_anchor",
+                "slipped": bool(getattr(self, "_holding_slipped", False)),
+                "at_hard_stop": at_hard_stop,
+                "holding": self._is_teleop_holding_locked(pos_vel_torq),
+                "eff_drop_rad": self._dynamic_slip_drop_rad_locked(),
+                "anchor_pos": anchor,
+                "anchor_target": getattr(self, "_hold_anchor_target", None),
+                "candidate_count": int(getattr(self, "_slip_candidate_count", 0)),
+            }
+
+    def check_teleop_empty_grasp(self, *, empty_margin_rad: float = 0.12) -> dict[str, Any]:
+        """Read-only post-close empty-grasp verdict for impedance mode.
+
+        Empty means the jaw is near the closing hard stop and was not blocked
+        by the hold error margin.  The caller may poll this method; only fresh
+        feedback increments the three-frame persistence counter.
+        """
+        if isinstance(empty_margin_rad, bool) or not math.isfinite(float(empty_margin_rad)) or float(empty_margin_rad) <= 0.0:
+            raise ValueError("empty_margin_rad must be positive finite")
+        with self._state_lock:
+            pos_vel_torq = self._last_gripper_state
+            if self._state != self._STATE_TELEOP_IMPEDANCE or pos_vel_torq is None:
+                self._empty_grasp_count = 0
+                return {"empty_grasp": False, "supported": False, "reason": "not_teleop_impedance_or_no_feedback", "count": 0}
+            pos = float(pos_vel_torq[0])
+            target = float(self._target_pos)
+            hard_stop = float(getattr(self, "_hard_stop_angle", 0.0))
+            near_stop = bool(self._open_sign * (pos - hard_stop) <= float(empty_margin_rad))
+            unblocked = bool(self._open_sign * (pos - target) < float(getattr(self, "_teleop_hold_err_rad", 0.15)))
+            fresh = bool(getattr(self, "_gripper_state_fresh", False))
+            seq = int(getattr(self, "_gripper_state_seq", 0))
+            last_seq = int(getattr(self, "_empty_grasp_last_seq", -1))
+            new_frame = fresh and (seq == 0 or seq != last_seq)
+            if new_frame:
+                if seq > 0:
+                    self._empty_grasp_last_seq = seq
+                if near_stop and unblocked:
+                    self._empty_grasp_count = int(getattr(self, "_empty_grasp_count", 0)) + 1
+                else:
+                    self._empty_grasp_count = 0
+            count = int(getattr(self, "_empty_grasp_count", 0))
+            return {
+                "empty_grasp": bool(count >= 3),
+                "supported": True,
+                "near_hard_stop": near_stop,
+                "unblocked": unblocked,
+                "fresh": fresh,
+                "count": count,
+                "pos": pos,
+                "target": target,
+            }
+
+    def freeze_teleop_gripper_target(self, frozen: bool = True) -> Optional[float]:
+        """Freeze/unfreeze the teleop impedance target without emitting I/O."""
+        with self._state_lock:
+            self._teleop_target_frozen = bool(frozen)
+            if frozen:
+                return None if self._target_pos is None else float(self._target_pos)
+            return None
+
+    def get_holding_thermal_status(
+        self,
+        *,
+        warn_c: float = 60.0,
+        critical_c: float = 72.0,
+        fallback_warn_s: float = 20.0,
+        fallback_critical_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Hardware-temperature-first gripper thermal protection verdict."""
+        vals = (warn_c, critical_c, fallback_warn_s, fallback_critical_s)
+        if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in vals):
+            raise ValueError("thermal thresholds must be finite numbers")
+        if not float(warn_c) < float(critical_c) or not float(fallback_warn_s) < float(fallback_critical_s):
+            raise ValueError("thermal warn thresholds must be below critical thresholds")
+        with self._state_lock:
+            holding = bool(
+                self._state == self._STATE_HOLDING
+                or (self._state == self._STATE_TELEOP_IMPEDANCE and self._is_teleop_holding_locked(self._last_gripper_state))
+            )
+            temps = getattr(self, "_last_gripper_temp_c", (None, None))
+            t_mos, t_rotor = (temps if isinstance(temps, (tuple, list)) and len(temps) == 2 else (None, None))
+            started = getattr(self, "_hold_started_mono", None)
+            duration = 0.0 if started is None else max(0.0, time.monotonic() - float(started))
+        level = "ok"
+        source = "none"
+        if t_mos is not None or t_rotor is not None:
+            source = "t_mos" if t_mos is not None else "t_rotor"
+            worst = max(float(t_mos) if t_mos is not None else -math.inf,
+                        float(t_rotor) if t_rotor is not None else -math.inf)
+            if worst >= float(critical_c):
+                level = "critical"
+            elif worst >= float(warn_c):
+                level = "warn"
+        elif holding:
+            source = "duration_fallback"
+            if duration >= float(fallback_critical_s):
+                level = "critical"
+            elif duration >= float(fallback_warn_s):
+                level = "warn"
+        return {
+            "holding": bool(holding),
+            "level": level,
+            "source": source,
+            "t_mos_c": t_mos,
+            "t_rotor_c": t_rotor,
+            "hold_duration_s": float(duration),
+        }
+
     def gripper_tick(self, dt: float = 0.0) -> None:
         pos_vel_torq = self._read_gripper_state_cached()
         with self._state_lock:
             state = self._state
             target = self._target_pos
             command: Optional[tuple[float, float, float, float, float]] = None
+            # Instrumentation-only update; it cannot alter the command tuple
+            # selected by the state machine below.
+            if state == self._STATE_TELEOP_IMPEDANCE:
+                self._update_teleop_slip_locked(pos_vel_torq)
 
             if state == self._STATE_POSITION:
                 tgt = float(np.clip(target, self._open_lo, self._open_hi))
@@ -1622,6 +1993,7 @@ class GraspDriver:
                         self._target_pos = pos   # latest RAW pos, not a filtered value
                         self._state = self._STATE_HOLDING
                         self._grasp_result = True
+                        self._hold_started_mono = time.monotonic()
                         command = (pos, 0.0,
                                    getattr(self, "_kp_hold", self._kp_move),
                                    getattr(self, "_kd_hold", self._kd_move),
@@ -1633,6 +2005,39 @@ class GraspDriver:
                            getattr(self, "_kp_hold", self._kp_move),
                            getattr(self, "_kd_hold", self._kd_move),
                            self._hold_torque)
+
+            elif state == self._STATE_TELEOP_IMPEDANCE:
+                self._grip_cmd_pos = None
+                if pos_vel_torq is None:
+                    # No feedback: never synthesize position or torque.  A
+                    # light damping-only frame is the least-actuating safe output.
+                    command = (0.0, 0.0, 0.0, 0.25, 0.0)
+                else:
+                    pos, vel, _torq = pos_vel_torq
+                    vel_abs = abs(float(vel))
+                    tau_lim = (float(getattr(self, "_teleop_move_tau_limit_nm", 1.50))
+                               if vel_abs >= 0.25 else
+                               float(getattr(self, "_teleop_hold_tau_limit_nm", 0.80)))
+                    err = float(target) - float(pos)
+                    kp_t = float(getattr(self, "_teleop_kp", 4.0))
+                    kd_t = float(getattr(self, "_teleop_kd", 0.20))
+                    opening_blocked = bool(
+                        self._open_sign * err > float(getattr(self, "_teleop_hold_err_rad", 0.15))
+                        and vel_abs < 0.25
+                    )
+                    if opening_blocked:
+                        self._teleop_open_stall_count = int(getattr(self, "_teleop_open_stall_count", 0)) + 1
+                    else:
+                        self._teleop_open_stall_count = 0
+                    tau_raw = kp_t * err - kd_t * float(vel)
+                    tau_cmd = float(np.clip(tau_raw, -tau_lim, tau_lim))
+                    if self._teleop_open_stall_count >= int(getattr(self, "_teleop_open_stall_ticks", 10)):
+                        # Opening against a hard stop: zero opening torque completely.
+                        if self._open_sign * tau_cmd > 0.0:
+                            tau_cmd = 0.0
+                    # Pure Python-side torque-limited impedance (kp=0 on motor so
+                    # delivered torque is strictly bounded by tau_lim).
+                    command = (0.0, 0.0, 0.0, min(kd_t, 0.25), tau_cmd)
             if self._grip_locked is not None:
                 command = (0.0, 0.0, 0.0, 0.3, 0.0)   # passive
 
@@ -1682,9 +2087,42 @@ class GraspDriver:
         raw_target = (d / self.MAX_DISTANCE_M) * self._angle_open
         return float(np.clip(raw_target, self._open_lo, self._open_hi))
 
-    def open_gripper(self, distance_m: float = GRIPPER_MAX_DISTANCE_M, timeout: float = 3.0, wait: bool = True) -> None:
+    def set_gripper_opening_async(self, distance_m: float, *, allow_release_holding: bool = False) -> Optional[float]:
+        """Continuous visual-servo jaw opening write (20261202-03).
+
+        Returns the commanded motor angle, or ``None`` when the safety gate
+        refuses the write.  HOLDING/CLOSING is never implicitly converted back
+        to POSITION — that would be a mid-air release.
+        """
         self._ensure_running()
         self._estop_check()
+        self._gripper_ready_check()
+        target = self.opening_to_angle(float(distance_m))
+        with self._state_lock:
+            teleop_locked = self._is_teleop_holding_locked(getattr(self, "_last_gripper_state", None))
+            if ((self._state in (self._STATE_HOLDING, self._STATE_CLOSING) or teleop_locked)
+                    and not bool(allow_release_holding)):
+                return None
+            return float(self._set_position_target_locked(target))
+
+    def open_gripper(
+        self,
+        distance_m: float = GRIPPER_MAX_DISTANCE_M,
+        timeout: float = 3.0,
+        wait: bool = True,
+        *,
+        allow_release_teleop_holding: bool = False,
+    ) -> None:
+        self._ensure_running()
+        self._estop_check()
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            teleop_locked = False
+        else:
+            with lock:
+                teleop_locked = self._is_teleop_holding_locked(getattr(self, "_last_gripper_state", None))
+        if teleop_locked and not bool(allow_release_teleop_holding):
+            raise RuntimeError("refuse to release teleop-impedance held object mid-air")
         d = float(np.clip(distance_m, 0.0, self.MAX_DISTANCE_M))
         target = self.opening_to_angle(d)
         print(
@@ -1692,6 +2130,19 @@ class GraspDriver:
             "(linear approx against angle_open; uncalibrated)"
         )
 
+        lock2 = getattr(self, "_state_lock", None)
+        if lock2 is not None:
+            with lock2:
+                # An explicit open is the sanctioned seated-release path and
+                # therefore clears the Stage-2 freeze/write lock.
+                self._teleop_target_frozen = False
+                self._hold_anchor_pos = None
+                self._hold_anchor_target = None
+                self._hold_started_mono = None
+                self._holding_slipped = False
+                self._slip_candidate_count = 0
+                self._slip_candidate_since_mono = None
+                self._empty_grasp_count = 0
         self._set_position_target(target)
         if wait:
             self._wait_until(self._position_done, timeout)
@@ -1732,6 +2183,14 @@ class GraspDriver:
             self._state = self._STATE_CLOSING
             self._position_reached = False
             self._grasp_result = None
+            self._teleop_target_frozen = False
+            self._hold_anchor_pos = None
+            self._hold_anchor_target = None
+            self._hold_started_mono = None
+            self._holding_slipped = False
+            self._slip_candidate_count = 0
+            self._slip_candidate_since_mono = None
+            self._empty_grasp_count = 0
             est = getattr(self, "_contact_est", None)
             if est is not None:
                 try:
@@ -1785,3 +2244,51 @@ class GraspDriver:
         T[:3, :3] = rot
         T[:3, 3] = pos
         return T
+
+    def get_gripper_position(self) -> Optional[float]:
+        """Return latest cached jaw position (rad) without CAN I/O, or ``None``."""
+        try:
+            with self._state_lock:
+                gs = self._last_gripper_state
+            if gs is not None:
+                val = float(gs[0])
+                if math.isfinite(val):
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def get_gripper_snapshot(self) -> dict[str, Any]:
+        """Return read-only cached gripper telemetry with zero CAN bus polling."""
+        pos: Optional[float] = None
+        vel: Optional[float] = None
+        torq: Optional[float] = None
+        target_pos: Optional[float] = None
+        state = ""
+        fresh = False
+        try:
+            with self._state_lock:
+                gs = self._last_gripper_state
+                tgt = self._target_pos
+                st = self._state
+                fr = self._gripper_state_fresh
+            if gs is not None:
+                p0, v0, t0 = float(gs[0]), float(gs[1]), float(gs[2])
+                pos = p0 if math.isfinite(p0) else None
+                vel = v0 if math.isfinite(v0) else None
+                torq = t0 if math.isfinite(t0) else None
+            if tgt is not None:
+                tf = float(tgt)
+                target_pos = tf if math.isfinite(tf) else None
+            state = str(st or "")
+            fresh = bool(fr)
+        except Exception:
+            pass
+        return {
+            "pos": pos,
+            "vel": vel,
+            "torq": torq,
+            "target_pos": target_pos,
+            "state": state,
+            "fresh": fresh,
+        }

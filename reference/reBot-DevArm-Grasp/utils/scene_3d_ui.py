@@ -167,6 +167,7 @@ class Scene3DServer:
                        "mesh_verts": 0, "mesh_tris": 0},
             "objects": [],
             "robot": {"links": [], "fingers": [], "camera_box": None, "frustum": None},
+            "persistent_map": {"enabled": bool(self._worker.cfg.persistent_map_enabled)},
             "options": self._worker.current_options(),
             "warnings": ["等待首帧深度数据…"],
         }
@@ -290,6 +291,8 @@ class Scene3DServer:
                             srv._worker.request_empty_table_calib()
                         elif act == "clear_empty_table":
                             srv._worker.clear_empty_table()
+                        elif act == "clear_persistent_map":
+                            srv._worker.clear_persistent_map()
                         elif act == "start_recording":
                             srv._worker.start_recording()
                         elif act == "stop_recording":

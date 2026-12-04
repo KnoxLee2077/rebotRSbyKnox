@@ -27,6 +27,7 @@ ALLOWED_LOCAL_MODS = {
         #   （sdk_distortion 构造参数 / set_sdk_distortion，默认关闭保持
         #   现役 D=0 外参兼容；MagicMock/非实数/全零/越界值安全回退
         #   file/zero 路径，仅 --sdk-distortion Stage A 重标显式启用）。
+        # + 2026-12-02: 更新 sdk_distortion 注释以匹配 2026-12-01 重标基线（零行为变化）。
         "drivers/camera/orbbec_gemini2.py",
         # 2026-11-24 cpp_core task book (20261124-01): pybind11==3.1.0 pin
         # for _rebot_cpp_core (released >7 days; torch's bundled copy is
@@ -279,6 +280,12 @@ ALLOWED_LOCAL_MODS = {
         # + 20261201-05 Phase 2: 新增 pick_and_place.zones.pen_holder (kind="cylinder_container")
         #   与默认关闭的 pick_and_place.container.enabled: false（仅 --place-container 开启；
         #   hover_above_rim_m: 0.080 / min_radial_clearance_m: 0.001）。
+        # + 2026-12-02: 清理 4 项已废弃 --IK 遗留键（demo_hold_s / demo_enabled / demo_top_n / motion_view_period_s）。
+        # + 20261202-02: dataset_log 段追加默认关闭的 stream_fps: 0.0 / stream_save_depth: false / stream_jpeg_quality: 85。
+        # + 20261202-03 Rev.1: 文末追加默认关闭 hand_servo 段（纯视觉追手伺服/数字孪生；不改任何既有生产段）。
+        # + 20261203-01 Rev.1: 文末新增默认 enabled:false teleop 段（主从映射/护栏/阻抗夹爪参数）；既有 yolo/抓取/放置生产键逐位不变。
+        # + 20261204-01 Rev.1: 文末追加默认 enabled:false smolvla_hybrid 段（回环微服/30 Hz H=8/护栏/温滑脱阈值）；
+        #   仅 tools/smolvla_live.py 显式入口内存启用，既有生产键逐位不变。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -587,6 +594,8 @@ ALLOWED_LOCAL_MODS = {
         #   与 --stop/--teach/--no-estop 互斥并在上电前 exit 2 fail-closed）；
         #   20261202 新增 --place-teach（G 回 ready 后按 T 柔顺示教放入并快速复现，兼容 --dataset-log，
         #   与 --stop/--teach/--dry-run/--no-estop 互斥）。
+        # + 2026-12-02: 清理 52 项零引用重导出，主事件循环迁至 L4 utils/live_loop.py，_side_session_ops 冻结于 74 项。
+        # + 20261202-02: 新增默认关闭 --dataset-stream / --dataset-stream-fps，缺 --dataset-log 上电前 exit 2 fail-closed（<=12 行）。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -735,6 +744,12 @@ ALLOWED_LOCAL_MODS = {
         #   已到位不重置；新增 wait_gripper_open() 异步开爪等待门禁
         #   （EStopAbort 透传，超时返回 False）。四道防失零护栏与
         #   _send_gripper_mit 出口硬夹逐位不动。
+        # + 20261202-02 T3: 新增只读无 CAN I/O 的 get_gripper_position() 与 get_gripper_snapshot()（无反馈返回 None）；未触碰控制律与护栏。
+        # + 20261202-03 Rev.1: 新增 HOLDING/CLOSING 硬拒绝的 set_gripper_opening_async() 连续开度门控；未触碰 gripper_tick 与四道防失零护栏。
+        # + 20261203-01 Rev.1: 新增默认关闭遥操作 _STATE_TELEOP_IMPEDANCE 限矩阻抗、持物拒放/急停保夹护栏；既有 POSITION/CLOSING/HOLDING 控制律不动。
+        # + 20261204-01 Rev.1: 零额外 CAN I/O 缓存 MotorState.t_mos/t_rotor；新增只读动态相对滑脱、
+        #   阻抗 post-close 空抓与温度优先热状态查询，以及 Stage-2 freeze_teleop_gripper_target 写锁；
+        #   MIT 输出、四道防失零护栏与既有 CLOSING/HOLDING 语义不改动。
         "drivers/robot/grasp_driver.py",
     },
     "reBotArm_control_py": {
@@ -1553,6 +1568,12 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/config/default.yaml + .gitignore — 见 ALLOWED_LOCAL_MODS
 #   内 20261129-03 注释；tests/test_layering.py / docs/ARCHITECTURE.md /
 #   scripts/README.md 同步登记。
+#
+#   20261202 Batch 3（Rust 感知加速收口 N2/N7/N8/N9）：
+#   reBot-DevArm-Grasp/config/default.yaml — 新增 scene_3d.persistent_map.enabled: false
+#   （默认关闭，仅 --scene-3d-live-map 只读开启）。
+#   reBot-DevArm-Grasp/scripts/main.py — 新增 --scene-3d-live-map 开关与缺 --scene-3d
+#   的 exit 2 fail-closed 门禁（默认运行与已有开关逐位不变）。
 #
 
 

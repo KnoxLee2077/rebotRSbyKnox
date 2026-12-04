@@ -1223,23 +1223,6 @@ class VlmAdvisorWorker:
     def enabled(self) -> bool:
         return self._enabled
 
-    def request_force_refresh(self) -> None:
-        """Invalidate the cache and re-arm the last submitted target so the
-        worker re-infers on its next pass (V-key 'think again')."""
-        with self._cv:
-            self._cache = None
-            self._latest = None
-            if self._last_item is not None:
-                item = self._last_item
-                xy = item[3]
-                self._stable_xy = (None if xy is None
-                                   else np.asarray(xy, dtype=np.float64))
-                # Pretend the stability window already elapsed.
-                self._stable_since = (time.monotonic()
-                                      - self._cfg.idle_stable_s)
-                self._pending = item
-                self._cv.notify()
-
     def hud_text(self) -> str:
         """ASCII-only one-line status for the preview HUD."""
         with self._cv:

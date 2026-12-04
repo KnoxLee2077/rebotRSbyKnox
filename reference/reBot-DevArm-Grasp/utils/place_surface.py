@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Optional, Sequence
+from typing import Any, Optional
 
 import cv2
 import numpy as np
-import scipy.ndimage as ndi
 
 try:
     from .base_frame_grasp import (

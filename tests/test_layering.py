@@ -17,20 +17,23 @@ UTILS = DEVARM / "utils"
 LAYER_MODULES = {
     0: {"__init__", "camera_utils", "common_utils", "graspnet_utils",
         "ordinary_grasp", "transforms", "yolo_utils"},
-    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry", "scene_3d_ref"},
+    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry", "scene_3d_ref", "live_world_map", "vision_cloud_math"},
     2: {"smooth_motion", "rt_backend", "rt_state_proxy", "motion_trace",
-        "safe_exit", "estop", "teach_lock", "gripper_contact", "dataset_recorder"},
+        "safe_exit", "estop", "teach_lock", "gripper_contact", "dataset_recorder", "lift_path", "runtime_ctx"},
     3: {"arm_planner", "ik_candidates", "ik_plan", "ik_session",
-        "attitude_candidates", "side_gates", "lift_path", "base_frame_grasp",
+        "attitude_candidates", "side_gates", "base_frame_grasp",
         "place_plan", "place_scan", "container_place", "corridor_audit", "place_surface",
         "visual_servo", "visual_servo_cfg", "global_cam_bridge", "handeye_verify",
         "handeye_solvers", "joint_offset_calib",
         "continuous_obs", "grasp_vlm_advisor", "scene_3d", "scene_3d_calib",
-        "scene_3d_nbv_core", "grasp_cfg"},
+        "scene_3d_nbv_core", "grasp_cfg", "urdf_mesh_assets", "hand_servo_core", "teleop_bridge", "smolvla_client"},
     4: {"grasp_flow", "grasp_traj_exec", "grasp_retry_exec",
-        "place_flow", "teach_flow", "grasp_retry", "touch_test",
+        "place_flow", "place_container_flow", "place_teach_flow",
+        "teach_flow", "grasp_retry", "touch_test",
         "side_session", "side_session_stages", "live_ui", "global_cam_flow", "vlm_chat_ui",
-        "scene_3d_ui", "scene_3d_nbv_flow", "http_ui_base", "vlm_flow"},
+        "scene_3d_ui", "scene_3d_nbv_flow", "http_ui_base", "vlm_flow", "live_loop",
+        "hand_servo_ui", "hand_servo_flow", "teleop_collect_flow",
+        "smolvla_hybrid_flow"},
 }
 MODULE_LAYER = {m: layer for layer, mods in LAYER_MODULES.items() for m in mods}
 # Non-utils destinations named in the architecture table.
@@ -45,13 +48,6 @@ EXTERNAL_LAYER = {
 # entry must keep a precise reason; removing the violating import without
 # removing its entry is a test failure.
 FROZEN_EXCEPTIONS = {
-    ("estop", "lift_path"): (
-        "EStop owns the folded-pose recovery helper today; moving recovery "
-        "poses down to L2 is a separate behaviour-risk refactor."),
-    ("ik_geometry", "base_frame_grasp"): (
-        "ik_geometry reuses base_frame_grasp.mask_cloud_base for the exact "
-        "erosion/flying-pixel/MAD cloud prefix (20261125-02); duplicating it "
-        "in L1 would create a parity fork."),
     ("safe_exit", "base_frame_grasp"): (
         "safe_exit's guarded retreat still consults grasp-pose helpers from "
         "the planning layer; changing that control path requires real-machine "
@@ -59,9 +55,6 @@ FROZEN_EXCEPTIONS = {
     ("safe_exit", "ik_candidates"): (
         "safe_exit reuses candidate/IK validation helpers for guarded moves; "
         "this is a control-safety dependency and cannot be moved casually."),
-    ("safe_exit", "lift_path"): (
-        "safe_exit and lift_path share the folded/lift return geometry by "
-        "design; physical motion semantics are validated together."),
 }
 
 

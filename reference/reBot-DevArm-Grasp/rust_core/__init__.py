@@ -110,4 +110,46 @@ def reset_for_tests() -> None:
     _load_error = None
 
 
-__all__ = ["require_rust_core", "rust_core_available", "reset_for_tests"]
+def _require_exports(feature: str, names: tuple[str, ...], mod: Optional[Any] = None) -> Any:
+    """Fail-closed verifier for Batch 3 opt-in Rust extension capabilities."""
+    rc = require_rust_core(mod)
+    missing = [name for name in names if not hasattr(rc, name)]
+    if missing:
+        raise RuntimeError(
+            f"rust_core missing {feature} exports {missing}; "
+            "rebuild/install rebot_rust_core >= 0.3.0"
+        )
+    return rc
+
+
+def require_rust_container_rim(mod: Optional[Any] = None) -> Any:
+    """Verify N7 container-rim Rust kernels exist (fail-closed)."""
+    return _require_exports(
+        "container_rim (N7)",
+        ("inspect_in_hand_object_core", "fit_cylinder_rim_core", "fit_rim_locked_radius_core"),
+        mod,
+    )
+
+
+def require_rust_nbv_overlap(mod: Optional[Any] = None) -> Any:
+    """Verify N8 symmetric-NN overlap kernel exists (fail-closed)."""
+    return _require_exports("nbv_overlap (N8)", ("symmetric_nn_stats_core",), mod)
+
+
+def require_rust_live_map(mod: Optional[Any] = None) -> Any:
+    """Verify N9 PersistentWorldMapCore & CC helpers exist (fail-closed)."""
+    return _require_exports(
+        "live_world_map (N9)",
+        ("PersistentWorldMapCore", "occ_connected_components_stats_core"),
+        mod,
+    )
+
+
+__all__ = [
+    "require_rust_core",
+    "require_rust_container_rim",
+    "require_rust_nbv_overlap",
+    "require_rust_live_map",
+    "rust_core_available",
+    "reset_for_tests",
+]

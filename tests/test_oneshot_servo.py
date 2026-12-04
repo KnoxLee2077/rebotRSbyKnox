@@ -409,11 +409,11 @@ class OneshotSideIsolationTests(unittest.TestCase):
             and (not att_non_top or vs_off.oneshot_non_top)))
 
     def test_main_source_keeps_wrap_retry_under_gate(self):
-        """Wiring guard: utils/vlm_flow.py (extracted from scripts/main.py) forwards
+        """Wiring guard: utils/live_loop.py (extracted from vlm_flow/main.py) forwards
         run_top_wrap_retry into utils/side_session_stages.py::build_servo_adjust_hook,
         where pre_close_check and _run_retry remain gated under run_top_wrap_retry
         (decoupled from run_s6_servo)."""
-        main_src = (GRASP_ROOT / "utils" / "vlm_flow.py").read_text(encoding="utf-8")
+        main_src = (GRASP_ROOT / "utils" / "live_loop.py").read_text(encoding="utf-8")
         self.assertIn("run_top_wrap_retry = bool(", main_src)
         self.assertIn("build_servo_adjust_hook(", main_src)
         self.assertIn("run_top_wrap_retry=run_top_wrap_retry", main_src)

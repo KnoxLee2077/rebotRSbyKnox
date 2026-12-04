@@ -22,7 +22,6 @@ estop/teach-owned ticks take the blocking-GIL callback registered via
 """
 from __future__ import annotations
 
-import json
 import threading
 import time
 from typing import Any, Optional
@@ -264,7 +263,7 @@ class RtEventBridge(threading.Thread):
             time.sleep(self._poll_s)
 
 
-_GRIP_CODES = {"idle": 0, "position": 1, "closing": 2, "holding": 3}
+_GRIP_CODES = {"idle": 0, "position": 1, "closing": 2, "holding": 3, "teleop_impedance": 4}
 
 
 def build_rt_loop_core(driver: Any, controller: Any, n: int,
@@ -284,6 +283,7 @@ def build_rt_loop_core(driver: Any, controller: Any, n: int,
     cfg.setdefault("hi", np.asarray(model.upperPositionLimit[:n],
                                   dtype=np.float64))
     cfg["n"] = n
+    cfg.setdefault("native_owned_branch", bool(cfg.get("native_owned_branch", False)))
     core = C.RtLoopCore(str(urdf_path), str(get_end_effector_frame()), n,
                         cfg)
     spec = getattr(driver, "_payload_spec", None)

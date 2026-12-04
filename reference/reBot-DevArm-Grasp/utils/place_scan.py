@@ -243,11 +243,14 @@ def fuse_depth_frames(
     *,
     min_depth_m: float,
     max_depth_m: float,
+    use_rust: bool = False,
 ) -> tuple[np.ndarray, float, float]:
     """Compute valid-only per-pixel temporal median (matching ``DepthTemporalDenoiser``).
 
     Returns ``(median_mm [float32], valid_frac, depth_std_mm)``. Invalid pixels
     (fewer than ``ceil(T/2)`` finite in-range samples) are zeroed in ``median_mm``.
+    ``use_rust=True`` dispatches the temporal median pass to ``rust_core.TemporalMedian``
+    (fail-closed if unavailable).
     """
     if not frames:
         raise ValueError("frames must be non-empty")
@@ -255,6 +258,12 @@ def fuse_depth_frames(
         raise ValueError("min_depth_m and max_depth_m must be finite")
     if float(max_depth_m) <= float(min_depth_m):
         raise ValueError("max_depth_m must exceed min_depth_m")
+
+    rc = None
+    if use_rust:
+        from rust_core import require_rust_core  # noqa: PLC0415
+
+        rc = require_rust_core()
 
     arr_list: list[np.ndarray] = []
     ref_shape: Optional[tuple[int, int]] = None
@@ -281,19 +290,27 @@ def fuse_depth_frames(
 
     raw = np.stack(arr_list, axis=0)
     raw_valid = np.isfinite(raw) & (raw > lo_mm) & (raw < hi_mm)
-    arr = np.where(raw_valid, raw, np.nan).astype(np.float32)
-    cnt = np.sum(np.isfinite(arr), axis=0)
-    need = max(1, int(math.ceil(t_len / 2.0)))
-    arr_sorted = np.sort(np.where(np.isfinite(arr), arr, np.inf), axis=0)
-    safe_cnt = np.maximum(cnt, 1)
-    lo_idx = np.clip((safe_cnt - 1) // 2, 0, t_len - 1)
-    hi_idx = np.clip(safe_cnt // 2, 0, t_len - 1)
-    med_vals = 0.5 * (
-        np.take_along_axis(arr_sorted, lo_idx[None, ...], axis=0)[0]
-        + np.take_along_axis(arr_sorted, hi_idx[None, ...], axis=0)[0]
-    )
-    valid_med = cnt >= need
-    med_mm = np.where(valid_med, med_vals, 0.0).astype(np.float32)
+    cnt = np.sum(raw_valid, axis=0)
+    if rc is not None:
+        tm = rc.TemporalMedian(t_len, float(min_depth_m), float(max_depth_m))
+        med_flat = valid_flat = None
+        for f32 in arr_list:
+            med_flat, valid_flat = tm.push(np.ascontiguousarray(f32, dtype=np.float32))
+        med_mm = np.asarray(med_flat, dtype=np.float32).reshape(ref_shape)
+        valid_med = np.asarray(valid_flat, dtype=bool).reshape(ref_shape)
+    else:
+        arr = np.where(raw_valid, raw, np.nan).astype(np.float32)
+        need = max(1, int(math.ceil(t_len / 2.0)))
+        arr_sorted = np.sort(np.where(np.isfinite(arr), arr, np.inf), axis=0)
+        safe_cnt = np.maximum(cnt, 1)
+        lo_idx = np.clip((safe_cnt - 1) // 2, 0, t_len - 1)
+        hi_idx = np.clip(safe_cnt // 2, 0, t_len - 1)
+        med_vals = 0.5 * (
+            np.take_along_axis(arr_sorted, lo_idx[None, ...], axis=0)[0]
+            + np.take_along_axis(arr_sorted, hi_idx[None, ...], axis=0)[0]
+        )
+        valid_med = cnt >= need
+        med_mm = np.where(valid_med, med_vals, 0.0).astype(np.float32)
     valid_frac = float(np.count_nonzero(valid_med)) / float(med_mm.size)
 
     multi = valid_med & (cnt >= 2)

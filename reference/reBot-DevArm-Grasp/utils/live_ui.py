@@ -824,6 +824,8 @@ def prepare_live_startup(
             cfg.get("dataset_log"),
             cli_enabled=bool(getattr(args, "dataset_log", False)),
             cli_dir=getattr(args, "dataset_dir", None),
+            cli_stream=bool(getattr(args, "dataset_stream", False)),
+            cli_stream_fps=getattr(args, "dataset_stream_fps", None),
         )
     except ValueError as exc:
         print(f"[Error] invalid dataset_log configuration: {exc}")
@@ -865,6 +867,13 @@ def prepare_live_startup(
             print("[Error] --scene-3d-rust only applies together with --scene-3d")
             return None
         cfg.setdefault("scene_3d", {})["rust_backend"] = True
+    if getattr(args, "scene_3d_live_map", False):
+        if not (bool(getattr(args, "scene_3d", False)) or bool((cfg.get("scene_3d") or {}).get("enabled", False))):
+            print("[Error] --scene-3d-live-map only applies together with --scene-3d")
+            return None
+        _pm_sec = cfg.setdefault("scene_3d", {}).setdefault("persistent_map", {})
+        if isinstance(_pm_sec, dict):
+            _pm_sec["enabled"] = True
     if getattr(args, "place_rust", False):
         if not eff_place:
             print("[Error] --place-rust only applies together with --place or --auto-clear")
@@ -1168,6 +1177,21 @@ def prepare_live_startup(
     except Exception as exc:
         print(f"[Error] scene_3d 配置非法: {exc}")
         return None
+    if scene_3d_cfg is not None and scene_3d_cfg.persistent_map_enabled:
+        _pm_estop_off = bool(getattr(args, "no_estop", False)) or (
+            isinstance(_estop_sec, dict) and _estop_sec.get("enabled") is False
+        )
+        if _pm_estop_off:
+            print("[Error] --scene-3d-live-map / scene_3d.persistent_map cannot run with --no-estop or estop.enabled=false")
+            return None
+        if scene_3d_cfg.rust_backend:
+            try:
+                from rust_core import require_rust_live_map  # noqa: PLC0415
+
+                require_rust_live_map()
+            except Exception as exc:
+                print(f"[Error] scene_3d.persistent_map with rust_backend=true missing PersistentWorldMapCore: {exc}")
+                return None
     # 20261129-02: opt-in Orbbec SDK native depth filter chain (Spatial +
     # Temporal + HoleFilling) BEFORE cam.open() in main(); runtime hot-toggle
     # stays available through the 3D viewer. Default off -> bitwise unchanged.
@@ -1184,6 +1208,19 @@ def prepare_live_startup(
                   "SpatialAdvancedFilter+TemporalFilter+HoleFillingFilter）")
         except Exception as exc:
             print(f"[Scene3D][WARN] SDK 深度滤波挂载失败（降级原始深度）: {exc}")
+    if (
+        dataset_recorder is not None
+        and getattr(dataset_recorder, "enabled", False)
+        and dataset_log_cfg is not None
+        and dataset_log_cfg.stream_fps > 0.0
+    ):
+        from utils.dataset_recorder import ThreadedWristCamTap  # noqa: PLC0415
+
+        cam = ThreadedWristCamTap(cam)
+        print(
+            f"[Dataset] continuous stream tap active: "
+            f"{dataset_log_cfg.stream_fps:.1f} Hz (depth={dataset_log_cfg.stream_save_depth})"
+        )
     return {
         "cfg": cfg,
         "teach_mask": teach_mask,

@@ -37,7 +37,11 @@ local_*.yaml
 # calibration npz: real files untracked; declared fixtures/examples stay in
 *.npz
 *.npz.new-*
+*.npz.bak-*
 !/calibration/examples/*.npz
+!/reference/reBot-DevArm-Grasp/config/calibration/orbbec_gemini2/hand_eye.npz
+!/reference/reBot-DevArm-Grasp/config/calibration/insta360/intrinsics.npz
+!/reference/reBot-DevArm-Grasp/config/calibration/insta360/bridge_extrinsics.npz
 
 # large model weights live outside git (hash documented in environments/)
 *.pt
@@ -72,3 +76,6 @@ $RECYCLE.BIN/
 /.pytest_cache/
 /reference/reBot-DevArm-Grasp/.pytest_cache/
 /reference/reBot-DevArm-Grasp/config/calibration/insta360/chessboard_*.png
+/audit-dumps/
+/docs/paper_vla_ieee/
+*.part

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import time
 from dataclasses import replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -19,13 +18,12 @@ from utils.base_frame_grasp import (
     fit_table_plane_base,
     j1_needed_rad,
     j1_reach_margin_rad,
-    make_controller_ik_check,
     observe_pose_for,
     predict_pixel,
     reassociate_grasp,
     side_observe_pose_for,
 )
-from utils.estop import EStopAbort, check_active as _estop_check, get_active as _estop_get
+from utils.estop import EStopAbort, check_active as _estop_check
 from utils.grasp_cfg import _scale_limit, _tracking_report, descend_nominal_s, parse_side_reobserve_cfg
 from utils.grasp_retry import (
     FULL_OPEN_M,
@@ -36,7 +34,7 @@ from utils.grasp_retry import (
     plan_jaw_opening,
     tilt_raise_m,
 )
-from utils.ordinary_grasp import GraspPose, draw_grasp, estimate_grasps
+from utils.ordinary_grasp import GraspPose, draw_grasp
 from utils.smooth_motion import ease_out_peak_ratio, plan_safe_duration
 from utils.transforms import mat4_to_pose6d, pose6d_to_mat4
 from utils.visual_servo import ServoConfig, ServoContext, ServoLogger, Termination, run_visual_servo, wrap_check

@@ -6,61 +6,22 @@ import inspect
 import json
 import math
 import time
-from dataclasses import replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-import cv2
 import numpy as np
 
 from drivers.robot.grasp_driver import GraspDriver
 from reBotArm_control_py.controllers import RebotArmEndPose
 
-from utils.base_frame_grasp import (
-    apply_plane_correction,
-    fit_table_plane_base,
-    j1_needed_rad,
-    j1_reach_margin_rad,
-    make_controller_ik_check,
-    observe_pose_for,
-    predict_pixel,
-    reassociate_grasp,
-    side_observe_pose_for,
-)
+from utils.base_frame_grasp import make_controller_ik_check
 from utils.camera_utils import compose_cam_to_base_transform, load_config
-from utils.ordinary_grasp import GraspPose, draw_grasp, estimate_grasps
-from utils.smooth_motion import (
-    EASE_OUT_MAX_ALPHA,
-    _as_joint_vel_limits,
-    ease_out_peak_ratio,
-    plan_safe_duration,
-    plan_safe_duration_joint,
-)
-from utils.grasp_retry import (
-    FULL_OPEN_M,
-    RetryConfig,
-    RetryState,
-    cap_retry_offset,
-    next_action,
-    plan_jaw_opening,
-    tilt_raise_m,
-)
-from utils.visual_servo import (
-    ServoAbort,
-    ServoConfig,
-    ServoContext,
-    ServoLogger,
-    Termination,
-    run_visual_servo,
-    wrap_check,
-)
-from utils.transforms import (
-    canonicalize_parallel_gripper_tcp_rotation,
-    mat4_to_pose6d,
-    pose6d_to_mat4,
-    rotation_matrix_to_euler_zyx,
-)
-from utils.estop import EStopAbort, check_active as _estop_check, get_active as _estop_get
+from utils.ordinary_grasp import estimate_grasps
+from utils.smooth_motion import plan_safe_duration
+from utils.grasp_retry import FULL_OPEN_M, tilt_raise_m
+from utils.visual_servo import ServoAbort, Termination
+from utils.transforms import mat4_to_pose6d, pose6d_to_mat4
+from utils.estop import EStopAbort, get_active as _estop_get
 from utils import safe_exit as _safe_exit_mod
 from utils.safe_exit import (
     _arm_snaps,
@@ -69,7 +30,6 @@ from utils.safe_exit import (
     _home_leg_clearance,
     _lift_ik_check,
     _make_watchdog,
-    _minjerk_traj,
     _move_ready,
     _run_path,
 )
@@ -250,9 +210,7 @@ def _ik_chain_for_plan(
 
 from utils.grasp_cfg import (  # noqa: F401
     DESCEND_NOMINAL_S,
-    SIDE_MODES,
     TO_PREGRASP_NOMINAL_S,
-    _parse_stage_scales,
     _scale_j1_jerk,
     _scale_limit,
     _to_jsonable,
@@ -274,7 +232,6 @@ from utils.grasp_cfg import (  # noqa: F401
     _print_best_grasp,
 )
 from utils.grasp_traj_exec import (  # noqa: F401
-    _apply_jerk_floor,
     _blended_lift_to_pose,
     _controller_cpp_planner_bundle,
     _cpp_traj_cfg,
@@ -291,10 +248,8 @@ from utils.grasp_traj_exec import (  # noqa: F401
 from utils.grasp_retry_exec import (  # noqa: F401
     _attempt_close,
     _fit_plane_and_correct,
-    _observe_pose6d,
     _render_display,
     _reobserve,
-    _reobserve_detect,
     _reobserve_public,
     _retry_grasp,
     _wait_retry_confirm,

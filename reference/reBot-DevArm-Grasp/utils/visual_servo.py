@@ -5,20 +5,14 @@ Live execution goes through dependency-injected callables in ServoContext.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from enum import Enum
-import json
 import math
-from pathlib import Path
 import time
 from typing import Any, Callable, Optional
 
-import cv2
 import numpy as np
 
 from utils.base_frame_grasp import (
     centroid_to_base_xy,
-    fingertip_floor_drop_m,
     mask_cloud_base,
     measure_protrusion_top_base,
     measure_top_surface_base,
@@ -27,7 +21,7 @@ from utils.base_frame_grasp import (
     reassociate_grasp,
 )
 from utils.ik_geometry import FingerGeom
-from utils.ordinary_grasp import GraspPose, draw_grasp, estimate_grasps
+from utils.ordinary_grasp import GraspPose, estimate_grasps
 from utils.transforms import pose6d_to_mat4
 
 

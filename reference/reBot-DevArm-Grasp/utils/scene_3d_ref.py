@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 import math
-from pathlib import Path
 import struct
-import threading
 import time
 from typing import Any, Optional, Sequence
 
@@ -207,6 +204,17 @@ class Scene3DConfig:
 
     camera_box_size_m: tuple[float, float, float] = (0.045, 0.098, 0.042)
     camera_box_offset_m: tuple[float, float, float] = (-0.008, 0.0, 0.004)
+    persistent_map: Any = None
+
+    def __post_init__(self) -> None:
+        if self.persistent_map is None:
+            from utils.live_world_map import LiveWorldMapConfig  # noqa: PLC0415
+
+            object.__setattr__(self, "persistent_map", LiveWorldMapConfig())
+
+    @property
+    def persistent_map_enabled(self) -> bool:
+        return bool(getattr(self.persistent_map, "enabled", False))
 
     def grid_shape(self) -> tuple[int, int, int]:
         vs = float(self.voxel_size_m)
@@ -307,6 +315,10 @@ def parse_scene_3d_config(cfg: Optional[dict[str, Any]]) -> Scene3DConfig:
         out.camera_box_offset_m = _cfg_vec3(
             cbox, "center_offset_from_cam_m", out.camera_box_offset_m, f"{w}.camera_box_tcp", positive=False
         )
+    if "persistent_map" in raw:
+        from utils.live_world_map import parse_live_world_map_config  # noqa: PLC0415
+
+        out.persistent_map = parse_live_world_map_config(raw.get("persistent_map"))
     return out
 
 
@@ -1148,6 +1160,47 @@ def build_voxel_esdf(
     }
 
 
+def _quat_xyzw_from_rot(R: np.ndarray) -> list[float]:
+    m = np.asarray(R, dtype=np.float64)
+    tr = float(np.trace(m))
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw, qx, qy, qz = 0.25*s, (m[2,1]-m[1,2])/s, (m[0,2]-m[2,0])/s, (m[1,0]-m[0,1])/s
+    elif m[0,0] > m[1,1] and m[0,0] > m[2,2]:
+        s = math.sqrt(max(1.0+m[0,0]-m[1,1]-m[2,2], 1e-15)) * 2.0
+        qw, qx, qy, qz = (m[2,1]-m[1,2])/s, 0.25*s, (m[0,1]+m[1,0])/s, (m[0,2]+m[2,0])/s
+    elif m[1,1] > m[2,2]:
+        s = math.sqrt(max(1.0+m[1,1]-m[0,0]-m[2,2], 1e-15)) * 2.0
+        qw, qx, qy, qz = (m[0,2]-m[2,0])/s, (m[0,1]+m[1,0])/s, 0.25*s, (m[1,2]+m[2,1])/s
+    else:
+        s = math.sqrt(max(1.0+m[2,2]-m[0,0]-m[1,1], 1e-15)) * 2.0
+        qw, qx, qy, qz = (m[1,0]-m[0,1])/s, (m[0,2]+m[2,0])/s, (m[1,2]+m[2,1])/s, 0.25*s
+    q = np.asarray([qx,qy,qz,qw], dtype=np.float64)
+    q /= max(float(np.linalg.norm(q)), 1e-15)
+    return [float(v) for v in q]
+
+
+def _poses_for_link_frames(robot_model: RobotModel, q6: np.ndarray, gripper_open_m: float,
+                           T_level: Optional[np.ndarray]) -> dict[str, list[float]]:
+    pin = robot_model.pin
+    g = float(np.clip(gripper_open_m, 0.0, 0.086))
+    q8 = np.concatenate([np.asarray(q6, dtype=np.float64)[:6], np.array([0.5*g, 0.5*g])])
+    pin.forwardKinematics(robot_model.model, robot_model.data, q8)
+    pin.updateFramePlacements(robot_model.model, robot_model.data)
+    out: dict[str, list[float]] = {}
+    names = ("base_link", "link1", "link2", "link3", "link4", "link5", "link6",
+             "gripper_end", "gripper_left", "gripper_right")
+    for name in names:
+        if not robot_model.model.existFrame(name):
+            continue
+        M = robot_model.data.oMf[robot_model.model.getFrameId(name)].homogeneous.copy()
+        if T_level is not None:
+            M = T_level @ M
+        p = M[:3, 3]
+        out[name] = [float(p[0]), float(p[1]), float(p[2])] + _quat_xyzw_from_rot(M[:3, :3])
+    return out
+
+
 # ---------------------------------------------------------------------------
 def _box_corners_from_pose(
     T_box_base: np.ndarray,
@@ -1172,6 +1225,8 @@ def build_robot_visual_state(
     *,
     robot_model: Optional[RobotModel] = None,
     T_level: Optional[np.ndarray] = None,
+    gripper_open_m: float = 0.0,
+    include_link_poses: bool = False,
 ) -> dict[str, Any]:
     """Build read-only FK link chain, dual fingers, Gemini 305 box & camera frustum."""
     links: list[dict[str, Any]] = []
@@ -1272,9 +1327,20 @@ def build_robot_visual_state(
             "ceiling_r060_m": ceil_60,
         }
 
-    return {
+    out = {
         "links": links,
         "fingers": fingers,
         "camera_box": camera_box,
         "frustum": frustum,
     }
+    if include_link_poses and q6 is not None and robot_model is not None:
+        try:
+            q_arr = np.asarray(q6, dtype=np.float64).reshape(-1)
+            if q_arr.shape[0] >= 6 and np.all(np.isfinite(q_arr[:6])):
+                out["link_poses"] = _poses_for_link_frames(
+                    robot_model, q_arr[:6], float(gripper_open_m), T_lvl)
+        except Exception:
+            out["link_poses"] = {}
+    elif include_link_poses:
+        out["link_poses"] = {}
+    return out

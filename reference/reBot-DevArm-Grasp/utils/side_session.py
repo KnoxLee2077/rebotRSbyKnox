@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import select
 import time
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -25,19 +25,12 @@ from utils.attitude_candidates import (
     parse_attitude_config,
 )
 from utils.base_frame_grasp import (
-    build_base_frame_grasp,
-    filter_grasps_within_reach,
     fingertip_floor_drop_m,
     j1_needed_rad,
     j1_reach_margin_rad,
     make_controller_ik_check,
-    measure_local_table_z,
-    observe_pose_for,
     palm_housing_floor_drop_m,
     plane_height_at,
-    reassociate_grasp_base_xy,
-    select_grasp_within_reach,
-    side_observe_pose_for,
 )
 from utils.continuous_obs import ContinuousObsRecorder
 from utils.estop import EStopAbort
@@ -57,12 +50,8 @@ from utils.grasp_flow import (
 from utils.grasp_retry import FULL_OPEN_M, parse_retry_config, plan_jaw_opening
 from utils.transforms import pose6d_to_mat4
 from utils.visual_servo import (
-    ServoAbort,
     ServoConfig,
     ServoConfigError,
-    ServoContext,
-    ServoLogger,
-    Termination,
 )
 
 _DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parent.parent

@@ -1,6 +1,6 @@
 {
   "schema": "rebotrs-place-zones-1",
-  "saved_at": "2026-11-28 15:27:59",
+  "saved_at": "2026-12-02 09:59:44",
   "zones": {
     "right_tray": {
       "xy_base_m": [
@@ -21,6 +21,29 @@
       "source": "taught",
       "surface_z_m": -0.00802015601845718,
       "updated_at": "2026-11-28 15:27:59"
+    },
+    "pen_holder": {
+      "xy_base_m": [
+        0.3519200971633095,
+        -0.29074297362533474
+      ],
+      "tray_wall_m": 0.098,
+      "tray_bottom_m": 0.005,
+      "exclude_radius_m": 0.065,
+      "exclude_half_xy_m": null,
+      "grid_shape": [
+        1,
+        1
+      ],
+      "slot_spacing_m": 0.0,
+      "yaw_rad": 0.0,
+      "match_keywords": [],
+      "source": "taught",
+      "surface_z_m": null,
+      "kind": "cylinder_container",
+      "container_radius_m": 0.043,
+      "container_height_m": 0.098,
+      "updated_at": "2026-12-02 09:59:44"
     }
   }
 }

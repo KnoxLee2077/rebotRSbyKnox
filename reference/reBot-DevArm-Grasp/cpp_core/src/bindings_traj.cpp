@@ -237,6 +237,70 @@ void register_traj(py::module_& m) {
                 py::arg("A") = r.A);
           },
           py::arg("T_pre"), py::arg("T_grasp"), py::arg("q0"),
-          py::arg("v0"), py::arg("a0"), py::arg("cfg") = py::dict());
+          py::arg("v0"), py::arg("a0"), py::arg("cfg") = py::dict())
+      .def(
+          "plan_multi_waypoint_c2",
+          [](IkPlannerCore& self, const Eigen::MatrixXd& waypoints,
+             const py::dict& d) {
+            rebot::MultiWaypointC2Config c;
+            auto& t = c.table;
+            auto num = [&](const char* k, double& dst) {
+              if (d.contains(k) && !d[k].is_none()) dst = py::cast<double>(d[k]);
+            };
+            auto vec = [&](const char* k, Eigen::VectorXd& dst) {
+              if (d.contains(k) && !d[k].is_none())
+                dst = py::cast<Eigen::VectorXd>(d[k]);
+            };
+            num("dt", c.dt);
+            vec("max_vel", c.max_vel);
+            num("max_acc", c.max_acc);
+            num("max_step_rad", c.max_step_rad);
+            if (d.contains("has_jerk_cap"))
+              c.has_jerk_cap = py::cast<bool>(d["has_jerk_cap"]);
+            vec("jerk_cap", c.jerk_cap);
+            num("vel_scale", c.vel_scale);
+            num("min_step_rad", c.min_step_rad);
+            num("rdp_eps_rad", c.rdp_eps_rad);
+            num("smooth_sigma", c.smooth_sigma);
+            num("min_duration_s", c.min_duration_s);
+            if (d.contains("stretch_iters"))
+              c.stretch_iters = py::cast<int>(d["stretch_iters"]);
+            if (d.contains("enforce_limits_gate"))
+              c.enforce_limits_gate = py::cast<bool>(d["enforce_limits_gate"]);
+            if (d.contains("check_clearance"))
+              t.check_clearance = py::cast<bool>(d["check_clearance"]);
+            const Eigen::Vector3d tz =
+                (d.contains("tz") && !d["tz"].is_none())
+                    ? py::cast<Eigen::Vector3d>(d["tz"])
+                    : Eigen::Vector3d(0.0, 0.0, 0.0);
+            t.tz_a = tz[0];
+            t.tz_b = tz[1];
+            t.tz_c = tz[2];
+            if (d.contains("finger_pts") && !d["finger_pts"].is_none())
+              t.finger_pts = py::cast<Eigen::MatrixXd>(d["finger_pts"]);
+            if (d.contains("housing_pts") && !d["housing_pts"].is_none())
+              t.housing_pts = py::cast<Eigen::MatrixXd>(d["housing_pts"]);
+            if (d.contains("body_frames") && !d["body_frames"].is_none())
+              t.body_frames =
+                  py::cast<std::vector<std::string>>(d["body_frames"]);
+            if (d.contains("T_he") && !d["T_he"].is_none())
+              t.T_he = to_se3(py::cast<Eigen::Matrix4d>(d["T_he"]));
+            num("finger_clearance_m", t.finger_clearance_m);
+            num("body_clearance_m", t.body_clearance_m);
+            if (c.max_vel.size() != self.n_ctrl())
+              throw py::value_error("max_vel must be n_ctrl");
+
+            rebot::MultiWaypointC2Result r;
+            {
+              py::gil_scoped_release nogil;
+              r = self.planMultiWaypointC2(waypoints, c);
+            }
+            return py::dict(
+                py::arg("ok") = r.ok, py::arg("reason") = r.reason,
+                py::arg("duration_s") = r.duration_s,
+                py::arg("n_knots") = r.n_knots, py::arg("Q") = r.Q,
+                py::arg("V") = r.V, py::arg("A") = r.A);
+          },
+          py::arg("waypoints"), py::arg("cfg") = py::dict());
 
 }

@@ -939,4 +939,518 @@ C2RetargetResult IkPlannerCore::planC2Retarget(
   return res;
 }
 
+// ===========================================================================
+// N6: General Multi-Waypoint RDP + Clamped C2 Cubic Spline Planner
+// ===========================================================================
+
+namespace {
+
+std::vector<Eigen::VectorXd> rdpSimplifyNd(
+    const std::vector<Eigen::VectorXd>& poly, double eps) {
+  const int n = static_cast<int>(poly.size());
+  if (n <= 2 || eps <= 0.0) return poly;
+  std::vector<uint8_t> keep(static_cast<size_t>(n), 0);
+  keep.front() = 1;
+  keep.back() = 1;
+  std::vector<std::pair<int, int>> stack;
+  stack.emplace_back(0, n - 1);
+  while (!stack.empty()) {
+    const auto [lo, hi] = stack.back();
+    stack.pop_back();
+    if (hi - lo <= 1) continue;
+    const Eigen::VectorXd& a = poly[static_cast<size_t>(lo)];
+    const Eigen::VectorXd ab = poly[static_cast<size_t>(hi)] - a;
+    const double ab_norm2 = ab.squaredNorm();
+    int best_idx = -1;
+    double best_dist = -1.0;
+    for (int k = lo + 1; k < hi; ++k) {
+      const Eigen::VectorXd seg = poly[static_cast<size_t>(k)] - a;
+      double d = 0.0;
+      if (ab_norm2 <= 1e-18) {
+        d = seg.norm();
+      } else {
+        const double t = std::clamp(seg.dot(ab) / ab_norm2, 0.0, 1.0);
+        d = (seg - t * ab).norm();
+      }
+      if (d > best_dist) {
+        best_dist = d;
+        best_idx = k;
+      }
+    }
+    if (best_idx > lo && best_dist > eps) {
+      keep[static_cast<size_t>(best_idx)] = 1;
+      stack.emplace_back(lo, best_idx);
+      stack.emplace_back(best_idx, hi);
+    }
+  }
+  std::vector<Eigen::VectorXd> out;
+  out.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    if (keep[static_cast<size_t>(i)]) out.push_back(poly[static_cast<size_t>(i)]);
+  }
+  return out;
+}
+
+Eigen::MatrixXd smoothPathOddReflect(const Eigen::MatrixXd& Q,
+                                     double sigma_samples) {
+  const Eigen::Index N = Q.rows();
+  const Eigen::Index D = Q.cols();
+  if (N < 5 || sigma_samples <= 0.0) return Q;
+  const int r = static_cast<int>(std::ceil(3.0 * sigma_samples));
+  const int k_len = 2 * r + 1;
+  std::vector<double> kernel(static_cast<size_t>(k_len));
+  double k_sum = 0.0;
+  for (int d = -r; d <= r; ++d) {
+    const double z = static_cast<double>(d) / sigma_samples;
+    const double w = std::exp(-0.5 * z * z);
+    kernel[static_cast<size_t>(d + r)] = w;
+    k_sum += w;
+  }
+  for (double& w : kernel) w /= k_sum;
+
+  auto odd_sample = [&](Eigen::Index idx, Eigen::Index col) -> double {
+    Eigen::Index i = idx;
+    double anchor = 0.0;
+    double sign = 1.0;
+    while (i < 0 || i >= N) {
+      if (i < 0) {
+        anchor += 2.0 * sign * Q(0, col);
+        sign = -sign;
+        i = -i;
+      } else {
+        anchor += 2.0 * sign * Q(N - 1, col);
+        sign = -sign;
+        i = 2 * (N - 1) - i;
+      }
+    }
+    return anchor + sign * Q(i, col);
+  };
+
+  Eigen::MatrixXd F(N, D);
+  for (Eigen::Index col = 0; col < D; ++col) {
+    for (Eigen::Index row = 0; row < N; ++row) {
+      double acc = 0.0;
+      for (int k = 0; k < k_len; ++k) {
+        acc += kernel[static_cast<size_t>(k)] *
+               odd_sample(row + k - r, col);
+      }
+      F(row, col) = acc;
+    }
+    const double off0 = Q(0, col) - F(0, col);
+    const double off1 = Q(N - 1, col) - F(N - 1, col);
+    for (Eigen::Index row = 0; row < N; ++row) {
+      const double w = static_cast<double>(row) / static_cast<double>(N - 1);
+      F(row, col) += (1.0 - w) * off0 + w * off1;
+    }
+  }
+  return F;
+}
+
+// Clamped C2 cubic Hermite spline (m_0 = m_{K-1} = 0), matching
+// scipy.interpolate.CubicSpline(..., bc_type="clamped").
+struct ClampedCubicSpline {
+  Eigen::VectorXd s;   // (K)
+  Eigen::MatrixXd Y;   // (K, D)
+  Eigen::MatrixXd M;   // (K, D) first derivatives dy/ds
+
+  void fit(const Eigen::VectorXd& s_knots, const Eigen::MatrixXd& poly) {
+    const Eigen::Index K = poly.rows();
+    const Eigen::Index D = poly.cols();
+    s = s_knots;
+    Y = poly;
+    M = Eigen::MatrixXd::Zero(K, D);
+    if (K < 3) return;
+
+    const int n_int = static_cast<int>(K) - 2;
+    std::vector<double> inv_h(static_cast<size_t>(K - 1));
+    std::vector<double> inv_h2(static_cast<size_t>(K - 1));
+    for (Eigen::Index i = 0; i < K - 1; ++i) {
+      const double h = s[i + 1] - s[i];
+      inv_h[static_cast<size_t>(i)] = 1.0 / h;
+      inv_h2[static_cast<size_t>(i)] = 1.0 / (h * h);
+    }
+
+    // Solve tridiagonal system cleanly using shared decomposition across D cols.
+    std::vector<double> a(static_cast<size_t>(n_int));
+    std::vector<double> b(static_cast<size_t>(n_int));
+    std::vector<double> c(static_cast<size_t>(n_int));
+    for (int r = 0; r < n_int; ++r) {
+      const size_t i = static_cast<size_t>(r + 1);
+      a[static_cast<size_t>(r)] = inv_h[i - 1];
+      b[static_cast<size_t>(r)] = 2.0 * (inv_h[i - 1] + inv_h[i]);
+      c[static_cast<size_t>(r)] = inv_h[i];
+    }
+    std::vector<double> c_prime(static_cast<size_t>(n_int), 0.0);
+    std::vector<double> b_inv(static_cast<size_t>(n_int), 0.0);
+    b_inv[0] = 1.0 / b[0];
+    if (n_int > 1) c_prime[0] = c[0] * b_inv[0];
+    for (int r = 1; r < n_int; ++r) {
+      const double denom = b[static_cast<size_t>(r)] -
+                           a[static_cast<size_t>(r)] * c_prime[static_cast<size_t>(r - 1)];
+      b_inv[static_cast<size_t>(r)] = 1.0 / denom;
+      if (r < n_int - 1) {
+        c_prime[static_cast<size_t>(r)] =
+            c[static_cast<size_t>(r)] * b_inv[static_cast<size_t>(r)];
+      }
+    }
+
+    std::vector<double> d_prime(static_cast<size_t>(n_int), 0.0);
+    for (Eigen::Index col = 0; col < D; ++col) {
+      for (int r = 0; r < n_int; ++r) {
+        const Eigen::Index i = r + 1;
+        const double rhs = 3.0 * (
+            (Y(i, col) - Y(i - 1, col)) * inv_h2[static_cast<size_t>(i - 1)] +
+            (Y(i + 1, col) - Y(i, col)) * inv_h2[static_cast<size_t>(i)]);
+        if (r == 0) {
+          d_prime[0] = rhs * b_inv[0];
+        } else {
+          d_prime[static_cast<size_t>(r)] =
+              (rhs - a[static_cast<size_t>(r)] * d_prime[static_cast<size_t>(r - 1)]) *
+              b_inv[static_cast<size_t>(r)];
+        }
+      }
+      M(K - 2, col) = d_prime[static_cast<size_t>(n_int - 1)];
+      for (int r = n_int - 2; r >= 0; --r) {
+        M(r + 1, col) = d_prime[static_cast<size_t>(r)] -
+                        c_prime[static_cast<size_t>(r)] * M(r + 2, col);
+      }
+    }
+  }
+
+  void eval(double u, Eigen::VectorXd& p_out, Eigen::VectorXd& dp_out,
+            Eigen::VectorXd& ddp_out) const {
+    const Eigen::Index K = Y.rows();
+    const Eigen::Index D = Y.cols();
+    if (u <= s[0]) {
+      p_out = Y.row(0).transpose();
+      dp_out = M.row(0).transpose();
+      const double h = s[1] - s[0];
+      const double t = 0.0;
+      ddp_out = ((12.0 * t - 6.0) * Y.row(0).transpose() +
+                 (6.0 * t - 4.0) * h * M.row(0).transpose() +
+                 (-12.0 * t + 6.0) * Y.row(1).transpose() +
+                 (6.0 * t - 2.0) * h * M.row(1).transpose()) /
+                (h * h);
+      return;
+    }
+    if (u >= s[K - 1]) {
+      p_out = Y.row(K - 1).transpose();
+      dp_out = M.row(K - 1).transpose();
+      const double h = s[K - 1] - s[K - 2];
+      const double t = 1.0;
+      ddp_out = ((12.0 * t - 6.0) * Y.row(K - 2).transpose() +
+                 (6.0 * t - 4.0) * h * M.row(K - 2).transpose() +
+                 (-12.0 * t + 6.0) * Y.row(K - 1).transpose() +
+                 (6.0 * t - 2.0) * h * M.row(K - 1).transpose()) /
+                (h * h);
+      return;
+    }
+    // Binary search for interval [i, i+1]
+    Eigen::Index lo = 0;
+    Eigen::Index hi = K - 1;
+    while (lo + 1 < hi) {
+      const Eigen::Index mid = (lo + hi) / 2;
+      if (u < s[mid]) hi = mid;
+      else lo = mid;
+    }
+    const Eigen::Index i = lo;
+    const double h = s[i + 1] - s[i];
+    const double t = (u - s[i]) / h;
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+
+    const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    const double h10 = t3 - 2.0 * t2 + t;
+    const double h01 = -2.0 * t3 + 3.0 * t2;
+    const double h11 = t3 - t2;
+
+    const double dh00 = 6.0 * t2 - 6.0 * t;
+    const double dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    const double dh01 = -6.0 * t2 + 6.0 * t;
+    const double dh11 = 3.0 * t2 - 2.0 * t;
+
+    const double ddh00 = 12.0 * t - 6.0;
+    const double ddh10 = 6.0 * t - 4.0;
+    const double ddh01 = -12.0 * t + 6.0;
+    const double ddh11 = 6.0 * t - 2.0;
+
+    p_out.resize(D);
+    dp_out.resize(D);
+    ddp_out.resize(D);
+    for (Eigen::Index c = 0; c < D; ++c) {
+      const double y0 = Y(i, c), y1 = Y(i + 1, c);
+      const double hm0 = h * M(i, c), hm1 = h * M(i + 1, c);
+      p_out[c] = h00 * y0 + h10 * hm0 + h01 * y1 + h11 * hm1;
+      dp_out[c] = (dh00 * y0 + dh10 * hm0 + dh01 * y1 + dh11 * hm1) / h;
+      ddp_out[c] = (ddh00 * y0 + ddh10 * hm0 + ddh01 * y1 + ddh11 * hm1) / (h * h);
+    }
+  }
+};
+
+}  // namespace
+
+MultiWaypointC2Result IkPlannerCore::planMultiWaypointC2(
+    const Eigen::MatrixXd& waypoints,
+    const MultiWaypointC2Config& cfg) {
+  MultiWaypointC2Result res;
+  const int n = n_ctrl_;
+  if (waypoints.rows() < 2 || waypoints.cols() != n || !waypoints.allFinite()) {
+    res.reason = "waypoints must be (M>=2, n_ctrl) finite matrix";
+    return res;
+  }
+  if (!std::isfinite(cfg.dt) || cfg.dt <= 0.0 ||
+      !std::isfinite(cfg.min_duration_s) || cfg.min_duration_s <= 0.0 ||
+      !std::isfinite(cfg.vel_scale) ||
+      !std::isfinite(cfg.max_acc) || cfg.max_acc <= 0.0 ||
+      !std::isfinite(cfg.max_step_rad) || cfg.max_step_rad <= 0.0 ||
+      cfg.max_vel.size() != n || !cfg.max_vel.allFinite() ||
+      cfg.max_vel.minCoeff() <= 0.0) {
+    res.reason = "invalid MultiWaypointC2Config timing/limit parameters";
+    return res;
+  }
+  if (cfg.has_jerk_cap &&
+      (cfg.jerk_cap.size() != n || !cfg.jerk_cap.allFinite() ||
+       cfg.jerk_cap.minCoeff() <= 0.0)) {
+    res.reason = "invalid jerk_cap";
+    return res;
+  }
+
+  const Eigen::VectorXd q_start = waypoints.row(0).transpose();
+  const Eigen::VectorXd q_end = waypoints.row(waypoints.rows() - 1).transpose();
+
+  // 1. Deduplicate near-stall samples
+  std::vector<Eigen::VectorXd> kept;
+  kept.reserve(static_cast<size_t>(waypoints.rows()));
+  kept.push_back(q_start);
+  for (Eigen::Index r = 1; r < waypoints.rows() - 1; ++r) {
+    const Eigen::VectorXd pt = waypoints.row(r).transpose();
+    if ((pt - kept.back()).norm() >= cfg.min_step_rad) {
+      kept.push_back(pt);
+    }
+  }
+  kept.push_back(q_end);
+
+  // 2. RDP simplification
+  if (kept.size() >= 3 && cfg.rdp_eps_rad > 0.0) {
+    kept = rdpSimplifyNd(kept, cfg.rdp_eps_rad);
+    kept.front() = q_start;
+    kept.back() = q_end;
+  }
+
+  // 3. Optional padded Gaussian smoothing (matches place_teach_flow.py)
+  Eigen::MatrixXd poly(static_cast<Eigen::Index>(kept.size()), n);
+  for (size_t i = 0; i < kept.size(); ++i) {
+    poly.row(static_cast<Eigen::Index>(i)) = kept[i].transpose();
+  }
+  if (poly.rows() >= 4 && cfg.smooth_sigma > 0.0) {
+    const Eigen::Index K = poly.rows();
+    Eigen::MatrixXd pad(K + 6, n);
+    for (int r = 0; r < 3; ++r) pad.row(r) = poly.row(0);
+    pad.block(3, 0, K, n) = poly;
+    for (int r = 0; r < 3; ++r) pad.row(3 + K + r) = poly.row(K - 1);
+    const Eigen::MatrixXd pad_sm = smoothPathOddReflect(pad, cfg.smooth_sigma);
+    poly = pad_sm.block(3, 0, K, n);
+    poly.row(0) = q_start.transpose();
+    poly.row(K - 1) = q_end.transpose();
+  }
+
+  // 4. Deduplicate coincident interior knots after smoothing
+  if (poly.rows() >= 3) {
+    std::vector<Eigen::VectorXd> dedup;
+    dedup.reserve(static_cast<size_t>(poly.rows()));
+    dedup.push_back(poly.row(0).transpose());
+    for (Eigen::Index r = 1; r < poly.rows() - 1; ++r) {
+      const Eigen::VectorXd pt = poly.row(r).transpose();
+      if ((pt - dedup.back()).norm() > 1e-7) dedup.push_back(pt);
+    }
+    const Eigen::VectorXd last_pt = poly.row(poly.rows() - 1).transpose();
+    if ((last_pt - dedup.back()).norm() <= 1e-7 && dedup.size() >= 2) {
+      dedup.back() = q_end;
+    } else {
+      dedup.push_back(q_end);
+    }
+    poly.resize(static_cast<Eigen::Index>(dedup.size()), n);
+    for (size_t i = 0; i < dedup.size(); ++i) {
+      poly.row(static_cast<Eigen::Index>(i)) = dedup[i].transpose();
+    }
+    poly.row(0) = q_start.transpose();
+    poly.row(poly.rows() - 1) = q_end.transpose();
+  }
+
+  const Eigen::Index K = poly.rows();
+  res.n_knots = static_cast<int>(K);
+
+  Eigen::VectorXd s_knots = Eigen::VectorXd::Zero(K);
+  for (Eigen::Index i = 0; i < K - 1; ++i) {
+    s_knots[i + 1] = s_knots[i] + (poly.row(i + 1) - poly.row(i)).norm();
+  }
+  const double total_len = s_knots[K - 1];
+  const double v_scale = std::max(0.1, cfg.vel_scale);
+  const Eigen::VectorXd v_lim =
+      (cfg.max_vel * v_scale).cwiseMax(1e-4);
+
+  if (total_len <= 1e-6) {
+    const int n_pts = std::max(
+        2, static_cast<int>(std::ceil(cfg.min_duration_s / cfg.dt)) + 1);
+    res.Q = Eigen::MatrixXd(n_pts, n);
+    for (int r = 0; r < n_pts; ++r) res.Q.row(r) = q_start.transpose();
+    res.V = Eigen::MatrixXd::Zero(n_pts, n);
+    res.A = Eigen::MatrixXd::Zero(n_pts, n);
+    res.duration_s = (n_pts - 1) * cfg.dt;
+    res.ok = true;
+    return res;
+  }
+
+  const Eigen::VectorXd s_norm = s_knots / total_len;
+  bool use_spline = (K >= 3);
+  if (use_spline) {
+    for (Eigen::Index i = 0; i < K - 1; ++i) {
+      if (s_norm[i + 1] - s_norm[i] <= 1e-9) {
+        use_spline = false;
+        break;
+      }
+    }
+  }
+
+  ClampedCubicSpline spline;
+  if (use_spline) spline.fit(s_norm, poly);
+
+  Eigen::VectorXd slope_joint = (q_end - q_start).cwiseAbs();
+  if (K >= 2) {
+    slope_joint.setZero();
+    bool any_nz = false;
+    for (Eigen::Index i = 0; i < K - 1; ++i) {
+      const double seg_l = s_knots[i + 1] - s_knots[i];
+      if (seg_l > 1e-8) {
+        any_nz = true;
+        const double ds = std::max(seg_l / total_len, 1e-4);
+        const Eigen::VectorXd sl =
+            (poly.row(i + 1) - poly.row(i)).transpose().cwiseAbs() / ds;
+        slope_joint = slope_joint.cwiseMax(sl);
+      }
+    }
+    if (!any_nz) slope_joint = (q_end - q_start).cwiseAbs();
+  }
+
+  if (use_spline) {
+    const int n_probe = std::max(101, static_cast<int>(4 * K));
+    Eigen::VectorXd p_tmp, dp_tmp, ddp_tmp;
+    for (int i = 0; i < n_probe; ++i) {
+      const double u =
+          static_cast<double>(i) / static_cast<double>(n_probe - 1);
+      spline.eval(u, p_tmp, dp_tmp, ddp_tmp);
+      slope_joint = slope_joint.cwiseMax(dp_tmp.cwiseAbs());
+    }
+  }
+
+  double dur = cfg.min_duration_s;
+  dur = std::max(dur, (kS5VelPeak * slope_joint.array() / v_lim.array()).maxCoeff());
+  if (cfg.enforce_limits_gate) {
+    dur = std::max(dur, std::sqrt(kS5AccPeak * slope_joint.maxCoeff() / cfg.max_acc));
+  }
+  if (cfg.has_jerk_cap) {
+    const Eigen::VectorXd j_lim = (cfg.jerk_cap * v_scale).cwiseMax(1e-4);
+    for (int j = 0; j < n; ++j) {
+      dur = std::max(dur, std::cbrt(kS5JerkPeak * slope_joint[j] / j_lim[j]));
+    }
+  }
+
+  auto eval_at_dur = [&](double T_dur, Eigen::MatrixXd& Q_out,
+                         Eigen::MatrixXd& V_out, Eigen::MatrixXd& A_out) {
+    const int n_steps = std::max(2, static_cast<int>(std::ceil(T_dur / cfg.dt)) + 1);
+    const double T_eval = (cfg.enforce_limits_gate)
+                              ? (static_cast<double>(n_steps - 1) * cfg.dt)
+                              : T_dur;
+    Q_out.resize(n_steps, n);
+    V_out.resize(n_steps, n);
+    A_out.resize(n_steps, n);
+    Eigen::VectorXd p(n), dp(n), ddp(n);
+    const Eigen::VectorXd dq_lin = q_end - q_start;
+    for (int row = 0; row < n_steps; ++row) {
+      const double tau = static_cast<double>(row) / static_cast<double>(n_steps - 1);
+      const double u = s5(tau);
+      const double ud = s5d(tau) / T_eval;
+      const double udd = s5dd(tau) / (T_eval * T_eval);
+      if (use_spline) {
+        spline.eval(u, p, dp, ddp);
+      } else {
+        p = q_start + u * dq_lin;
+        dp = dq_lin;
+        ddp.setZero();
+      }
+      Q_out.row(row) = p.transpose();
+      V_out.row(row) = (dp * ud).transpose();
+      A_out.row(row) = (ddp * (ud * ud) + dp * udd).transpose();
+    }
+    Q_out.row(0) = q_start.transpose();
+    Q_out.row(n_steps - 1) = q_end.transpose();
+    V_out.row(0).setZero();
+    V_out.row(n_steps - 1).setZero();
+    A_out.row(0).setZero();
+    A_out.row(n_steps - 1).setZero();
+  };
+
+  Eigen::MatrixXd Q, V, A;
+  eval_at_dur(dur, Q, V, A);
+  for (int it = 0; it < std::max(0, cfg.stretch_iters); ++it) {
+    if (Q.rows() < 2) break;
+    const double actual_dt = dur / static_cast<double>(Q.rows() - 1);
+    const double dt_fd = cfg.dt;
+    double ratio = 1.0;
+    for (int j = 0; j < n; ++j) {
+      const double v_fd =
+          (Q.col(j).tail(Q.rows() - 1) - Q.col(j).head(Q.rows() - 1))
+              .cwiseAbs()
+              .maxCoeff() /
+          dt_fd;
+      const double v_an = V.col(j).cwiseAbs().maxCoeff();
+      ratio = std::max(ratio, v_fd / v_lim[j]);
+      if (cfg.enforce_limits_gate) {
+        ratio = std::max(ratio, v_an / cfg.max_vel[j]);
+      } else {
+        ratio = std::max(ratio, v_an / v_lim[j]);
+      }
+    }
+    if (cfg.enforce_limits_gate) {
+      const double step_pk =
+          (Q.bottomRows(Q.rows() - 1) - Q.topRows(Q.rows() - 1))
+              .cwiseAbs()
+              .maxCoeff();
+      if (step_pk > cfg.max_step_rad) {
+        ratio = std::max(ratio, step_pk / cfg.max_step_rad);
+      }
+      const double acc_pk = A.cwiseAbs().maxCoeff();
+      if (acc_pk > cfg.max_acc) {
+        ratio = std::max(ratio, std::sqrt(acc_pk / cfg.max_acc));
+      }
+    }
+    (void)actual_dt;
+    if (ratio <= 1.0 + 1e-6) break;
+    dur *= ratio * 1.02;
+    eval_at_dur(dur, Q, V, A);
+  }
+
+  std::string reason;
+  if (cfg.enforce_limits_gate) {
+    const Eigen::VectorXd lo = model_.lowerPositionLimit.head(n);
+    const Eigen::VectorXd hi = model_.upperPositionLimit.head(n);
+    if (!gate_limits(Q, V, A, q_start, lo, hi, cfg.max_vel, cfg.max_acc,
+                     cfg.max_step_rad, reason)) {
+      res.reason = reason;
+      return res;
+    }
+  }
+  if (!gate_clearance(*this, Q, cfg.table, reason)) {
+    res.reason = reason;
+    return res;
+  }
+
+  res.ok = true;
+  res.duration_s = (Q.rows() - 1) * cfg.dt;
+  res.Q = std::move(Q);
+  res.V = std::move(V);
+  res.A = std::move(A);
+  return res;
+}
+
 }  // namespace rebot

@@ -4,13 +4,19 @@
 #include "ik_planner_core.hpp"
 
 #include <pinocchio/algorithm/frames.hpp>
+#include <pinocchio/algorithm/geometry.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
+#include <pinocchio/collision/collision.hpp>
 #include <pinocchio/multibody/joint/joint-generic.hpp>
 #include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/spatial/explog.hpp>
+
+#include <coal/collision.h>
+#include <coal/collision_data.h>
+#include <coal/shape/geometric_shapes.h>
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +38,11 @@ inline bool finite(double v) { return std::isfinite(v); }
 IkPlannerCore::IkPlannerCore(const std::string& urdf_path,
                              const std::string& ee_frame, int n_ctrl,
                              IkParams params, double margin_rad)
-    : n_ctrl_(n_ctrl), params_(params), margin_rad_(margin_rad) {
+    : urdf_path_(urdf_path),
+      n_ctrl_(n_ctrl),
+      params_(params),
+      margin_rad_(margin_rad),
+      col_gdata_(col_geom_) {
   pinocchio::urdf::buildModel(urdf_path, model_);
   data_ = pinocchio::Data(model_);
   if (!model_.existFrame(ee_frame))
@@ -437,6 +447,21 @@ Eigen::VectorXd IkPlannerCore::rnea(const Eigen::VectorXd& q,
     a.head(m) = qdd.head(m);
   }
   return pinocchio::rnea(model_, data_, padQ(q), v, a).head(n_ctrl_);
+}
+
+std::pair<double, double> IkPlannerCore::eeSpeed(const Eigen::VectorXd& q,
+                                                 const Eigen::VectorXd& qd) {
+  Eigen::Matrix<double, 6, Eigen::Dynamic> J6(6, model_.nv);
+  const Eigen::VectorXd qp = padQ(q);
+  Eigen::VectorXd qdp = Eigen::VectorXd::Zero(model_.nv);
+  const Eigen::Index m =
+      std::min<Eigen::Index>(qd.size(), static_cast<Eigen::Index>(n_ctrl_));
+  if (m > 0) qdp.head(m) = qd.head(m);
+  pinocchio::computeJointJacobians(model_, data_, qp);
+  pinocchio::updateFramePlacements(model_, data_);
+  pinocchio::getFrameJacobian(model_, data_, fid_, pinocchio::WORLD, J6);
+  const Eigen::Matrix<double, 6, 1> v = J6 * qdp;
+  return {v.head<3>().norm(), v.tail<3>().norm()};
 }
 
 IkAllResult IkPlannerCore::solveIkAll(
@@ -985,6 +1010,483 @@ CorridorKinematicsResult IkPlannerCore::auditSweptCorridorKinematics(
     }
   }
   return res;
+}
+
+// ===========================================================================
+// N4: Native Pinocchio + Coal collision checking
+// ===========================================================================
+
+namespace {
+
+Eigen::Matrix3d rpyToMatrix(const Eigen::Vector3d& rpy) {
+  return (Eigen::AngleAxisd(rpy[2], Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(rpy[1], Eigen::Vector3d::UnitY()) *
+          Eigen::AngleAxisd(rpy[0], Eigen::Vector3d::UnitX()))
+      .toRotationMatrix();
+}
+
+struct GeomAabbCache {
+  Eigen::Vector3d center = Eigen::Vector3d::Zero();
+  Eigen::Vector3d half = Eigen::Vector3d::Zero();
+  bool valid = false;
+};
+
+struct PreparedSceneObj {
+  std::string name;
+  bool is_block = false;
+  std::shared_ptr<::coal::CollisionGeometry> geom;
+  ::coal::Transform3s tf;
+  Eigen::Vector3d w_min = Eigen::Vector3d::Zero();
+  Eigen::Vector3d w_max = Eigen::Vector3d::Zero();
+  bool aabb_valid = false;
+};
+
+inline void computeWorldAabb(const Eigen::Matrix3d& R, const Eigen::Vector3d& t,
+                             const GeomAabbCache& loc, Eigen::Vector3d& w_min,
+                             Eigen::Vector3d& w_max) {
+  const Eigen::Vector3d cw = R * loc.center + t;
+  const Eigen::Vector3d ew = R.cwiseAbs() * loc.half;
+  w_min = cw - ew;
+  w_max = cw + ew;
+}
+
+inline bool aabbOverlaps(const Eigen::Vector3d& min1, const Eigen::Vector3d& max1,
+                         const Eigen::Vector3d& min2, const Eigen::Vector3d& max2) {
+  return (min1[0] <= max2[0] && max1[0] >= min2[0]) &&
+         (min1[1] <= max2[1] && max1[1] >= min2[1]) &&
+         (min1[2] <= max2[2] && max1[2] >= min2[2]);
+}
+
+std::vector<PreparedSceneObj> prepareCollisionScene(
+    const std::vector<CollisionSceneObj>& scene) {
+  std::vector<PreparedSceneObj> out;
+  out.reserve(scene.size());
+  for (const auto& obj : scene) {
+    PreparedSceneObj p;
+    p.name = obj.name;
+    p.is_block = (obj.name == "block");
+    if (obj.kind == "box") {
+      if (!obj.size_m.allFinite() || obj.size_m.minCoeff() <= 0.0) {
+        throw std::invalid_argument("scene box '" + obj.name +
+                                    "' needs positive finite size_m[3]");
+      }
+      auto g = std::make_shared<::coal::Box>(
+          obj.size_m[0], obj.size_m[1], obj.size_m[2]);
+      g->computeLocalAABB();
+      p.geom = g;
+    } else if (obj.kind == "sphere") {
+      if (!std::isfinite(obj.radius) || obj.radius <= 0.0) {
+        throw std::invalid_argument("scene sphere '" + obj.name +
+                                    "' needs positive finite radius");
+      }
+      auto g = std::make_shared<::coal::Sphere>(obj.radius);
+      g->computeLocalAABB();
+      p.geom = g;
+    } else {
+      throw std::invalid_argument("unsupported collision scene object kind '" +
+                                  obj.kind + "' for '" + obj.name + "'");
+    }
+    p.tf = pinocchio::toCoalTransform3s(obj.pose);
+    const auto& loc = p.geom->aabb_local;
+    if ((loc.max_.array() >= loc.min_.array()).all() &&
+        loc.min_.allFinite() && loc.max_.allFinite()) {
+      GeomAabbCache gc;
+      gc.center = 0.5 * (loc.min_ + loc.max_);
+      gc.half = 0.5 * (loc.max_ - loc.min_);
+      gc.valid = true;
+      computeWorldAabb(obj.pose.rotation(), obj.pose.translation(), gc,
+                       p.w_min, p.w_max);
+      p.aabb_valid = true;
+    }
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+void validateBlockMode(const std::string& block_mode) {
+  if (block_mode != "none" && block_mode != "no_fingers" &&
+      block_mode != "all") {
+    throw std::invalid_argument("block_mode must be 'none'|'no_fingers'|'all', got '" +
+                                block_mode + "'");
+  }
+}
+
+void checkCollisionPrepared(
+    const pinocchio::Model& model, pinocchio::Data& data,
+    const pinocchio::GeometryModel& geom, pinocchio::GeometryData& gdata,
+    const std::vector<pinocchio::PairIndex>& active,
+    const std::vector<uint8_t>& scene_skip,
+    const std::vector<uint8_t>& is_finger,
+    const std::vector<GeomAabbCache>& local_aabbs,
+    std::vector<Eigen::Vector3d>& w_mins,
+    std::vector<Eigen::Vector3d>& w_maxs,
+    const Eigen::VectorXd& q_full,
+    const std::vector<PreparedSceneObj>& scene,
+    const std::string& block_mode,
+    std::vector<std::string>& hits_out) {
+  hits_out.clear();
+  pinocchio::forwardKinematics(model, data, q_full);
+  pinocchio::updateFramePlacements(model, data);
+  pinocchio::updateGeometryPlacements(model, data, geom, gdata);
+
+  const size_t ngeoms = geom.geometryObjects.size();
+  for (size_t i = 0; i < ngeoms; ++i) {
+    if (local_aabbs[i].valid) {
+      computeWorldAabb(gdata.oMg[i].rotation(), gdata.oMg[i].translation(),
+                       local_aabbs[i], w_mins[i], w_maxs[i]);
+    }
+  }
+
+  const ::coal::CollisionRequest req;
+  ::coal::CollisionResult res;
+  for (const pinocchio::PairIndex k : active) {
+    const pinocchio::CollisionPair& pair = geom.collisionPairs[k];
+    if (local_aabbs[pair.first].valid && local_aabbs[pair.second].valid &&
+        !aabbOverlaps(w_mins[pair.first], w_maxs[pair.first],
+                      w_mins[pair.second], w_maxs[pair.second])) {
+      continue;
+    }
+    res.clear();
+    const auto& go1 = geom.geometryObjects[pair.first];
+    const auto& go2 = geom.geometryObjects[pair.second];
+    if (::coal::collide(go1.geometry.get(),
+                        pinocchio::toCoalTransform3s(gdata.oMg[pair.first]),
+                        go2.geometry.get(),
+                        pinocchio::toCoalTransform3s(gdata.oMg[pair.second]),
+                        req, res) > 0) {
+      hits_out.push_back(go1.name + "<->" + go2.name);
+    }
+  }
+
+  const bool skip_block = (block_mode == "none");
+  const bool skip_block_fingers = (block_mode == "no_fingers");
+  for (const auto& so : scene) {
+    if (so.is_block && skip_block) continue;
+    for (size_t i = 0; i < ngeoms; ++i) {
+      if (scene_skip[i]) continue;
+      if (so.is_block && skip_block_fingers && is_finger[i]) continue;
+      if (so.aabb_valid && local_aabbs[i].valid &&
+          !aabbOverlaps(so.w_min, so.w_max, w_mins[i], w_maxs[i])) {
+        continue;
+      }
+      res.clear();
+      const auto& go = geom.geometryObjects[i];
+      if (::coal::collide(so.geom.get(), so.tf, go.geometry.get(),
+                          pinocchio::toCoalTransform3s(gdata.oMg[i]), req,
+                          res) > 0) {
+        hits_out.push_back(so.name + "<->" + go.name);
+      }
+    }
+  }
+}
+
+std::vector<GeomAabbCache> buildLocalAabbs(
+    const pinocchio::GeometryModel& geom) {
+  const size_t n = geom.geometryObjects.size();
+  std::vector<GeomAabbCache> caches(n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& g = geom.geometryObjects[i].geometry;
+    if (!g) continue;
+    if (!(g->aabb_local.max_.array() >= g->aabb_local.min_.array()).all() ||
+        !g->aabb_local.min_.allFinite() || !g->aabb_local.max_.allFinite()) {
+      g->computeLocalAABB();
+    }
+    const auto& loc = g->aabb_local;
+    if ((loc.max_.array() >= loc.min_.array()).all() &&
+        loc.min_.allFinite() && loc.max_.allFinite()) {
+      caches[i].center = 0.5 * (loc.min_ + loc.max_);
+      caches[i].half = 0.5 * (loc.max_ - loc.min_);
+      caches[i].valid = true;
+    }
+  }
+  return caches;
+}
+
+}  // namespace
+
+Eigen::VectorXd IkPlannerCore::padCollisionQ(const Eigen::VectorXd& q) const {
+  if (q.size() < n_ctrl_) {
+    throw std::invalid_argument("collision q length < n_ctrl");
+  }
+  Eigen::VectorXd qq = Eigen::VectorXd::Zero(model_.nq);
+  qq.head(n_ctrl_) = q.head(n_ctrl_);
+  const Eigen::Index rem = model_.nq - n_ctrl_;
+  if (rem > 0 && col_gripper_q_.size() > 0) {
+    const Eigen::Index ng = std::min(rem, col_gripper_q_.size());
+    qq.segment(n_ctrl_, ng) = col_gripper_q_.head(ng);
+  }
+  return qq;
+}
+
+void IkPlannerCore::rebuildCollisionWorkingCaches() {
+  col_gdata_ = pinocchio::GeometryData(col_geom_);
+  const size_t n = col_geom_.geometryObjects.size();
+  col_scene_skip_.assign(n, 0);
+  col_is_finger_.assign(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    const std::string& nm = col_geom_.geometryObjects[i].name;
+    if (nm.rfind("base_link", 0) == 0) col_scene_skip_[i] = 1;
+    if (nm.rfind("gripper_left", 0) == 0 || nm.rfind("gripper_right", 0) == 0)
+      col_is_finger_[i] = 1;
+  }
+}
+
+void IkPlannerCore::initCollisionModel(
+    const std::vector<std::string>& package_dirs,
+    const Eigen::VectorXd& gripper_q,
+    const std::optional<CollisionBoxSpec>& camera_bracket) {
+  if (!gripper_q.allFinite()) {
+    throw std::invalid_argument("initCollisionModel: gripper_q must be finite");
+  }
+  const Eigen::Index rem = model_.nq - n_ctrl_;
+  if (rem > 0 && gripper_q.size() != rem) {
+    throw std::invalid_argument("initCollisionModel: gripper_q size mismatch");
+  }
+  for (Eigen::Index i = 0; i < rem; ++i) {
+    const double lo = model_.lowerPositionLimit[n_ctrl_ + i];
+    const double hi = model_.upperPositionLimit[n_ctrl_ + i];
+    if ((std::isfinite(lo) && gripper_q[i] < lo - 1e-9) ||
+        (std::isfinite(hi) && gripper_q[i] > hi + 1e-9)) {
+      throw std::invalid_argument("initCollisionModel: gripper_q outside joint limits");
+    }
+  }
+
+  col_gripper_q_ = gripper_q;
+  col_geom_base_ = pinocchio::GeometryModel();
+  pinocchio::urdf::buildGeom(model_, urdf_path_, pinocchio::COLLISION,
+                             col_geom_base_, package_dirs);
+  col_geom_base_.addAllCollisionPairs();
+
+  col_active_base_.clear();
+  for (pinocchio::PairIndex k = 0; k < col_geom_base_.collisionPairs.size(); ++k) {
+    const auto& pair = col_geom_base_.collisionPairs[k];
+    const pinocchio::JointIndex ja =
+        col_geom_base_.geometryObjects[pair.first].parentJoint;
+    const pinocchio::JointIndex jb =
+        col_geom_base_.geometryObjects[pair.second].parentJoint;
+    if (model_.parents[jb] == ja || model_.parents[ja] == jb) {
+      continue;
+    }
+    col_active_base_.push_back(k);
+  }
+
+  if (camera_bracket.has_value()) {
+    const CollisionBoxSpec& sp = *camera_bracket;
+    if (!sp.size_m.allFinite() || sp.size_m.minCoeff() <= 0.0 ||
+        !sp.xyz_m.allFinite() || !sp.rpy.allFinite()) {
+      throw std::invalid_argument(
+          "initCollisionModel: camera_bracket needs positive finite size_m[3], xyz_m[3], rpy[3]");
+    }
+    if (!model_.existFrame("link6")) {
+      throw std::runtime_error("initCollisionModel: URDF missing frame 'link6'");
+    }
+    const pinocchio::FrameIndex fid_l6 = model_.getFrameId("link6");
+    const pinocchio::JointIndex jid = model_.frames[fid_l6].parentJoint;
+    if (model_.names[jid] != "joint6") {
+      throw std::runtime_error(
+          "initCollisionModel: link6 parent joint must be joint6, got " +
+          model_.names[jid]);
+    }
+    auto box = std::make_shared<::coal::Box>(
+        sp.size_m[0], sp.size_m[1], sp.size_m[2]);
+    box->computeLocalAABB();
+    pinocchio::GeometryObject go("camera_bracket", jid, fid_l6,
+                                pinocchio::SE3(rpyToMatrix(sp.rpy), sp.xyz_m),
+                                box);
+    const pinocchio::GeomIndex oid = col_geom_base_.addGeometryObject(go);
+    const pinocchio::GeomIndex prev_n = col_geom_base_.ngeoms - 1;
+    for (pinocchio::GeomIndex k = 0; k < prev_n; ++k) {
+      const pinocchio::PairIndex pidx = col_geom_base_.collisionPairs.size();
+      col_geom_base_.addCollisionPair(pinocchio::CollisionPair(k, oid));
+      const int ja = static_cast<int>(col_geom_base_.geometryObjects[k].parentJoint);
+      const int jb = static_cast<int>(jid);
+      if (ja == jb || std::abs(ja - jb) <= 1 ||
+          static_cast<int>(model_.parents[static_cast<size_t>(jb)]) == ja ||
+          static_cast<int>(model_.parents[static_cast<size_t>(ja)]) == jb) {
+        continue;
+      }
+      if (col_geom_base_.collisionPairs.size() > pidx) {
+        col_active_base_.push_back(pidx);
+      }
+    }
+    col_missing_geometry_ = false;
+  } else {
+    col_missing_geometry_ = true;
+  }
+
+  col_geom_ = col_geom_base_;
+  col_active_ = col_active_base_;
+  rebuildCollisionWorkingCaches();
+  col_initialized_ = true;
+}
+
+int IkPlannerCore::attachHeldObjectBox(
+    const Eigen::Vector3d& size_m,
+    const pinocchio::SE3& T_obj_in_gripper,
+    const std::vector<std::string>& exempt_geom_names) {
+  if (!col_initialized_) {
+    throw std::runtime_error("attachHeldObjectBox: collision model not initialized");
+  }
+  if (!size_m.allFinite() || size_m.minCoeff() <= 0.0 ||
+      !T_obj_in_gripper.translation().allFinite() ||
+      !T_obj_in_gripper.rotation().allFinite()) {
+    throw std::invalid_argument("attachHeldObjectBox: non-finite or non-positive geometry");
+  }
+  const pinocchio::Frame& frame = model_.frames[fid_];
+  const pinocchio::JointIndex jid = frame.parentJoint;
+  if (model_.names[jid] != "joint6") {
+    throw std::runtime_error("attachHeldObjectBox: ee parent joint must be joint6, got " +
+                             model_.names[jid]);
+  }
+  const pinocchio::SE3 placement = frame.placement * T_obj_in_gripper;
+  auto geom_exists = [&](const std::string& nm) {
+    for (const auto& g : col_geom_.geometryObjects) {
+      if (g.name == nm) return true;
+    }
+    return false;
+  };
+  std::string name = "held_object";
+  if (geom_exists(name)) {
+    int suffix = 2;
+    while (geom_exists("held_object_" + std::to_string(suffix))) ++suffix;
+    name = "held_object_" + std::to_string(suffix);
+  }
+  auto box = std::make_shared<::coal::Box>(size_m[0], size_m[1], size_m[2]);
+  box->computeLocalAABB();
+  pinocchio::GeometryObject go(name, jid, fid_, placement, box);
+  const pinocchio::GeomIndex oid = col_geom_.addGeometryObject(go);
+  const pinocchio::GeomIndex prev_n = col_geom_.ngeoms - 1;
+  for (pinocchio::GeomIndex k = 0; k < prev_n; ++k) {
+    const pinocchio::PairIndex pidx = col_geom_.collisionPairs.size();
+    col_geom_.addCollisionPair(pinocchio::CollisionPair(k, oid));
+    const std::string& other = col_geom_.geometryObjects[k].name;
+    const bool exempt = std::find(exempt_geom_names.begin(),
+                                  exempt_geom_names.end(),
+                                  other) != exempt_geom_names.end();
+    if (!exempt && col_geom_.collisionPairs.size() > pidx) {
+      col_active_.push_back(pidx);
+    }
+  }
+  rebuildCollisionWorkingCaches();
+  return static_cast<int>(oid);
+}
+
+void IkPlannerCore::clearHeldObjects() {
+  if (!col_initialized_) return;
+  col_geom_ = col_geom_base_;
+  col_active_ = col_active_base_;
+  rebuildCollisionWorkingCaches();
+}
+
+std::vector<std::string> IkPlannerCore::checkCollisionQ(
+    const Eigen::VectorXd& q,
+    const std::vector<CollisionSceneObj>& scene,
+    const std::string& block_mode) {
+  if (!col_initialized_) {
+    throw std::runtime_error("checkCollisionQ: collision model not initialized");
+  }
+  validateBlockMode(block_mode);
+  if (!q.allFinite() || q.size() < n_ctrl_) {
+    throw std::invalid_argument("checkCollisionQ: q must be finite with len >= n_ctrl");
+  }
+  const auto prep = prepareCollisionScene(scene);
+  const auto loc_aabbs = buildLocalAabbs(col_geom_);
+  std::vector<Eigen::Vector3d> w_mins(col_geom_.geometryObjects.size());
+  std::vector<Eigen::Vector3d> w_maxs(col_geom_.geometryObjects.size());
+  std::vector<std::string> hits;
+  checkCollisionPrepared(model_, data_, col_geom_, col_gdata_, col_active_,
+                         col_scene_skip_, col_is_finger_, loc_aabbs, w_mins,
+                         w_maxs, padCollisionQ(q), prep, block_mode, hits);
+  return hits;
+}
+
+CollisionTrajResult IkPlannerCore::checkCollisionTrajBatch(
+    const Eigen::MatrixXd& pts,
+    const std::vector<CollisionSceneObj>& scene,
+    const std::string& block_mode,
+    double step_deg,
+    bool interpolate) {
+  if (!col_initialized_) {
+    throw std::runtime_error(
+        "checkCollisionTrajBatch: collision model not initialized");
+  }
+  validateBlockMode(block_mode);
+  if (pts.rows() == 0 || pts.cols() < n_ctrl_ || !pts.allFinite()) {
+    throw std::invalid_argument(
+        "collision trajectory must be a finite (N, nq) array");
+  }
+  if (!std::isfinite(step_deg) || step_deg <= 0.0) {
+    throw std::invalid_argument("step_deg must be positive finite");
+  }
+
+  const auto prep = prepareCollisionScene(scene);
+  const double step_rad = step_deg / kDegPerRad;
+
+  Eigen::MatrixXd work;
+  std::vector<int> idxs;
+  CollisionTrajResult out;
+
+  if (interpolate) {
+    if (pts.rows() == 1) {
+      work = pts.leftCols(n_ctrl_);
+    } else {
+      std::vector<Eigen::VectorXd> dense;
+      dense.reserve(static_cast<size_t>(pts.rows()) * 4);
+      dense.emplace_back(pts.row(0).head(n_ctrl_).transpose());
+      for (Eigen::Index i = 0; i + 1 < pts.rows(); ++i) {
+        const Eigen::VectorXd qa = pts.row(i).head(n_ctrl_).transpose();
+        const Eigen::VectorXd qb = pts.row(i + 1).head(n_ctrl_).transpose();
+        const double dq = (qb - qa).cwiseAbs().maxCoeff();
+        int n = (dq > 0.0) ? static_cast<int>(std::ceil(dq / step_rad)) : 1;
+        n = std::min(64, std::max(1, n));
+        for (int k = 1; k <= n; ++k) {
+          dense.emplace_back(
+              qa + (qb - qa) * (static_cast<double>(k) / static_cast<double>(n)));
+        }
+      }
+      work.resize(static_cast<Eigen::Index>(dense.size()), n_ctrl_);
+      for (size_t i = 0; i < dense.size(); ++i) {
+        work.row(static_cast<Eigen::Index>(i)) = dense[i].transpose();
+      }
+    }
+    out.densified = static_cast<int>(work.rows());
+    idxs.resize(static_cast<size_t>(work.rows()));
+    for (int i = 0; i < static_cast<int>(work.rows()); ++i) idxs[i] = i;
+  } else {
+    work = pts.leftCols(n_ctrl_);
+    idxs.push_back(0);
+    for (int i = 1; i < static_cast<int>(work.rows()); ++i) {
+      const double dq =
+          (work.row(i) - work.row(idxs.back())).cwiseAbs().maxCoeff();
+      if (dq >= step_rad || i == static_cast<int>(work.rows()) - 1) {
+        idxs.push_back(i);
+      }
+    }
+  }
+
+  out.checked = static_cast<int>(idxs.size());
+  const auto loc_aabbs = buildLocalAabbs(col_geom_);
+  std::vector<Eigen::Vector3d> w_mins(col_geom_.geometryObjects.size());
+  std::vector<Eigen::Vector3d> w_maxs(col_geom_.geometryObjects.size());
+  std::vector<std::string> hits;
+  for (const int i : idxs) {
+    checkCollisionPrepared(model_, data_, col_geom_, col_gdata_, col_active_,
+                           col_scene_skip_, col_is_finger_, loc_aabbs, w_mins,
+                           w_maxs, padCollisionQ(work.row(i).transpose()), prep,
+                           block_mode, hits);
+    if (!hits.empty()) {
+      out.ok = false;
+      out.first_sample = i;
+      const size_t keep_n = std::min<size_t>(4, hits.size());
+      out.hits.reserve(keep_n);
+      for (size_t k = 0; k < keep_n; ++k) {
+        out.hits.push_back(hits[k] + " @sample" + std::to_string(i));
+      }
+      return out;
+    }
+  }
+  out.ok = true;
+  return out;
 }
 
 }  // namespace rebot

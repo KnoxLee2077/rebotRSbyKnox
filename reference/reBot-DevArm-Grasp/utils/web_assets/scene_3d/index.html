@@ -119,6 +119,13 @@
       <label class="chk"><input id="oPlane" type="checkbox" onchange="pushOpt('enable_plane_correction', this.checked)" /> 两遍去物桌面拉平</label>
       <label class="chk"><input id="oHideUnc" type="checkbox" onchange="pushOpt('hide_unconfirmed_tracks', this.checked)" /> 隐藏未确认噪点</label>
       <label class="chk"><input id="oTrack" type="checkbox" onchange="pushOpt('track_enabled', this.checked)" /> 跨帧稳 ID 追踪 (O01)</label>
+      <div class="row-between" style="margin-top:4px;">
+        <label class="chk" style="margin:0;"><input id="oLiveMap" type="checkbox" onchange="pushOpt('persistent_map_enabled', this.checked)" /> 活体持久地图</label>
+        <button onclick="sendAction('clear_persistent_map')">清空活地图</button>
+      </div>
+      <div class="kv" style="margin:2px 0 4px 22px;">
+        <span class="k">活地图状态</span><span id="liveMapState" class="v">off</span>
+      </div>
       <div class="row-between" style="margin-top:6px;">
         <span style="color:var(--muted);">体素分辨率</span>
         <select id="oVox" onchange="pushOpt('voxel_size_m', parseFloat(this.value))">

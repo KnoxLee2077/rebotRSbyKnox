@@ -10,47 +10,24 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 if TYPE_CHECKING:
     from utils.side_session import ReadyObservation, ServoHookBundle, SideStageResult
 
-import cv2
 import numpy as np
 
-from utils.attitude_candidates import (
-    apply_side_preset,
-    compute_direct_landing_backoff_m,
-    parse_attitude_config,
-)
 from utils.base_frame_grasp import (
     build_base_frame_grasp,
     filter_grasps_within_reach,
-    fingertip_floor_drop_m,
     j1_needed_rad,
-    j1_reach_margin_rad,
     make_controller_ik_check,
     measure_local_table_z,
     observe_pose_for,
-    palm_housing_floor_drop_m,
-    plane_height_at,
     reassociate_grasp_base_xy,
     select_grasp_within_reach,
     side_observe_pose_for,
 )
 from utils.estop import EStopAbort
-from utils.grasp_flow import (
-    _reobserve_public,
-    parse_descend_ease_out_alpha,
-    parse_descend_lin_vel_m_s,
-    parse_descend_min_duration_s,
-    parse_settle_s,
-    parse_side_descend,
-    parse_side_descend_scales,
-    parse_to_pregrasp_lin_vel_m_s,
-    parse_to_pregrasp_scales,
-)
-from utils.grasp_retry import FULL_OPEN_M, parse_retry_config, plan_jaw_opening
+from utils.grasp_retry import FULL_OPEN_M, plan_jaw_opening
 from utils.transforms import pose6d_to_mat4
 from utils.visual_servo import (
     ServoAbort,
-    ServoConfig,
-    ServoConfigError,
     ServoContext,
     ServoLogger,
     Termination,

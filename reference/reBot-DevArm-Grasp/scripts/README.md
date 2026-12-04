@@ -20,7 +20,7 @@
 | `ordinary_grasp_pipeline.py` | **[真机]** 普通抓取流程测试。 |
 | `set.py` | **[真机]** 「把香蕉放进盒子」demo（YOLO）。 |
 
-## `calib/`（13 个，标定与真机测量）
+## `calib/`（14 个，标定与真机测量）
 
 | 脚本 | 用途 |
 |---|---|
@@ -37,8 +37,9 @@
 | `cam_gil_probe.py` | **[真机]** 相机 GIL 占用探针（排查 `main.py --IK` 抖动；`--fake-cam` 可无相机自检）。 |
 | `sdo_latency_probe.py` | **[真机]** 测量 SDO 0x7019 往返时延与缓存一致性。 |
 | `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
+| `teleop_map_calib.py` | **[真机][selftest]** 20261203-01 reBot Arm 102 主臂只读映射标定：`sync_monitor` 采样、全程禁 `set_origin_point`/EEPROM 写入，原子落盘 `leader_102_map.json`。 |
 
-## `analysis/`（18 个，离线分析/导出，不触硬件）
+## `analysis/`（21 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -64,6 +65,9 @@
 | `place_path_shadow_audit.py` | **[selftest]** 20261130-01 放物路径离线影子审计：规划用三态体素、稀疏轨迹细分、双通道刚性/走廊判定、拉平录包拒签与 SDK 滤波边缘位移诊断（纯离线，不签真实 `right_tray` 通过）。 |
 | `place_session_report.py` | **[selftest]** 20261201-01 放置会话 `Log/place/*/info.json` 汇总、按 P1.3 严格 `reason` 集合输出 Phase 1 判定，以及 `--mark` 写入 `operator.json`。 |
 | `container_rim_offline_check.py` | **[selftest]** 20261201-05 圆筒容器（笔筒）杯口 3-DOF / 锁半径 Huber-IRLS 残弧压测、`848×480` 降采样回放、卡尺偏差对比与 `--ik-sweep` 存证。 |
+| `export_lerobot_dataset.py` | **[selftest]** 20261202-02/20261203-01 离线对齐 `demo_trajectory.npz` + 500 Hz `trace.npz`、30 Hz 等间隔/曝光锚定重采样、分相机无拉伸裁剪，并在 `rebot-vla` 中导出标准 LeRobot v3.0 Parquet+MP4 数据集。 |
+| `smolvla_ablation_report.py` | **[selftest]** SmolVLA G1~G4 成对 CRN 消融：精确 McNemar、Wilson CI、安全一票否决与 underpowered 标注（20261204-01 Rev.1）。 |
+| `generate_placement_plan.py` | **[selftest]** 20261203-01 生成 3×3 摆放格 7×10 train + 2×5 val_holdout 共 80 条采集清单与纠偏样本规则；纯离线。 |
 
 ## `checks/`（37 个，纯离线校验）
 

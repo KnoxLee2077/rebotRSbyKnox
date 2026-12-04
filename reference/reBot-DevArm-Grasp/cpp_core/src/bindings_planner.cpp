@@ -5,6 +5,9 @@
 
 #include <cstring>
 
+using rebot::CollisionBoxSpec;
+using rebot::CollisionSceneObj;
+using rebot::CollisionTrajResult;
 using rebot::IkAllSolution;
 using rebot::IkParams;
 using rebot::IkPlannerCore;
@@ -13,6 +16,29 @@ using rebot::se3_interp;
 using rebot_bindings_detail::none_or_mat;
 using rebot_bindings_detail::none_or_vec;
 using rebot_bindings_detail::to_se3;
+
+namespace {
+
+std::vector<CollisionSceneObj> parse_scene_objs(const py::sequence& seq) {
+  std::vector<CollisionSceneObj> out;
+  out.reserve(seq.size());
+  for (const auto& item : seq) {
+    const py::dict d = py::cast<py::dict>(item);
+    CollisionSceneObj o;
+    o.name = py::cast<std::string>(d["name"]);
+    o.kind = py::cast<std::string>(d["kind"]);
+    o.pose = to_se3(py::cast<Eigen::Matrix4d>(d["T"]));
+    if (o.kind == "box") {
+      o.size_m = py::cast<Eigen::Vector3d>(d["size_m"]);
+    } else if (o.kind == "sphere") {
+      o.radius = py::cast<double>(d["radius"]);
+    }
+    out.push_back(std::move(o));
+  }
+  return out;
+}
+
+}  // namespace
 
 void register_planner(py::module_& m) {
   py::class_<IkPlannerCore>(m, "IkPlannerCore")
@@ -174,6 +200,78 @@ void register_planner(py::module_& m) {
       .def("gravity", &IkPlannerCore::gravity, py::arg("q"))
       .def("rnea", &IkPlannerCore::rnea, py::arg("q"), py::arg("qd"),
            py::arg("qdd"))
+      // N4: Pinocchio+Coal native collision checking
+      .def_property_readonly("collision_ready",
+                             &IkPlannerCore::collisionReady)
+      .def_property_readonly("collision_missing_geometry",
+                             &IkPlannerCore::collisionMissingGeometry)
+      .def(
+          "init_collision_model",
+          [](IkPlannerCore& self, const std::vector<std::string>& package_dirs,
+             const Eigen::VectorXd& gripper_q, py::object camera_bracket) {
+            std::optional<CollisionBoxSpec> spec;
+            if (!camera_bracket.is_none()) {
+              const py::dict d = py::cast<py::dict>(camera_bracket);
+              CollisionBoxSpec sp;
+              sp.size_m = py::cast<Eigen::Vector3d>(d["size_m"]);
+              sp.xyz_m = py::cast<Eigen::Vector3d>(d["xyz_m"]);
+              if (d.contains("rpy") && !d["rpy"].is_none()) {
+                sp.rpy = py::cast<Eigen::Vector3d>(d["rpy"]);
+              }
+              spec = sp;
+            }
+            py::gil_scoped_release nogil;
+            self.initCollisionModel(package_dirs, gripper_q, spec);
+          },
+          py::arg("package_dirs") = std::vector<std::string>(),
+          py::arg("gripper_q") = Eigen::Vector2d(0.04, 0.04),
+          py::arg("camera_bracket") = py::none())
+      .def(
+          "attach_held_object_box",
+          [](IkPlannerCore& self, const Eigen::Vector3d& size_m,
+             const Eigen::Matrix4d& T_obj_in_gripper,
+             const std::vector<std::string>& exempt_geom_names) {
+            return self.attachHeldObjectBox(size_m, to_se3(T_obj_in_gripper),
+                                            exempt_geom_names);
+          },
+          py::arg("size_m"), py::arg("T_obj_in_gripper"),
+          py::arg("exempt_geom_names") =
+              std::vector<std::string>{"gripper_left_0", "gripper_right_0"})
+      .def("clear_held_objects", &IkPlannerCore::clearHeldObjects)
+      .def(
+          "check_collision_q",
+          [](IkPlannerCore& self, const Eigen::VectorXd& q,
+             const py::sequence& scene_py, const std::string& block_mode) {
+            const auto scene = parse_scene_objs(scene_py);
+            py::gil_scoped_release nogil;
+            return self.checkCollisionQ(q, scene, block_mode);
+          },
+          py::arg("q"), py::arg("scene") = py::tuple(),
+          py::arg("block_mode") = "none")
+      .def(
+          "check_collision_traj_batch",
+          [](IkPlannerCore& self, const Eigen::MatrixXd& pts,
+             const py::sequence& scene_py, const std::string& block_mode,
+             double step_deg, bool interpolate) {
+            const auto scene = parse_scene_objs(scene_py);
+            CollisionTrajResult r;
+            {
+              py::gil_scoped_release nogil;
+              r = self.checkCollisionTrajBatch(pts, scene, block_mode,
+                                               step_deg, interpolate);
+            }
+            py::dict info;
+            info["checked"] = r.checked;
+            info["hits"] = r.hits;
+            if (interpolate) info["densified"] = r.densified;
+            if (!r.ok && r.first_sample >= 0) {
+              info["first_sample"] = r.first_sample;
+            }
+            return py::make_tuple(r.ok, std::move(info));
+          },
+          py::arg("pts"), py::arg("scene") = py::tuple(),
+          py::arg("block_mode") = "none", py::arg("step_deg") = 1.0,
+          py::arg("interpolate") = false)
       // 20261130-03 T5: batch candidate validation + swept corridor FK
       .def(
           "evaluate_candidates_batch",

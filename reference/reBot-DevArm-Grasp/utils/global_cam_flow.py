@@ -43,6 +43,36 @@ class GlobalCamSession:
     cfg: dict[str, Any]
 
 
+def _warn_if_bridge_older_than_handeye(
+    bridge_path: Path,
+    cfg: dict[str, Any],
+    *,
+    project_root: Path,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Warn if bridge_extrinsics.npz predates wrist hand_eye.npz (F2)."""
+    wrist_calib_name = str(((cfg or {}).get("camera") or {}).get("type", "") or ((cfg or {}).get("camera") or {}).get("name", "") or "orbbec_gemini2")
+    wrist_he_path = Path(project_root) / "config" / "calibration" / wrist_calib_name / "hand_eye.npz"
+    if not wrist_he_path.is_file():
+        wrist_he_path = Path(project_root) / "config" / "calibration" / "orbbec_gemini2" / "hand_eye.npz"
+    if not bridge_path.is_file() or not wrist_he_path.is_file():
+        return False
+    try:
+        b_mtime = float(bridge_path.stat().st_mtime)
+        w_mtime = float(wrist_he_path.stat().st_mtime)
+    except OSError:
+        return False
+    if b_mtime + 1.0 < w_mtime:
+        b_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(b_mtime))
+        w_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(w_mtime))
+        log(
+            f"[GlobalCam][WARN] bridge_extrinsics.npz ({b_str}) 早于腕部 hand_eye.npz "
+            f"({w_str}) —— 请先在窗口按 B 键重新借桥标定后再使用全局寻物"
+        )
+        return True
+    return False
+
+
 def init_global_cam_session(
     cfg: dict[str, Any],
     args: Any,
@@ -85,6 +115,12 @@ def init_global_cam_session(
             log(
                 f"[GlobalCam] 已载入机位外参 xyz="
                 f"({c[0]:+.3f},{c[1]:+.3f},{c[2]:+.3f}) m —— B 键可随时放纸重标"
+            )
+            _warn_if_bridge_older_than_handeye(
+                gcam_dir / "bridge_extrinsics.npz",
+                cfg,
+                project_root=Path(project_root),
+                log=log,
             )
         aruco_cfg = (cfg.get("calibration") or {}).get("aruco") or {}
         wrist_cam.setup_aruco(

@@ -361,12 +361,24 @@ def _symmetric_nn_stats(
     *,
     max_pts: int = 8000,
     max_dist_m: float = 0.050,
+    use_rust: bool = False,
 ) -> dict[str, Any]:
     """Mutual nearest-neighbor 3D/XY/Z residuals within max_dist_m."""
     p1 = _uniform_downsample(np.asarray(pts1, dtype=np.float64), max_pts)
     p2 = _uniform_downsample(np.asarray(pts2, dtype=np.float64), max_pts)
     if len(p1) < 20 or len(p2) < 20:
         return {"n_overlap": 0}
+    if use_rust:
+        from rust_core import require_rust_nbv_overlap  # noqa: PLC0415
+
+        rc = require_rust_nbv_overlap()
+        out = rc.symmetric_nn_stats_core(
+            np.ascontiguousarray(p1, dtype=np.float64),
+            np.ascontiguousarray(p2, dtype=np.float64),
+            int(max_pts),
+            float(max_dist_m),
+        )
+        return dict(out)
 
     t1 = cKDTree(p1)
     t2 = cKDTree(p2)
@@ -530,8 +542,8 @@ def evaluate_two_view_overlap(
                 if diffs:
                     table_z_max_diff_mm = float(max(diffs))
 
-    fg_stats = _symmetric_nn_stats(view1.pts_fg, view2.pts_fg)
-    scene_stats = _symmetric_nn_stats(view1.pts_all, view2.pts_all)
+    fg_stats = _symmetric_nn_stats(view1.pts_fg, view2.pts_fg, use_rust=rust_backend)
+    scene_stats = _symmetric_nn_stats(view1.pts_all, view2.pts_all, use_rust=rust_backend)
     icp_est = None
     if fg_stats.get("n_overlap", 0) >= 60:
         icp_est = _estimate_trimmed_shift_mm(view1.pts_fg, view2.pts_fg, use_rust=rust_backend)

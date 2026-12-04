@@ -121,6 +121,38 @@ class TestFuseDepthFrames(unittest.TestCase):
         self.assertEqual(s1, 0.0)
         self.assertGreater(vf1, 0.9)
 
+    def test_rust_temporal_median_parity(self) -> None:
+        from rust_core import require_rust_core
+
+        try:
+            require_rust_core()
+        except RuntimeError:
+            self.skipTest("_rebot_rust_core not built")
+
+        rng = np.random.default_rng(123)
+        t_len, h, w = 10, 24, 32
+        frames = [rng.uniform(350.0, 450.0, size=(h, w)).astype(np.float32) for _ in range(t_len)]
+        for f in frames:
+            f[:, 0] = 0.0
+        for k in range(6):
+            frames[k][1, 1] = np.nan if k % 2 == 0 else 100.0
+        for k in range(10):
+            frames[k][2, 2] = [300.0, 301.0, 302.0, 305.0, 310.0, 320.0, 0.0, 900.0, np.inf, -5.0][k]
+        for k in range(10):
+            frames[k][3, 3] = [310.0, 312.0, 315.0, 320.0, 330.0, 0.0, 0.0, 0.0, 0.0, 0.0][k]
+
+        med_py, vf_py, std_py = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_rust=False)
+        med_rs, vf_rs, std_rs = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_rust=True)
+        self.assertLess(float(np.max(np.abs(med_py - med_rs))), 1e-6)
+        self.assertLess(abs(vf_py - vf_rs), 1e-12)
+        self.assertLess(abs(std_py - std_rs), 1e-6)
+
+        m1_py, vf1_py, s1_py = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_rust=False)
+        m1_rs, vf1_rs, s1_rs = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_rust=True)
+        self.assertLess(float(np.max(np.abs(m1_py - m1_rs))), 1e-6)
+        self.assertLess(abs(vf1_py - vf1_rs), 1e-12)
+        self.assertEqual(s1_py, s1_rs)
+
     def test_noise_reduction_on_synthetic_tilted_plane(self) -> None:
         rng = np.random.default_rng(7)
         h, w = 64, 64

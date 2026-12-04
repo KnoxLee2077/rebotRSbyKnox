@@ -25,6 +25,7 @@ import numpy as np
 
 try:
     from .common_utils import class_name as _cls_name, detection_count
+    from .dataset_recorder import estimate_cam_exposure_mono
     from .ordinary_grasp import (
         _depth_mask,
         _detection_meta,
@@ -37,6 +38,7 @@ try:
     )
 except ImportError:
     from common_utils import class_name as _cls_name, detection_count
+    from dataset_recorder import estimate_cam_exposure_mono
     from ordinary_grasp import (
         _depth_mask,
         _detection_meta,
@@ -294,7 +296,16 @@ class OnlineTargetFuser:
         fk_cam2base_fn: Callable[[np.ndarray], np.ndarray],
         seed_base_xyz: Optional[Any] = None,
         window_size: int = 8,
+        extra_latency_ms: float = 0.0,
     ) -> None:
+        if isinstance(extra_latency_ms, (bool, np.bool_)) or not isinstance(
+            extra_latency_ms, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"extra_latency_ms must be finite in [0, 100], got {extra_latency_ms!r}")
+        lat_ms = float(extra_latency_ms)
+        if not np.isfinite(lat_ms) or lat_ms < 0.0 or lat_ms > 100.0:
+            raise ValueError(f"extra_latency_ms must be finite in [0, 100], got {extra_latency_ms!r}")
+        self._extra_latency_ms = lat_ms
         self._lookup_q_fn = lookup_q_fn
         self._fk_cam2base_fn = fk_cam2base_fn
         self._seed_base_xyz = (
@@ -323,14 +334,6 @@ class OnlineTargetFuser:
             if not self._clock_offsets:
                 return None
             return float(np.median(np.asarray(self._clock_offsets, dtype=np.float64)))
-
-    @staticmethod
-    def _valid_ts_us(v: Any) -> bool:
-        try:
-            x = float(v)
-        except Exception:
-            return False
-        return np.isfinite(x) and x > 0.0
 
     def _measure_table_z(
         self,
@@ -449,16 +452,19 @@ class OnlineTargetFuser:
         off = self._mono_minus_wall()
         if off is None:
             return reject("no_clock_offset")
-        if self._valid_ts_us(color_global_ts_us):
-            t_exp = float(color_global_ts_us) * 1e-6 + off
-        elif self._valid_ts_us(color_sys_ts_us):
-            t_exp = float(color_sys_ts_us) * 1e-6 + off - 0.0135
-        else:
+        t_exp = estimate_cam_exposure_mono(
+            {
+                "color_global_ts_us": color_global_ts_us,
+                "color_sys_ts_us": color_sys_ts_us,
+            },
+            off,
+        )
+        if t_exp is None:
             return reject("no_hw_timestamp")
         out["t_exp_mono"] = t_exp
 
         try:
-            q_exp = self._lookup_q_fn(float(t_exp))
+            q_exp = self._lookup_q_fn(float(t_exp) - 1e-3 * self._extra_latency_ms)
         except Exception:
             q_exp = None
         if q_exp is None:
