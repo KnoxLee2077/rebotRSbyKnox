@@ -88,6 +88,11 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
 本机专用解释器与 Git 路径（系统裸 `python3` 无 `numpy`/依赖，勿误用）：
 - Python：`/home/knox/miniforge3/envs/rebot/bin/python`
 - Git：`/home/knox/miniforge3/bin/git -c safe.directory=/mnt/rebot/rebotRS`
+- **GitHub 远端自动推送（`KnoxLee2077/rebotRSbyKnox`）**：本机已配置 `credential.helper=store`，单仓 Fine-grained PAT 已持久化保存在 `~/.git-credentials`（`600` 权限，**严禁任何 Agent 读取、打印或外泄该文件内容**）。完成提交需同步远端或用户要求推送时，由 Agent 直接执行带超时的非交互推送（**严禁触碰或强推 `origin/main`**），不要假设缺少凭证而推给用户：
+  ```bash
+  timeout 45 env GIT_TERMINAL_PROMPT=0 /home/knox/miniforge3/bin/git -C /mnt/rebot/rebotRS -c safe.directory=/mnt/rebot/rebotRS push origin feat/cpp-rt-core
+  ```
+  若返回 `124` 或 `502`（代理隧道连 `github.com:443` 超时，并非缺凭证），如实汇报错误即可，勿无超时挂等或绕过代理。
 
 ```bash
 /home/knox/miniforge3/envs/rebot/bin/python tools/check_env.py            # 环境/挂载/设备自检
