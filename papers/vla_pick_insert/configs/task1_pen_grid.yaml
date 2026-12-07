@@ -1,0 +1,42 @@
+# Task 1: Multi-Color Pen 6-DoF Pick-and-Insert across a 3x3 Workspace Grid
+task_name: "task1_pen_grid"
+
+workspace_grid:
+  center_spacing_m: 0.10
+  zone_size_m: [0.20, 0.20]
+  reach_range_m: [0.25, 0.46]
+  seen_cells: ["C1", "C2", "C3", "C4", "C6", "C7", "C8"]
+  interp_cells: ["C5"]
+  extrap_cells: ["C9"]
+  ood_cells: ["C5", "C9"]
+  cells:
+    C1: [0.25,  0.10]
+    C2: [0.25,  0.00]
+    C3: [0.25, -0.10]
+    C4: [0.35,  0.10]
+    C5: [0.35,  0.00]
+    C6: [0.35, -0.10]
+    C7: [0.45,  0.10]
+    C8: [0.45,  0.00]
+    C9: [0.45, -0.10]
+  pickup_zone_m:
+    x_range: [0.25, 0.45]
+    y_range: [-0.35, -0.20]
+
+container:
+  inner_diameter_m: 0.084
+  outer_diameter_m: 0.090
+  rim_radius_m: 0.043
+  height_m: 0.098
+
+prompts:
+  colors: ["red", "blue", "black"]
+  template: "pick up the {color} pen and insert it into the pen holder"
+  multi_color_count: 20
+
+relocation:
+  displacement_range_m: [0.10, 0.20]
+  trigger_phase: "approach"
+  trial_count: 20
+
+trials_per_cell: 5

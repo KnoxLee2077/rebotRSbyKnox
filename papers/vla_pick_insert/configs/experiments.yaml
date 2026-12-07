@@ -1,0 +1,77 @@
+# Method baselines (Tables I & II) and Ablation variants (Table III).
+# Hardware safety invariants (estop, joint limits, per-axis velocity caps,
+# and never releasing mid-air on abort) remain unconditionally active across all entries.
+
+methods:
+  act:
+    policy_type: "act"
+    temporal_ensemble: true
+    stage1_floor_shield: false
+    stage2_rim_gate: false
+    recovery_mode: "none"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  vanilla_smolvla:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: false
+    stage2_rim_gate: false
+    recovery_mode: "none"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  smolvla_blind_rollback:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: false
+    stage2_rim_gate: false
+    recovery_mode: "blind_rollback"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  ours_full:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: true
+    stage2_rim_gate: true
+    recovery_mode: "partial_retreat"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+ablations:
+  wo_stage1_shield:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: false
+    stage2_rim_gate: true
+    recovery_mode: "partial_retreat"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  wo_stage2_rim_gate:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: true
+    stage2_rim_gate: false
+    recovery_mode: "partial_retreat"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  home_reset_no_partial:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: true
+    stage2_rim_gate: true
+    recovery_mode: "home_reset"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  wo_temporal_ensemble:
+    policy_type: "smolvla"
+    temporal_ensemble: false
+    stage1_floor_shield: true
+    stage2_rim_gate: true
+    recovery_mode: "partial_retreat"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]
+
+  ours_full:
+    policy_type: "smolvla"
+    temporal_ensemble: true
+    stage1_floor_shield: true
+    stage2_rim_gate: true
+    recovery_mode: "partial_retreat"
+    hard_safety_retained: ["estop", "joint_limits", "per_axis_velocity", "no_midair_release_on_abort"]

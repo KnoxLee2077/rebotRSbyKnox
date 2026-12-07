@@ -134,5 +134,6 @@ flowchart TB
 - `utils/` 保持平铺；通过登记和 AST 门禁治理依赖方向，不做物理搬迁。
 - `scripts/analysis|checks|calib/` 是 L5，不得被运行时 L0~L4 import。
 - `docs/` 是索引与流程/报告归档，历史绝对链接有效，禁止重命名。
+- `papers/<topic>/` 为独立论文实验层，只允许单向调用主仓（`papers -> main repo`），禁止复制 L0~L4 核心模块、禁止登记进 `utils/`；主仓（`reference/`、`tools/`、`scripts/`）严禁反向 `import papers`（由 `tests/test_layering.py::LayeringTests::test_main_repo_never_imports_papers` AST 门禁守护）。
 - `reference/reBotArm_control_py/**` 是上游锁定真源；除已登记
   `config/rebotarm_rs.yaml` 外零字节改动。

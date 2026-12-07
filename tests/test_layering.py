@@ -204,6 +204,30 @@ class LayeringTests(unittest.TestCase):
                             bad.append((path.name, mod))
         self.assertEqual([], sorted(bad), "L4 runtime script must not import L5 modules")
 
+    def test_main_repo_never_imports_papers(self) -> None:
+        # Unidirectional dependency gate: papers/<topic>/ calls main repo,
+        # never the reverse. Pure AST walk over reference/, tools/, scripts/.
+        skip_parts = {"__pycache__", "build", "target"}
+        roots = [DEVARM, REPO / "tools", REPO / "scripts"]
+        bad: list[tuple[str, str]] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*.py")):
+                if any(part in skip_parts for part in path.parts):
+                    continue
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                for node in ast.walk(tree):
+                    mods: list[str] = []
+                    if isinstance(node, ast.Import):
+                        mods = [a.name for a in node.names]
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                        mods = [node.module]
+                    for mod in mods:
+                        if mod == "papers" or mod.startswith("papers."):
+                            bad.append((str(path.relative_to(REPO)), mod))
+        self.assertEqual([], sorted(bad), "main repo (reference/tools/scripts) must never import papers")
+
 
 if __name__ == "__main__":
     unittest.main()

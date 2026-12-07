@@ -1,0 +1,20 @@
+# Paper-specific runtime overrides (merged on top of config/default.yaml in memory).
+# Unified 30 Hz action grid, H=16 prediction chunk (~0.53 s), H_exec=8 (~0.27 s).
+smolvla_hybrid:
+  control_hz: 30.0
+  horizon_steps: 16
+  replan_steps: 4
+  ensemble_decay_m: 0.35
+  retreat_obs_dist_m: 0.30
+  max_retries: 2
+  handoff_height_m: 0.12
+  vel_scale: 0.45
+  max_consecutive_rejects: 3
+
+paper_runtime:
+  exec_steps: 8
+  stage1_mode: "whole_chunk_reject"
+  retreat_tilt_candidates_deg: [35.0, 25.0, 15.0, 0.0]
+  stage2_trigger_cam_z_m: 0.24
+  dataset_root: "/mnt/rebot/datasets/paper_vla_pick_insert"
+  log_root: "/mnt/rebot/rebotRS/Log/paper_vla_pick_insert"
