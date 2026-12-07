@@ -127,13 +127,17 @@ class MockSmolVlaPolicy:
         action_dim: int = 7,
         state_dim: int = 7,
         policy_type: str = "smolvla",
+        mock_mode: str = "drift",
     ) -> None:
         if policy_type not in ("smolvla", "act"):
             raise ValueError(f"unsupported mock policy_type: {policy_type!r}")
+        if mock_mode not in ("drift", "hold"):
+            raise ValueError(f"unsupported mock_mode: {mock_mode!r}; expected drift|hold")
         self.chunk_size = int(chunk_size)
         self.action_dim = int(action_dim)
         self.state_dim = int(state_dim)
         self.policy_type = str(policy_type)
+        self.mock_mode = str(mock_mode)
         cfg_kwargs: dict[str, Any] = {
             "type": self.policy_type,
             "input_features": {
@@ -166,8 +170,9 @@ class MockSmolVlaPolicy:
         rows = []
         for k in range(self.chunk_size):
             row = base.copy()
-            row[:6] += 0.0015 * float(k + 1)
-            row[6] = max(0.0, row[6] - 0.01 * float(k + 1))
+            if self.mock_mode == "drift":
+                row[:6] += 0.0015 * float(k + 1)
+                row[6] = max(0.0, row[6] - 0.01 * float(k + 1))
             rows.append(row)
         return torch.asarray(np.asarray(rows, dtype=np.float32)[None, :, :], dtype=torch.float32)
 
@@ -185,15 +190,21 @@ class SmolVlaService:
         hf_cache: Optional[str] = None,
         policy_type: str = "smolvla",
         mock_chunk_size: int = 8,
+        mock_mode: str = "drift",
     ) -> None:
         ptype = str(policy_type or "smolvla").strip().lower()
         if ptype not in ("smolvla", "act"):
             raise ValueError(f"unsupported --policy-type: {policy_type!r}; expected smolvla|act")
+        if int(mock_chunk_size) <= 0:
+            raise ValueError(f"--mock-chunk-size must be positive, got {mock_chunk_size!r}")
+        if mock_mode not in ("drift", "hold"):
+            raise ValueError(f"unsupported --mock-mode: {mock_mode!r}; expected drift|hold")
         if ptype == "act" and num_steps is not None:
             raise ValueError("--num-steps is not supported for --policy-type act")
         if ptype == "act" and bool(allow_base_smoke):
             raise ValueError("--allow-base-smoke is only valid for --policy-type smolvla")
         self.policy_type = ptype
+        self.mock_mode = str(mock_mode)
         self.allow_base_smoke = bool(allow_base_smoke)
         self.allow_online = bool(allow_online)
         self.mock_policy = bool(mock_policy)
@@ -209,7 +220,11 @@ class SmolVlaService:
         self.contract: dict[str, Any] = {}
         if self.mock_policy:
             self.resolved = {"path": f"mock://{self.policy_type}", "kind": "mock", "contract_path": None}
-            self.policy = MockSmolVlaPolicy(chunk_size=int(mock_chunk_size), policy_type=self.policy_type)
+            self.policy = MockSmolVlaPolicy(
+                chunk_size=int(mock_chunk_size),
+                policy_type=self.policy_type,
+                mock_mode=self.mock_mode,
+            )
             self.config_raw = {
                 "type": self.policy_type,
                 "input_features": _jsonable_features(self.policy.config.input_features),
@@ -363,7 +378,7 @@ class SmolVlaService:
                 import torch
                 batch = self._build_batch(wrist, global_img, state.astype(np.float32), task)
                 batch = self.preprocessor(batch)
-                if self.device.startswith("cuda"):
+                if self.policy_type == "smolvla" and self.device.startswith("cuda"):
                     ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
                 else:
                     import contextlib
@@ -583,6 +598,21 @@ def _selftest_mock() -> None:
         httpd_act.shutdown()
         httpd_act.server_close()
         t_act.join(timeout=2.0)
+
+    # Verify hold mock-mode for Stage 4A real-robot timing verification.
+    hold_svc = SmolVlaService("mock", mock_policy=True, mock_mode="hold", mock_chunk_size=16)
+    hold_img = np.zeros((240, 320, 3), dtype=np.uint8)
+    ok_h, enc_h = cv2.imencode(".jpg", hold_img)
+    assert ok_h
+    hold_state = [0.1, -0.2, 0.3, 0.0, 0.5, -0.1, 4.2]
+    hold_out = hold_svc.predict_chunk({
+        "wrist_jpeg_b64": base64.b64encode(enc_h.tobytes()).decode("ascii"),
+        "state": hold_state,
+        "task": "hold timing check",
+        "reset_queue": True,
+    })
+    assert len(hold_out["actions"]) == 16
+    assert all(np.allclose(row, hold_state, atol=1e-6) for row in hold_out["actions"])
     print("SMOLVLA_SERVER_SELFTEST_OK")
 
 
@@ -598,6 +628,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-online", action="store_true")
     ap.add_argument("--hf-home", default="/mnt/rebot/vla_cache/hf")
     ap.add_argument("--mock-policy", action="store_true")
+    ap.add_argument("--mock-mode", choices=("drift", "hold"), default="drift")
+    ap.add_argument("--mock-chunk-size", type=int, default=8)
     ap.add_argument("--selftest", action="store_true")
     return ap
 
@@ -617,6 +649,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             allow_online=bool(args.allow_online),
             hf_cache=str(Path(args.hf_home).expanduser()),
             policy_type=args.policy_type,
+            mock_chunk_size=int(args.mock_chunk_size),
+            mock_mode=str(args.mock_mode),
         )
         httpd = make_server(service, args.host, int(args.port))
     except Exception as exc:

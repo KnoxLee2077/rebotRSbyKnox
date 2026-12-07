@@ -93,9 +93,19 @@ def pack_dataset(
     if not files:
         raise ValueError(f"dataset directory is empty: {ds}")
 
+    tool_files = [
+        (TOOLS_DIR / "train_smolvla.py", "_rebot_tools/train_smolvla.py"),
+        (TOOLS_DIR / "smolvla_server.py", "_rebot_tools/smolvla_server.py"),
+    ]
+    rebot_tools: dict[str, str] = {}
+    for src_tool, arc_tool in tool_files:
+        if not src_tool.is_file():
+            raise FileNotFoundError(f"required tool missing for self-contained bundle: {src_tool}")
+        rebot_tools[arc_tool] = _file_sha256(src_tool)
+
     total_bytes = sum(p.stat().st_size for p in files)
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "bundle_name": bundle_name or ds.name,
         "created_unix": time.time(),
         "file_count": len(files),
@@ -105,6 +115,7 @@ def pack_dataset(
         "split_filter": val["summary"].get("split_filter"),
         "action_semantics": val["summary"].get("action_semantics"),
         "feature_keys": list((val["info"].get("features") or {}).keys()),
+        "rebot_tools": rebot_tools,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
@@ -112,6 +123,8 @@ def pack_dataset(
         for p in files:
             rel = p.relative_to(ds).as_posix()
             tf.add(str(p), arcname=rel, recursive=False)
+        for src_tool, arc_tool in tool_files:
+            tf.add(str(src_tool), arcname=arc_tool, recursive=False)
         ti = tarfile.TarInfo("colab_bundle_manifest.json")
         ti.size = len(manifest_bytes)
         ti.mtime = int(time.time())
@@ -138,8 +151,9 @@ def verify_checkpoint(
     vla_python: str = DEFAULT_VLA_PY,
     ctrl_python: str = DEFAULT_CTRL_PY,
     server_timeout_s: float = 45.0,
+    policy_type: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Verify a trained 7D SmolVLA checkpoint and optionally run a local shadow replay."""
+    """Verify a trained 7D SmolVLA/ACT checkpoint and optionally run a local shadow replay."""
     resolved = resolve_checkpoint_dir(checkpoint)
     if resolved["kind"] != "local":
         raise ValueError(f"local checkpoint directory required, got kind={resolved['kind']!r}")
@@ -160,8 +174,15 @@ def verify_checkpoint(
     if cpath and Path(cpath).is_file():
         contract_data = json.loads(Path(cpath).read_text(encoding="utf-8"))
 
+    eff_policy = str(
+        policy_type or cfg.get("type") or (contract_data or {}).get("policy_type") or "smolvla"
+    ).strip().lower()
+    if eff_policy not in ("smolvla", "act"):
+        raise ValueError(f"unsupported checkpoint policy_type: {eff_policy!r}")
+
     report: dict[str, Any] = {
         "ok": True,
+        "policy_type": eff_policy,
         "checkpoint_dir": str(ckpt_dir),
         "state_shape": st_shape,
         "action_shape": act_shape,
@@ -184,6 +205,7 @@ def verify_checkpoint(
         "--host", "127.0.0.1",
         "--port", str(port),
         "--checkpoint", str(ckpt_dir),
+        "--policy-type", eff_policy,
     ]
     env = dict(os.environ)
     env["NO_PROXY"] = "127.0.0.1,localhost"
@@ -266,6 +288,11 @@ def _selftest() -> int:
         with tarfile.open(tar_path, "r") as tf:
             names = tf.getnames()
             assert "meta/info.json" in names and "colab_bundle_manifest.json" in names
+            assert "_rebot_tools/train_smolvla.py" in names
+            assert "_rebot_tools/smolvla_server.py" in names
+            bm = json.loads(tf.extractfile("colab_bundle_manifest.json").read().decode("utf-8"))
+            assert bm["rebot_tools"]["_rebot_tools/train_smolvla.py"] == _file_sha256(TOOLS_DIR / "train_smolvla.py")
+            assert bm["rebot_tools"]["_rebot_tools/smolvla_server.py"] == _file_sha256(TOOLS_DIR / "smolvla_server.py")
 
         # Negative check: val_holdout / all split must be rejected.
         (ds / "export_summary.json").write_text(json.dumps({**summary_ok, "split_filter": "all"}), encoding="utf-8")
@@ -282,6 +309,7 @@ def _selftest() -> int:
         (pm / "model.safetensors").write_bytes(b"STUB")
         (pm / "config.json").write_text(
             json.dumps({
+                "type": "act",
                 "input_features": {"observation.state": {"shape": [7]}},
                 "output_features": {"action": {"shape": [7]}},
             }),
@@ -289,7 +317,7 @@ def _selftest() -> int:
         )
         (run_dir / "train_contract.json").write_text(json.dumps({"state_dim": 7}), encoding="utf-8")
         vrep = verify_checkpoint(run_dir)
-        assert vrep["ok"] and vrep["state_shape"] == [7] and vrep["contract_verified"]
+        assert vrep["ok"] and vrep["state_shape"] == [7] and vrep["contract_verified"] and vrep["policy_type"] == "act"
 
         bad_pm = root / "bad_6d"
         bad_pm.mkdir(parents=True)
@@ -327,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     vk.add_argument("--max-replay-steps", type=int, default=12)
     vk.add_argument("--vla-python", default=DEFAULT_VLA_PY)
     vk.add_argument("--ctrl-python", default=DEFAULT_CTRL_PY)
+    vk.add_argument("--policy-type", choices=("smolvla", "act"), default=None)
     return ap
 
 
@@ -346,6 +375,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             max_replay_steps=args.max_replay_steps,
             vla_python=args.vla_python,
             ctrl_python=args.ctrl_python,
+            policy_type=args.policy_type,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out.get("ok") else 3
