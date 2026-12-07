@@ -1,16 +1,19 @@
 # cpp_core 模块导航与绑定落点（20261125-04 T1）
 
 `_rebot_cpp_core` 是 C++ 数值/实时内核扩展。Python 门面是
-`cpp_core/__init__.py`；所有后端默认仍为 `python`，显式请求 `cpp` 且能力
-不满足时必须在上电前抛错，禁止静默回退。
+`cpp_core/__init__.py`；目前 `planner_backend`、`direct_outbound_phase_sync`
+与 `direct_return_blended_arc` 在 `config/default.yaml` 中已默认为 `cpp`/`true`，
+`rt_backend` 在 YAML 中默认为 `python`（`main.py` 融合默认启动预设/
+`--fast`/`--rt-backend cpp` 启用 `cpp`），`cpp_batch_eval` 与 `_USE_CPP_VISION`
+默认仍关闭；显式请求 `cpp` 且能力不满足时必须在上电前抛错，禁止静默回退。
 
 ## 模块表
 
 | 模块 | 头文件 | 源文件 | 绑定文件 | Python 门面/接入 | 对拍测试 | 默认开关与状态 |
 |---|---|---|---|---|---|---|
-| IK/选解 `IkPlannerCore` | `include/ik_planner_core.hpp` | `src/ik_planner_core.cpp` | `src/bindings_planner.cpp` | `cpp_core.build_planner`、`utils/cpp_backend.py` | `tests/test_cpp_ik_planner_parity.py` | `robot.motion_smoothing.planner_backend: python`；`cpp` 待 20261125-04 T3 有支撑灰度 |
+| IK/选解 `IkPlannerCore` | `include/ik_planner_core.hpp` | `src/ik_planner_core.cpp` | `src/bindings_planner.cpp` | `cpp_core.build_planner`、`utils/cpp_backend.py` | `tests/test_cpp_ik_planner_parity.py` | `robot.motion_smoothing.planner_backend: cpp`（可通过 `--planner-backend python` 切回） |
 | SE3 插值 `se3_interp` | `include/ik_planner_core.hpp` | `src/ik_planner_core.cpp` | `src/bindings_planner.cpp` | 由需要原生几何辅助的绑定/测试使用 | `tests/test_cpp_ik_planner_parity.py` | 无独立开关；纯计算函数 |
-| 平滑轨迹 `plan_phase_sync_ptp` / `plan_blended_lift_return` | `include/smooth_traj_core.hpp`（接口在 `ik_planner_core.hpp` 声明） | `src/smooth_traj_core.cpp` | `src/bindings_traj.cpp` | `utils/grasp_flow.py` 经 `utils/cpp_backend.py` 薄分发 | `tests/test_preview_smooth.py`、相关 smooth/descend 测试 | `direct_outbound_phase_sync` / `direct_return_blended_arc` 均 `false`；归任务书 20261124-04 管 |
+| 平滑轨迹 `plan_phase_sync_ptp` / `plan_blended_lift_return` | `include/smooth_traj_core.hpp`（接口在 `ik_planner_core.hpp` 声明） | `src/smooth_traj_core.cpp` | `src/bindings_traj.cpp` | `utils/grasp_flow.py` 经 `utils/cpp_backend.py` 薄分发 | `tests/test_preview_smooth.py`、相关 smooth/descend 测试 | `direct_outbound_phase_sync: true`、`direct_return_blended_arc: true`（归任务书 20261124-04；YAML 2026-11-26 转正） |
 | RT 共享状态 `RtSharedState` | `include/seqlock_vec.hpp` | 头文件内实现 | `src/bindings_rt.cpp` | `utils/rt_state_proxy.py` | `tests/test_rt_state_proxy.py` | 仅随 `rt_backend=cpp` 使用 |
 | 电机 sink（`MotorSink`/`AbiMotorSink`/`MockMotorAbi`/`PyCallbackMotorSink`） | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py` | `MockMotorAbi` 离线；硬件 ABI 只在上电前 ABI 探测通过后构造 |
 | 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
