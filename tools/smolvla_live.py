@@ -29,6 +29,8 @@ for p in (str(REPO), str(DEVARM), str(DEVARM / "utils"), str(TOOLS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from init_vla_workspace import DEFAULT_MIN_FREE_GB, free_space_gb  # noqa: E402
+from utils.ik_geometry import FingerGeom, extract_required_gripper_geom  # noqa: E402
 from utils.smolvla_client import (  # noqa: E402
     CameraFreezeMonitor, SmolVlaClient, TemporalActionEnsembler,
     compute_border_fingerprint, is_border_stale, parse_smolvla_hybrid_config,
@@ -62,9 +64,43 @@ def validate_cli_mutual_exclusion(args: argparse.Namespace) -> None:
         raise StartupGateError("--live --allow-base-smoke is forbidden (7D fine-tuned checkpoint required)")
 
 
+def apply_workspace_dir(cfg: dict[str, Any], args: argparse.Namespace) -> Optional[Path]:
+    raw_ws = getattr(args, "workspace_dir", None)
+    if raw_ws is None or not str(raw_ws).strip():
+        return None
+    ws = Path(str(raw_ws)).expanduser()
+    if not ws.is_dir():
+        raise StartupGateError(f"--workspace-dir does not exist: {ws}")
+    fg = free_space_gb(ws)
+    if fg < DEFAULT_MIN_FREE_GB:
+        raise StartupGateError(
+            f"--workspace-dir free space {fg:.2f} GB < {DEFAULT_MIN_FREE_GB:.1f} GB: {ws}"
+        )
+    ep_dir = (ws / "episodes_hot").resolve()
+    eval_dir = (ws / "eval_logs").resolve()
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    dlog = dict(cfg.get("dataset_log") or {})
+    dlog["root_dir"] = str(ep_dir)
+    dlog["require_mount_root"] = None
+    dlog["min_free_gb"] = max(float(dlog.get("min_free_gb", DEFAULT_MIN_FREE_GB)), DEFAULT_MIN_FREE_GB)
+    cfg["dataset_log"] = dlog
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if not getattr(args, "output_json", None):
+        args.output_json = str(eval_dir / f"smolvla_live_{stamp}.json")
+    if getattr(args, "live", False) and not getattr(args, "chunk_log", None):
+        args.chunk_log = str(eval_dir / f"chunk_trace_{stamp}.jsonl")
+    return ws.resolve()
+
+
 def startup_gates(cfg: dict[str, Any], scfg: Any, args: argparse.Namespace, client: Optional[SmolVlaClient]) -> dict[str, Any]:
     """Fail-closed pre-power gate; returns the verified server health."""
     validate_cli_mutual_exclusion(args)
+    if args.live:
+        try:
+            extract_required_gripper_geom(cfg)
+        except ValueError as exc:
+            raise StartupGateError(f"gripper geometry config gate failed: {exc}") from exc
     estop_cfg = (cfg.get("estop") or {})
     if args.live and not args.no_estop and estop_cfg.get("enabled") is False:
         raise StartupGateError("estop.enabled is false")
@@ -373,6 +409,11 @@ def run_live(
     client: Optional[SmolVlaClient] = None,
 ) -> int:
     """Full fail-closed hardware closed-loop runner (Stages 0->1->2->3)."""
+    apply_workspace_dir(cfg, args)
+    client_eff = client if client is not None else SmolVlaClient(scfg)
+    health = startup_gates(cfg, scfg, args, client_eff)
+    geom = extract_required_gripper_geom(cfg)
+
     hw = dict(hw_factories or {})
     check_can = hw.get("check_can")
     if callable(check_can):
@@ -380,16 +421,12 @@ def run_live(
     elif not can0_is_up():
         raise StartupGateError("can0 is not UP")
 
-    client_eff = client if client is not None else SmolVlaClient(scfg)
-    health = startup_gates(cfg, scfg, args, client_eff)
-
     from hand_servo_live import _open_wrist_camera
     from utils import arm_planner as _ap, cpp_backend as _cppb
     from utils.dataset_recorder import DatasetRecorder, ThreadedWristCamTap, parse_dataset_log_config
     from utils.global_cam_flow import init_global_cam_session
     from utils.hand_servo_core import parse_hand_servo_config
     from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye
-    from utils.ik_geometry import FingerGeom
 
     if "resolve_backend" in hw:
         hw["resolve_backend"](cfg, "cpp", "rt")
@@ -432,15 +469,11 @@ def run_live(
             raise StartupGateError("RtStreamFacade is required for live SmolVLA")
 
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
-        att_cfg = (gcfg.get("attitude_select") or {})
         ik_cfg = (gcfg.get("ik_candidates") or {})
-        tip_beyond = float(gcfg.get("fingertip_beyond_tcp_m", 0.005))
-        fht_raw = att_cfg.get("finger_half_thickness_m")
-        if fht_raw is None:
-            fht_raw = ik_cfg.get("finger_half_thickness_m")
-        fht_m = float(fht_raw) if fht_raw is not None else 0.008
-        half_span_m = float(gcfg.get("finger_half_span_m", 0.04) or 0.04)
-        finger_len_m = float(ik_cfg.get("finger_len_m", 0.042) or 0.042)
+        tip_beyond = geom["fingertip_beyond_tcp_m"]
+        fht_m = geom["finger_half_thickness_m"]
+        half_span_m = geom["finger_half_span_m"]
+        finger_len_m = geom["finger_len_m"]
         if "ArmPlanner" in hw:
             arm_planner = hw["ArmPlanner"]()
         else:
@@ -512,7 +545,9 @@ def run_live(
         }
         text = json.dumps(summary, ensure_ascii=False, indent=2, default=str)
         if getattr(args, "output_json", None):
-            Path(args.output_json).write_text(text + "\n", encoding="utf-8")
+            out_p = Path(args.output_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text + "\n", encoding="utf-8")
         print(text)
         return 0 if summary["ok"] else 3
     finally:
@@ -549,6 +584,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-estop", action="store_true")
     ap.add_argument("--vel-scale", type=float, default=None)
+    ap.add_argument("--empty-grasp-margin-rad", type=float, default=None, help="override empty_grasp_margin_rad in [0.01, 0.8] without editing YAML")
+    ap.add_argument("--keepalive", action="store_true", help="opt-in HTTP keep-alive persistent connection")
+    ap.add_argument("--chunk-log", default=None, help="async per-chunk JSONL + raw-wire-JPEG trace path")
+    ap.add_argument("--workspace-dir", default=None, help="hot workspace root (routes episodes_hot/ & eval_logs/, requires >=8GB free)")
     ap.add_argument("--global-cam", action="store_true")
     ap.add_argument("--server-url", default=None)
     ap.add_argument("--allow-base-smoke", action="store_true")
@@ -575,7 +614,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             raw["server_url"] = str(args.server_url)
         if args.vel_scale is not None:
             raw["vel_scale"] = float(args.vel_scale)
+        if args.empty_grasp_margin_rad is not None:
+            raw["empty_grasp_margin_rad"] = float(args.empty_grasp_margin_rad)
         scfg = parse_smolvla_hybrid_config(raw)
+        apply_workspace_dir(cfg, args)
         client = SmolVlaClient(scfg)
         if args.replay_episode:
             startup_gates(cfg, scfg, args, client)
@@ -587,7 +629,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return run_live(cfg, scfg, args)
         text = json.dumps(report, ensure_ascii=False, indent=2)
         if args.output_json:
-            Path(args.output_json).write_text(text + "\n", encoding="utf-8")
+            out_p = Path(args.output_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text + "\n", encoding="utf-8")
         print(text)
         return 0 if report.get("ok") else 3
     except (StartupGateError, ValueError) as exc:

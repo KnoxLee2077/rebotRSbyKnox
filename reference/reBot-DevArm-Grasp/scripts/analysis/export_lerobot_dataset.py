@@ -35,6 +35,7 @@ from utils.dataset_recorder import preprocess_vla_image  # noqa: E402
 
 DEFAULT_TASK_TEMPLATE = "grasp {target_class}"
 ACTION_MODES = ("abs_joint", "delta_joint")
+VALID_SPLITS = ("all", "train", "val_in_dist", "val_holdout")
 
 
 def _parse_csv_tokens(raw: Optional[str | Sequence[str]]) -> list[str]:
@@ -81,8 +82,8 @@ def discover_episodes(
         return []
     mode_filter = {m.strip() for m in (task_modes or ()) if m and m.strip()}
     split_filter = str(split or "all").strip()
-    if split_filter not in ("all", "train", "val_holdout"):
-        raise ValueError(f"split must be one of ('all','train','val_holdout'), got {split!r}")
+    if split_filter not in VALID_SPLITS:
+        raise ValueError(f"split must be one of {VALID_SPLITS}, got {split!r}")
     found: list[Path] = []
     for manifest_path in sorted(root.rglob("manifest.json")):
         ep_dir = manifest_path.parent
@@ -909,8 +910,8 @@ def export_dataset(
 
     if str(resample_mode) not in ("uniform", "exposure_anchored", "legacy_noop"):
         raise ValueError(f"resample_mode must be one of ('uniform','exposure_anchored','legacy_noop'), got {resample_mode!r}")
-    if str(split) not in ("all", "train", "val_holdout"):
-        raise ValueError(f"split must be one of ('all','train','val_holdout'), got {split!r}")
+    if str(split) not in VALID_SPLITS:
+        raise ValueError(f"split must be one of {VALID_SPLITS}, got {split!r}")
     ep_dirs = discover_episodes(input_dir, only_ok=only_ok, task_modes=task_modes, split=split)
     if not ep_dirs:
         raise ValueError(f"no eligible completed episodes found under {input_dir}")
@@ -1361,7 +1362,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-image-dt-ms", type=float, default=None, help="grid-to-image tolerance (default 0.5/fps)")
     p.add_argument("--trim-static-ends", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--trim-pad-frames", type=int, default=2)
-    p.add_argument("--split", choices=("all", "train", "val_holdout"), default="train")
+    p.add_argument("--split", choices=VALID_SPLITS, default="train")
     p.add_argument("--no-global", action="store_true", help="omit observation.images.global even if recorded")
     p.add_argument("--require-global", action="store_true", help="skip frames/episodes without global images")
     p.add_argument("--no-video", action="store_true", help="write PNG images instead of MP4 videos")

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import cv2
 import numpy as np
@@ -356,6 +356,63 @@ class FingerGeom:
                 for sz in (-1.0, 1.0):
                     pts.append([dx, sy * self.half_span_m, sz * self.half_thickness_m])
         return np.asarray(pts, dtype=np.float64)
+
+
+def _require_finite_geom_float(val: Any, name: str, *, lo: float, hi: float) -> float:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} is required and must be a finite number in [{lo}, {hi}], got {val!r}")
+    out = float(val)
+    if not math.isfinite(out) or not (lo <= out <= hi):
+        raise ValueError(f"{name} must be finite in [{lo}, {hi}], got {val!r}")
+    return out
+
+
+def extract_required_gripper_geom(cfg: Mapping[str, Any]) -> dict[str, float]:
+    """Fail-closed extraction of physical gripper geometry from runtime config."""
+    if not isinstance(cfg, Mapping):
+        raise ValueError(f"cfg must be a mapping, got {type(cfg).__name__}")
+    gp = cfg.get("grasp_pipeline")
+    if not isinstance(gp, Mapping):
+        raise ValueError("cfg.grasp_pipeline is required")
+    gcfg = gp.get("grasp")
+    if not isinstance(gcfg, Mapping):
+        raise ValueError("cfg.grasp_pipeline.grasp is required")
+    ik_cfg = gcfg.get("ik_candidates")
+    if not isinstance(ik_cfg, Mapping):
+        raise ValueError("cfg.grasp_pipeline.grasp.ik_candidates is required")
+    att_cfg = gcfg.get("attitude_select")
+    att_map = att_cfg if isinstance(att_cfg, Mapping) else {}
+
+    beyond = _require_finite_geom_float(
+        gcfg.get("fingertip_beyond_tcp_m"),
+        "grasp_pipeline.grasp.fingertip_beyond_tcp_m",
+        lo=0.0,
+        hi=0.25,
+    )
+    half_span = _require_finite_geom_float(
+        gcfg.get("finger_half_span_m"),
+        "grasp_pipeline.grasp.finger_half_span_m",
+        lo=1e-4,
+        hi=0.25,
+    )
+    finger_len = _require_finite_geom_float(
+        ik_cfg.get("finger_len_m"),
+        "grasp_pipeline.grasp.ik_candidates.finger_len_m",
+        lo=1e-4,
+        hi=0.30,
+    )
+    fht_raw = att_map.get("finger_half_thickness_m")
+    fht_key = "grasp_pipeline.grasp.attitude_select.finger_half_thickness_m"
+    if fht_raw is None:
+        fht_raw = ik_cfg.get("finger_half_thickness_m")
+        fht_key = "grasp_pipeline.grasp.ik_candidates.finger_half_thickness_m"
+    half_thickness = _require_finite_geom_float(fht_raw, fht_key, lo=1e-4, hi=0.15)
+    return {
+        "fingertip_beyond_tcp_m": beyond,
+        "finger_half_span_m": half_span,
+        "finger_len_m": finger_len,
+        "finger_half_thickness_m": half_thickness,
+    }
 
 
 def compose_grasp_pose(

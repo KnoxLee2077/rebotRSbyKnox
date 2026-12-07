@@ -22,6 +22,8 @@ for _p in (str(DEVARM), str(TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from init_vla_workspace import DEFAULT_MIN_FREE_GB, free_space_gb  # noqa: E402
+from utils.ik_geometry import FingerGeom, extract_required_gripper_geom  # noqa: E402
 from utils.teleop_bridge import (  # noqa: E402
     JointMapCalibration,
     LeaderArmReader,
@@ -42,6 +44,34 @@ def load_cfg(path: Path) -> dict:
 def _print_gate_errors(errors: list[str]) -> None:
     for e in errors:
         print(f"[teleop][FATAL] {e}", file=sys.stderr)
+
+
+def require_gripper_geom(cfg: dict) -> dict[str, float]:
+    try:
+        return extract_required_gripper_geom(cfg)
+    except ValueError as exc:
+        raise StartupGateError(f"gripper geometry config gate failed: {exc}") from exc
+
+
+def apply_workspace_dir(cfg: dict, workspace_dir: str | Path | None) -> Path | None:
+    if workspace_dir is None or not str(workspace_dir).strip():
+        return None
+    ws = Path(workspace_dir).expanduser()
+    if not ws.is_dir():
+        raise StartupGateError(f"--workspace-dir does not exist: {ws}")
+    fg = free_space_gb(ws)
+    if fg < DEFAULT_MIN_FREE_GB:
+        raise StartupGateError(
+            f"--workspace-dir free space {fg:.2f} GB < {DEFAULT_MIN_FREE_GB:.1f} GB: {ws}"
+        )
+    ep_dir = (ws / "episodes_hot").resolve()
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    dlog = dict(cfg.get("dataset_log") or {})
+    dlog["root_dir"] = str(ep_dir)
+    dlog["require_mount_root"] = None
+    dlog["min_free_gb"] = max(float(dlog.get("min_free_gb", DEFAULT_MIN_FREE_GB)), DEFAULT_MIN_FREE_GB)
+    cfg["dataset_log"] = dlog
+    return ws.resolve()
 
 
 class _NullDetector:
@@ -208,7 +238,6 @@ def run_live(
     from utils.global_cam_flow import init_global_cam_session
     from utils.hand_servo_core import parse_hand_servo_config
     from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye
-    from utils.ik_geometry import FingerGeom
     from utils.safe_exit import _move_ready
     from utils.smolvla_hybrid_flow import move_to_standard_handoff
 
@@ -235,6 +264,8 @@ def run_live(
             signal.signal(sig, _sig_stop)
 
     try:
+        geom = require_gripper_geom(cfg)
+        apply_workspace_dir(cfg, getattr(args, "workspace_dir", None))
         if "check_can" in hw:
             hw["check_can"]("can0")
         else:
@@ -273,15 +304,11 @@ def run_live(
             raise StartupGateError("500 Hz RtMotionTrace is required but unavailable")
 
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
-        att_cfg = (gcfg.get("attitude_select") or {})
         ik_cfg = (gcfg.get("ik_candidates") or {})
-        tip_beyond = float(gcfg.get("fingertip_beyond_tcp_m", 0.005))
-        fht_raw = att_cfg.get("finger_half_thickness_m")
-        if fht_raw is None:
-            fht_raw = ik_cfg.get("finger_half_thickness_m")
-        fht_m = float(fht_raw) if fht_raw is not None else 0.008
-        half_span_m = float(gcfg.get("finger_half_span_m", 0.04) or 0.04)
-        finger_len_m = float(ik_cfg.get("finger_len_m", 0.042) or 0.042)
+        tip_beyond = geom["fingertip_beyond_tcp_m"]
+        fht_m = geom["finger_half_thickness_m"]
+        half_span_m = geom["finger_half_span_m"]
+        finger_len_m = geom["finger_len_m"]
         arm_planner = None
         if "ArmPlanner" in hw:
             arm_planner = hw["ArmPlanner"]()
@@ -575,6 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gripper-mode", choices=("impedance", "binary_grasp"), default=None)
     p.add_argument("--handoff-mode", choices=("auto", "ready"), default="auto", help="H/R key target pose in handoff_grasp")
     p.add_argument("--global-cam", action="store_true")
+    p.add_argument("--workspace-dir", default=None, help="override hot workspace root (writes episodes_hot/ and checks >=8GB free)")
     p.add_argument("--config", default=str(DEVARM / "config" / "default.yaml"))
     p.add_argument("--selftest", action="store_true")
     return p
@@ -595,6 +623,13 @@ def main(argv=None) -> int:
     if args.gripper_mode is not None:
         terr["gripper_mode"] = args.gripper_mode
     cfg["teleop"] = terr
+    try:
+        apply_workspace_dir(cfg, args.workspace_dir)
+        if args.live or args.sim_only:
+            require_gripper_geom(cfg)
+    except StartupGateError as exc:
+        _print_gate_errors([str(exc)])
+        return 2
     errors = validate_teleop_startup(
         cfg, live=bool(args.live), no_estop=bool(args.no_estop), sim_only=bool(args.sim_only),
         project_root=DEVARM, require_trace=False,
