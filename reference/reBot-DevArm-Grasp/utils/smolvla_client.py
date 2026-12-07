@@ -9,8 +9,11 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import http.client
 import json
 import math
+import socket
+import threading
 import time
 from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
@@ -236,13 +239,88 @@ def _json_request(opener: Any, url: str, payload: Optional[dict[str, Any]], time
 class SmolVlaClient:
     """Loopback HTTP client; proxy use is explicitly disabled."""
 
-    def __init__(self, cfg: SmolVlaHybridConfig, *, opener: Any = None) -> None:
+    def __init__(self, cfg: SmolVlaHybridConfig, *, opener: Any = None, use_keepalive: bool = False) -> None:
         self.cfg = cfg
+        self._custom_opener = opener is not None
         self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.use_keepalive = bool(use_keepalive) and not self._custom_opener
+        u = urlparse(self.cfg.server_url)
+        self._host = str(u.hostname or "127.0.0.1")
+        self._port = int(u.port or 80)
+        self._conn_lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
         self.last_health: Optional[dict[str, Any]] = None
 
+    def close(self) -> None:
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def _ensure_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=float(self.cfg.timeout_s))
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._conn = conn
+        return self._conn
+
+    def _request_json(self, path: str, payload: Optional[dict[str, Any]]) -> dict[str, Any]:
+        if not self.use_keepalive:
+            return _json_request(self.opener, self.cfg.server_url + path, payload, self.cfg.timeout_s)
+        body = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
+        method = "GET" if body is None else "POST"
+        headers = {"Connection": "keep-alive"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        with self._conn_lock:
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    conn = self._ensure_conn()
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    conn_hdr = str(resp.getheader("Connection") or "").strip().lower()
+                    should_close = bool(getattr(resp, "will_close", False) or conn_hdr == "close")
+                    if should_close:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if resp.status >= 400:
+                        detail = raw.decode("utf-8", errors="replace")[:500]
+                        raise RuntimeError(f"HTTP {resp.status} from smolvla server: {detail}")
+                    return json.loads(raw.decode("utf-8"))
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.CannotSendRequest,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    OSError,
+                ) as exc:
+                    last_exc = exc
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    if attempt == 1:
+                        raise RuntimeError(f"keepalive request failed after reconnect: {exc}") from exc
+            raise RuntimeError(f"keepalive request failed: {last_exc}")
+
     def health(self) -> dict[str, Any]:
-        out = _json_request(self.opener, self.cfg.server_url + "/health", None, self.cfg.timeout_s)
+        out = self._request_json("/health", None)
         if not isinstance(out, dict) or not out.get("ok"):
             raise RuntimeError(f"smolvla /health failed: {out!r}")
         self.last_health = out
@@ -274,8 +352,13 @@ class SmolVlaClient:
         return h
 
     @staticmethod
-    def _encode_preprocessed(img_bgr: np.ndarray, *, size: tuple[int, int], crop_mode: str,
-                             roi_norm: Optional[tuple[float, float, float, float]]) -> str:
+    def _encode_preprocessed_bytes(
+        img_bgr: np.ndarray,
+        *,
+        size: tuple[int, int],
+        crop_mode: str,
+        roi_norm: Optional[tuple[float, float, float, float]],
+    ) -> bytes:
         # Output BGR uint8 from shared crop/resize pipeline so cv2.imencode writes
         # standard BGR->YCbCr JPEG matching the server's cv2.imdecode + BGR2RGB.
         bgr = preprocess_vla_image(
@@ -284,7 +367,65 @@ class SmolVlaClient:
         ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 88])
         if not ok:
             raise RuntimeError("cv2 JPEG encode failed")
-        return base64.b64encode(enc.tobytes()).decode("ascii")
+        return enc.tobytes()
+
+    @classmethod
+    def _encode_preprocessed(
+        cls,
+        img_bgr: np.ndarray,
+        *,
+        size: tuple[int, int],
+        crop_mode: str,
+        roi_norm: Optional[tuple[float, float, float, float]],
+    ) -> str:
+        return base64.b64encode(
+            cls._encode_preprocessed_bytes(img_bgr, size=size, crop_mode=crop_mode, roi_norm=roi_norm)
+        ).decode("ascii")
+
+    def _submit_predict_payload(
+        self,
+        wrist_bytes: bytes,
+        state: Sequence[float],
+        *,
+        global_bytes: Optional[bytes] = None,
+        task: str = "grasp object",
+        reset_queue: bool = False,
+        expected_dim: int = 7,
+        return_wire_meta: bool = False,
+    ) -> dict[str, Any]:
+        dim = int(expected_dim)
+        if dim not in (6, 7):
+            raise ValueError(f"expected_dim must be 6 or 7, got {expected_dim!r}")
+        if not isinstance(wrist_bytes, (bytes, bytearray, memoryview)) or len(wrist_bytes) == 0:
+            raise ValueError("wrist_bytes must be non-empty JPEG bytes")
+        w_raw = bytes(wrist_bytes)
+        st = np.asarray(state, dtype=np.float64).reshape(-1)
+        if st.shape != (dim,) or not np.all(np.isfinite(st)):
+            raise ValueError(f"state must be finite length-{dim}, got shape {st.shape}")
+        payload: dict[str, Any] = {
+            "wrist_jpeg_b64": base64.b64encode(w_raw).decode("ascii"),
+            "state": [float(v) for v in st],
+            "task": str(task),
+            "reset_queue": bool(reset_queue),
+        }
+        g_raw: Optional[bytes] = None
+        if global_bytes is not None:
+            g_raw = bytes(global_bytes)
+            payload["global_jpeg_b64"] = base64.b64encode(g_raw).decode("ascii")
+        out = self._request_json("/predict_chunk", payload)
+        if not isinstance(out, dict) or not out.get("ok"):
+            raise RuntimeError(f"smolvla /predict_chunk failed: {out!r}")
+        arr = np.asarray(out.get("actions"), dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != dim or len(arr) == 0 or not np.all(np.isfinite(arr)):
+            raise RuntimeError(f"smolvla returned invalid action chunk shape={arr.shape}")
+        out["actions_array"] = arr
+        if return_wire_meta:
+            out["wire_wrist_jpeg_bytes"] = w_raw
+            out["wire_wrist_jpeg_sha256"] = hashlib.sha256(w_raw).hexdigest()
+            if g_raw is not None:
+                out["wire_global_jpeg_bytes"] = g_raw
+                out["wire_global_jpeg_sha256"] = hashlib.sha256(g_raw).hexdigest()
+        return out
 
     def predict_chunk(
         self,
@@ -295,33 +436,115 @@ class SmolVlaClient:
         task: str = "grasp object",
         reset_queue: bool = False,
         expected_dim: int = 7,
+        return_wire_meta: bool = False,
     ) -> dict[str, Any]:
-        dim = int(expected_dim)
-        if dim not in (6, 7):
-            raise ValueError(f"expected_dim must be 6 or 7, got {expected_dim!r}")
-        st = np.asarray(state, dtype=np.float64).reshape(-1)
-        if st.shape != (dim,) or not np.all(np.isfinite(st)):
-            raise ValueError(f"state must be finite length-{dim}, got shape {st.shape}")
-        payload: dict[str, Any] = {
-            "wrist_jpeg_b64": self._encode_preprocessed(
-                wrist_bgr, size=self.cfg.wrist_size, crop_mode=self.cfg.wrist_crop_mode, roi_norm=self.cfg.wrist_roi,
-            ),
-            "state": [float(v) for v in st],
-            "task": str(task),
-            "reset_queue": bool(reset_queue),
-        }
-        if global_bgr is not None:
-            payload["global_jpeg_b64"] = self._encode_preprocessed(
+        wrist_bytes = self._encode_preprocessed_bytes(
+            wrist_bgr, size=self.cfg.wrist_size, crop_mode=self.cfg.wrist_crop_mode, roi_norm=self.cfg.wrist_roi,
+        )
+        global_bytes = (
+            self._encode_preprocessed_bytes(
                 global_bgr, size=self.cfg.global_size, crop_mode=self.cfg.global_crop_mode, roi_norm=self.cfg.global_roi,
             )
-        out = _json_request(self.opener, self.cfg.server_url + "/predict_chunk", payload, self.cfg.timeout_s)
-        if not isinstance(out, dict) or not out.get("ok"):
-            raise RuntimeError(f"smolvla /predict_chunk failed: {out!r}")
-        arr = np.asarray(out.get("actions"), dtype=np.float64)
-        if arr.ndim != 2 or arr.shape[1] != dim or len(arr) == 0 or not np.all(np.isfinite(arr)):
-            raise RuntimeError(f"smolvla returned invalid action chunk shape={arr.shape}")
-        out["actions_array"] = arr
-        return out
+            if global_bgr is not None
+            else None
+        )
+        return self._submit_predict_payload(
+            wrist_bytes,
+            state,
+            global_bytes=global_bytes,
+            task=task,
+            reset_queue=reset_queue,
+            expected_dim=expected_dim,
+            return_wire_meta=return_wire_meta,
+        )
+
+    def predict_chunk_raw_jpeg(
+        self,
+        wrist_jpeg_bytes: bytes,
+        state: Sequence[float],
+        *,
+        global_jpeg_bytes: Optional[bytes] = None,
+        task: str = "grasp object",
+        reset_queue: bool = False,
+        expected_dim: int = 7,
+        return_wire_meta: bool = False,
+    ) -> dict[str, Any]:
+        """Replay pre-encoded exact wire JPEG bytes without re-compression."""
+        return self._submit_predict_payload(
+            wrist_jpeg_bytes,
+            state,
+            global_bytes=global_jpeg_bytes,
+            task=task,
+            reset_queue=reset_queue,
+            expected_dim=expected_dim,
+            return_wire_meta=return_wire_meta,
+        )
+
+
+def compute_grid_aligned_shift(
+    t_exp_mono: float,
+    t_swap_mono: float,
+    t_grid0_mono: float,
+    *,
+    control_hz: float,
+    chunk_len: int,
+    horizon_steps: int,
+    prev_grid_idx: Optional[int] = None,
+    max_shift_steps: int = 4,
+    strict_shift_cap: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Compute same-scale rounded grid index and latency shift (reject over-cap instead of silent truncation)."""
+    hz = float(control_hz)
+    if not math.isfinite(hz) or hz <= 0.0:
+        raise ValueError(f"control_hz must be positive finite, got {control_hz!r}")
+    for nm, val in (("t_exp_mono", t_exp_mono), ("t_swap_mono", t_swap_mono), ("t_grid0_mono", t_grid0_mono)):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"{nm} must be finite, got {val!r}")
+    c_len = int(chunk_len)
+    h_steps = int(horizon_steps)
+    m_shift = int(max_shift_steps)
+    if c_len <= 0 or h_steps <= 0 or m_shift < 0:
+        raise ValueError("chunk_len/horizon_steps must be > 0 and max_shift_steps >= 0")
+
+    grid_idx = int(round((float(t_swap_mono) - float(t_grid0_mono)) * hz))
+    if prev_grid_idx is not None and grid_idx <= int(prev_grid_idx):
+        grid_idx = int(prev_grid_idx) + 1
+    s_obs = int(round((float(t_exp_mono) - float(t_grid0_mono)) * hz))
+    raw_shift = max(0, grid_idx - s_obs)
+    avail_cap = max(0, c_len - h_steps)
+
+    if avail_cap > 0 or strict_shift_cap is True:
+        shift_cap = min(m_shift, avail_cap)
+        if raw_shift > shift_cap:
+            return {
+                "ok": False,
+                "reason": "latency_shift_exceeded",
+                "grid_idx": grid_idx,
+                "s_obs": s_obs,
+                "k_shift": raw_shift,
+                "shift_cap": shift_cap,
+                "avail_cap": avail_cap,
+            }
+        return {
+            "ok": True,
+            "reason": "ok",
+            "grid_idx": grid_idx,
+            "s_obs": s_obs,
+            "k_shift": raw_shift,
+            "shift_cap": shift_cap,
+            "avail_cap": avail_cap,
+        }
+    return {
+        "ok": True,
+        "reason": "ok",
+        "grid_idx": grid_idx,
+        "s_obs": s_obs,
+        "k_shift": 0,
+        "k_shift_raw": raw_shift,
+        "shift_cap": 0,
+        "avail_cap": 0,
+        "compat_no_slack": True,
+    }
 
 
 class TemporalActionEnsembler:
@@ -378,6 +601,22 @@ class TemporalActionEnsembler:
             raise ValueError("horizon_steps must be positive")
         rows = [self.query_step(int(start_step_idx) + k) for k in range(1, h + 1)]
         return np.stack(rows).astype(np.float64, copy=False)
+
+    def horizon_divergence_rad(self, start_step_idx: int, horizon_steps: int) -> Optional[float]:
+        """Read-only max inter-chunk arm spread (rad) across overlapping horizon steps."""
+        h = int(horizon_steps)
+        if h <= 0:
+            return None
+        max_div: Optional[float] = None
+        for k in range(1, h + 1):
+            preds = self.predictions_for(int(start_step_idx) + k)
+            if len(preds) < 2:
+                continue
+            rows = np.stack([np.asarray(p[0], dtype=np.float64)[:6] for p in preds], axis=0)
+            div = float(np.max(np.max(rows, axis=0) - np.min(rows, axis=0)))
+            if max_div is None or div > max_div:
+                max_div = div
+        return max_div
 
 
 class CameraFreezeMonitor:

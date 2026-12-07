@@ -8,7 +8,13 @@ chunks are rejected and counted; model outputs are never silently clamped.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import inspect
+import json
 import math
+from pathlib import Path
+import queue
+import threading
 import time
 from typing import Any, Optional, Sequence
 
@@ -27,8 +33,9 @@ try:
     from .hand_servo_core import plan_hand_servo_quintic_chunk
     from .safe_exit import _move_ready
     from .smolvla_client import (
-        CameraFreezeMonitor, SmolVlaHybridConfig, TemporalActionEnsembler,
-        compute_border_fingerprint, compute_max_step_joint_rad, is_border_stale,
+        CameraFreezeMonitor, SmolVlaClient, SmolVlaHybridConfig, TemporalActionEnsembler,
+        compute_border_fingerprint, compute_grid_aligned_shift, compute_max_step_joint_rad,
+        is_border_stale,
     )
 except ImportError:  # pragma: no cover
     from base_frame_grasp import (
@@ -43,8 +50,9 @@ except ImportError:  # pragma: no cover
     from hand_servo_core import plan_hand_servo_quintic_chunk
     from safe_exit import _move_ready
     from smolvla_client import (
-        CameraFreezeMonitor, SmolVlaHybridConfig, TemporalActionEnsembler,
-        compute_border_fingerprint, compute_max_step_joint_rad, is_border_stale,
+        CameraFreezeMonitor, SmolVlaClient, SmolVlaHybridConfig, TemporalActionEnsembler,
+        compute_border_fingerprint, compute_grid_aligned_shift, compute_max_step_joint_rad,
+        is_border_stale,
     )
 
 
@@ -668,6 +676,137 @@ def move_to_standard_handoff(
     }
 
 
+class _AsyncChunkLogger:
+    """Bounded non-blocking per-chunk JSONL + exact-wire JPEG disk logger."""
+
+    def __init__(self, jsonl_path: str | Path, *, max_queue: int = 256) -> None:
+        self.jsonl_path = Path(jsonl_path).expanduser().resolve()
+        self.frames_dir = self.jsonl_path.parent / f"{self.jsonl_path.stem}_frames"
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self._q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=max(16, int(max_queue)))
+        self._lock = threading.Lock()
+        self._closed = False
+        self.errors = 0
+        self.dropped = 0
+        self.written = 0
+        self._thread = threading.Thread(
+            target=self._worker,
+            name="vla-async-chunk-logger",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def enqueue(
+        self,
+        record: dict[str, Any],
+        *,
+        wrist_jpeg_bytes: Optional[bytes] = None,
+        global_jpeg_bytes: Optional[bytes] = None,
+    ) -> bool:
+        if self._closed:
+            return False
+        try:
+            self._q.put_nowait({
+                "type": "item",
+                "record": record,
+                "wrist_bytes": wrist_jpeg_bytes,
+                "global_bytes": global_jpeg_bytes,
+            })
+            return True
+        except queue.Full:
+            with self._lock:
+                self.dropped += 1
+            return False
+        except Exception:
+            with self._lock:
+                self.errors += 1
+            return False
+
+    def flush(self, timeout_s: float = 3.0) -> bool:
+        if self._closed or not self._thread.is_alive():
+            return True
+        ev = threading.Event()
+        try:
+            self._q.put({"type": "flush", "ev": ev}, timeout=max(0.1, float(timeout_s)))
+        except Exception:
+            return False
+        return bool(ev.wait(timeout=max(0.1, float(timeout_s))))
+
+    def close(self, timeout_s: float = 3.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._q.put(None, timeout=max(0.1, float(timeout_s)))
+        except Exception:
+            pass
+        self._thread.join(timeout=max(0.1, float(timeout_s)))
+
+    def _worker(self) -> None:
+        try:
+            f = open(self.jsonl_path, "a", encoding="utf-8")
+        except Exception:
+            with self._lock:
+                self.errors += 1
+            return
+        try:
+            while True:
+                item = self._q.get()
+                try:
+                    if item is None:
+                        break
+                    if item.get("type") == "flush":
+                        f.flush()
+                        ev = item.get("ev")
+                        if ev is not None:
+                            ev.set()
+                        continue
+                    rec = dict(item["record"])
+                    w_bytes = item.get("wrist_bytes")
+                    if w_bytes:
+                        w_name = str(
+                            rec.get("wrist_jpeg_filename")
+                            or f"ep{int(rec.get('episode', 0))}_cyc{int(rec.get('cycle', 0)):04d}.jpg"
+                        )
+                        (self.frames_dir / w_name).write_bytes(w_bytes)
+                        rec["wrist_jpeg_filename"] = w_name
+                        rec["wrist_jpeg_relpath"] = f"{self.frames_dir.name}/{w_name}"
+                        if not rec.get("wrist_jpeg_sha256"):
+                            rec["wrist_jpeg_sha256"] = hashlib.sha256(w_bytes).hexdigest()
+                    g_bytes = item.get("global_bytes")
+                    if g_bytes:
+                        g_name = str(
+                            rec.get("global_jpeg_filename")
+                            or f"ep{int(rec.get('episode', 0))}_cyc{int(rec.get('cycle', 0)):04d}_global.jpg"
+                        )
+                        (self.frames_dir / g_name).write_bytes(g_bytes)
+                        rec["global_jpeg_filename"] = g_name
+                        rec["global_jpeg_relpath"] = f"{self.frames_dir.name}/{g_name}"
+                        if not rec.get("global_jpeg_sha256"):
+                            rec["global_jpeg_sha256"] = hashlib.sha256(g_bytes).hexdigest()
+                    f.write(json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n")
+                    with self._lock:
+                        self.written += 1
+                except Exception:
+                    with self._lock:
+                        self.errors += 1
+                finally:
+                    try:
+                        self._q.task_done()
+                    except Exception:
+                        pass
+            try:
+                f.flush()
+            except Exception:
+                pass
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
 class SmolVlaLiveOrchestrator:
     """4-stage closed-loop live orchestrator for isolated SmolVLA handoff grasp."""
 
@@ -691,6 +830,9 @@ class SmolVlaLiveOrchestrator:
         clock_fn: Any = time.monotonic,
         perf_fn: Any = time.perf_counter,
         sleep_fn: Any = time.sleep,
+        enable_latency_shift: bool = True,
+        chunk_log_path: Optional[str | Path] = None,
+        max_shift_steps: int = 4,
     ) -> None:
         self.runtime = runtime
         self.client = client
@@ -709,6 +851,22 @@ class SmolVlaLiveOrchestrator:
         self.clock_fn = clock_fn
         self.perf_fn = perf_fn
         self.sleep_fn = sleep_fn
+        self.enable_latency_shift = bool(enable_latency_shift)
+        self.max_shift_steps = max(0, int(max_shift_steps))
+        self.chunk_log_path = Path(chunk_log_path).expanduser().resolve() if chunk_log_path else None
+        self._chunk_logger: Optional[_AsyncChunkLogger] = (
+            _AsyncChunkLogger(self.chunk_log_path) if self.chunk_log_path is not None else None
+        )
+        self._episode_counter = 0
+        self._client_supports_wire_meta = False
+        try:
+            sig = inspect.signature(getattr(self.client, "predict_chunk"))
+            self._client_supports_wire_meta = (
+                "return_wire_meta" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except Exception:
+            self._client_supports_wire_meta = False
         rcfg = dict(getattr(runtime, "_ready_cfg", None) or {})
         self._ready_cfg = rcfg
         q_ready_raw = rcfg.get("q_rad") or rcfg.get("joints_rad")
@@ -717,6 +875,10 @@ class SmolVlaLiveOrchestrator:
         else:
             q0 = runtime._read_cached_q() if callable(getattr(runtime, "_read_cached_q", None)) else None
             self.ready_q = np.zeros(6, dtype=np.float64) if q0 is None else np.asarray(q0, dtype=np.float64).reshape(6)
+
+    def close(self, timeout_s: float = 3.0) -> None:
+        if self._chunk_logger is not None:
+            self._chunk_logger.close(timeout_s=timeout_s)
 
     def _angle_open(self) -> float:
         gd = getattr(self.runtime, "grasp_driver", None)
@@ -819,6 +981,8 @@ class SmolVlaLiveOrchestrator:
         if stream is None:
             return {"ok": False, "stage": "boot", "reason": "no_smooth_stream"}
 
+        ep_num = self._episode_counter
+        self._episode_counter += 1
         ep_t0 = float(self.clock_fn())
         ep_id: Optional[str] = None
         if self.recorder is not None and getattr(self.recorder, "enabled", True):
@@ -851,7 +1015,41 @@ class SmolVlaLiveOrchestrator:
         vla_steps_run = 0
         chunks_accepted = 0
         chunks_rejected = 0
+        latency_shift_rejects = 0
         thermal_warned = False
+        cycle_dts_ms: list[float] = []
+        k_shifts: list[int] = []
+        divergences: list[float] = []
+        timing_keys = (
+            "frame_ms", "infer_client_ms", "infer_server_ms", "traj_ms",
+            "shield_ms", "swap_ms", "log_enqueue_ms", "cycle_work_ms",
+            "sleep_ms", "cycle_total_ms",
+        )
+        timing_hist: dict[str, list[float]] = {k: [] for k in timing_keys}
+
+        def _telemetry_summary() -> dict[str, Any]:
+            swap_applied = swap_missed = None
+            ss_fn = getattr(stream, "swap_stats", None)
+            if callable(ss_fn):
+                try:
+                    sa, sm = ss_fn()
+                    swap_applied, swap_missed = int(sa), int(sm)
+                except Exception:
+                    pass
+            return {
+                "cycle_dt_ms_p50": (float(np.percentile(cycle_dts_ms, 50)) if cycle_dts_ms else None),
+                "k_shift_p50": (float(np.percentile(k_shifts, 50)) if k_shifts else None),
+                "latency_shift_rejects": int(latency_shift_rejects),
+                "timing_p50_ms": {
+                    k: (float(np.percentile(vs, 50)) if vs else None) for k, vs in timing_hist.items()
+                },
+                "divergence_rad_p95": (float(np.percentile(divergences, 95)) if divergences else None),
+                "chunk_log_path": (str(self.chunk_log_path) if self.chunk_log_path is not None else None),
+                "chunk_log_errors": (int(self._chunk_logger.errors) if self._chunk_logger is not None else 0),
+                "chunk_log_dropped": (int(self._chunk_logger.dropped) if self._chunk_logger is not None else 0),
+                "swap_applied": swap_applied,
+                "swap_missed": swap_missed,
+            }
 
         try:
             # Stage 0: Unfreeze, open jaw (never if already holding), and fly to shared 12 cm handoff.
@@ -860,7 +1058,7 @@ class SmolVlaLiveOrchestrator:
             if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
                 lres = self._run_stage2_lift_return(slip_retries_left=0)
                 _finalize(bool(lres["ok"]), None if lres["ok"] else str(lres["reason"]), str(lres["reason"]))
-                return {"ok": bool(lres["ok"]), "stage": "stage2_existing_hold", "retries_used": 0, **lres}
+                return {"ok": bool(lres["ok"]), "stage": "stage2_existing_hold", "retries_used": 0, **lres, **_telemetry_summary()}
             if gd is not None and callable(getattr(gd, "open_gripper", None)):
                 gd.open_gripper(wait=False)
 
@@ -881,9 +1079,10 @@ class SmolVlaLiveOrchestrator:
             if not hres.get("ok"):
                 reason = str(hres.get("reason", "stage0_handoff_failed"))
                 _finalize(False, reason, reason)
-                return {"ok": False, "stage": "stage0_handoff", "reason": reason, "handoff": hres}
+                return {"ok": False, "stage": "stage0_handoff", "reason": reason, "handoff": hres, **_telemetry_summary()}
 
             fatal_faults = {"camera_frozen", "border_stale", "thermal_critical", "server_predict_failed", "estop"}
+            replan_period = float(self.scfg.replan_steps) / float(self.scfg.control_hz)
 
             while True:
                 # Stage 1: Closed-loop SmolVLA execution from the standard 12 cm handoff pose.
@@ -899,8 +1098,13 @@ class SmolVlaLiveOrchestrator:
                 stage1_fault: Optional[str] = None
                 stage1_outcome = "max_steps"
                 step_idx = 0
+                t_grid0: Optional[float] = None
+                prev_grid_idx: Optional[int] = None
 
                 for cycle in range(self.max_vla_steps):
+                    t_cycle_start = float(self.perf_fn())
+                    t_pc0 = time.perf_counter()
+
                     estop = getattr(self.runtime, "estop", None)
                     if estop is not None and getattr(estop, "latched", False):
                         raise EStopAbort("estop latched in VLA loop")
@@ -912,8 +1116,10 @@ class SmolVlaLiveOrchestrator:
                         stage1_fault = "camera_frozen"
                         stage1_outcome = "fault"
                         break
-                    t_exp = meta.get("t_mono_exposure") or meta.get("t_mono_arrival") or now_m
-                    fz = freeze_mon.update(wrist_bgr, float(t_exp), now_mono=now_m)
+                    t_exp = float(meta.get("t_mono_exposure") or meta.get("t_mono_arrival") or now_m)
+                    if t_grid0 is None:
+                        t_grid0 = t_exp
+                    fz = freeze_mon.update(wrist_bgr, t_exp, now_mono=now_m)
                     if fz.get("frozen"):
                         _cut_runtime_stream(self.runtime, f"camera_{fz.get('reason', 'frozen')}", stop_s=0.12)
                         stage1_fault = "camera_frozen"
@@ -936,10 +1142,10 @@ class SmolVlaLiveOrchestrator:
                         and (now_m - last_vis_t) >= (1.0 / float(self.scfg.vision_monitor_hz)) - 1e-6
                     ):
                         last_vis_t = now_m
-                        tv0 = float(self.perf_fn())
+                        tv0 = time.perf_counter()
                         try:
                             vrep = self.vision_monitor_fn(wrist_bgr, meta)
-                            vis_dt = float(self.perf_fn()) - tv0
+                            vis_dt = time.perf_counter() - tv0
                             if vis_dt > float(self.scfg.vision_timeout_s):
                                 stage1_fault = "vision_monitor_timeout"
                                 stage1_outcome = "fault"
@@ -953,7 +1159,7 @@ class SmolVlaLiveOrchestrator:
                             stage1_outcome = "fault"
                             break
 
-                    q_meas = self._lookup_q_meas(float(t_exp))
+                    q_meas = self._lookup_q_meas(t_exp)
                     if q_meas is None:
                         _cut_runtime_stream(self.runtime, "q_meas_missing", stop_s=0.12)
                         stage1_fault = "follower_feedback_missing"
@@ -962,64 +1168,141 @@ class SmolVlaLiveOrchestrator:
                     grip_pos = self._read_grip_pos(self._angle_open())
                     state7 = np.concatenate([q_meas, [grip_pos]]).astype(np.float64)
                     g_bgr = read_global_cam_bgr(self.global_cam) if self.global_cam is not None else None
+                    frame_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
 
+                    t_pc_inf0 = time.perf_counter()
                     try:
-                        pred = self.client.predict_chunk(
-                            wrist_bgr, state7, global_bgr=g_bgr,
-                            task=self.task_text, reset_queue=(cycle == 0),
-                        )
+                        if self._client_supports_wire_meta:
+                            pred = self.client.predict_chunk(
+                                wrist_bgr, state7, global_bgr=g_bgr,
+                                task=self.task_text, reset_queue=(cycle == 0),
+                                return_wire_meta=True,
+                            )
+                        else:
+                            pred = self.client.predict_chunk(
+                                wrist_bgr, state7, global_bgr=g_bgr,
+                                task=self.task_text, reset_queue=(cycle == 0),
+                            )
                         actions = np.asarray(pred["actions_array"], dtype=np.float64)
                     except Exception:
                         _cut_runtime_stream(self.runtime, "predict_failed", stop_s=0.12)
                         stage1_fault = "server_predict_failed"
                         stage1_outcome = "fault"
                         break
+                    infer_client_ms = max(0.0, (time.perf_counter() - t_pc_inf0) * 1000.0)
+                    srv_lat = pred.get("latency_ms")
+                    infer_server_ms = (
+                        float(srv_lat)
+                        if (srv_lat is not None and not isinstance(srv_lat, bool) and math.isfinite(float(srv_lat)))
+                        else None
+                    )
 
                     vla_steps_run += 1
-                    ensembler.add_chunk(step_idx, actions)
-                    horizon = ensembler.query_horizon(step_idx, self.scfg.horizon_steps)
-
                     t_swap = float(self.perf_fn()) + self.swap_lead_s
-                    ev = stream.eval_state_at(t_swap) if callable(getattr(stream, "eval_state_at", None)) else None
-                    q0, qd0, qdd0 = eval_stream_state_or_current(stream, t_swap, q_meas)
-                    Q, V, A = build_vla_horizon_trajectory(horizon, q0, qd0, qdd0, control_hz=self.scfg.control_hz)
-                    verdict = self.shield.validate_chunk(
-                        Q, V, A, actions7=horizon, q_start=q0, gripper_seq=horizon[:, 6],
-                    )
-                    if not verdict.accepted:
-                        chunks_rejected += 1
-                        _cut_runtime_stream(self.runtime, f"shield_{verdict.reason}", stop_s=0.12)
-                        if self.shield.consecutive_rejects >= int(self.scfg.max_consecutive_rejects):
-                            stage1_fault = f"shield_consecutive_rejects:{verdict.reason}"
-                            stage1_outcome = "fault"
-                            break
+                    t_pc_traj0 = time.perf_counter()
+
+                    if self.enable_latency_shift:
+                        shift_info = compute_grid_aligned_shift(
+                            t_exp,
+                            t_swap,
+                            float(t_grid0),
+                            control_hz=float(self.scfg.control_hz),
+                            chunk_len=int(len(actions)),
+                            horizon_steps=int(self.scfg.horizon_steps),
+                            prev_grid_idx=prev_grid_idx,
+                            max_shift_steps=self.max_shift_steps,
+                        )
                     else:
-                        chunks_accepted += 1
-                        if callable(getattr(stream, "cancel_pending", None)):
-                            stream.cancel_pending()
-                        if ev is not None and callable(getattr(stream, "schedule_swap", None)):
-                            exp_gen = int(ev[3]) if len(ev) >= 4 else 0
-                            gen = int(stream.schedule_swap(Q, V, A, 0.01, t_swap, exp_gen, 0.020))
-                            if gen < 0:
-                                stream.load(Q, 0.01, t0=float(self.perf_fn()) + 0.002, V=V, A=A)
+                        shift_info = {"ok": True, "grid_idx": step_idx, "s_obs": step_idx, "k_shift": 0}
+                        step_idx += int(self.scfg.replan_steps)
+
+                    grid_idx = int(shift_info["grid_idx"])
+                    s_obs = int(shift_info["s_obs"])
+                    k_shift = int(shift_info["k_shift"])
+                    prev_grid_idx = grid_idx
+                    k_shifts.append(k_shift)
+
+                    exec_horizon: Optional[np.ndarray] = None
+                    div_max: Optional[float] = None
+                    swap_gen: Optional[int] = None
+                    shield_ms = 0.0
+                    swap_ms = 0.0
+                    break_after_log = False
+
+                    if not bool(shift_info["ok"]):
+                        traj_ms = max(0.0, (time.perf_counter() - t_pc_traj0) * 1000.0)
+                        verdict = self.shield._reject(
+                            "latency_shift_exceeded",
+                            k_shift=k_shift,
+                            shift_cap=shift_info.get("shift_cap"),
+                            grid_idx=grid_idx,
+                            s_obs=s_obs,
+                        )
+                        chunks_rejected += 1
+                        latency_shift_rejects += 1
+                        _cut_runtime_stream(self.runtime, "latency_shift_exceeded", stop_s=0.12)
+                        if self.shield.consecutive_rejects >= int(self.scfg.max_consecutive_rejects):
+                            stage1_fault = "latency_shift_exceeded"
+                            stage1_outcome = "fault"
+                            break_after_log = True
+                    else:
+                        actions_for_ens = actions[k_shift:] if k_shift > 0 else actions
+                        ensembler.add_chunk(grid_idx, actions_for_ens)
+                        horizon = ensembler.query_horizon(grid_idx, self.scfg.horizon_steps)
+                        exec_horizon = horizon
+                        div_max = ensembler.horizon_divergence_rad(grid_idx, self.scfg.horizon_steps)
+                        if div_max is not None:
+                            divergences.append(float(div_max))
+
+                        ev = stream.eval_state_at(t_swap) if callable(getattr(stream, "eval_state_at", None)) else None
+                        q0, qd0, qdd0 = eval_stream_state_or_current(stream, t_swap, q_meas)
+                        Q, V, A = build_vla_horizon_trajectory(horizon, q0, qd0, qdd0, control_hz=self.scfg.control_hz)
+                        traj_ms = max(0.0, (time.perf_counter() - t_pc_traj0) * 1000.0)
+
+                        t_pc_sh0 = time.perf_counter()
+                        verdict = self.shield.validate_chunk(
+                            Q, V, A, actions7=horizon, q_start=q0, gripper_seq=horizon[:, 6],
+                        )
+                        shield_ms = max(0.0, (time.perf_counter() - t_pc_sh0) * 1000.0)
+
+                        t_pc_sw0 = time.perf_counter()
+                        if not verdict.accepted:
+                            chunks_rejected += 1
+                            _cut_runtime_stream(self.runtime, f"shield_{verdict.reason}", stop_s=0.12)
+                            if self.shield.consecutive_rejects >= int(self.scfg.max_consecutive_rejects):
+                                stage1_fault = f"shield_consecutive_rejects:{verdict.reason}"
+                                stage1_outcome = "fault"
+                                break_after_log = True
                         else:
-                            stream.load(Q, 0.01, t0=float(self.perf_fn()) + 0.002, V=V, A=A)
+                            chunks_accepted += 1
+                            if callable(getattr(stream, "cancel_pending", None)):
+                                stream.cancel_pending()
+                            t_load0 = t_swap - self.swap_lead_s + 0.002
+                            if ev is not None and callable(getattr(stream, "schedule_swap", None)):
+                                exp_gen = int(ev[3]) if len(ev) >= 4 else 0
+                                gen = int(stream.schedule_swap(Q, V, A, 0.01, t_swap, exp_gen, 0.020))
+                                if gen < 0:
+                                    gen = int(stream.load(Q, 0.01, t0=t_load0, V=V, A=A))
+                            else:
+                                gen = int(stream.load(Q, 0.01, t0=t_load0, V=V, A=A))
+                            swap_gen = int(gen)
 
-                        g_idx = min(len(horizon) - 1, max(0, int(self.scfg.replan_steps) - 1))
-                        g_tgt = float(horizon[g_idx, 6])
-                        if gd is not None and callable(getattr(gd, "set_gripper_teleop_angle_async", None)):
-                            gd.set_gripper_teleop_angle_async(g_tgt)
-                        if self.recorder is not None and ep_id is not None:
-                            self.recorder.push_demo_frame(
-                                ep_id, q_meas=q_meas, q_cmd=horizon[0, :6],
-                                grip_pos=grip_pos, grip_target=g_tgt,
-                                gripper_open=bool(g_tgt > 2.65),
-                                phase="handoff_grasp",
-                                color_bgr=wrist_bgr, global_bgr=g_bgr,
-                                t_cam_mono=float(t_exp), t_q_mono=float(t_exp),
-                            )
+                            g_idx = min(len(horizon) - 1, max(0, int(self.scfg.replan_steps) - 1))
+                            g_tgt = float(horizon[g_idx, 6])
+                            if gd is not None and callable(getattr(gd, "set_gripper_teleop_angle_async", None)):
+                                gd.set_gripper_teleop_angle_async(g_tgt)
+                            if self.recorder is not None and ep_id is not None:
+                                self.recorder.push_demo_frame(
+                                    ep_id, q_meas=q_meas, q_cmd=horizon[0, :6],
+                                    grip_pos=grip_pos, grip_target=g_tgt,
+                                    gripper_open=bool(g_tgt > 2.65),
+                                    phase="handoff_grasp",
+                                    color_bgr=wrist_bgr, global_bgr=g_bgr,
+                                    t_cam_mono=t_exp, t_q_mono=t_exp,
+                                )
+                        swap_ms = max(0.0, (time.perf_counter() - t_pc_sw0) * 1000.0)
 
-                    if gd is not None and callable(getattr(gd, "get_holding_thermal_status", None)):
+                    if not break_after_log and gd is not None and callable(getattr(gd, "get_holding_thermal_status", None)):
                         th = gd.get_holding_thermal_status(
                             warn_c=self.scfg.thermal_mos_warn_c,
                             critical_c=self.scfg.thermal_mos_critical_c,
@@ -1032,24 +1315,143 @@ class SmolVlaLiveOrchestrator:
                             _cut_runtime_stream(self.runtime, "thermal_critical", stop_s=0.12)
                             stage1_fault = "thermal_critical"
                             stage1_outcome = "holding" if (callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding()) else "fault"
-                            break
+                            break_after_log = True
 
-                    if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
-                        hold_streak += 1
-                        if hold_streak >= 2:
-                            stage1_outcome = "holding"
-                            break
+                    if not break_after_log:
+                        if gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding():
+                            hold_streak += 1
+                            if hold_streak >= 2:
+                                stage1_outcome = "holding"
+                                break_after_log = True
+                        else:
+                            hold_streak = 0
+                            if gd is not None and callable(getattr(gd, "check_teleop_empty_grasp", None)):
+                                emp = gd.check_teleop_empty_grasp(empty_margin_rad=self.scfg.empty_grasp_margin_rad)
+                                if emp.get("empty_grasp"):
+                                    stage1_fault = "empty_grasp"
+                                    stage1_outcome = "fault"
+                                    break_after_log = True
+
+                    if break_after_log:
+                        work_s = 0.0
+                        sleep_s = 0.0
+                        cycle_work_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
+                        sleep_ms = 0.0
+                        cycle_total_ms = cycle_work_ms
                     else:
-                        hold_streak = 0
-                        if gd is not None and callable(getattr(gd, "check_teleop_empty_grasp", None)):
-                            emp = gd.check_teleop_empty_grasp(empty_margin_rad=self.scfg.empty_grasp_margin_rad)
-                            if emp.get("empty_grasp"):
-                                stage1_fault = "empty_grasp"
-                                stage1_outcome = "fault"
-                                break
+                        t_cycle_end = float(self.perf_fn())
+                        work_s = max(0.0, t_cycle_end - t_cycle_start)
+                        sleep_s = max(0.0, replan_period - work_s)
+                        cycle_work_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
+                        t_pc_sl0 = time.perf_counter()
+                        self.sleep_fn(sleep_s)
+                        t_pc_sl1 = time.perf_counter()
+                        sleep_ms = (
+                            max(0.0, (t_pc_sl1 - t_pc_sl0) * 1000.0)
+                            if (self.sleep_fn is time.sleep)
+                            else float(sleep_s) * 1000.0
+                        )
+                        cycle_total_ms = cycle_work_ms + sleep_ms
+                        cycle_dts_ms.append((work_s + sleep_s) * 1000.0)
 
-                    step_idx += int(self.scfg.replan_steps)
-                    self.sleep_fn(float(self.scfg.replan_steps) / float(self.scfg.control_hz))
+                    t_pc_enq0 = time.perf_counter()
+                    log_enqueue_ms = 0.0
+                    if self._chunk_logger is not None:
+                        w_bytes = pred.get("wire_wrist_jpeg_bytes")
+                        w_sha = pred.get("wire_wrist_jpeg_sha256")
+                        if w_bytes is None:
+                            w_bytes = SmolVlaClient._encode_preprocessed_bytes(
+                                wrist_bgr,
+                                size=self.scfg.wrist_size,
+                                crop_mode=self.scfg.wrist_crop_mode,
+                                roi_norm=self.scfg.wrist_roi,
+                            )
+                            w_sha = hashlib.sha256(w_bytes).hexdigest()
+                        g_bytes = pred.get("wire_global_jpeg_bytes")
+                        g_sha = pred.get("wire_global_jpeg_sha256")
+                        if g_bytes is None and g_bgr is not None:
+                            g_bytes = SmolVlaClient._encode_preprocessed_bytes(
+                                g_bgr,
+                                size=self.scfg.global_size,
+                                crop_mode=self.scfg.global_crop_mode,
+                                roi_norm=self.scfg.global_roi,
+                            )
+                            g_sha = hashlib.sha256(g_bytes).hexdigest()
+                        w_fname = (
+                            f"ep{ep_num}_cyc{cycle:04d}.jpg"
+                            if retries_used == 0
+                            else f"ep{ep_num}_r{retries_used}_cyc{cycle:04d}.jpg"
+                        )
+                        g_fname = (
+                            f"ep{ep_num}_cyc{cycle:04d}_global.jpg"
+                            if retries_used == 0
+                            else f"ep{ep_num}_r{retries_used}_cyc{cycle:04d}_global.jpg"
+                        )
+                        t_enq_done = time.perf_counter()
+                        log_enqueue_ms = max(0.0, (t_enq_done - t_pc_enq0) * 1000.0)
+                        timing_rec = {
+                            "frame_ms": frame_ms,
+                            "infer_client_ms": infer_client_ms,
+                            "infer_server_ms": infer_server_ms,
+                            "traj_ms": traj_ms,
+                            "shield_ms": shield_ms,
+                            "swap_ms": swap_ms,
+                            "log_enqueue_ms": log_enqueue_ms,
+                            "cycle_work_ms": cycle_work_ms,
+                            "sleep_ms": sleep_ms,
+                            "cycle_total_ms": cycle_total_ms,
+                        }
+                        rec = {
+                            "episode": int(ep_num),
+                            "attempt": int(retries_used),
+                            "cycle": int(cycle),
+                            "task_text": self.task_text,
+                            "wrist_jpeg_filename": w_fname,
+                            "wrist_jpeg_sha256": str(w_sha),
+                            "global_jpeg_filename": (g_fname if g_bytes is not None else None),
+                            "global_jpeg_sha256": (str(g_sha) if g_sha is not None else None),
+                            "t_exp_mono": float(t_exp),
+                            "t_swap_mono": float(t_swap),
+                            "grid_idx": int(grid_idx),
+                            "s_obs": int(s_obs),
+                            "k_shift": int(k_shift),
+                            "q_meas": [float(v) for v in q_meas],
+                            "grip_pos": float(grip_pos),
+                            "raw_actions": [[float(v) for v in row] for row in actions],
+                            "exec_horizon": ([[float(v) for v in row] for row in exec_horizon] if exec_horizon is not None else None),
+                            "ensemble_divergence_max_rad": (float(div_max) if div_max is not None else None),
+                            "shield_accepted": bool(verdict.accepted),
+                            "shield_reason": str(verdict.reason),
+                            "shield_details": dict(verdict.details or {}),
+                            "swap_gen": swap_gen,
+                            "timing_ms": timing_rec,
+                        }
+                        self._chunk_logger.enqueue(
+                            rec,
+                            wrist_jpeg_bytes=w_bytes,
+                            global_jpeg_bytes=g_bytes,
+                        )
+                    else:
+                        timing_rec = {
+                            "frame_ms": frame_ms,
+                            "infer_client_ms": infer_client_ms,
+                            "infer_server_ms": infer_server_ms,
+                            "traj_ms": traj_ms,
+                            "shield_ms": shield_ms,
+                            "swap_ms": swap_ms,
+                            "log_enqueue_ms": log_enqueue_ms,
+                            "cycle_work_ms": cycle_work_ms,
+                            "sleep_ms": sleep_ms,
+                            "cycle_total_ms": cycle_total_ms,
+                        }
+
+                    for tk in timing_keys:
+                        tv = timing_rec.get(tk)
+                        if tv is not None and math.isfinite(float(tv)):
+                            timing_hist[tk].append(float(tv))
+
+                    if break_after_log:
+                        break
 
                 # Stage 2: Object held -> freeze gripper target & C++ lift/return to ready.
                 if stage1_outcome == "holding" or (gd is not None and callable(getattr(gd, "is_teleop_holding", None)) and gd.is_teleop_holding()):
@@ -1060,7 +1462,7 @@ class SmolVlaLiveOrchestrator:
                             "ok": True, "stage": "completed_at_ready", "retries_used": retries_used,
                             "vla_steps_run": vla_steps_run, "chunks_accepted": chunks_accepted,
                             "chunks_rejected": chunks_rejected, "t4_faults": t4_faults,
-                            "thermal_warned": thermal_warned, **lres,
+                            "thermal_warned": thermal_warned, **lres, **_telemetry_summary(),
                         }
                     if not lres.get("slipped") or retries_used >= int(self.scfg.max_retries):
                         reason = str(lres.get("reason", "stage2_failed"))
@@ -1068,7 +1470,7 @@ class SmolVlaLiveOrchestrator:
                         return {
                             "ok": False, "stage": "stage2_lift", "retries_used": retries_used,
                             "vla_steps_run": vla_steps_run, "chunks_accepted": chunks_accepted,
-                            "chunks_rejected": chunks_rejected, "t4_faults": t4_faults, **lres,
+                            "chunks_rejected": chunks_rejected, "t4_faults": t4_faults, **lres, **_telemetry_summary(),
                         }
                     stage1_fault = str(lres.get("reason") or "slip_during_lift")
 
@@ -1083,7 +1485,7 @@ class SmolVlaLiveOrchestrator:
                         "ok": False, "stage": "stage3_abort", "reason": fault,
                         "retries_used": retries_used, "vla_steps_run": vla_steps_run,
                         "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
-                        "t4_faults": t4_faults,
+                        "t4_faults": t4_faults, **_telemetry_summary(),
                     }
 
                 retries_used += 1
@@ -1144,7 +1546,7 @@ class SmolVlaLiveOrchestrator:
                         "ok": False, "stage": "stage3_recovery_failed", "reason": rplan.detail,
                         "retries_used": retries_used, "vla_steps_run": vla_steps_run,
                         "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
-                        "t4_faults": t4_faults,
+                        "t4_faults": t4_faults, **_telemetry_summary(),
                     }
         except EStopAbort as exc:
             # Physical safety invariant: hold current position and NEVER open gripper on estop!
@@ -1155,5 +1557,8 @@ class SmolVlaLiveOrchestrator:
                 "ok": False, "stage": "estop_hold", "reason": str(exc) or "estop",
                 "retries_used": retries_used, "vla_steps_run": vla_steps_run,
                 "chunks_accepted": chunks_accepted, "chunks_rejected": chunks_rejected,
-                "t4_faults": t4_faults,
+                "t4_faults": t4_faults, **_telemetry_summary(),
             }
+        finally:
+            if self._chunk_logger is not None:
+                self._chunk_logger.flush(timeout_s=3.0)

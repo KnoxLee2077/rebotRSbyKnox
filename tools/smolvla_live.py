@@ -410,7 +410,8 @@ def run_live(
 ) -> int:
     """Full fail-closed hardware closed-loop runner (Stages 0->1->2->3)."""
     apply_workspace_dir(cfg, args)
-    client_eff = client if client is not None else SmolVlaClient(scfg)
+    own_client = client is None
+    client_eff = client if client is not None else SmolVlaClient(scfg, use_keepalive=bool(getattr(args, "keepalive", False)))
     health = startup_gates(cfg, scfg, args, client_eff)
     geom = extract_required_gripper_geom(cfg)
 
@@ -437,6 +438,7 @@ def run_live(
 
     runtime = None
     recorder = None
+    orch = None
     cam_raw = None
     camera = None
     global_cam = None
@@ -534,6 +536,7 @@ def run_live(
             vision_monitor_fn=hw.get("vision_monitor_fn"),
             task_text=str(getattr(args, "task_text", "grasp the wooden block")),
             max_vla_steps=int(getattr(args, "max_vla_steps", 90)),
+            chunk_log_path=getattr(args, "chunk_log", None),
         )
         n_eps = max(1, int(getattr(args, "max_episodes", 1)))
         ep_reports = [orch.run_episode() for _ in range(n_eps)]
@@ -551,6 +554,16 @@ def run_live(
         print(text)
         return 0 if summary["ok"] else 3
     finally:
+        if orch is not None:
+            try:
+                orch.close(timeout_s=3.0)
+            except Exception:
+                pass
+        if own_client and hasattr(client_eff, "close"):
+            try:
+                client_eff.close()
+            except Exception:
+                pass
         if recorder is not None:
             try:
                 recorder.close(timeout_s=5.0)
@@ -618,15 +631,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             raw["empty_grasp_margin_rad"] = float(args.empty_grasp_margin_rad)
         scfg = parse_smolvla_hybrid_config(raw)
         apply_workspace_dir(cfg, args)
-        client = SmolVlaClient(scfg)
-        if args.replay_episode:
-            startup_gates(cfg, scfg, args, client)
-            report = run_replay(
-                args.replay_episode, client, scfg,
-                max_steps=args.max_replay_steps, allow_base_smoke=bool(args.allow_base_smoke),
-            )
-        else:
-            return run_live(cfg, scfg, args)
+        client = SmolVlaClient(scfg, use_keepalive=bool(getattr(args, "keepalive", False)))
+        try:
+            if args.replay_episode:
+                startup_gates(cfg, scfg, args, client)
+                report = run_replay(
+                    args.replay_episode, client, scfg,
+                    max_steps=args.max_replay_steps, allow_base_smoke=bool(args.allow_base_smoke),
+                )
+            else:
+                return run_live(cfg, scfg, args, client=client)
+        finally:
+            client.close()
         text = json.dumps(report, ensure_ascii=False, indent=2)
         if args.output_json:
             out_p = Path(args.output_json)
