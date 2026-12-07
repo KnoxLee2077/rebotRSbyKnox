@@ -22,7 +22,7 @@ from utils.dataset_recorder import (  # noqa: E402
     parse_dataset_log_config,
     preprocess_vla_image,
 )
-from utils.teleop_bridge import JointMapCalibration, TeleopSafetyBridge, parse_teleop_config  # noqa: E402
+from utils.teleop_bridge import JointMapCalibration, LeaderArmReader, TeleopSafetyBridge, parse_teleop_config  # noqa: E402
 from utils.teleop_collect_flow import TeleopCollectSession, validate_teleop_startup  # noqa: E402
 import teleop_collect  # noqa: E402
 
@@ -499,6 +499,179 @@ class StartupGateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(seen["global_cam_got_tap"])
             self.assertTrue(seen["handoff_called"])
+
+
+class LeaderArmReaderTests(unittest.TestCase):
+    def test_near_zero_reliable_false_recovery_and_fail_closed(self) -> None:
+        from types import SimpleNamespace
+
+        class _FakeBus:
+            def __init__(self, raw_fn=None):
+                self.loss_thresh = None
+                self.raw_fn = raw_fn
+                self.mon = {i: SimpleNamespace(angle_deg=float(i * 5.0 + 2.0), reliable=True, status=0) for i in range(7)}
+
+            def set_loss_threshold(self, t): self.loss_thresh = t
+            def ping(self, sid): return True
+            def unlock(self, sid): pass
+            def reset_multi_turn(self, sid): pass
+            def sync_monitor(self, sids): return {sid: self.mon[sid] for sid in sids}
+            def close(self): pass
+
+        bus = _FakeBus()
+        bus.read_raw_angle = lambda sid: -0.15 if sid == 1 else float(sid)
+        rdr = LeaderArmReader("/dev/ttyUSB0", 1_000_000, list(range(7)), bus=bus)
+        rdr.connect()
+        self.assertEqual(bus.loss_thresh, 5)
+        sm_ok = rdr.read()
+        self.assertTrue(sm_ok.ok)
+
+        # Near-zero reliable=False with status=0 recovers via read_raw_angle,
+        # even when sync_monitor froze mon.angle_deg at a previous non-zero angle.
+        bus.mon[1] = SimpleNamespace(angle_deg=-5.3, reliable=False, status=0)
+        bus.read_raw_angle = lambda sid: -0.2 if sid == 1 else float(sid)
+        sm_rec = rdr.read()
+        self.assertTrue(sm_rec.ok)
+        self.assertAlmostEqual(float(sm_rec.positions_deg[1]), -0.2, places=6)
+
+        # Non-zero live raw angle under reliable=False stays fail-closed.
+        bus.mon[1] = SimpleNamespace(angle_deg=25.0, reliable=False, status=0)
+        bus.read_raw_angle = lambda sid: 25.0 if sid == 1 else float(sid)
+        sm_nonzero = rdr.read()
+        self.assertFalse(sm_nonzero.ok)
+        self.assertEqual(sm_nonzero.error, "servo_1_stale")
+
+        # Non-zero status stays fail-closed even near zero.
+        bus.mon[1] = SimpleNamespace(angle_deg=-0.1, reliable=False, status=1)
+        sm_bad_st = rdr.read()
+        self.assertFalse(sm_bad_st.ok)
+        self.assertEqual(sm_bad_st.error, "servo_1_stale")
+
+        # Real timeout on read_raw_angle stays fail-closed.
+        def _timeout(_sid):
+            raise RuntimeError("timeout")
+
+        bus.mon[1] = SimpleNamespace(angle_deg=-0.1, reliable=False, status=0)
+        bus.read_raw_angle = _timeout
+        sm_to = rdr.read()
+        self.assertFalse(sm_to.ok)
+        self.assertEqual(sm_to.error, "servo_1_stale")
+
+        # Bus without read_raw_angle stays fail-closed.
+        bus2 = _FakeBus()
+        bus2.mon[1] = SimpleNamespace(angle_deg=-0.1, reliable=False, status=0)
+        rdr2 = LeaderArmReader("/dev/ttyUSB0", 1_000_000, list(range(7)), bus=bus2)
+        rdr2.connect()
+        sm_no_raw = rdr2.read()
+        self.assertFalse(sm_no_raw.ok)
+        self.assertEqual(sm_no_raw.error, "servo_1_stale")
+
+
+class TeleopSimWebTests(unittest.TestCase):
+    def test_cpp_500hz_tracking_safety_and_http_ui(self) -> None:
+        import json
+        import time
+        import urllib.error
+        import urllib.request
+        import teleop_sim_web
+
+        rt = teleop_sim_web.TeleopCppSimRuntime()
+        try:
+            rt.handle_control({"action": "align_ready"})
+            st0 = rt.step_once()
+            self.assertEqual(st0["state"], "ACTIVE")
+            self.assertEqual(st0["overruns"], 0)
+            self.assertEqual(st0["gil_acquires"], 0)
+
+            q0 = np.asarray(st0["q_meas"], dtype=np.float64)
+            ld = np.asarray(st0["leader_deg"], dtype=np.float64)
+            ld[0] += 8.0
+            ld[4] += 10.0  # official RS J5 direction = -1.0 -> follower moves negative
+            ld[6] = float(rt.joint_map.joints[6]["leader_open_deg"])
+            rt.handle_control({"action": "set_leader", "leader_deg": ld.tolist()})
+            for _ in range(40):
+                st = rt.step_once()
+                time.sleep(0.02)
+            q1 = np.asarray(st["q_meas"], dtype=np.float64)
+            self.assertGreater(q1[0] - q0[0], math.radians(4.5))
+            self.assertLess(q1[4] - q0[4], -math.radians(5.5))
+            self.assertGreater(st["grip_pos_rad"], 4.0)
+            self.assertEqual(st["overruns"], 0)
+            self.assertEqual(st["gil_acquires"], 0)
+
+            # Table floor intercept
+            rt.handle_control({"action": "align_ready"})
+            rt.step_once()
+            rt.handle_control({"action": "test_table_hit"})
+            caught = ""
+            for _ in range(95):
+                st = rt.step_once()
+                if st.get("caught_violation"):
+                    caught = st["caught_violation"]
+                    break
+                time.sleep(0.02)
+            self.assertIn("z_floor", caught)
+
+            # Disconnect fault hold
+            rt.handle_control({"action": "recover"})
+            rt.step_once()
+            rt.handle_control({"action": "test_disconnect"})
+            for _ in range(15):
+                st = rt.step_once()
+                if st["state"] == "FAULT_HOLD":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st["state"], "FAULT_HOLD")
+
+            # HTTP UI loopback contract + token guard
+            rt.handle_control({"action": "recover"})
+            with teleop_sim_web.TeleopSimUIServer(
+                host="127.0.0.1",
+                port=0,
+                state_provider=rt.state,
+                control_handler=rt.handle_control,
+                urdf_assets=rt.urdf_assets,
+                leader_urdf_assets=rt.leader_urdf_assets,
+            ) as srv:
+                html = urllib.request.urlopen(srv.url + "/", timeout=3.0).read().decode("utf-8")
+                self.assertIn("reBot Arm 102", html)
+                manifest = json.loads(urllib.request.urlopen(srv.url + "/api/urdf_manifest", timeout=3.0).read().decode("utf-8"))
+                self.assertGreaterEqual(int(manifest["link_count"]), 8)
+                l_manifest = json.loads(urllib.request.urlopen(srv.url + "/api/leader_urdf_manifest", timeout=3.0).read().decode("utf-8"))
+                self.assertEqual((l_manifest["link_count"], l_manifest["visual_count"], l_manifest["mesh_count"]), (9, 9, 9))
+                l_stl = urllib.request.urlopen(srv.url + "/api/leader_stl/base_link", timeout=3.0).read()
+                self.assertGreater(len(l_stl), 84)
+                state_json = json.loads(urllib.request.urlopen(srv.url + "/api/state", timeout=3.0).read().decode("utf-8"))
+                self.assertIn("link_poses", state_json)
+                self.assertEqual(len(state_json["leader_link_poses"]), 9)
+                self.assertIn("link7_left", state_json["leader_link_poses"])
+                self.assertIn("link7_right", state_json["leader_link_poses"])
+                l6_before = list(state_json["leader_link_poses"]["link6"][:3])
+
+                bad_req = urllib.request.Request(
+                    srv.url + "/api/control",
+                    data=json.dumps({"action": "align_ready"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=3.0)
+                self.assertEqual(ctx.exception.code, 403)
+
+                ok_req = urllib.request.Request(
+                    srv.url + "/api/control",
+                    data=json.dumps({"action": "set_params", "j1_zero_mode": "table", "vel_scale": 0.45}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Token": srv.token},
+                    method="POST",
+                )
+                resp = json.loads(urllib.request.urlopen(ok_req, timeout=3.0).read().decode("utf-8"))
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["state"]["j1_zero_mode"], "table")
+                self.assertAlmostEqual(float(resp["state"]["vel_scale"]), 0.45, places=5)
+                l6_after = list(resp["state"]["leader_link_poses"]["link6"][:3])
+                self.assertGreater(float(np.linalg.norm(np.array(l6_after) - np.array(l6_before))), 0.01)
+        finally:
+            rt.close()
 
 
 if __name__ == "__main__":

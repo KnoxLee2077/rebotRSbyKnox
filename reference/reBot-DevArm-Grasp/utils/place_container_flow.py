@@ -495,9 +495,19 @@ def _execute_container_place_sequence(
             q_cur = read_q_fn(controller)
         except Exception:
             q_cur = getattr(controller, "_q_target", q_now)
+        gcfg_eff = grasp_cfg if isinstance(grasp_cfg, dict) else (((cfg or {}).get("grasp_pipeline") or {}).get("grasp") or {})
+        att_eff = gcfg_eff.get("attitude_select") or {}
+        ik_eff = gcfg_eff.get("ik_candidates") or {}
+        tip_beyond = float(gcfg_eff.get("fingertip_beyond_tcp_m", 0.005) or 0.0)
+        fht_raw = att_eff.get("finger_half_thickness_m")
+        if fht_raw is None:
+            fht_raw = ik_eff.get("finger_half_thickness_m")
+        fht_m = float(fht_raw) if fht_raw is not None else 0.008
         plan = build_container_drop_poses(
             rim_cur, obj_final, table_ref, ccfg,
             target_tilt_deg=chosen_tilt, ik_check=ik_check, q_seed=q_cur,
+            fingertip_beyond_tcp_m=tip_beyond,
+            finger_half_thickness_m=fht_m,
         )
         if not plan.ok or plan.T_release is None or plan.T_exit is None:
             return _abort(f"container_plan_{plan.reason}", stage="place_plan")

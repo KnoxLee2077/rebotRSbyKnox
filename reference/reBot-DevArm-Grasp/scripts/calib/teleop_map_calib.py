@@ -60,14 +60,19 @@ def _load_follower_zero_from_config(repo_root: Path | None = None) -> tuple[list
 
 def _sample_positions(reader: LeaderArmReader, seconds: float = 1.0, hz: float = 30.0) -> np.ndarray:
     rows = []
+    last_err = ""
     t_end = time.monotonic() + float(seconds)
     while time.monotonic() < t_end:
         sm = reader.read()
         if sm.ok and sm.positions_deg is not None:
             rows.append(np.asarray(sm.positions_deg, dtype=np.float64))
+        elif sm.error:
+            last_err = str(sm.error)
         time.sleep(1.0 / float(hz))
-    if len(rows) < max(3, int(seconds * hz * 0.5)):
-        raise RuntimeError("insufficient valid leader samples")
+    need = max(3, int(seconds * hz * 0.5))
+    if len(rows) < need:
+        detail = f" ({last_err})" if last_err else ""
+        raise RuntimeError(f"insufficient valid leader samples: got {len(rows)}/{need}{detail}")
     return np.median(np.vstack(rows), axis=0)
 
 

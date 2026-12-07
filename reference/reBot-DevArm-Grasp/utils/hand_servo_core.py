@@ -615,6 +615,13 @@ class EyeInHandTargetMapper:
         self.T_he = np.asarray(T_hand_eye, dtype=np.float64).reshape(4, 4)
         self.T_comp = hand_eye_compensation_matrix(full_cfg or {})
         self.table_z_fn = table_z_fn or (lambda x, y: 0.0)
+        gcfg = ((full_cfg or {}).get("grasp_pipeline") or {}).get("grasp") or {}
+        self.fingertip_beyond_tcp_m = float(gcfg.get("fingertip_beyond_tcp_m", 0.0) or 0.0)
+        att_fht = (gcfg.get("attitude_select") or {}).get("finger_half_thickness_m")
+        ik_fht = (gcfg.get("ik_candidates") or {}).get("finger_half_thickness_m")
+        self.finger_half_thickness_m = float(
+            att_fht if att_fht is not None else (ik_fht if ik_fht is not None else 0.008)
+        )
         self.state = "PAUSED"
         self.last_seen_t: Optional[float] = None
         self.last_safe_T_tcp: Optional[np.ndarray] = None
@@ -696,7 +703,14 @@ class EyeInHandTargetMapper:
             return None, None, ["r_min"]
         pt = T_tcp[:3, 3].copy()
         R = T_tcp[:3, :3]
-        drop = max(float(fingertip_floor_drop_m(R)), float(palm_housing_floor_drop_m(R)))
+        drop = max(
+            float(fingertip_floor_drop_m(
+                R,
+                fingertip_beyond_tcp_m=self.fingertip_beyond_tcp_m,
+                finger_half_thickness_m=self.finger_half_thickness_m,
+            )),
+            float(palm_housing_floor_drop_m(R)),
+        )
         yaw = math.atan2(float(p[1]), float(p[0]))
         r_signed = float(pt[0] * math.cos(yaw) + pt[1] * math.sin(yaw))
         r_clamped = float(np.clip(r_signed, float(c.workspace_r_min_m), float(c.workspace_r_max_m)))
@@ -756,7 +770,14 @@ class EyeInHandTargetMapper:
         if p[2] > c.workspace_z_max_m - margin:
             out.append("z_max")
         R = T_tcp[:3, :3]
-        drop = max(float(fingertip_floor_drop_m(R)), float(palm_housing_floor_drop_m(R)))
+        drop = max(
+            float(fingertip_floor_drop_m(
+                R,
+                fingertip_beyond_tcp_m=self.fingertip_beyond_tcp_m,
+                finger_half_thickness_m=self.finger_half_thickness_m,
+            )),
+            float(palm_housing_floor_drop_m(R)),
+        )
         z_floor = float(self.table_z_fn(float(p[0]), float(p[1]))) + drop + float(c.floor_extra_margin_m)
         if p[2] < z_floor + margin:
             out.append("z_floor")

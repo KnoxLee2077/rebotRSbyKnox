@@ -432,8 +432,15 @@ def run_live(
             raise StartupGateError("RtStreamFacade is required for live SmolVLA")
 
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+        att_cfg = (gcfg.get("attitude_select") or {})
         ik_cfg = (gcfg.get("ik_candidates") or {})
         tip_beyond = float(gcfg.get("fingertip_beyond_tcp_m", 0.005))
+        fht_raw = att_cfg.get("finger_half_thickness_m")
+        if fht_raw is None:
+            fht_raw = ik_cfg.get("finger_half_thickness_m")
+        fht_m = float(fht_raw) if fht_raw is not None else 0.008
+        half_span_m = float(gcfg.get("finger_half_span_m", 0.04) or 0.04)
+        finger_len_m = float(ik_cfg.get("finger_len_m", 0.042) or 0.042)
         if "ArmPlanner" in hw:
             arm_planner = hw["ArmPlanner"]()
         else:
@@ -443,7 +450,12 @@ def run_live(
             )
             col_cfg = {**(ik_cfg.get("collision") or {}), "enabled": True, "cpp_collision": True}
             arm_planner = _ap.ArmPlanner(
-                T_he, lim, FingerGeom(beyond_tcp_m=tip_beyond),
+                T_he, lim, FingerGeom(
+                    half_span_m=half_span_m,
+                    beyond_tcp_m=tip_beyond,
+                    finger_len_m=finger_len_m,
+                    half_thickness_m=fht_m,
+                ),
                 lambda _x, _y: float(scfg.table_z_m),
                 model=getattr(runtime.robot, "model", runtime.robot),
                 collision_cfg=col_cfg,
@@ -463,6 +475,7 @@ def run_live(
             corridor_grid=hw.get("corridor_grid"),
             table_z_m=scfg.table_z_m,
             fingertip_beyond_tcp_m=tip_beyond,
+            finger_half_thickness_m=fht_m,
             finger_pts=getattr(runtime.ik, "finger_pts", None),
             housing_pts=getattr(runtime.ik, "housing_pts", None),
         )

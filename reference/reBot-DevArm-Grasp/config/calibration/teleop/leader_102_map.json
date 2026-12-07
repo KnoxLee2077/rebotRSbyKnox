@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "leader_model": "reBot Arm 102",
+  "protocol": "FashionStarServo sync_monitor read-only; set_origin_point forbidden",
+  "created_unix": 1796624801.773719,
+  "joints": [
+    {
+      "name": "J1",
+      "leader_id": 0,
+      "direction": 1.0,
+      "scale": 1.0,
+      "leader_zero_deg": 3.5999999046325684,
+      "follower_zero_rad": 1.5062191444711064,
+      "leader_range_deg": [
+        -116.40000009536743,
+        123.59999990463257
+      ],
+      "follower_limit_rad": [
+        -2.9,
+        2.9
+      ],
+      "measured_move_deg": 64.59999704360962
+    },
+    {
+      "name": "J2",
+      "leader_id": 1,
+      "direction": 1.0,
+      "scale": 1.0,
+      "leader_zero_deg": -0.10000000149011612,
+      "follower_zero_rad": 0.0017453292519943296,
+      "leader_range_deg": [
+        -120.10000000149012,
+        119.89999999850988
+      ],
+      "follower_limit_rad": [
+        -1.9,
+        1.9
+      ],
+      "measured_move_deg": 72.19999847561121
+    },
+    {
+      "name": "J3",
+      "leader_id": 2,
+      "direction": -1.0,
+      "scale": 1.0,
+      "leader_zero_deg": -0.20000000298023224,
+      "follower_zero_rad": -0.003490658503988659,
+      "leader_range_deg": [
+        -120.20000000298023,
+        119.79999999701977
+      ],
+      "follower_limit_rad": [
+        -1.9,
+        1.9
+      ],
+      "measured_move_deg": -70.99999694526196
+    },
+    {
+      "name": "J4",
+      "leader_id": 3,
+      "direction": -1.0,
+      "scale": 1.0,
+      "leader_zero_deg": 1.399999976158142,
+      "follower_zero_rad": -0.04019,
+      "leader_range_deg": [
+        -118.60000002384186,
+        121.39999997615814
+      ],
+      "follower_limit_rad": [
+        -2.9,
+        2.9
+      ],
+      "measured_move_deg": -92.3500007390976
+    },
+    {
+      "name": "J5",
+      "leader_id": 4,
+      "direction": -1.0,
+      "scale": 1.0,
+      "leader_zero_deg": -1.7000000476837158,
+      "follower_zero_rad": 0.01241,
+      "leader_range_deg": [
+        -121.70000004768372,
+        118.29999995231628
+      ],
+      "follower_limit_rad": [
+        -1.9,
+        1.9
+      ],
+      "measured_move_deg": 57.200000047683716,
+      "direction_note": "aligned to official SeeedB601RSFollowerConfig.joint_directions[wrist_yaw]=-1.0 (ReBot_Arm_RS.urdf & 00-arm-rs_asm-v3.urdf axes identical)"
+    },
+    {
+      "name": "J6",
+      "leader_id": 5,
+      "direction": 1.0,
+      "scale": 1.0,
+      "leader_zero_deg": 1.7999999523162842,
+      "follower_zero_rad": -0.006981317007977318,
+      "leader_range_deg": [
+        -118.20000004768372,
+        121.79999995231628
+      ],
+      "follower_limit_rad": [
+        -2.9,
+        2.9
+      ],
+      "measured_move_deg": 96.30000233650208
+    },
+    {
+      "name": "gripper",
+      "leader_id": 6,
+      "direction": 1.0,
+      "scale": 1.0,
+      "leader_zero_deg": 0.10000000149011612,
+      "follower_zero_rad": 0.0,
+      "leader_range_deg": [
+        -9.899999998509884,
+        64.0
+      ],
+      "follower_limit_rad": [
+        0.0,
+        5.3
+      ],
+      "leader_closed_deg": 0.10000000149011612,
+      "leader_open_deg": 54.0,
+      "measured_trigger_travel_deg": 53.899999998509884
+    }
+  ],
+  "calib_fingerprint": "8e6251f772f3d1f6"
+}

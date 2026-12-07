@@ -286,6 +286,11 @@ ALLOWED_LOCAL_MODS = {
         # + 20261203-01 Rev.1: 文末新增默认 enabled:false teleop 段（主从映射/护栏/阻抗夹爪参数）；既有 yolo/抓取/放置生产键逐位不变。
         # + 20261204-01 Rev.1: 文末追加默认 enabled:false smolvla_hybrid 段（回环微服/30 Hz H=8/护栏/温滑脱阈值）；
         #   仅 tools/smolvla_live.py 显式入口内存启用，既有生产键逐位不变。
+        # + 2026-12-07: Fin-Ray 柔性夹爪硬件实装对齐（CAD + 12-07 实机日志）：close_torque 1.5->1.0、
+        #   teleop.gripper_move_tau_limit_nm 1.50->1.00 / hold 0.80->0.70、
+        #   finger_half_span_m 0.043->0.045、fingertip_beyond_tcp_m 0.005->0.029、finger_len_m 0.042->0.088、
+        #   param_sweep (pregrasp 0.080 / forward_push 0.0 / min 0.062 / high 0.066)、direct_land_max_m 0.092、
+        #   finger_gap_px [[491,425],[847,425]]、place self_occlusion_* 及 container 柔性指剔除包络。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive

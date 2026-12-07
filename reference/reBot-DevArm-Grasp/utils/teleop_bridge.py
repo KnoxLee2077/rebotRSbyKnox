@@ -240,11 +240,15 @@ class LeaderArmReader:
                 raise RuntimeError("motorbridge_smart_servo is required for --live teleop") from exc
             self._bus = FashionStarServo(self.port, baudrate=self.baudrate)
             self._owns_bus = True
+        if hasattr(self._bus, "set_loss_threshold"):
+            self._bus.set_loss_threshold(5)
         for sid in self.joint_ids:
             if not bool(self._bus.ping(sid)):
                 raise RuntimeError(f"leader servo id {sid} did not respond to ping")
         for sid in self.joint_ids:
             self._bus.unlock(sid)
+            if self._owns_bus:
+                time.sleep(0.01)
         for sid in self.joint_ids:
             self._bus.reset_multi_turn(sid)
         self.connected = True
@@ -260,6 +264,22 @@ class LeaderArmReader:
                 if mon is None:
                     return LeaderSample(False, None, time.monotonic(), f"servo_{sid}_no_response")
                 if getattr(mon, "reliable", True) is False:
+                    # motorbridge_smart_servo's glitch filter freezes mon.angle_deg
+                    # at the previous non-zero value and marks reliable=False when
+                    # a live servo enters ~[-0.25, +0.25] deg; verify directly with
+                    # read_raw_angle and accept only finite near-zero live angles.
+                    try:
+                        status_ok = int(getattr(mon, "status", 0) or 0) == 0
+                    except (TypeError, ValueError):
+                        status_ok = False
+                    if status_ok and hasattr(self._bus, "read_raw_angle"):
+                        try:
+                            live_ang = float(self._bus.read_raw_angle(sid))
+                        except Exception:
+                            return LeaderSample(False, None, time.monotonic(), f"servo_{sid}_stale")
+                        if math.isfinite(live_ang) and abs(live_ang) <= 1.0:
+                            vals.append(live_ang)
+                            continue
                     return LeaderSample(False, None, time.monotonic(), f"servo_{sid}_stale")
                 vals.append(float(mon.angle_deg))
             arr = np.asarray(vals, dtype=np.float64)
@@ -307,6 +327,7 @@ class TeleopSafetyBridge:
         finger_pts: Optional[np.ndarray] = None,
         housing_pts: Optional[np.ndarray] = None,
         fingertip_beyond_tcp_m: float = 0.005,
+        finger_half_thickness_m: Optional[float] = None,
         max_joint_vel: Optional[Sequence[float]] = None,
     ) -> None:
         self.cfg = cfg
@@ -329,6 +350,14 @@ class TeleopSafetyBridge:
         self.finger_pts = None if finger_pts is None else np.asarray(finger_pts, dtype=np.float64)
         self.housing_pts = None if housing_pts is None else np.asarray(housing_pts, dtype=np.float64)
         self.fingertip_beyond_tcp_m = float(fingertip_beyond_tcp_m)
+        if finger_half_thickness_m is None:
+            gcfg = (self.full_cfg.get("grasp_pipeline") or {}).get("grasp") or {}
+            att_fht = (gcfg.get("attitude_select") or {}).get("finger_half_thickness_m")
+            ik_fht = (gcfg.get("ik_candidates") or {}).get("finger_half_thickness_m")
+            fht_val = att_fht if att_fht is not None else (ik_fht if ik_fht is not None else 0.008)
+        else:
+            fht_val = finger_half_thickness_m
+        self.finger_half_thickness_m = float(fht_val)
         self.state = "DISARMED"
         self.q_safe: Optional[np.ndarray] = None
         self.grip_safe = 0.0
@@ -373,7 +402,11 @@ class TeleopSafetyBridge:
         R = T_tcp[:3, :3]
         p = T_tcp[:3, 3]
         drop = max(
-            float(fingertip_floor_drop_m(R, fingertip_beyond_tcp_m=self.fingertip_beyond_tcp_m)),
+            float(fingertip_floor_drop_m(
+                R,
+                fingertip_beyond_tcp_m=self.fingertip_beyond_tcp_m,
+                finger_half_thickness_m=self.finger_half_thickness_m,
+            )),
             float(palm_housing_floor_drop_m(R)),
         )
         z_floor = float(self.cfg.table_z_m) + drop + float(self.cfg.floor_extra_margin_m)

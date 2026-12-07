@@ -1,0 +1,240 @@
+{
+  "captured_at": "2026-12-07T14:16:56+0800",
+  "device": {
+    "port": "/dev/ttyUSB0",
+    "by_id": "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0",
+    "vid": "1a86",
+    "pid": "7523",
+    "chip": "QinHeng Electronics CH340",
+    "baudrate": 1000000
+  },
+  "upstream_specs": {
+    "teleop_config": "reference/lerobot-teleoperator-rebot-arm-102/lerobot_teleoperator_rebot_arm_102/config_rebot_arm_102_leader.py",
+    "follower_config": "reference/lerobot-robot-seeed-b601/lerobot_robot_seeed_b601/config_seeed_b601_rs_follower.py",
+    "follower_urdfs": [
+      "reference/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_RS.urdf",
+      "reference/lerobot-robot-seeed-b601/lerobot_robot_seeed_b601/assets/00-arm-rs_asm-v3.urdf"
+    ],
+    "joint_ids": {
+      "shoulder_pan": 0,
+      "shoulder_lift": 1,
+      "elbow_flex": 2,
+      "wrist_flex": 3,
+      "wrist_yaw": 4,
+      "wrist_roll": 5,
+      "gripper": 6
+    },
+    "leader_joint_ranges_deg": {
+      "shoulder_pan": [
+        -150.0,
+        150.0
+      ],
+      "shoulder_lift": [
+        -1.0,
+        170.0
+      ],
+      "elbow_flex": [
+        -200.0,
+        1.0
+      ],
+      "wrist_flex": [
+        -80.0,
+        90.0
+      ],
+      "wrist_yaw": [
+        -90.0,
+        90.0
+      ],
+      "wrist_roll": [
+        -130.0,
+        130.0
+      ],
+      "gripper": [
+        0.0,
+        270.0
+      ]
+    },
+    "rs_follower_joint_directions": {
+      "shoulder_pan": 1.0,
+      "shoulder_lift": 1.0,
+      "elbow_flex": -1.0,
+      "wrist_flex": -1.0,
+      "wrist_yaw": -1.0,
+      "wrist_roll": 1.0,
+      "gripper": 6.0
+    }
+  },
+  "live_capture": {
+    "online_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "servos": {
+      "0": {
+        "sync_monitor": {
+          "angle_deg": 88.0999984741211,
+          "turn": 0,
+          "voltage_mv": 12080,
+          "current_ma": 30,
+          "power_mw": 362,
+          "temp_raw": 2022,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": 88.19999694824219,
+          "filtered_deg": 88.19999694824219,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": 88.0999984741211,
+          "filtered_deg": 88.0999984741211,
+          "reliable": true
+        }
+      },
+      "1": {
+        "sync_monitor": {
+          "angle_deg": -0.20000000298023224,
+          "turn": -1,
+          "voltage_mv": 12167,
+          "current_ma": 30,
+          "power_mw": 365,
+          "temp_raw": 2032,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": -0.20000000298023224,
+          "filtered_deg": -0.20000000298023224,
+          "reliable": false
+        },
+        "read_angle_single_turn": {
+          "raw_deg": -0.20000000298023224,
+          "filtered_deg": -0.20000000298023224,
+          "reliable": false
+        }
+      },
+      "2": {
+        "sync_monitor": {
+          "angle_deg": -5.300000190734863,
+          "turn": -1,
+          "voltage_mv": 12017,
+          "current_ma": 30,
+          "power_mw": 360,
+          "temp_raw": 1964,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": -5.300000190734863,
+          "filtered_deg": -5.300000190734863,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": -5.300000190734863,
+          "filtered_deg": -5.300000190734863,
+          "reliable": true
+        }
+      },
+      "3": {
+        "sync_monitor": {
+          "angle_deg": 6.800000190734863,
+          "turn": 0,
+          "voltage_mv": 12123,
+          "current_ma": 30,
+          "power_mw": 363,
+          "temp_raw": 1977,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": 6.800000190734863,
+          "filtered_deg": 6.800000190734863,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": 6.800000190734863,
+          "filtered_deg": 6.800000190734863,
+          "reliable": true
+        }
+      },
+      "4": {
+        "sync_monitor": {
+          "angle_deg": 5.800000190734863,
+          "turn": 0,
+          "voltage_mv": 12191,
+          "current_ma": 30,
+          "power_mw": 365,
+          "temp_raw": 2010,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": 5.800000190734863,
+          "filtered_deg": 5.800000190734863,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": 5.800000190734863,
+          "filtered_deg": 5.800000190734863,
+          "reliable": true
+        }
+      },
+      "5": {
+        "sync_monitor": {
+          "angle_deg": 1.399999976158142,
+          "turn": 0,
+          "voltage_mv": 11993,
+          "current_ma": 30,
+          "power_mw": 359,
+          "temp_raw": 1969,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": 1.2999999523162842,
+          "filtered_deg": 1.2999999523162842,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": 1.2999999523162842,
+          "filtered_deg": 1.2999999523162842,
+          "reliable": true
+        }
+      },
+      "6": {
+        "sync_monitor": {
+          "angle_deg": 1.7999999523162842,
+          "turn": 0,
+          "voltage_mv": 12138,
+          "current_ma": 30,
+          "power_mw": 364,
+          "temp_raw": 1973,
+          "status": 0,
+          "reliable": true
+        },
+        "read_angle_multi_turn": {
+          "raw_deg": 1.7999999523162842,
+          "filtered_deg": 1.7999999523162842,
+          "reliable": true
+        },
+        "read_angle_single_turn": {
+          "raw_deg": 1.7999999523162842,
+          "filtered_deg": 1.7999999523162842,
+          "reliable": true
+        }
+      }
+    },
+    "benchmark": {
+      "sync_monitor_20x_s": 0.0858,
+      "sync_monitor_hz": 233.0,
+      "read_raw_angle_10x_all_s": 0.1618,
+      "read_raw_angle_all_hz": 61.8
+    }
+  }
+}

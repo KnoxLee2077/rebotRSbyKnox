@@ -225,8 +225,16 @@ class _RobotIkSafetyChecker:
         self.lo = np.asarray(robot.model.lowerPositionLimit[:6], dtype=np.float64)
         self.hi = np.asarray(robot.model.upperPositionLimit[:6], dtype=np.float64)
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+        att_cfg = gcfg.get("attitude_select") or {}
+        ik_cfg = gcfg.get("ik_candidates") or {}
+        fht_raw = att_cfg.get("finger_half_thickness_m")
+        if fht_raw is None:
+            fht_raw = ik_cfg.get("finger_half_thickness_m")
         self.finger_pts = FingerGeom(
-            beyond_tcp_m=float(gcfg.get("fingertip_beyond_tcp_m", 0.036)),
+            half_span_m=float(gcfg.get("finger_half_span_m", 0.04) or 0.04),
+            beyond_tcp_m=float(gcfg.get("fingertip_beyond_tcp_m", 0.036) or 0.0),
+            finger_len_m=float(ik_cfg.get("finger_len_m", 0.042) or 0.042),
+            half_thickness_m=float(fht_raw) if fht_raw is not None else 0.008,
         ).points_local()
         self.housing_pts = _HOUSING_LOCAL.copy()
         self._planner: Any = None

@@ -1,0 +1,92 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>reBot Arm 102 → RS 3D 遥操数字孪生 · C++ 500Hz</title><style>/* __INLINE_STYLE__ */</style></head><body>
+<header>
+  <b>reBot Arm 102 → RS 3D 遥操数字孪生 · C++ 500Hz</b>
+  <span id="modeBadge" class="pill">--</span>
+  <span id="statePill" class="pill">--</span>
+  <span id="fpsPill" class="pill">--</span>
+  <span id="rtPill" class="pill">--</span>
+  <span class="muted">左键旋转 · 右键平移 · 滚轮缩放</span>
+</header>
+<main>
+  <section id="vpWrap">
+    <canvas id="glCanvas"></canvas>
+    <div class="cambar">
+      <button onclick="setView('oblique')">斜俯视</button>
+      <button onclick="setView('top')">顶视</button>
+      <button onclick="setView('side')">侧视</button>
+    </div>
+    <div id="banner"></div>
+    <div class="legend">白臂 = 主臂 reBot Arm 102 · 黑爪绿臂 = 从臂 RS · 青点 = 目标 TCP (+29mm) · 绿点 = C++ 实测 TCP · 橙环 = 指尖安全下界</div>
+  </section>
+  <aside>
+    <section class="card">
+      <h3>主臂控制与预设</h3>
+      <div class="row">
+        <button class="primary" onclick="ctl('align_ready')">对齐 Ready 接入</button>
+        <button onclick="ctl('start_demo')">▶ 自动演示</button>
+        <button onclick="ctl('stop_demo')">⏹ 停止演示</button>
+      </div>
+      <div class="row">
+        <button onclick="ctl('auto_align')">自动对齐 (A)</button>
+        <button onclick="ctl('go_ready')">回 Ready</button>
+        <button class="danger" onclick="ctl('estop')">急停</button>
+        <button onclick="ctl('clear_estop')">解除急停</button>
+      </div>
+      <div class="row">
+        <button class="warn" onclick="ctl('test_table_hit')">测试撞桌拦截</button>
+        <button class="warn" onclick="ctl('test_disconnect')">测试断线保位</button>
+        <button onclick="ctl('recover')">恢复主臂</button>
+      </div>
+      <div class="ctrl">
+        <label>J1 零位基准
+          <select id="j1ZeroSel" onchange="ctl('set_params',{j1_zero_mode:this.value})">
+            <option value="rest">rest +86.3° (当前标定)</option>
+            <option value="table">table 0.0° (面向工作台预览)</option>
+          </select>
+        </label>
+      </div>
+      <div class="ctrl">
+        <label>vel_scale <b id="velLab">0.35</b></label>
+        <input id="velRng" type="range" min="0.20" max="0.80" step="0.05" value="0.35"
+          oninput="document.getElementById('velLab').textContent=parseFloat(this.value).toFixed(2)"
+          onchange="ctl('set_params',{vel_scale:parseFloat(this.value)})">
+      </div>
+      <div class="ctrl">
+        <label>min_chunk_duration_s <b id="durLab">0.24 s</b></label>
+        <input id="durRng" type="range" min="0.10" max="0.30" step="0.02" value="0.24"
+          oninput="document.getElementById('durLab').textContent=parseFloat(this.value).toFixed(2)+' s'"
+          onchange="ctl('set_params',{min_chunk_duration_s:parseFloat(this.value)})">
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>虚拟主臂 reBot Arm 102 (7 轴)</h3>
+      <div class="jrow"><div class="jrow-hdr"><span>J1 (ID0)</span><b id="jval_0">--</b></div><input id="jslider_0" type="range" min="-116" max="123" step="0.5" value="3.6" oninput="onSliderInput(0,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>J2 (ID1)</span><b id="jval_1">--</b></div><input id="jslider_1" type="range" min="-30" max="120" step="0.5" value="0" oninput="onSliderInput(1,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>J3 (ID2)</span><b id="jval_2">--</b></div><input id="jslider_2" type="range" min="-120" max="30" step="0.5" value="0" oninput="onSliderInput(2,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>J4 (ID3)</span><b id="jval_3">--</b></div><input id="jslider_3" type="range" min="-88" max="88" step="0.5" value="0" oninput="onSliderInput(3,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>J5 (ID4 · dir=-1)</span><b id="jval_4">--</b></div><input id="jslider_4" type="range" min="-88" max="88" step="0.5" value="0" oninput="onSliderInput(4,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>J6 (ID5)</span><b id="jval_5">--</b></div><input id="jslider_5" type="range" min="-118" max="121" step="0.5" value="0" oninput="onSliderInput(5,this.value)"></div>
+      <div class="jrow"><div class="jrow-hdr"><span>Trigger 扳机 (ID6)</span><b id="jval_6">--</b></div><input id="jslider_6" type="range" min="0" max="54" step="0.5" value="0.1" oninput="onSliderInput(6,this.value)"></div>
+    </section>
+
+    <section class="card">
+      <h3>C++ 500 Hz 底层与柔性夹爪遥测</h3>
+      <div class="kv">
+        <span>URDF links / visual STL</span><b id="urdfVal">加载中…</b>
+        <span>渲染三角形</span><b id="triVal">--</b>
+        <span>C++ ticks / overruns / GIL</span><b id="rtStatsVal">--</b>
+        <span>C++ swaps (成功 / 错失)</span><b id="swapsVal">--</b>
+        <span>五次规划 / 整段校验</span><b id="planMsVal">--</b>
+        <span>最大跟随误差</span><b id="errVal">--</b>
+        <span>TCP XYZ / 倾角</span><b id="tcpVal">--</b>
+        <span>C++ RNEA 重力矩 (N·m)</span><b id="tauVal">--</b>
+        <span>柔性夹爪开度 &amp; 限矩</span><b id="gripVal">--</b>
+        <span>状态原因 / 拦截</span><b id="reasonVal">--</b>
+      </div>
+    </section>
+  </aside>
+</main>
+<script>// __INLINE_URDF_ROBOT__</script>
+<script>// __INLINE_SCRIPT__</script>
+</body></html>

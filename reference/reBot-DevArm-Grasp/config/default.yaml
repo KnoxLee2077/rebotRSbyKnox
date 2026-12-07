@@ -177,7 +177,7 @@ robot:
       angle_open: 5.408
       counterclockwise: false
       tau_max: 1.5
-      close_torque: 1.5
+      close_torque: 1.0          # 2026-12-07 Fin-Ray 柔性指：1.5 -> 1.0 N·m，减轻软指过压弯折与保持段回弹
       # 2026-11-26 闭爪提速：0.5 -> 0.22 降低空行程粘滞阻尼（2.72 -> ~6.2 rad/s，
       # 4.69->1.6 rad 行程 1.24-1.37s -> ~0.58-0.65s）；vel=0 静态捏力仍受 close_torque=1.5 / tau_max=1.5 锁死，null/省略=0.5。
       kd_close: 0.22
@@ -300,8 +300,8 @@ grasp_pipeline:
     # If composed grasp z is well above the table, descend to this height.
     table_z_m: 0.00
     # Half the open fingertip spacing; raises z when the gripper is rolled. 0 = off.
-    # 5.30 rad real open span (~86 mm) measured 2026-12-01.
-    finger_half_span_m: 0.043
+    # 5.30 rad real open span (~91 mm Fin-Ray measured 2026-12-07).
+    finger_half_span_m: 0.045
     # --- far-range accuracy (GRASP_FAR_ACCURACY_SWE T1/T2), legacy defaults ---
     # camera_ray | top_down | fixed_pitch | steepest: top_down descends
     # vertically, fixed_pitch keeps ready_pose pitch (or fixed_pitch_rad)
@@ -400,7 +400,7 @@ grasp_pipeline:
                                   # 2026-11-22 --side 任务书 T1：60 -> 55，
                                   # 与 param_sweep 新下限 t55 对齐
       ik_margin_deg: 10.0           # 候选 IK 的关节限位余量（度）
-      finger_half_thickness_m: 0.008 # 手指半厚（沿 tool-z），未实测 -> null 时
+      finger_half_thickness_m: 0.008 # 手指半厚（沿 tool-z），2026-12-07 Fin-Ray 指尖半厚 7.16 mm（0°~75° 由指尖主导最低点，0.008 保守包络）
                                    # scored 只允许 top 族新来源候选（steepest 现状族除外）
       servo_non_top: false          # true 才允许非 top 姿态跑视觉伺服/wrap
       post_grasp_lift: true         # 非 top 抓后先直上抬再回 ready
@@ -442,17 +442,18 @@ grasp_pipeline:
         fallback_heading_offset_deg: [-15.0, 15.0, 15.0] # short 无解时 ±15° 兜底
         open_axes: [short, long]
         try_inward: false
-        pregrasp_offset_m: 0.062
-        forward_push_m: 0.012
+        pregrasp_offset_m: 0.080
+        forward_push_m: 0.0
         # 2026-11-23 Phase-3 T4：保守前脸净空自适应退刀（灰度）。null = 固定
         # pregrasp_offset_m(0.062) 与现行逐位一致；Step 1/2 真机验证后改
         # 0.010 一键开启。c_front=10mm 锚定 + 硬夹 [offset_min, 0.062]，
         # 14 把真机日志回放：缩短组最小前脸净空 +10.0mm（>6mm 门禁），
         # short 长条组保持 0.062 不变（62mm 下净空仅 +1.8~+5.9mm）。
         # 2026-11-23 Phase-3B T1：0.010 灰度开启；改回 null 一键回退固定 62mm。
-        pregrasp_front_clear_m: 0.010   # Step 3 灰度开关（null=关闭/固定62mm）
-        pregrasp_offset_min_m: 0.048    # 自适应退刀硬下限 48mm（严禁低于 48mm）
-        pregrasp_high_block_min_m: 0.052 # 高块（高度>0.050m）退刀下限 52mm
+        # 2026-12-07 Fin-Ray 柔性指（+28.6 mm 前伸）：同步放宽退刀区间至 [0.062, 0.080]，high_block_min=0.066，forward_push=0.0（指腹已在 TCP 前方）。
+        pregrasp_front_clear_m: 0.010   # Step 3 灰度开关（null=关闭/固定80mm）
+        pregrasp_offset_min_m: 0.062    # 自适应退刀硬下限 62mm（适配 Fin-Ray +28.6mm 前伸）
+        pregrasp_high_block_min_m: 0.066 # 高块（高度>0.050m）退刀下限 66mm
       weights:                      # scored 缺省 = 纯最小倾角（复现 legacy 选择）
         tilt_pref: 1.0              #   正值偏竖直：tilt_deg/90，越小越好
         wrist_twist: 0.0            #   J4/J5/J6 相对 seed 的扭转量 /(3π)
@@ -517,8 +518,8 @@ grasp_pipeline:
           radial_align: -0.25
     # Fingertip extension along +tool_x beyond the gripper_end TCP; raises the
     # z floor so the LOWEST fingertip stays above the table while tilted.
-    # 这个值由操作员实测后填入，填入之前，规划和检查都假设指尖就在 TCP 上。
-    fingertip_beyond_tcp_m: 0.005
+    # 2026-12-07 Fin-Ray 柔性指 CAD（Soft_Gripper_Finger.step + Soft_Gripper_Mount.step）精确值 +28.58 mm，与深度图/撞桌波形吻合。
+    fingertip_beyond_tcp_m: 0.029
     # H2 per-frame table-plane correction (default off): RANSAC the table in
     # the depth frame, rotate T_cam2base about the camera optical centre so
     # the plane normal becomes +Z, then shift z so the table sits at
@@ -595,7 +596,7 @@ grasp_pipeline:
       j1_aim_min_delta_deg: 20.0     # |q1_aim - q1_now| < 20.0° 免转直用当前帧（2026-12-01：放宽使中小偏角直接由 6 轴 C++ planPhaseSyncPtp 齐发过去，仅 >=20° 大边缘保底先转 J1 对准；改回 7.5 即可回退）
       j1_aim_settle_s: 0.12          # J1 转到位后滑窗停稳下限 s（复用 _wait_arm_still 80ms <=0.12deg）
       direct_front_clear_m: 0.020    # Step 3 一步落点指尖距进刀前表面最小水平净空 20mm
-      direct_land_max_m: 0.076       # Step 3 安全预抓位 TCP 退刀硬上限 76mm
+      direct_land_max_m: 0.092       # Step 3 安全预抓位 TCP 退刀硬上限 92mm（2026-12-07 适配 Fin-Ray +28.6mm 前伸）
       # 20261124-04 T5 (Muse #2/#3): 三枚独立灰度开关（仅在
       # side_mode="j1_aim_direct" 下生效，reobserve 默认主链 100% 逐位不变）：
       direct_s6_advance: false           # false=S6 纯 2D 居中、S7 从 pre6d_land 一杆直推；true=S6 混入 +tool_x 前移（旧行为）
@@ -675,7 +676,7 @@ grasp_pipeline:
       move_duration_s: 0.25
       offset_source: hand_eye
       ref_px: null            # [u, v]，取自一次 --stop 居中成功的最后一帧 servo/iter_N 物体中心
-      finger_gap_px: [[491, 525], [857, 532]]    # [[u1, v1], [u2, v2]]，夹爪实开 5.30 rad 实测两指内侧尖端像素（中线 u_mid=674.0px）
+      finger_gap_px: [[491, 425], [847, 425]]    # [[u1, v1], [u2, v2]]，2026-12-07 Fin-Ray 夹爪实开 5.30 rad 五帧实测两指内侧尖端中位像素（1280x720，中线 u_mid=669.0px）
       wrap_margin_px: 4
       tip_level_tol_m: null   # 两指尖高低差容差 (m)，null 时跳过该项检查（可先试 0.005）
       min_overlap_m: null     # 指尖至少低于物体顶面多少 (m)，null 时跳过该项检查（可先试 0.010）
@@ -704,7 +705,7 @@ grasp_pipeline:
       stop_time_s: 0.4            # Esc: speed ramps to zero over this time
       max_finger_raise_m: 0.015   # reject template if the finger floor needs more
       pregrasp_top_clearance_m: 0.008  # vertical pregrasp may shorten, tips stay this far above block top
-      finger_len_m: 0.042         # gripper_end -> finger base (URDF)
+      finger_len_m: 0.088         # Soft_Gripper_Finger CAD 全长 87.49 mm（2026-12-07）
       finger_half_thickness_m: 0.008  # finger half-width along tool-z (measured;
                                        # was UNMEASURED 0.010 placeholder — now
                                        # matches attitude_select's measured 0.008)
@@ -945,8 +946,8 @@ pick_and_place:
     min_depth_m: 0.22                # 近距爪/手持物自遮挡硬剔除
     max_depth_m: 0.65
     self_occlusion_depth_m: 0.32
-    self_occlusion_center_px_720: [687.0, 532.0]
-    self_occlusion_half_xy_px_720: [115.0, 90.0]
+    self_occlusion_center_px_720: [670.0, 540.0]
+    self_occlusion_half_xy_px_720: [125.0, 110.0]
     observe_target_v_range_px_720: [300.0, 400.0]
     min_center_held_v_sep_px: 150.0
     observe_distance_range_m: [0.38, 0.45]
@@ -1006,6 +1007,9 @@ pick_and_place:
     enabled: false
     hover_above_rim_m: 0.080         # 使杯口落在近口腕相机 z_cam > 0.24 m 且 x_tcp > 0.065 m，双隔离手内抠点
     min_radial_clearance_m: 0.001    # 放宽长条木块对角半径软余量（仅作诊断与微调参考，软门禁警告放行）
+    finger_box_x_range_m: [-0.065, 0.032]  # 2026-12-07 Fin-Ray 指体 TCP-X 剔除范围（X_tcp=[-58.9,+28.6] mm + Mount）
+    finger_pad_thickness_m: 0.028          # Fin-Ray 单指宽度剔除厚度 (m)
+    finger_z_half_m: 0.017                 # Mount 半厚 16.75 mm / 指根半厚 14.25 mm
 
 # VLM 抓取策略顾问（20261128-02；utils/grasp_vlm_advisor.py）。默认关闭，
 # 仅显式传入 --vlm 时激活；未传 --vlm 时全流程与打分逐位不变。
@@ -1182,8 +1186,8 @@ teleop:
   joint_margin_deg: 5.0
   self_collision_check_hz: 10.0
   j1_min_active_vel_rad_s: 0.25
-  gripper_move_tau_limit_nm: 1.50
-  gripper_hold_tau_limit_nm: 0.80
+  gripper_move_tau_limit_nm: 1.00
+  gripper_hold_tau_limit_nm: 0.70
   gripper_kp: 4.0
   gripper_kd: 0.20
   gripper_hold_err_rad: 0.15

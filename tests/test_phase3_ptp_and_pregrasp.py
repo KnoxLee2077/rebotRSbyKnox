@@ -365,9 +365,9 @@ class AdaptivePregraspReplayTests(unittest.TestCase):
 # -- Phase-3B T1: yaml gray value + top_rect_m dimension source -----------
 
 class ParamSweepYamlTests(unittest.TestCase):
-    """The shipped default.yaml must carry the Phase-3B gray rollout:
-    pregrasp_front_clear_m 0.010 with the 0.048 hard floor and the
-    0.052 high-block floor preserved."""
+    """The shipped default.yaml must carry the Phase-3B gray rollout adapted
+    for the Fin-Ray soft gripper (2026-12-07): pregrasp_front_clear_m 0.010
+    with Fin-Ray retraction bounds [0.062, 0.080] and high-block floor 0.066."""
 
     @classmethod
     def setUpClass(cls):
@@ -378,9 +378,10 @@ class ParamSweepYamlTests(unittest.TestCase):
         ps = ((self.cfg.get("grasp_pipeline") or {}).get("grasp") or {}
               ).get("attitude_select", {}).get("param_sweep") or {}
         self.assertAlmostEqual(float(ps["pregrasp_front_clear_m"]), 0.010)
-        self.assertAlmostEqual(float(ps["pregrasp_offset_min_m"]), 0.048)
-        self.assertAlmostEqual(float(ps["pregrasp_high_block_min_m"]), 0.052)
-        self.assertAlmostEqual(float(ps["pregrasp_offset_m"]), 0.062)
+        self.assertAlmostEqual(float(ps["pregrasp_offset_min_m"]), 0.062)
+        self.assertAlmostEqual(float(ps["pregrasp_high_block_min_m"]), 0.066)
+        self.assertAlmostEqual(float(ps["pregrasp_offset_m"]), 0.080)
+        self.assertAlmostEqual(float(ps["forward_push_m"]), 0.0)
 
 
 def _param_ctx(grasp, block_frame, max_open_m=0.090):

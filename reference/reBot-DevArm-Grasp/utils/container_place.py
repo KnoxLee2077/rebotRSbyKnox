@@ -898,6 +898,8 @@ def build_container_drop_poses(
     target_tilt_deg: float = 20.0,
     ik_check: Any = None,
     q_seed: Optional[np.ndarray] = None,
+    fingertip_beyond_tcp_m: float = 0.005,
+    finger_half_thickness_m: float = 0.008,
 ) -> ContainerDropPlan:
     """Build hover/release/exit poses with both block-bottom and gripper constraints.
 
@@ -908,6 +910,16 @@ def build_container_drop_poses(
     """
     if not math.isfinite(float(target_tilt_deg)):
         raise ValueError("target_tilt_deg must be finite")
+    if (isinstance(fingertip_beyond_tcp_m, (bool, np.bool_))
+            or not isinstance(fingertip_beyond_tcp_m, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(fingertip_beyond_tcp_m))
+            or float(fingertip_beyond_tcp_m) < 0.0):
+        raise ValueError(f"fingertip_beyond_tcp_m must be finite >= 0, got {fingertip_beyond_tcp_m!r}")
+    if (isinstance(finger_half_thickness_m, (bool, np.bool_))
+            or not isinstance(finger_half_thickness_m, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(finger_half_thickness_m))
+            or float(finger_half_thickness_m) < 0.0):
+        raise ValueError(f"finger_half_thickness_m must be finite >= 0, got {finger_half_thickness_m!r}")
     if not (float(cfg.place_tilt_range_deg[0]) <= float(target_tilt_deg) <= float(cfg.place_tilt_range_deg[1])):
         raise ValueError(
             f"target_tilt_deg must lie inside place_tilt_range_deg "
@@ -939,7 +951,11 @@ def build_container_drop_poses(
         low = float(np.percentile(z_rel, float(cfg.block_low_percentile)))
         block_drop = max(0.0, -low)
         z_from_block = float(rim_est.z_rim_m) + block_drop + float(cfg.block_bottom_above_rim_m)
-        tip_drop = float(fingertip_floor_drop_m(R, fingertip_beyond_tcp_m=0.005, finger_half_thickness_m=0.008))
+        tip_drop = float(fingertip_floor_drop_m(
+            R,
+            fingertip_beyond_tcp_m=float(fingertip_beyond_tcp_m),
+            finger_half_thickness_m=float(finger_half_thickness_m),
+        ))
         palm_drop = float(palm_housing_floor_drop_m(R))
         z_from_gripper = float(rim_est.z_rim_m) + max(tip_drop, palm_drop) + float(cfg.min_tip_clear_m)
         z_release = max(z_from_block, z_from_gripper)

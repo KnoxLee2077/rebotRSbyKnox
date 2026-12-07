@@ -571,20 +571,12 @@ def check_ik_templates_j1(
 # G2/G3: re-observation pose + association helpers
 # ---------------------------------------------------------------------------
 
-def observe_pose_for(
+def _observe_mat4(
     target_base: np.ndarray,
     cam_dist_m: float,
     T_hand_eye: np.ndarray,
-) -> tuple[float, ...]:
-    """TCP 6d pose that puts the camera optical axis through `target_base`
-    with the camera `cam_dist_m` directly above it (G2).
-
-    The camera sits ~11cm off the TCP and its axis is ~31.5 deg off tool-x,
-    so the TCP pose is solved via T_tcp = T_cam_desired @ inv(T_hand_eye).
-    Chooses the camera in-plane azimuth from `T_hand_eye` so the resulting
-    tool-x XY projection aligns with the arm's outward radial direction
-    (keeping the wrist untwisted instead of hitting J4/J6 limits).
-    """
+) -> np.ndarray:
+    """Return desired TCP 4x4 matrix that places the optical axis through ``target_base``."""
     p = np.asarray(target_base, dtype=np.float64)
     T_he = np.asarray(T_hand_eye, dtype=np.float64)
     az = math.atan2(float(p[1]), float(p[0]))
@@ -605,8 +597,73 @@ def observe_pose_for(
     T_cam = np.eye(4)
     T_cam[:3, :3] = np.column_stack([cam_x, cam_y, cam_z])
     T_cam[:3, 3] = p + np.array([0.0, 0.0, float(cam_dist_m)])
-    T_tcp = T_cam @ np.linalg.inv(T_he)
-    return mat4_to_pose6d(T_tcp)
+    return T_cam @ np.linalg.inv(T_he)
+
+
+def observe_pose_for(
+    target_base: np.ndarray,
+    cam_dist_m: float,
+    T_hand_eye: np.ndarray,
+) -> tuple[float, ...]:
+    """TCP 6d pose that puts the camera optical axis through `target_base`
+    with the camera `cam_dist_m` directly above it (G2).
+
+    The camera sits ~11cm off the TCP and its axis is ~31.5 deg off tool-x,
+    so the TCP pose is solved via T_tcp = T_cam_desired @ inv(T_hand_eye).
+    Chooses the camera in-plane azimuth from `T_hand_eye` so the resulting
+    tool-x XY projection aligns with the arm's outward radial direction
+    (keeping the wrist untwisted instead of hitting J4/J6 limits).
+    """
+    return mat4_to_pose6d(_observe_mat4(target_base, cam_dist_m, T_hand_eye))
+
+
+def _side_observe_mat4(
+    target_base: np.ndarray,
+    cam_dist_m: float,
+    T_hand_eye: np.ndarray,
+    tilt_from_vertical_deg: float = 35.0,
+    *,
+    approach_azimuth_rad: Optional[float] = None,
+    azimuth_blend: float = 0.5,
+    max_azimuth_offset_deg: float = 35.0,
+) -> np.ndarray:
+    """Return desired TCP 4x4 matrix for tilted --side / optical-axis observation."""
+    p = np.asarray(target_base, dtype=np.float64)
+    T_he = np.asarray(T_hand_eye, dtype=np.float64)
+    tilt = math.radians(float(tilt_from_vertical_deg))
+    ox, oy = float(p[0]), float(p[1])
+    az_radial = math.atan2(oy, ox) if math.hypot(ox, oy) >= 1e-6 else 0.0
+    if approach_azimuth_rad is None \
+            or not math.isfinite(float(approach_azimuth_rad)) \
+            or float(azimuth_blend) <= 0.0:
+        az = az_radial
+    else:
+        blend = min(max(float(azimuth_blend), 0.0), 1.0)
+        lim = math.radians(max(float(max_azimuth_offset_deg), 0.0))
+        delta = float(np.clip(
+            _ang_diff(float(approach_azimuth_rad), az_radial) * blend,
+            -lim, +lim))
+        az = az_radial + delta
+    ca, sa = math.cos(az), math.sin(az)
+
+    cam_z = np.array([math.sin(tilt) * ca, math.sin(tilt) * sa, -math.cos(tilt)])
+    cam_pos = p - cam_z * float(cam_dist_m)
+
+    cam_x = np.cross(np.array([0.0, 0.0, 1.0]), cam_z)
+    nx = float(np.linalg.norm(cam_x))
+    if nx < 1e-9:
+        return _observe_mat4(p, float(cam_dist_m), T_he)
+    cam_x /= nx
+    cam_y = np.cross(cam_z, cam_x)
+
+    theta = math.atan2(float(T_he[0, 0]), float(T_he[0, 1]))
+    ct, st = math.cos(theta), math.sin(theta)
+    cam_x, cam_y = ct * cam_x + st * cam_y, -st * cam_x + ct * cam_y
+
+    T_cam = np.eye(4)
+    T_cam[:3, :3] = np.column_stack([cam_x, cam_y, cam_z])
+    T_cam[:3, 3] = cam_pos
+    return T_cam @ np.linalg.inv(T_he)
 
 
 def side_observe_pose_for(
@@ -649,42 +706,12 @@ def side_observe_pose_for(
     same "tool_x XY tangent-free" alignment observe_pose_for uses, which
     reduces to its exact frame at tilt=0.
     """
-    p = np.asarray(target_base, dtype=np.float64)
-    T_he = np.asarray(T_hand_eye, dtype=np.float64)
-    tilt = math.radians(float(tilt_from_vertical_deg))
-    ox, oy = float(p[0]), float(p[1])
-    az_radial = math.atan2(oy, ox) if math.hypot(ox, oy) >= 1e-6 else 0.0
-    if approach_azimuth_rad is None \
-            or not math.isfinite(float(approach_azimuth_rad)) \
-            or float(azimuth_blend) <= 0.0:
-        az = az_radial
-    else:
-        blend = min(max(float(azimuth_blend), 0.0), 1.0)
-        lim = math.radians(max(float(max_azimuth_offset_deg), 0.0))
-        delta = float(np.clip(
-            _ang_diff(float(approach_azimuth_rad), az_radial) * blend,
-            -lim, +lim))
-        az = az_radial + delta
-    ca, sa = math.cos(az), math.sin(az)
-
-    cam_z = np.array([math.sin(tilt) * ca, math.sin(tilt) * sa, -math.cos(tilt)])
-    cam_pos = p - cam_z * float(cam_dist_m)
-
-    cam_x = np.cross(np.array([0.0, 0.0, 1.0]), cam_z)
-    nx = float(np.linalg.norm(cam_x))
-    if nx < 1e-9:
-        return observe_pose_for(p, float(cam_dist_m), T_he)
-    cam_x /= nx
-    cam_y = np.cross(cam_z, cam_x)
-
-    theta = math.atan2(float(T_he[0, 0]), float(T_he[0, 1]))
-    ct, st = math.cos(theta), math.sin(theta)
-    cam_x, cam_y = ct * cam_x + st * cam_y, -st * cam_x + ct * cam_y
-
-    T_cam = np.eye(4)
-    T_cam[:3, :3] = np.column_stack([cam_x, cam_y, cam_z])
-    T_cam[:3, 3] = cam_pos
-    return mat4_to_pose6d(T_cam @ np.linalg.inv(T_he))
+    return mat4_to_pose6d(_side_observe_mat4(
+        target_base, cam_dist_m, T_hand_eye, tilt_from_vertical_deg,
+        approach_azimuth_rad=approach_azimuth_rad,
+        azimuth_blend=azimuth_blend,
+        max_azimuth_offset_deg=max_azimuth_offset_deg,
+    ))
 
 
 def predict_pixel(point_base: np.ndarray, T_cam2base: np.ndarray, K: np.ndarray) -> Optional[tuple[float, float]]:
@@ -1562,3 +1589,139 @@ def plan_standard_handoff_pose(
                 "table_z_m": float(table_z_m),
             }
     return None, None, {"ok": False, "reason": last_reason, "p_handoff": p_handoff.tolist()}
+
+
+def plan_optical_axis_retreat_pose(
+    seed_q: Sequence[float],
+    *,
+    cpp_planner: Any,
+    T_hand_eye: np.ndarray,
+    fk_tcp_fn: Any = None,
+    target_base: Optional[Sequence[float]] = None,
+    retreat_obs_dist_m: float = 0.30,
+    table_z_m: float = 0.0,
+    tilt_candidates_deg: Sequence[float] = (35.0, 25.0, 15.0, 0.0),
+    finger_pts: Optional[np.ndarray] = None,
+    housing_pts: Optional[np.ndarray] = None,
+    joint_margin_deg: float = 8.0,
+    min_sv: float = 0.025,
+    floor_extra_margin_m: float = 0.04,
+    camera_min_z_m: float = 0.08,
+    corridor_check_fn: Any = None,
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray], dict[str, Any]]:
+    """Solve an optical-axis partial-retreat pose at ``retreat_obs_dist_m``.
+
+    Explicitly locks ``azimuth_blend=0.0`` inside ``_side_observe_mat4`` so the
+    6-DoF wrist stays in the radial plane and never triggers J5/J6 twisting.
+    """
+    seed = np.asarray(seed_q, dtype=np.float64).reshape(-1)
+    if seed.shape != (6,) or not np.all(np.isfinite(seed)):
+        return None, None, {"ok": False, "reason": "invalid_seed_q"}
+    T_he = np.asarray(T_hand_eye, dtype=np.float64)
+    if T_he.shape != (4, 4) or not np.all(np.isfinite(T_he)):
+        return None, None, {"ok": False, "reason": "invalid_T_hand_eye"}
+    d_obs = float(retreat_obs_dist_m)
+    if not math.isfinite(d_obs) or not (0.15 <= d_obs <= 0.80):
+        return None, None, {"ok": False, "reason": "invalid_retreat_obs_dist_m"}
+    if not math.isfinite(float(table_z_m)):
+        return None, None, {"ok": False, "reason": "invalid_table_z_m"}
+    if cpp_planner is None:
+        return None, None, {"ok": False, "reason": "no_cpp_planner"}
+
+    if target_base is None:
+        fk = fk_tcp_fn if callable(fk_tcp_fn) else getattr(cpp_planner, "fk_tcp", None)
+        if not callable(fk):
+            return None, None, {"ok": False, "reason": "no_fk_tcp"}
+        T_tcp = np.asarray(fk(seed), dtype=np.float64)
+        if T_tcp.shape != (4, 4) or not np.all(np.isfinite(T_tcp)):
+            return None, None, {"ok": False, "reason": "invalid_fk_tcp"}
+        T_cam = T_tcp @ T_he
+        cam_z = T_cam[:3, 2]
+        if float(cam_z[2]) < -0.10:
+            t_hit = float(np.clip((float(table_z_m) - float(T_cam[2, 3])) / float(cam_z[2]), 0.08, 0.65))
+            anchor = T_cam[:3, 3] + t_hit * cam_z
+            anchor = np.array([float(anchor[0]), float(anchor[1]), float(table_z_m)], dtype=np.float64)
+        else:
+            anchor = np.array([float(T_tcp[0, 3]), float(T_tcp[1, 3]), float(table_z_m)], dtype=np.float64)
+        r_xy = math.hypot(float(anchor[0]), float(anchor[1]))
+        if r_xy < 1e-6:
+            return None, None, {"ok": False, "reason": "degenerate_anchor_xy"}
+        r_clamped = float(np.clip(r_xy, 0.15, 0.60))
+        if abs(r_clamped - r_xy) > 1e-9:
+            scale = r_clamped / r_xy
+            anchor[0] *= scale
+            anchor[1] *= scale
+    else:
+        anchor = np.asarray(target_base, dtype=np.float64).reshape(-1)
+        if anchor.shape != (3,) or not np.all(np.isfinite(anchor)):
+            return None, None, {"ok": False, "reason": "invalid_target_base"}
+        r_xy = math.hypot(float(anchor[0]), float(anchor[1]))
+        if not (0.12 <= r_xy <= 0.65):
+            return None, None, {"ok": False, "reason": f"reach_out_of_range({r_xy:.3f}m)"}
+
+    az = math.atan2(float(anchor[1]), float(anchor[0]))
+    margin_rad = math.radians(float(joint_margin_deg))
+    radial_seed = np.array([az, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    seeds = [seed, radial_seed]
+    table_plane = ("plane", np.array([0.0, 0.0, -1.0], dtype=np.float64), float(table_z_m))
+    last_reason = "no_ik"
+
+    for tdeg in tilt_candidates_deg:
+        tf = float(tdeg)
+        T_cand = _side_observe_mat4(
+            anchor,
+            d_obs,
+            T_he,
+            tilt_from_vertical_deg=tf,
+            approach_azimuth_rad=None,
+            azimuth_blend=0.0,
+        )
+        for s in seeds:
+            q_raw, reason = cpp_planner.solve_ik_checked(T_cand, s, margin_rad)
+            if q_raw is None:
+                last_reason = str(reason or "no_ik")
+                continue
+            q_sol = np.asarray(q_raw, dtype=np.float64).reshape(6)
+            if hasattr(cpp_planner, "margin_deg") and float(cpp_planner.margin_deg(q_sol)) < float(joint_margin_deg) - 1e-3:
+                last_reason = "joint_margin"
+                continue
+            if hasattr(cpp_planner, "task_sv_min") and float(cpp_planner.task_sv_min(q_sol)) < float(min_sv):
+                last_reason = "singular_sv"
+                continue
+            if finger_pts is not None and housing_pts is not None and hasattr(cpp_planner, "check_points_batch"):
+                qs = np.vstack([seed, 0.5 * (seed + q_sol), q_sol])
+                clr = np.asarray(
+                    cpp_planner.check_points_batch(
+                        qs, finger_pts, housing_pts, ("link5", "link6"), T_he, table_plane,
+                    ),
+                    dtype=np.float64,
+                )
+                fmin = float(clr[:, 0].min())
+                bmin = float(clr[:, 1].min())
+                cmin = float(clr[:, 2].min()) if clr.shape[1] >= 3 else math.inf
+                if fmin < float(floor_extra_margin_m) * 0.5:
+                    last_reason = f"finger_clr({fmin * 1000:.0f}mm)"
+                    continue
+                if bmin < float(floor_extra_margin_m) * 0.5:
+                    last_reason = f"body_clr({bmin * 1000:.0f}mm)"
+                    continue
+                if math.isfinite(cmin) and cmin < float(camera_min_z_m) * 0.5:
+                    last_reason = f"cam_clr({cmin * 1000:.0f}mm)"
+                    continue
+            if corridor_check_fn is not None:
+                try:
+                    if not bool(corridor_check_fn(seed, q_sol)):
+                        last_reason = "corridor_blocked"
+                        continue
+                except Exception as exc:
+                    last_reason = f"corridor_error:{exc}"
+                    continue
+            return T_cand, q_sol, {
+                "ok": True,
+                "tilt_deg": tf,
+                "retreat_obs_dist_m": d_obs,
+                "anchor_base": anchor.tolist(),
+                "table_z_m": float(table_z_m),
+                "azimuth_blend": 0.0,
+            }
+    return None, None, {"ok": False, "reason": last_reason, "anchor_base": anchor.tolist()}

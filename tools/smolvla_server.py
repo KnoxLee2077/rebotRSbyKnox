@@ -121,21 +121,33 @@ def _read_config_json(path_or_id: str | Path, *, hf_cache: Optional[str] = None)
 class MockSmolVlaPolicy:
     """Deterministic 7-D mock used by --selftest and offline protocol tests."""
 
-    def __init__(self, chunk_size: int = 8, action_dim: int = 7, state_dim: int = 7) -> None:
+    def __init__(
+        self,
+        chunk_size: int = 8,
+        action_dim: int = 7,
+        state_dim: int = 7,
+        policy_type: str = "smolvla",
+    ) -> None:
+        if policy_type not in ("smolvla", "act"):
+            raise ValueError(f"unsupported mock policy_type: {policy_type!r}")
         self.chunk_size = int(chunk_size)
         self.action_dim = int(action_dim)
         self.state_dim = int(state_dim)
-        self.config = SimpleNamespace(
-            input_features={
+        self.policy_type = str(policy_type)
+        cfg_kwargs: dict[str, Any] = {
+            "type": self.policy_type,
+            "input_features": {
                 "observation.state": {"type": "STATE", "shape": [self.state_dim]},
                 "observation.images.wrist": {"type": "VISUAL", "shape": [3, 240, 320]},
                 "observation.images.global": {"type": "VISUAL", "shape": [3, 240, 320]},
             },
-            output_features={"action": {"type": "ACTION", "shape": [self.action_dim]}},
-            image_features={},
-            num_steps=5,
-            empty_cameras=0,
-        )
+            "output_features": {"action": {"type": "ACTION", "shape": [self.action_dim]}},
+            "image_features": {},
+            "empty_cameras": 0,
+        }
+        if self.policy_type == "smolvla":
+            cfg_kwargs["num_steps"] = 5
+        self.config = SimpleNamespace(**cfg_kwargs)
         self.config.image_features = {
             "observation.images.wrist": self.config.input_features["observation.images.wrist"],
             "observation.images.global": self.config.input_features["observation.images.global"],
@@ -171,7 +183,17 @@ class SmolVlaService:
         allow_base_smoke: bool = False,
         allow_online: bool = False,
         hf_cache: Optional[str] = None,
+        policy_type: str = "smolvla",
+        mock_chunk_size: int = 8,
     ) -> None:
+        ptype = str(policy_type or "smolvla").strip().lower()
+        if ptype not in ("smolvla", "act"):
+            raise ValueError(f"unsupported --policy-type: {policy_type!r}; expected smolvla|act")
+        if ptype == "act" and num_steps is not None:
+            raise ValueError("--num-steps is not supported for --policy-type act")
+        if ptype == "act" and bool(allow_base_smoke):
+            raise ValueError("--allow-base-smoke is only valid for --policy-type smolvla")
+        self.policy_type = ptype
         self.allow_base_smoke = bool(allow_base_smoke)
         self.allow_online = bool(allow_online)
         self.mock_policy = bool(mock_policy)
@@ -186,13 +208,14 @@ class SmolVlaService:
         self._infer_times: list[float] = []
         self.contract: dict[str, Any] = {}
         if self.mock_policy:
-            self.resolved = {"path": "mock://smolvla", "kind": "mock", "contract_path": None}
-            self.policy = MockSmolVlaPolicy()
+            self.resolved = {"path": f"mock://{self.policy_type}", "kind": "mock", "contract_path": None}
+            self.policy = MockSmolVlaPolicy(chunk_size=int(mock_chunk_size), policy_type=self.policy_type)
             self.config_raw = {
+                "type": self.policy_type,
                 "input_features": _jsonable_features(self.policy.config.input_features),
                 "output_features": _jsonable_features(self.policy.config.output_features),
                 "chunk_size": self.policy.chunk_size,
-                "num_steps": 5,
+                "num_steps": (5 if self.policy_type == "smolvla" else 0),
                 "empty_cameras": 0,
             }
             self.device = "cpu"
@@ -203,6 +226,11 @@ class SmolVlaService:
             if self.resolved["kind"] == "hf" and not self.allow_base_smoke:
                 raise ValueError("HF repo checkpoints require explicit --allow-base-smoke")
             self.config_raw = _read_config_json(self.resolved["path"], hf_cache=hf_cache)
+            cfg_type = str(self.config_raw.get("type") or "").strip().lower()
+            if cfg_type and cfg_type != self.policy_type:
+                raise ValueError(
+                    f"checkpoint config type {cfg_type!r} does not match --policy-type {self.policy_type!r}"
+                )
             cpath = self.resolved.get("contract_path")
             if cpath is not None:
                 try:
@@ -213,24 +241,32 @@ class SmolVlaService:
             action_shape = _feature_shape(self.config_raw.get("output_features"), "action")
             if not self.allow_base_smoke and (state_shape != [7] or action_shape != [7]):
                 raise ValueError(
-                    f"SmolVLA contract must be 7D state/action, got state={state_shape} action={action_shape}"
+                    f"{self.policy_type} contract must be 7D state/action, got state={state_shape} action={action_shape}"
                 )
             import torch
             from lerobot.policies.factory import make_pre_post_processors
-            from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
             dev = str(device or self.config_raw.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
             if dev.startswith("cuda") and not torch.cuda.is_available():
                 dev = "cpu"
             self.device = dev
-            self.policy = SmolVLAPolicy.from_pretrained(
-                str(self.resolved["path"]),
-                cache_dir=_hf_cache_hub(hf_cache),
-                local_files_only=(not self.allow_online and self.resolved["kind"] == "hf"),
-            )
-            if num_steps is not None:
-                self.policy.config.num_steps = int(num_steps)
-                self.config_raw["num_steps"] = int(num_steps)
+            if self.policy_type == "act":
+                from lerobot.policies.act.modeling_act import ACTPolicy
+                self.policy = ACTPolicy.from_pretrained(
+                    str(self.resolved["path"]),
+                    cache_dir=_hf_cache_hub(hf_cache),
+                    local_files_only=(not self.allow_online and self.resolved["kind"] == "hf"),
+                )
+            else:
+                from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+                self.policy = SmolVLAPolicy.from_pretrained(
+                    str(self.resolved["path"]),
+                    cache_dir=_hf_cache_hub(hf_cache),
+                    local_files_only=(not self.allow_online and self.resolved["kind"] == "hf"),
+                )
+                if num_steps is not None:
+                    self.policy.config.num_steps = int(num_steps)
+                    self.config_raw["num_steps"] = int(num_steps)
             self.preprocessor, self.postprocessor = make_pre_post_processors(
                 self.policy.config,
                 pretrained_path=(str(self.resolved["path"]) if self.resolved["kind"] == "local" else None),
@@ -240,7 +276,7 @@ class SmolVlaService:
                 },
                 postprocessor_overrides={"device_processor": {"device": "cpu"}},
             )
-        if num_steps is not None and self.mock_policy:
+        if num_steps is not None and self.mock_policy and self.policy_type == "smolvla":
             self.config_raw["num_steps"] = int(num_steps)
         self.state_dim = int((_feature_shape(self.config_raw.get("input_features"), "observation.state") or [0])[0])
         self.action_dim = int((_feature_shape(self.config_raw.get("output_features"), "action") or [0])[0])
@@ -367,7 +403,8 @@ class SmolVlaService:
         times = self._infer_times[-30:]
         return {
             "ok": True,
-            "model_id": "mock" if self.mock_policy else str(self.resolved["path"]),
+            "policy_type": self.policy_type,
+            "model_id": ("mock" if self.mock_policy else str(self.resolved["path"])),
             "resolved_checkpoint": str(self.resolved["path"]),
             "checkpoint_kind": str(self.resolved["kind"]),
             "device": self.device,
@@ -377,7 +414,7 @@ class SmolVlaService:
             "output_features": _jsonable_features(self.config_raw.get("output_features")),
             "state_dim": self.state_dim,
             "action_dim": self.action_dim,
-            "chunk_size": int(self.config_raw.get("chunk_size", getattr(self.policy, "chunk_size", 0)) or 0),
+            "chunk_size": int(self.config_raw.get("chunk_size", getattr(self.policy.config, "chunk_size", getattr(self.policy, "chunk_size", 0))) or 0),
             "num_steps": int(getattr(self.policy.config, "num_steps", self.config_raw.get("num_steps", 0)) or 0),
             "action_semantics": ACTION_SEMANTICS,
             "contract": dict(self.contract),
@@ -507,6 +544,45 @@ def _selftest_mock() -> None:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=2.0)
+
+    # Verify ACT policy_type mock & fail-closed guards.
+    try:
+        SmolVlaService("mock", mock_policy=True, policy_type="act", num_steps=5)
+        raise AssertionError("ACT with num_steps must raise ValueError")
+    except ValueError:
+        pass
+    act_service = SmolVlaService("mock", mock_policy=True, policy_type="act", mock_chunk_size=16)
+    httpd_act = make_server(act_service, "127.0.0.1", 0)
+    t_act = threading.Thread(target=httpd_act.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t_act.start()
+    try:
+        h_act, p_act = httpd_act.server_address[:2]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{h_act}:{p_act}/health", timeout=2.0) as resp:
+            ha = json.loads(resp.read().decode("utf-8"))
+        assert ha["ok"] and ha["policy_type"] == "act" and ha["num_steps"] == 0
+        assert ha["state_dim"] == 7 and ha["action_dim"] == 7 and ha["chunk_size"] == 16
+        img = np.zeros((240, 320, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", img)
+        assert ok
+        req = urllib.request.Request(
+            f"http://{h_act}:{p_act}/predict_chunk",
+            data=json.dumps({
+                "wrist_jpeg_b64": base64.b64encode(enc.tobytes()).decode("ascii"),
+                "state": [0.0] * 7,
+                "task": "insert peg",
+                "reset_queue": True,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=2.0) as resp:
+            pa = json.loads(resp.read().decode("utf-8"))
+        assert pa["ok"] and len(pa["actions"]) == 16 and len(pa["actions"][0]) == 7
+    finally:
+        httpd_act.shutdown()
+        httpd_act.server_close()
+        t_act.join(timeout=2.0)
     print("SMOLVLA_SERVER_SELFTEST_OK")
 
 
@@ -515,6 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--checkpoint", default="mock")
+    ap.add_argument("--policy-type", choices=("smolvla", "act"), default="smolvla")
     ap.add_argument("--device", default=None)
     ap.add_argument("--num-steps", type=int, default=None)
     ap.add_argument("--allow-base-smoke", action="store_true")
@@ -539,6 +616,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             allow_base_smoke=bool(args.allow_base_smoke),
             allow_online=bool(args.allow_online),
             hf_cache=str(Path(args.hf_home).expanduser()),
+            policy_type=args.policy_type,
         )
         httpd = make_server(service, args.host, int(args.port))
     except Exception as exc:
