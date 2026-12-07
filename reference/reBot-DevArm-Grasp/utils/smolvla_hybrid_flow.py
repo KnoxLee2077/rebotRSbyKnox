@@ -1027,15 +1027,27 @@ class SmolVlaLiveOrchestrator:
         )
         timing_hist: dict[str, list[float]] = {k: [] for k in timing_keys}
 
-        def _telemetry_summary() -> dict[str, Any]:
-            swap_applied = swap_missed = None
+        def _read_swap_stats() -> Optional[tuple[int, int]]:
             ss_fn = getattr(stream, "swap_stats", None)
             if callable(ss_fn):
                 try:
                     sa, sm = ss_fn()
-                    swap_applied, swap_missed = int(sa), int(sm)
+                    return (int(sa), int(sm))
                 except Exception:
-                    pass
+                    return None
+            return None
+
+        swap_stats_base = _read_swap_stats()
+
+        def _telemetry_summary() -> dict[str, Any]:
+            swap_applied = swap_missed = None
+            cur_ss = _read_swap_stats()
+            if cur_ss is not None:
+                if swap_stats_base is not None:
+                    swap_applied = max(0, cur_ss[0] - swap_stats_base[0])
+                    swap_missed = max(0, cur_ss[1] - swap_stats_base[1])
+                else:
+                    swap_applied, swap_missed = cur_ss
             return {
                 "cycle_dt_ms_p50": (float(np.percentile(cycle_dts_ms, 50)) if cycle_dts_ms else None),
                 "k_shift_p50": (float(np.percentile(k_shifts, 50)) if k_shifts else None),
@@ -1267,6 +1279,7 @@ class SmolVlaLiveOrchestrator:
 
                         t_pc_sw0 = time.perf_counter()
                         if not verdict.accepted:
+                            ensembler.pop_chunk(grid_idx)
                             chunks_rejected += 1
                             _cut_runtime_stream(self.runtime, f"shield_{verdict.reason}", stop_s=0.12)
                             if self.shield.consecutive_rejects >= int(self.scfg.max_consecutive_rejects):
@@ -1277,7 +1290,7 @@ class SmolVlaLiveOrchestrator:
                             chunks_accepted += 1
                             if callable(getattr(stream, "cancel_pending", None)):
                                 stream.cancel_pending()
-                            t_load0 = t_swap - self.swap_lead_s + 0.002
+                            t_load0 = t_swap - self.swap_lead_s + (traj_ms + shield_ms) / 1000.0 + 0.002
                             if ev is not None and callable(getattr(stream, "schedule_swap", None)):
                                 exp_gen = int(ev[3]) if len(ev) >= 4 else 0
                                 gen = int(stream.schedule_swap(Q, V, A, 0.01, t_swap, exp_gen, 0.020))
@@ -1335,25 +1348,12 @@ class SmolVlaLiveOrchestrator:
                     if break_after_log:
                         work_s = 0.0
                         sleep_s = 0.0
-                        cycle_work_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
-                        sleep_ms = 0.0
-                        cycle_total_ms = cycle_work_ms
                     else:
                         t_cycle_end = float(self.perf_fn())
                         work_s = max(0.0, t_cycle_end - t_cycle_start)
                         sleep_s = max(0.0, replan_period - work_s)
-                        cycle_work_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
-                        t_pc_sl0 = time.perf_counter()
-                        self.sleep_fn(sleep_s)
-                        t_pc_sl1 = time.perf_counter()
-                        sleep_ms = (
-                            max(0.0, (t_pc_sl1 - t_pc_sl0) * 1000.0)
-                            if (self.sleep_fn is time.sleep)
-                            else float(sleep_s) * 1000.0
-                        )
-                        cycle_total_ms = cycle_work_ms + sleep_ms
-                        cycle_dts_ms.append((work_s + sleep_s) * 1000.0)
 
+                    sleep_ms = float(sleep_s) * 1000.0
                     t_pc_enq0 = time.perf_counter()
                     log_enqueue_ms = 0.0
                     if self._chunk_logger is not None:
@@ -1387,20 +1387,6 @@ class SmolVlaLiveOrchestrator:
                             if retries_used == 0
                             else f"ep{ep_num}_r{retries_used}_cyc{cycle:04d}_global.jpg"
                         )
-                        t_enq_done = time.perf_counter()
-                        log_enqueue_ms = max(0.0, (t_enq_done - t_pc_enq0) * 1000.0)
-                        timing_rec = {
-                            "frame_ms": frame_ms,
-                            "infer_client_ms": infer_client_ms,
-                            "infer_server_ms": infer_server_ms,
-                            "traj_ms": traj_ms,
-                            "shield_ms": shield_ms,
-                            "swap_ms": swap_ms,
-                            "log_enqueue_ms": log_enqueue_ms,
-                            "cycle_work_ms": cycle_work_ms,
-                            "sleep_ms": sleep_ms,
-                            "cycle_total_ms": cycle_total_ms,
-                        }
                         rec = {
                             "episode": int(ep_num),
                             "attempt": int(retries_used),
@@ -1424,14 +1410,32 @@ class SmolVlaLiveOrchestrator:
                             "shield_reason": str(verdict.reason),
                             "shield_details": dict(verdict.details or {}),
                             "swap_gen": swap_gen,
-                            "timing_ms": timing_rec,
                         }
+                        t_enq_call0 = time.perf_counter()
+                        prep_enq_ms = max(0.0, (t_enq_call0 - t_pc_enq0) * 1000.0)
+                        cycle_work_ms = max(0.0, (t_enq_call0 - t_pc0) * 1000.0)
+                        timing_rec = {
+                            "frame_ms": frame_ms,
+                            "infer_client_ms": infer_client_ms,
+                            "infer_server_ms": infer_server_ms,
+                            "traj_ms": traj_ms,
+                            "shield_ms": shield_ms,
+                            "swap_ms": swap_ms,
+                            "log_enqueue_ms": prep_enq_ms,
+                            "cycle_work_ms": cycle_work_ms,
+                            "sleep_ms": sleep_ms,
+                            "cycle_total_ms": cycle_work_ms + sleep_ms,
+                        }
+                        rec["timing_ms"] = timing_rec
                         self._chunk_logger.enqueue(
                             rec,
                             wrist_jpeg_bytes=w_bytes,
                             global_jpeg_bytes=g_bytes,
                         )
+                        log_enqueue_ms = max(0.0, (time.perf_counter() - t_pc_enq0) * 1000.0)
+                        timing_hist_enq_ms = log_enqueue_ms
                     else:
+                        cycle_work_ms = max(0.0, (time.perf_counter() - t_pc0) * 1000.0)
                         timing_rec = {
                             "frame_ms": frame_ms,
                             "infer_client_ms": infer_client_ms,
@@ -1442,11 +1446,32 @@ class SmolVlaLiveOrchestrator:
                             "log_enqueue_ms": log_enqueue_ms,
                             "cycle_work_ms": cycle_work_ms,
                             "sleep_ms": sleep_ms,
-                            "cycle_total_ms": cycle_total_ms,
+                            "cycle_total_ms": cycle_work_ms + sleep_ms,
                         }
+                        timing_hist_enq_ms = log_enqueue_ms
+
+                    if not break_after_log:
+                        t_pc_sl0 = time.perf_counter()
+                        self.sleep_fn(sleep_s)
+                        t_pc_sl1 = time.perf_counter()
+                        actual_sleep_ms = (
+                            max(0.0, (t_pc_sl1 - t_pc_sl0) * 1000.0)
+                            if (self.sleep_fn is time.sleep)
+                            else sleep_ms
+                        )
+                        cycle_dts_ms.append((work_s + sleep_s) * 1000.0)
+                    else:
+                        actual_sleep_ms = 0.0
 
                     for tk in timing_keys:
-                        tv = timing_rec.get(tk)
+                        if tk == "log_enqueue_ms":
+                            tv = timing_hist_enq_ms
+                        elif tk == "sleep_ms":
+                            tv = actual_sleep_ms
+                        elif tk == "cycle_total_ms":
+                            tv = cycle_work_ms + actual_sleep_ms
+                        else:
+                            tv = timing_rec.get(tk)
                         if tv is not None and math.isfinite(float(tv)):
                             timing_hist[tk].append(float(tv))
 

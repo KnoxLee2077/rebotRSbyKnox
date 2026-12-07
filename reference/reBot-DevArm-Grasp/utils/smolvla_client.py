@@ -300,6 +300,14 @@ class SmolVlaClient:
                         detail = raw.decode("utf-8", errors="replace")[:500]
                         raise RuntimeError(f"HTTP {resp.status} from smolvla server: {detail}")
                     return json.loads(raw.decode("utf-8"))
+                except TimeoutError:
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                    raise
                 except (
                     http.client.RemoteDisconnected,
                     http.client.CannotSendRequest,
@@ -574,6 +582,13 @@ class TemporalActionEnsembler:
         self._chunks = [(s, a) for s, a in self._chunks if s != k]
         self._chunks.append((k, arr.copy()))
         self._chunks.sort(key=lambda x: x[0])
+
+    def pop_chunk(self, start_step_idx: int) -> bool:
+        """Remove a previously added chunk (e.g., if rejected by the safety shield)."""
+        k = int(start_step_idx)
+        before = len(self._chunks)
+        self._chunks = [(s, a) for s, a in self._chunks if s != k]
+        return len(self._chunks) < before
 
     def predictions_for(self, target_step_idx: int) -> list[tuple[np.ndarray, float]]:
         out: list[tuple[np.ndarray, float]] = []

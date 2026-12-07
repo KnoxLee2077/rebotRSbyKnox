@@ -60,9 +60,12 @@ def _dummy_runtime(*, swap_applied: int = 2, swap_missed: int = 0) -> SimpleName
         def __init__(self):
             self.active = False
             self.loads = []
+            self.load_t0s = []
             self.swaps = []
             self.cuts = []
             self.gen = 1
+            self._applied = int(swap_applied)
+            self._missed = int(swap_missed)
 
         def eval_state_at(self, _t):
             return (np.zeros(6), np.zeros(6), np.zeros(6), self.gen)
@@ -72,11 +75,13 @@ def _dummy_runtime(*, swap_applied: int = 2, swap_missed: int = 0) -> SimpleName
 
         def schedule_swap(self, Q, V, A, dt, t_swap, exp_gen, tol):
             self.swaps.append((Q.copy(), float(t_swap)))
+            self._applied += 1
             self.gen += 1
             return self.gen
 
         def load(self, Q, dt, t0=0.0, V=None, A=None):
             self.loads.append(Q.copy())
+            self.load_t0s.append(float(t0))
             self.gen += 1
             return self.gen
 
@@ -85,7 +90,7 @@ def _dummy_runtime(*, swap_applied: int = 2, swap_missed: int = 0) -> SimpleName
             self.active = False
 
         def swap_stats(self):
-            return (int(swap_applied), int(swap_missed))
+            return (int(self._applied), int(self._missed))
 
     class _Gripper:
         def __init__(self):
@@ -355,6 +360,12 @@ class VpaRtCommAndWorkspaceTests(unittest.TestCase):
                     return cycle_t0s[k]
                 return cycle_t0s[k] + cycle_works[k]
 
+            order_events = []
+
+            def _rec_sleep(s):
+                order_events.append("sleep")
+                sleeps.append(float(s))
+
             orch = SmolVlaLiveOrchestrator(
                 runtime=rt,
                 client=_DetClient(),
@@ -364,14 +375,26 @@ class VpaRtCommAndWorkspaceTests(unittest.TestCase):
                 swap_lead_s=0.012,
                 clock_fn=lambda: 1.0 + max(0, c_idx["total_calls"]) * 0.05,
                 perf_fn=_det_perf,
-                sleep_fn=lambda s: sleeps.append(float(s)),
+                sleep_fn=_rec_sleep,
                 chunk_log_path=log_path,
             )
             orch.target_locator_fn = lambda _rt: {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0}
+            orig_enqueue = orch._chunk_logger.enqueue
+
+            def _tracked_enqueue(*a, **kw):
+                order_events.append("enqueue")
+                return orig_enqueue(*a, **kw)
+
+            orch._chunk_logger.enqueue = _tracked_enqueue
 
             rep = orch.run_episode()
             orch.close(timeout_s=3.0)
 
+            self.assertEqual(
+                order_events,
+                ["enqueue", "sleep", "enqueue", "sleep", "enqueue", "sleep"],
+                "async chunk enqueue must occur before deadline sleep on every cycle",
+            )
             self.assertEqual(c_idx["total_calls"] - 2, 9, "each cycle must only call perf_fn 3 times (start, t_swap, end)")
             self.assertAlmostEqual(sleeps[0], 4.0 / 30.0 - 0.095, places=4)
             self.assertAlmostEqual(sleeps[1], 0.0, places=6, msg="overrun 136ms cycle must sleep 0")
@@ -379,12 +402,14 @@ class VpaRtCommAndWorkspaceTests(unittest.TestCase):
             self.assertEqual(rep["chunks_accepted"], 1)
             self.assertEqual(rep["chunks_rejected"], 2)
             self.assertEqual(rep["latency_shift_rejects"], 1)
-            self.assertEqual((rep["swap_applied"], rep["swap_missed"]), (4, 0))
+            self.assertEqual((rep["swap_applied"], rep["swap_missed"]), (1, 0))
+            self.assertGreater(rep["timing_p50_ms"]["log_enqueue_ms"], 0.0)
             self.assertEqual(rep["chunk_log_errors"], 0)
             self.assertTrue(log_path.is_file())
 
             rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(rows), 3, "all 3 cycles (accepted, shield-rejected, latency-rejected) must be logged")
+            self.assertGreater(rows[0]["timing_ms"]["log_enqueue_ms"], 0.0)
             self.assertTrue(rows[0]["shield_accepted"])
             self.assertFalse(rows[1]["shield_accepted"])
             self.assertIn(rows[1]["shield_reason"], ("velocity_limit_exceeded", "step_vel_exceeded"))
@@ -605,6 +630,182 @@ print('VLA_PY_CROSS_CHECK_OK')
             self.assertNotIn("direct_outbound_phase_sync` / `direct_return_blended_arc` 均 `false`", doc)
         self.assertIn("chkdsk", vla_ws_md)
         self.assertIn("eval_vla_offline.py", vla_ws_md)
+
+    def test_06_audit_fixes_poison_pop_load_t0_swap_delta_and_timeout(self) -> None:
+        import time
+
+        # #1a Unit check: pop_chunk discards rejected chunk without touching valid chunks.
+        ens = TemporalActionEnsembler(decay_m=0.35)
+        c_ok = np.full((16, 7), 0.008, dtype=np.float64)
+        c_bad = np.full((16, 7), 0.50, dtype=np.float64)
+        ens.add_chunk(0, c_ok)
+        ens.add_chunk(4, c_bad)
+        self.assertTrue(ens.pop_chunk(4))
+        self.assertFalse(ens.pop_chunk(999))
+        fused = ens.query_step(4)
+        self.assertAlmostEqual(float(fused[0]), 0.008, places=6)
+
+        # #1b Orchestrator check: cycle 1 shield-rejected poison chunk is popped and does NOT poison cycle 2.
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "poison_pop.jsonl"
+            rt = _dummy_runtime()
+            scfg = parse_smolvla_hybrid_config({"horizon_steps": 8, "replan_steps": 4, "max_consecutive_rejects": 3, "max_retries": 0})
+            shield = SmolVlaSafetyShield(
+                scfg, max_joint_vel=[0.9, 0.9, 0.9, 1.5, 1.5, 1.5], joint_lo=[-2.9] * 6, joint_hi=[2.9] * 6,
+            )
+            cyc_t = [0.0, 4.0 / 30.0, 0.16]
+            perf_seq = [0.0, 0.04, 0.04, 0.1333, 0.16, 0.16, 0.22, 0.24, 0.24]
+            calls = {"n": 0}
+            orig_peek = rt.camera.peek_latest
+
+            def _p_peek():
+                k = min(2, max(0, calls["n"] - 2) // 3)
+                img, dep, _m, seq = orig_peek()
+                return img, dep, {"t_mono_exposure": cyc_t[k], "tap_seq": seq}, seq
+
+            rt.camera.peek_latest = _p_peek
+
+            class _PoisonClient:
+                def predict_chunk(self, wrist_bgr, state7, **_kw):
+                    k = min(2, max(0, calls["n"] - 2) // 3)
+                    rows = np.zeros((16, 7), dtype=np.float64)
+                    rows[:, 0] = 0.50 if k == 1 else 0.008
+                    rows[:, 6] = 4.8
+                    return {"ok": True, "actions": rows.tolist(), "actions_array": rows, "latency_ms": 5.0}
+
+            def _p_perf():
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    return 0.0
+                return perf_seq[min(len(perf_seq) - 1, calls["n"] - 3)]
+
+            orch = SmolVlaLiveOrchestrator(
+                runtime=rt, client=_PoisonClient(), scfg=scfg, shield=shield,
+                max_vla_steps=3, swap_lead_s=0.012,
+                clock_fn=lambda: 1.0 + calls["n"] * 0.02,
+                perf_fn=_p_perf, sleep_fn=lambda _s: None, chunk_log_path=log_p,
+            )
+            orch.target_locator_fn = lambda _rt: {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0}
+            rep = orch.run_episode()
+            orch.close(timeout_s=2.0)
+
+            self.assertEqual((rep["chunks_accepted"], rep["chunks_rejected"]), (2, 1))
+            rows = [json.loads(ln) for ln in log_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([r["shield_accepted"] for r in rows], [True, False, True])
+            c2_j0 = np.asarray(rows[2]["exec_horizon"], dtype=np.float64)[:, 0]
+            self.assertLess(float(np.max(np.abs(c2_j0 - 0.008))), 1e-4, f"poison chunk contaminated cycle 2: {c2_j0}")
+
+        # #2 Fallback stream.load t0 compensates for traj_ms + shield_ms without extra perf_fn calls.
+        rt2 = _dummy_runtime()
+        s2 = rt2.controller._smooth_stream
+        scfg2 = parse_smolvla_hybrid_config({"horizon_steps": 8, "replan_steps": 4, "max_retries": 0})
+        shield2 = SmolVlaSafetyShield(
+            scfg2, max_joint_vel=[0.9, 0.9, 0.9, 1.5, 1.5, 1.5], joint_lo=[-2.9] * 6, joint_hi=[2.9] * 6,
+        )
+        orig_eval = s2.eval_state_at
+        s2.eval_state_at = lambda t: None if len(s2.loads) >= 1 else orig_eval(t)
+        orig_val = shield2.validate_chunk
+
+        def _slow_validate(*a, **kw):
+            time.sleep(0.016)
+            return orig_val(*a, **kw)
+
+        shield2.validate_chunk = _slow_validate
+
+        class _CleanClient:
+            def predict_chunk(self, *_a, **_kw):
+                rows = np.zeros((16, 7), dtype=np.float64)
+                rows[:, 6] = 4.8
+                return {"ok": True, "actions": rows.tolist(), "actions_array": rows, "latency_ms": 4.0}
+
+        orch2 = SmolVlaLiveOrchestrator(
+            runtime=rt2, client=_CleanClient(), scfg=scfg2, shield=shield2,
+            max_vla_steps=1, swap_lead_s=0.018,
+            clock_fn=lambda: 1.0, perf_fn=lambda: 0.100, sleep_fn=lambda _s: None,
+        )
+        orch2.target_locator_fn = lambda _rt: {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0}
+        orch2.run_episode()
+        self.assertGreaterEqual(len(s2.load_t0s), 2)
+        # Constant perf_fn=0.100 -> t_swap=0.118 -> base t_swap-swap_lead_s=0.100; +16ms shield +2ms margin >= 0.116.
+        self.assertGreaterEqual(s2.load_t0s[-1], 0.115)
+
+        # #4 Episode-scoped swap_applied / swap_missed delta across multiple episodes.
+        rt4 = _dummy_runtime(swap_applied=10, swap_missed=3)
+        s4 = rt4.controller._smooth_stream
+        orig_peek4 = rt4.camera.peek_latest
+        rt4.camera.peek_latest = lambda: (lambda res: (res[0], res[1], {"t_mono_exposure": 0.0, "tap_seq": res[3]}, res[3]))(orig_peek4())
+        orig_sched = s4.schedule_swap
+
+        def _sched_ep1(Q, V, A, dt, t_swap, exp_gen, tol):
+            if s4._missed < 5:
+                s4._missed += 2
+            return orig_sched(Q, V, A, dt, t_swap, exp_gen, tol)
+
+        s4.schedule_swap = _sched_ep1
+        orch4 = SmolVlaLiveOrchestrator(
+            runtime=rt4, client=_CleanClient(), scfg=scfg2, shield=shield2,
+            max_vla_steps=1, swap_lead_s=0.012,
+            clock_fn=lambda: 1.0, perf_fn=lambda: 0.0, sleep_fn=lambda _s: None,
+        )
+        shield2.validate_chunk = orig_val
+        orch4.target_locator_fn = lambda _rt: {"x": 0.35, "y": 0.0, "z_top": 0.04, "table_z_m": 0.0}
+        ep1 = orch4.run_episode()
+        ep2 = orch4.run_episode()
+        self.assertEqual((ep1["swap_applied"], ep1["swap_missed"]), (1, 2))
+        self.assertEqual((ep2["swap_applied"], ep2["swap_missed"]), (1, 0))
+
+        # #5 Keepalive TimeoutError fails fast with zero transparent retry.
+        unblock = threading.Event()
+        hits = {"n": 0}
+
+        class _SlowHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    _ = self.rfile.read(length)
+                hits["n"] += 1
+                unblock.wait(timeout=1.5)
+                try:
+                    body = json.dumps({"ok": True, "actions": [[0.0] * 7]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        class _ReuseSlowSrv(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _ReuseSlowSrv(("127.0.0.1", 0), _SlowHandler)
+        port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        th.start()
+        try:
+            scfg_to = parse_smolvla_hybrid_config({
+                "server_url": f"http://127.0.0.1:{port}",
+                "timeout_s": 0.06,
+                "max_retries": 0,
+            })
+            c_to = SmolVlaClient(scfg_to, use_keepalive=True)
+            img = np.zeros((48, 64, 3), dtype=np.uint8)
+            try:
+                with self.assertRaises(TimeoutError):
+                    c_to.predict_chunk(img, [0.0] * 7)
+                self.assertEqual(hits["n"], 1, "TimeoutError under keepalive must not trigger a transparent retry")
+            finally:
+                c_to.close()
+        finally:
+            unblock.set()
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":
