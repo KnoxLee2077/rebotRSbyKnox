@@ -198,7 +198,9 @@ def _move_ready(
                 rpitch_goal = float(ready_cfg.get("pitch", 1.2))
                 ryaw_goal = float(ready_cfg.get("yaw", 0.0))
                 T_goal = pose6d_to_mat4(rx_goal, ry_goal, rz_goal, rroll_goal, rpitch_goal, ryaw_goal)
-                ik_check = make_controller_ik_check(controller)
+                # Match _lift_ik_check's 5 deg margin so a post-lift pose in
+                # [5, 10) deg margin (e.g. J4=-82.9 deg) never fails sample 0.
+                ik_check = make_controller_ik_check(controller, min_joint_margin_rad=math.radians(5.0))
                 max_jvel = float(ready_cfg.get("max_joint_vel", 0.9))
                 calc_dur, info = plan_safe_duration(ik_check, q_seed, T_start, T_goal, nominal_s=nominal_dur, max_joint_vel=max_jvel)
                 if calc_dur is None:
@@ -696,13 +698,14 @@ def _make_watchdog(
         tl = getattr(grasp_driver, "_teach_lock", None)
         if tl is not None and getattr(tl, "wants_arm", getattr(tl, "active", False)):
             return "TeachLock 仍持有 arm"
-        if stream is not None and getattr(stream, "last_q", None) is not None:
+        lq = getattr(stream, "last_q", None) if stream is not None else None
+        if lq is not None:
             qt = np.asarray(controller._q_target[:n], dtype=np.float64)
             # tick's (qt := q ; last_q := qt) write pair is not atomic — the
             # async reader can see one tick of slew (~vel*dt <= ~1e-3 rad at
             # our speeds). A foreign writer shows up well beyond that, and is
             # also caught by the stream's own last_q divergence check.
-            if float(np.max(np.abs(qt - stream.last_q))) > 5e-3:
+            if float(np.max(np.abs(qt - lq))) > 5e-3:
                 return "_q_target 被 stream 以外的写者修改"
         snaps, names = _arm_snaps(grasp_driver)
         if snaps is None:
@@ -1377,7 +1380,7 @@ def _safe_exit_once(
             chk = _lift_ik_check(controller)
             lift6d = None
             if chk is not None:
-                lift6d = _feasible_lift6d(chk[0], chk[1], pose6d, max_lift_m)
+                lift6d = _feasible_lift6d(chk[0], chk[1], pose6d, max_lift_m, allow_pullback=True)
             if lift6d is None:
                 return _hold("[Exit] 抬升不可行（IK 在最小 2 cm 下仍失败）——保持当前构型")
             print(f"[Exit] lift dz=+{(lift6d[2] - pose6d[2]) * 100:.1f} cm")
