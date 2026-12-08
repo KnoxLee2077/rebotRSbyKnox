@@ -70,7 +70,8 @@ class SafetyGateCore {
   Vec6d projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
                         IkPlannerCore& planner, bool self_col_hit) const;
   bool lowEscapeAllowed(uint32_t violations, double clearance_before,
-                        double clearance_after) const;
+                        double clearance_after,
+                        double min_delta = 1e-6) const;
   double cameraBoxMinZ(const Mat4d& T_tcp) const;
   const SafetyGateConfig& cfg() const { return cfg_; }
 
@@ -247,7 +248,8 @@ class OnlineC2Tracker {
   void reset(const Vec6d& q, const Vec6d& qd, const Vec6d& qdd);
   Vec6d step(const Vec6d& q_goal, const Vec6d& qd_goal, double dt,
              IkPlannerCore& planner, const SafetyGateCore& gate,
-             bool self_col_hit, double max_abs_vel = -1.0);
+             bool self_col_hit, double max_abs_vel = -1.0,
+             bool brake_mode = false);
   const Vec6d& q() const { return q_; }
   const Vec6d& qd() const { return qd_; }
   const Vec6d& qdd() const { return qdd_; }
@@ -276,12 +278,18 @@ class TeleopCore {
              const std::vector<std::string>& package_dirs);
   ~TeleopCore();
 
+  static void validateCollisionSetup(
+      const TeleopCoreConfig& cfg, const std::string& urdf_path,
+      const std::string& ee_frame,
+      const std::vector<std::string>& package_dirs);
+
   void pushLeaderSample(const std::array<double, 7>& raw_deg, double t_mono,
                         bool ok, int err_code);
   void pushJointTarget(const Vec6d& q_goal, const Vec6d& qd_goal,
                        double t_mono, bool ok);
 
   void requestArm();
+  void requestArmWithSeed(const Vec6d& q0);
   void requestStartAlign();
   void requestCancelAlign();
   void requestFreeze();
@@ -345,6 +353,10 @@ class TeleopCore {
 
   AtomicSampleSlot<LeaderSample> leader_slot_;
   AtomicSampleSlot<JointTargetSample> joint_target_slot_;
+  AtomicSampleSlot<Vec6d> arm_seed_slot_;
+  std::atomic<bool> has_arm_seed_req_{false};
+  std::atomic<uint64_t> leader_push_seq_{0};
+  std::atomic<uint64_t> joint_push_seq_{0};
   std::atomic<int> commands_{0};
   std::atomic<bool> precision_req_{false};
   std::atomic<bool> ownership_wanted_{false};
@@ -366,6 +378,7 @@ class TeleopCore {
   bool has_last_q_map_ = false;
   int active_target_source_ = 0;  // 0 none, 1 leader, 2 joint
   bool braking_to_hold_ = false;
+  bool freeze_hold_ = false;
   bool shutdown_pending_ = false;
   double last_joint_ok_t_ = -1.0;
   double prev_grip_map_ = 0.0;
@@ -394,6 +407,11 @@ class TeleopCore {
   double grip_safe_ = 0.0;
   double last_leader_t_mono_processed_ = -1.0;
   double last_joint_t_mono_processed_ = -1.0;
+  uint64_t last_leader_epoch_processed_ = 0;
+  uint64_t last_joint_epoch_processed_ = 0;
+  bool last_recording_allowed_ = false;
+  double last_align_err_deg_ = 0.0;
+  uint32_t last_bridge_violations_ = 0;
   double disarm_wait_start_ = -1.0;
   int reason_code_ = 0;
 };

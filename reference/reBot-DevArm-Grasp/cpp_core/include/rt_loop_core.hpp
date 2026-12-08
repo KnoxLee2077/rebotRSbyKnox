@@ -724,6 +724,10 @@ class RtLoopCore {
     bool align_active{false};
     int reason_code{0};
   };
+  static void teleop_validate_config(
+      const TeleopCoreConfig& cfg, const std::string& urdf_path,
+      const std::string& ee_frame,
+      const std::vector<std::string>& package_dirs);
   void teleop_configure(const TeleopCoreConfig& cfg,
                         const std::vector<std::string>& package_dirs);
   bool teleop_configured() const {
@@ -737,6 +741,7 @@ class RtLoopCore {
                                 const Eigen::VectorXd& qd_goal,
                                 double t_mono, bool ok);
   void teleop_arm();
+  void teleop_arm_with_seed(const Vec6d& q0);
   void teleop_start_align();
   void teleop_cancel_align();
   void teleop_freeze();

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 import unittest
@@ -17,8 +18,16 @@ sys.path.insert(0, str(DEVARM))
 from cpp_core import _rebot_cpp_core as C  # noqa: E402
 from reBotArm_control_py.kinematics.robot_model import get_end_effector_frame  # noqa: E402
 from utils.rs_kinematics.model import resolve_urdf  # noqa: E402
-from utils.teleop_bridge import JointMapCalibration, parse_teleop_config  # noqa: E402
-from utils.teleop_native import build_flat_teleop_config  # noqa: E402
+from utils.teleop_bridge import (  # noqa: E402
+    JointMapCalibration,
+    TeleopSafetyBridge,
+    parse_teleop_config,
+)
+from utils.teleop_native import (  # noqa: E402
+    NativeTeleopController,
+    build_flat_teleop_config,
+    validate_native_teleop_config,
+)
 
 
 def make_flat_config():
@@ -26,8 +35,8 @@ def make_flat_config():
     tc = parse_teleop_config(cfg["teleop"])
     mp = DEVARM / "config" / "calibration" / "teleop" / "leader_102_map.json"
     jm = JointMapCalibration(json.loads(mp.read_text()))
-    lo = np.array([-2.9, -1.9, -1.9, -2.9, -1.9, -2.9], dtype=np.float64)
-    hi = -lo
+    lo = np.array([-2.9, 0.0, 0.0, -2.9, -1.9, -2.9], dtype=np.float64)
+    hi = np.array([2.9, math.pi, math.pi, 2.9, 1.9, 2.9], dtype=np.float64)
     cbox = (cfg.get("scene_3d") or {}).get("camera_box_tcp") or {}
     jerk = cfg["robot"]["motion_limits"]["max_joint_jerk_rad_s3"]
     acc = [tc.max_joint_acc_arm] * 3 + [tc.max_joint_acc_wrist] * 3
@@ -41,7 +50,40 @@ def make_flat_config():
         cam_box_offset_m=cbox["center_offset_from_cam_m"],
         fingertip_beyond_tcp_m=0.029, finger_half_thickness_m=0.008,
         palm_half_z_m=0.034, palm_back_x_m=0.083)
-    return flat, lo, hi, jm
+    return flat, lo, hi, jm, cfg, tc
+
+
+def leader_for_q(jm, q, grip_deg=None):
+    out = []
+    for j in range(6):
+        e = jm.joints[j]
+        ang = e["leader_zero_deg"] + math.degrees(
+            (float(q[j]) - e["follower_zero_rad"]) / (e["direction"] * e["scale"])
+        )
+        out.append(float(ang))
+    if grip_deg is None:
+        grip_deg = float(jm.joints[6]["leader_closed_deg"]) + 20.0
+    out.append(float(grip_deg))
+    return out
+
+
+def boot_rt_with_mock(flat, lo, hi, q0, *, freeze_plant=True):
+    rt = make_rt(flat, lo, hi)
+    mock = C.MockMotorAbi(6)
+    rt.set_sink(mock.make_sink())
+    for i in range(6):
+        mock.set_state(i, float(q0[i]), 0.0, 0.0, True)
+    mock.set_freeze_plant(freeze_plant)
+    rt.teleop_set_enabled(True)
+    rt.teleop_arm(q0)
+    rt.step_once_for_test(1.0)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        time.sleep(0.005)
+        rt.step_once_for_test(1.002)
+        if rt.teleop_snapshot() is not None:
+            break
+    return rt, mock
 
 
 def make_rt(flat, lo, hi):
@@ -55,7 +97,11 @@ def make_rt(flat, lo, hi):
 class CppTeleopCoreParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.flat, cls.lo, cls.hi, cls.jm = make_flat_config()
+        cls.flat, cls.lo, cls.hi, cls.jm, cls.cfg, cls.tc = make_flat_config()
+        cls.urdf, cls.pkg_dirs, _ = resolve_urdf(None)
+        cls.planner = C.IkPlannerCore(
+            str(cls.urdf), str(get_end_effector_frame()), 6, {}, 0.0
+        )
 
     def test_missing_required_config_fails_closed(self):
         bad = dict(self.flat)
@@ -81,23 +127,18 @@ class CppTeleopCoreParityTests(unittest.TestCase):
         rt = make_rt(self.flat, self.lo, self.hi)
         mock = C.MockMotorAbi(6)
         rt.set_sink(mock.make_sink())
-        q0 = np.zeros(6)
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
         for i in range(6):
             mock.set_state(i, float(q0[i]), 0.0, 0.0, True)
         mock.set_freeze_plant(True)
         rt.teleop_set_enabled(True)
-        # Publish one measured probe before arming so the async collision guard
-        # can complete its fail-closed bootstrap without disturbing the RT tick.
-        rt.step_once_for_test(time.monotonic())
-        deadline = time.time() + 1.0
-        while time.time() < deadline:
-            time.sleep(0.02)
-            rt.step_once_for_test(time.monotonic())
-            break
-        rt.teleop_arm()
+        rt.teleop_arm(q0)
+        rt.step_once_for_test(1.0)
+        time.sleep(0.02)
+        rt.step_once_for_test(1.002)
         rt.teleop_start_align()
-        leader = [float(j["leader_zero_deg"]) for j in self.jm.joints]
-        base = time.monotonic()
+        leader = leader_for_q(self.jm, q0)
+        base = 1.04
         for k in range(20):
             t = base + k * 0.002
             if k % 10 == 0:
@@ -121,21 +162,12 @@ class CppTeleopCoreParityTests(unittest.TestCase):
         self.assertIsNotNone(rt)
 
     def test_target_persists_between_50hz_samples_and_freeze_is_not_hard_zero(self):
-        rt = make_rt(self.flat, self.lo, self.hi)
-        mock = C.MockMotorAbi(6)
-        rt.set_sink(mock.make_sink())
-        for i in range(6):
-            mock.set_state(i, 0.0, 0.0, 0.0, True)
-        mock.set_freeze_plant(False)
-        rt.teleop_set_enabled(True)
-        rt.teleop_arm()
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        rt, _mock = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
         rt.teleop_start_align()
-        rt.step_once_for_test(time.monotonic())
-        time.sleep(0.30)
-        rt.step_once_for_test(time.monotonic())
-        leader = [float(j["leader_zero_deg"]) for j in self.jm.joints]
+        leader = leader_for_q(self.jm, q0)
         leader[0] += 15.0
-        base = time.monotonic()
+        base = 1.04
         qds = []
         states = []
         for k in range(300):
@@ -160,17 +192,10 @@ class CppTeleopCoreParityTests(unittest.TestCase):
                            "freeze must be jerk-limited braking, not one-tick velocity zeroing")
 
     def test_disarm_releases_rtstream_ownership_after_braking(self):
-        rt = make_rt(self.flat, self.lo, self.hi)
-        mock = C.MockMotorAbi(6)
-        rt.set_sink(mock.make_sink())
-        for i in range(6):
-            mock.set_state(i, 0.0, 0.0, 0.0, True)
-        mock.set_freeze_plant(False)
-        rt.teleop_set_enabled(True)
-        rt.teleop_arm()
-        rt.step_once_for_test(time.monotonic())
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        rt, _mock = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
         rt.teleop_disarm()
-        base = time.monotonic()
+        base = 1.04
         final = None
         for k in range(1500):
             rt.step_once_for_test(base + k * 0.002)
@@ -178,6 +203,385 @@ class CppTeleopCoreParityTests(unittest.TestCase):
             if int(final["state"]) == 0:
                 break
         self.assertEqual(0, int(final["state"]), "disarm did not finish soft handoff")
+
+    def test_single_config_source_of_truth_and_preflight_validation(self):
+        py_br = TeleopSafetyBridge(
+            self.tc, self.jm, joint_lo=self.lo, joint_hi=self.hi,
+            fk_tcp_fn=self.planner.fk, full_cfg=self.cfg,
+            T_hand_eye=np.eye(4), fingertip_beyond_tcp_m=0.029,
+            finger_half_thickness_m=0.008, max_joint_vel=self.tc.max_joint_vel,
+        )
+        self.assertAlmostEqual(float(self.flat["table_z_m"]), float(py_br.cfg.table_z_m))
+        self.assertAlmostEqual(float(self.flat["floor_extra_margin_m"]), float(py_br.cfg.floor_extra_margin_m))
+        self.assertAlmostEqual(float(self.flat["camera_min_z_m"]), float(py_br.cfg.camera_min_z_m))
+        self.assertAlmostEqual(float(self.flat["max_tilt_deg"]), float(py_br.cfg.max_tilt_deg))
+        self.assertAlmostEqual(float(self.flat["joint_margin_deg"]), float(py_br.cfg.joint_margin_deg))
+        self.assertAlmostEqual(float(self.flat["leader_one_euro_min_cutoff"]), float(py_br.cfg.leader_one_euro_min_cutoff))
+        self.assertAlmostEqual(float(self.flat["leader_one_euro_beta"]), float(py_br.cfg.leader_one_euro_beta))
+        self.assertAlmostEqual(float(self.flat["leader_deadzone_deg"]), float(py_br.cfg.leader_deadzone_deg))
+        self.assertAlmostEqual(float(self.flat["pinch_trigger_deg_s"]), float(py_br.cfg.pinch_trigger_deg_s))
+        self.assertAlmostEqual(float(self.flat["pinch_release_ramp_s"]), float(py_br.cfg.pinch_release_ramp_s))
+        self.assertAlmostEqual(float(self.flat["precision_scale"]), float(py_br.cfg.precision_scale))
+        self.assertAlmostEqual(float(self.flat["max_tcp_vel_m_s"]), float(py_br.cfg.max_tcp_vel_m_s))
+        self.assertEqual(bool(self.flat["soft_deadzone_enabled"]), bool(py_br.cfg.soft_deadzone_enabled))
+        self.assertTrue(np.allclose(self.flat["max_joint_vel"], py_br.max_joint_vel))
+        validate_native_teleop_config(self.flat, self.pkg_dirs, urdf_path=str(self.urdf))
+        bad = dict(self.flat)
+        bad["max_tilt_deg"] = float("nan")
+        with self.assertRaises(Exception):
+            validate_native_teleop_config(bad, self.pkg_dirs, urdf_path=str(self.urdf))
+
+    def test_step_bridge_pure_parity_lt_1e12_and_unwrap_edge_cases(self):
+        rt = make_rt(self.flat, self.lo, self.hi)
+        py_br = TeleopSafetyBridge(
+            self.tc, self.jm, joint_lo=self.lo, joint_hi=self.hi,
+            fk_tcp_fn=self.planner.fk, full_cfg=self.cfg,
+            T_hand_eye=np.eye(4), fingertip_beyond_tcp_m=0.029,
+            finger_half_thickness_m=0.008, max_joint_vel=self.tc.max_joint_vel,
+        )
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        py_br.arm(q0)
+        rt.teleop_arm(q0)
+        l0 = leader_for_q(self.jm, q0)
+        q_cur = q0.copy()
+        t = 1.0
+        max_q_err = 0.0
+        max_g_err = 0.0
+        max_a_err = 0.0
+        for k in range(180):
+            if k == 60:
+                py_br.toggle_precision_mode(True)
+                rt.teleop_set_precision(True)
+            if k == 90:
+                py_br.toggle_precision_mode(False)
+                rt.teleop_set_precision(False)
+            ld = list(l0)
+            if k > 5:
+                ld[0] += 18.0 * math.sin(0.08 * k)
+                ld[1] += 12.0 * math.cos(0.06 * k)
+                ld[2] -= 10.0 * math.sin(0.05 * k)
+                ld[4] += 14.0 * math.sin(0.11 * k)
+            if 40 <= k <= 45:
+                ld[6] += 40.0 * (k - 39) / 6.0
+            elif k > 45:
+                ld[6] += 40.0
+            if 110 <= k <= 160:
+                ld[1] -= 45.0
+                ld[2] -= 30.0
+            py_out = py_br.update(ld, q_cur, now=t)
+            cpp_out = rt.teleop_step_bridge_pure(ld, q_cur, t)
+            st_py = {"DISARMED": 0, "ALIGNING": 1, "ACTIVE": 2, "FAULT_HOLD": 3, "ESTOP_HOLD": 4}[py_out.state]
+            self.assertEqual(st_py, int(cpp_out["state"]))
+            self.assertEqual(py_out.recording_allowed, bool(cpp_out["recording_allowed"]))
+            max_q_err = max(max_q_err, float(np.max(np.abs(py_out.q_cmd - np.asarray(cpp_out["q_cmd"])))))
+            max_g_err = max(max_g_err, abs(py_out.grip_rad - float(cpp_out["grip_rad"])))
+            max_a_err = max(max_a_err, abs(py_out.align_err_deg - float(cpp_out["align_err_deg"])))
+            q_cur = py_out.q_cmd.copy()
+            t += 0.02
+        self.assertLess(max_q_err, 1e-12)
+        self.assertLess(max_g_err, 1e-12)
+        self.assertLess(max_a_err, 1e-10)
+
+        # J3 continuous unwrap past -180 deg must stay near upper limit (~178 deg),
+        # never flipping 360 deg, and wrapped trigger near 355 deg clamps to closed.
+        rt_u = make_rt(self.flat, self.lo, self.hi)
+        q_high = np.array([0.0, math.radians(90.0), math.radians(170.0), 0.0, 0.0, 0.0])
+        py_br.arm(q_high)
+        rt_u.teleop_arm(q_high)
+        q_cur = q_high.copy()
+        for raw_j3 in (-172.0, -179.5, -181.1, -203.0, -244.9):
+            ld = leader_for_q(self.jm, q_high, grip_deg=355.0)
+            ld[2] = raw_j3
+            py_o = py_br.update(ld, q_cur, now=t)
+            cpp_o = rt_u.teleop_step_bridge_pure(ld, q_cur, t)
+            self.assertGreaterEqual(math.degrees(float(cpp_o["q_cmd"][2])), 169.9)
+            self.assertLessEqual(math.degrees(float(cpp_o["q_cmd"][2])), 178.1)
+            self.assertLess(float(cpp_o["grip_rad"]), 0.05)
+            self.assertLess(float(np.max(np.abs(py_o.q_cmd - np.asarray(cpp_o["q_cmd"])))), 1e-12)
+            q_cur = py_o.q_cmd.copy()
+            t += 0.02
+
+    def test_freeze_400_ticks_acc_jerk_invariants_latency_and_recording_allowed(self):
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        rt, mock = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
+        l0 = leader_for_q(self.jm, q0)
+        t = 1.04
+        rt.teleop_push_leader_sample(l0, t, True, 0)
+        rt.step_once_for_test(t)
+        self.assertEqual(2, int(rt.teleop_snapshot()["state"]))
+
+        # Verify recording_allowed persists across all 50 ticks between 50 Hz updates
+        rec_true = 0
+        t0_lat = time.perf_counter()
+        l_mv = list(l0)
+        l_mv[0] += 35.0
+        for k in range(150):
+            t += 0.002
+            if k % 10 == 0:
+                rt.teleop_push_leader_sample(l_mv, t, True, 0)
+            rt.step_once_for_test(t)
+            s = rt.teleop_snapshot()
+            if k < 50 and bool(s["recording_allowed"]):
+                rec_true += 1
+        avg_us = (time.perf_counter() - t0_lat) * 1e6 / 150.0
+        self.assertEqual(50, rec_true, "recording_allowed must persist across 500 Hz ticks")
+        self.assertLess(avg_us, 300.0, f"500 Hz tick budget exceeded: {avg_us:.1f} us/tick")
+
+        # Freeze from high speed + positive acc and verify ALL 400 ticks obey acc & jerk
+        snap_pre = rt.teleop_snapshot()
+        self.assertGreater(abs(float(snap_pre["qd_cmd"][0])), 0.10)
+        prev_qdd = np.asarray(snap_pre["qdd_cmd"], dtype=np.float64)
+        amax = np.asarray(self.flat["max_joint_acc"], dtype=np.float64)
+        jmax = np.asarray(self.flat["max_joint_jerk"], dtype=np.float64)
+        rt.teleop_freeze()
+        for k in range(400):
+            t += 0.002
+            rt.step_once_for_test(t)
+            s = rt.teleop_snapshot()
+            qdd = np.asarray(s["qdd_cmd"], dtype=np.float64)
+            jrk = np.abs(qdd - prev_qdd) / 0.002
+            self.assertTrue(np.all(np.abs(qdd) <= amax + 1e-6), f"tick {k} acc {qdd}")
+            self.assertTrue(np.all(jrk <= jmax + 1e-6), f"tick {k} jerk {jrk}")
+            self.assertFalse(bool(s["recording_allowed"]))
+            prev_qdd = qdd
+        self.assertLess(float(np.max(np.abs(s["qd_cmd"]))), 1e-3)
+        self.assertEqual(0, int(rt.gil_acquires()))
+
+    def test_limit_envelope_lower_escape_and_low_floor_monotonic_escape(self):
+        # 1. Near lower limit escaping upward must NOT be throttled by d_lo
+        margin = math.radians(float(self.flat["joint_margin_deg"]))
+        def _measure_escape(q_init):
+            rt_e, mock_e = boot_rt_with_mock(self.flat, self.lo, self.hi, q_init, freeze_plant=True)
+            t_e = 1.04
+            rt_e.teleop_push_leader_sample(leader_for_q(self.jm, q_init), t_e, True, 0)
+            rt_e.step_once_for_test(t_e)
+            l_up = leader_for_q(self.jm, q_init + np.array([1.2, 0, 0, 0, 0, 0]))
+            vmax_e = 0.0
+            for k in range(250):
+                t_e += 0.002
+                sn = rt_e.teleop_snapshot()
+                for i in range(6):
+                    mock_e.set_state(i, float(sn["q_cmd"][i]), float(sn["qd_cmd"][i]), 0.0, True)
+                if k % 10 == 0:
+                    rt_e.teleop_push_leader_sample(l_up, t_e, True, 0)
+                rt_e.step_once_for_test(t_e)
+                vmax_e = max(vmax_e, float(rt_e.teleop_snapshot()["qd_cmd"][0]))
+            return vmax_e
+
+        q_near_lo = np.array([self.lo[0] + margin + 0.001, 1.4, 1.4, 0.0, 0.0, 0.0])
+        q_mid = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0])
+        vmax_lo = _measure_escape(q_near_lo)
+        vmax_mid = _measure_escape(q_mid)
+        self.assertGreaterEqual(vmax_lo, vmax_mid * 0.90, f"lower-limit upward escape throttled: {vmax_lo} vs mid {vmax_mid}")
+
+        # 2. High-speed slam toward upper limit & sudden reversal -> zero limit breach, bounded acc/jerk
+        q_start = np.array([self.hi[0] - margin - 0.6, 1.4, 1.4, 0.0, 0.0, 0.0])
+        rt_hi, mock_hi = boot_rt_with_mock(self.flat, self.lo, self.hi, q_start, freeze_plant=True)
+        t = 1.04
+        rt_hi.teleop_push_leader_sample(leader_for_q(self.jm, q_start), t, True, 0)
+        rt_hi.step_once_for_test(t)
+        l_push = leader_for_q(self.jm, np.array([self.hi[0] + 0.5, 1.4, 1.4, 0, 0, 0]))
+        l_rev = leader_for_q(self.jm, np.array([self.lo[0] - 0.5, 1.4, 1.4, 0, 0, 0]))
+        amax = np.asarray(self.flat["max_joint_acc"], dtype=np.float64)
+        jmax = np.asarray(self.flat["max_joint_jerk"], dtype=np.float64)
+        prev_qdd = np.zeros(6)
+        for k in range(800):
+            t += 0.002
+            sn = rt_hi.teleop_snapshot()
+            for i in range(6):
+                mock_hi.set_state(i, float(sn["q_cmd"][i]), float(sn["qd_cmd"][i]), 0.0, True)
+            if k % 10 == 0:
+                rt_hi.teleop_push_leader_sample(l_push if k < 400 else l_rev, t, True, 0)
+            rt_hi.step_once_for_test(t)
+            sn = rt_hi.teleop_snapshot()
+            qcmd = np.asarray(sn["q_cmd"], dtype=np.float64)
+            qdd = np.asarray(sn["qdd_cmd"], dtype=np.float64)
+            jrk = np.abs(qdd - prev_qdd) / 0.002
+            prev_qdd = qdd
+            self.assertTrue(np.all(qcmd >= self.lo + margin - 1e-4))
+            self.assertTrue(np.all(qcmd <= self.hi - margin + 1e-4))
+            self.assertTrue(np.all(np.abs(qdd) <= amax + 1e-6))
+            self.assertTrue(np.all(jrk <= jmax + 1e-6))
+
+        # 3. Low-pose monotonic upward escape from slightly below z_floor (no trap!)
+        q_low = np.array([0.0, 2.3, 1.6, 0.0, 0.0, 0.0])  # TCP z ~0.043 m < floor_lim
+        rt_low, mock_low = boot_rt_with_mock(self.flat, self.lo, self.hi, q_low, freeze_plant=True)
+        t = 1.04
+        rt_low.teleop_push_leader_sample(leader_for_q(self.jm, q_low), t, True, 0)
+        rt_low.step_once_for_test(t)
+        q_up = np.array([0.0, 1.8, 1.6, 0.0, 0.0, 0.0])
+        l_lift = leader_for_q(self.jm, q_up)
+        z_start = float(self.planner.fk(q_low)[2, 3])
+        for k in range(300):
+            t += 0.002
+            sn = rt_low.teleop_snapshot()
+            for i in range(6):
+                mock_low.set_state(i, float(sn["q_cmd"][i]), float(sn["qd_cmd"][i]), 0.0, True)
+            if k % 10 == 0:
+                rt_low.teleop_push_leader_sample(l_lift, t, True, 0)
+            rt_low.step_once_for_test(t)
+        z_end = float(self.planner.fk(np.asarray(rt_low.teleop_snapshot()["q_cmd"]))[2, 3])
+        self.assertGreater(z_end, z_start + 0.04, f"low-pose escape trapped: {z_start:.4f} -> {z_end:.4f}")
+
+    def test_twelve_leader_raw_replays_and_overhead_no_false_stall(self):
+        rng = np.random.default_rng(20261208)
+        q_base = np.array([0.0, 1.35, 1.45, 0.0, 0.1, 0.0], dtype=np.float64)
+        amax = np.asarray(self.flat["max_joint_acc"], dtype=np.float64)
+        jmax = np.asarray(self.flat["max_joint_jerk"], dtype=np.float64)
+        tick_times_ms = []
+        for ep in range(12):
+            rt, mock = boot_rt_with_mock(self.flat, self.lo, self.hi, q_base, freeze_plant=True)
+            l0 = leader_for_q(self.jm, q_base)
+            t = 1.04
+            rt.teleop_push_leader_sample(l0, t, True, 0)
+            rt.step_once_for_test(t)
+            amp = rng.uniform(8.0, 30.0, size=6)
+            freq = rng.uniform(0.4, 1.4, size=6)
+            phase = rng.uniform(0.0, 2.0 * math.pi, size=6)
+            prev_qdd = np.zeros(6)
+            for k in range(150):
+                t += 0.002
+                sn = rt.teleop_snapshot()
+                for i in range(6):
+                    mock.set_state(i, float(sn["q_cmd"][i]), float(sn["qd_cmd"][i]), 0.0, True)
+                if k % 10 == 0:
+                    ld = list(l0)
+                    for j in range(6):
+                        ld[j] += float(amp[j] * math.sin(freq[j] * k * 0.02 + phase[j]))
+                    if ep == 0:
+                        # Overhead 85-115 deg sweep must never stall in fault/estop
+                        ld[1] = l0[1] - 10.0 * math.sin(k * 0.02)
+                    if ep == 1 and 50 <= k <= 60:
+                        ld[6] += 40.0 * (k - 49) / 11.0
+                    rt.teleop_push_leader_sample(ld, t, True, 0)
+                ts = time.perf_counter()
+                rt.step_once_for_test(t)
+                tick_times_ms.append((time.perf_counter() - ts) * 1e3)
+                sn = rt.teleop_snapshot()
+                qcmd = np.asarray(sn["q_cmd"], dtype=np.float64)
+                qdd = np.asarray(sn["qdd_cmd"], dtype=np.float64)
+                jrk = np.abs(qdd - prev_qdd) / 0.002
+                prev_qdd = qdd
+                self.assertTrue(np.all(np.isfinite(qcmd)))
+                self.assertTrue(np.all(qcmd >= self.lo - 1e-6))
+                self.assertTrue(np.all(qcmd <= self.hi + 1e-6))
+                self.assertTrue(np.all(np.abs(qdd) <= amax + 1e-6))
+                self.assertTrue(np.all(jrk <= jmax * 1.02 + 1e-6))
+                self.assertEqual(2, int(sn["state"]), f"ep {ep} tick {k} exited ACTIVE: {sn}")
+            self.assertEqual(0, int(rt.gil_acquires()))
+        p99 = float(np.percentile(tick_times_ms, 99))
+        self.assertLess(p99, 0.5, f"p99 tick {p99:.3f} ms >= 0.5 ms")
+
+    def test_fault_injection_disconnect_feedback_loss_estop_and_self_collision(self):
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        l0 = leader_for_q(self.jm, q0)
+        amax = np.asarray(self.flat["max_joint_acc"], dtype=np.float64)
+        jmax = np.asarray(self.flat["max_joint_jerk"], dtype=np.float64)
+
+        # 1. Leader disconnect timeout -> FAULT_HOLD (reason=3), soft-brakes to 0
+        rt, mock = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
+        t = 1.04
+        rt.teleop_push_leader_sample(l0, t, True, 0)
+        rt.step_once_for_test(t)
+        l_mv = list(l0); l_mv[0] += 30.0
+        for k in range(60):
+            t += 0.002
+            if k % 10 == 0:
+                rt.teleop_push_leader_sample(l_mv, t, True, 0)
+            rt.step_once_for_test(t)
+        for _ in range(350):
+            t += 0.002
+            rt.step_once_for_test(t)
+        s = rt.teleop_snapshot()
+        self.assertEqual(3, int(s["state"]))
+        self.assertEqual(3, int(s["reason_code"]))
+        self.assertLess(float(np.max(np.abs(s["qd_cmd"]))), 1e-3)
+
+        # 2. Motor feedback loss (meas_ok=false) while moving -> FAULT_HOLD (reason=1),
+        # never synthesizes 0.0 position and smoothly brakes qd_cmd to 0.
+        rt2, mock2 = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
+        t = 1.04
+        rt2.teleop_push_leader_sample(l0, t, True, 0)
+        rt2.step_once_for_test(t)
+        for k in range(120):
+            t += 0.002
+            if k % 10 == 0:
+                rt2.teleop_push_leader_sample(l_mv, t, True, 0)
+            rt2.step_once_for_test(t)
+        q_before = np.asarray(rt2.teleop_snapshot()["q_cmd"], dtype=np.float64)
+        prev_qdd = np.asarray(rt2.teleop_snapshot()["qdd_cmd"], dtype=np.float64)
+        mock2.set_state(0, float(q_before[0]), 0.0, 0.0, False)
+        for _ in range(400):
+            t += 0.002
+            rt2.step_once_for_test(t)
+            sn = rt2.teleop_snapshot()
+            qdd = np.asarray(sn["qdd_cmd"], dtype=np.float64)
+            jrk = np.abs(qdd - prev_qdd) / 0.002
+            self.assertTrue(np.all(np.abs(qdd) <= amax + 1e-6))
+            self.assertTrue(np.all(jrk <= jmax + 1e-6))
+            prev_qdd = qdd
+        sf = rt2.teleop_snapshot()
+        self.assertEqual(3, int(sf["state"]))
+        self.assertEqual(1, int(sf["reason_code"]))
+        self.assertLess(float(np.max(np.abs(sf["qd_cmd"]))), 1e-3)
+        self.assertGreater(float(sf["q_cmd"][1]), 0.5, "must hold pose, never fall back to 0.0")
+
+        # 3. EStop notify -> ESTOP_HOLD (reason=5) and clear -> ALIGNING
+        rt2.teleop_clear_estop()
+        rt2.teleop_arm(q0)
+        for i in range(6):
+            mock2.set_state(i, float(q0[i]), 0.0, 0.0, True)
+        rt2.step_once_for_test(t + 0.002)
+        rt2.teleop_estop()
+        for k in range(50):
+            rt2.step_once_for_test(t + 0.004 + k * 0.002)
+        self.assertEqual(4, int(rt2.teleop_snapshot()["state"]))
+        self.assertEqual(5, int(rt2.teleop_snapshot()["reason_code"]))
+        rt2.teleop_clear_estop()
+        rt2.step_once_for_test(t + 0.2)
+        self.assertEqual(1, int(rt2.teleop_snapshot()["state"]))
+
+        # 4. Self-collision fault -> FAULT_HOLD (reason=4) and >0.5 deg pull-away fast unlock
+        q_col = np.array([0.0, 0.55, 0.55, -1.5, 0.0, 0.0], dtype=np.float64)
+        rt3, mock3 = boot_rt_with_mock(self.flat, self.lo, self.hi, q_col, freeze_plant=True)
+        t = 1.04
+        rt3.teleop_push_leader_sample(leader_for_q(self.jm, q_col), t, True, 0)
+        rt3.step_once_for_test(t)
+        time.sleep(0.015)
+        rt3.step_once_for_test(t + 0.002)
+        s_col = rt3.teleop_snapshot()
+        self.assertEqual(3, int(s_col["state"]))
+        self.assertEqual(4, int(s_col["reason_code"]))
+        # Pull away > 0.5 deg to safe hover and re-arm: must unlock quickly (< 20 ms)
+        for i in range(6):
+            mock3.set_state(i, float(q0[i]), 0.0, 0.0, True)
+        rt3.teleop_arm(q0)
+        rt3.step_once_for_test(t + 0.02)
+        unlocked = False
+        t_wake = time.monotonic()
+        while time.monotonic() - t_wake < 0.05:
+            time.sleep(0.002)
+            rt3.teleop_push_leader_sample(l0, t + 0.03, True, 0)
+            rt3.step_once_for_test(t + 0.03)
+            if int(rt3.teleop_snapshot()["state"]) == 2 and bool(rt3.teleop_snapshot()["recording_allowed"]):
+                unlocked = True
+                break
+        self.assertTrue(unlocked, "SelfCollisionGuard did not fast-unlock after >0.5 deg pull-away")
+
+        # 5. Arming with meas_ok=false uses arm(q0) seed, never 0.0
+        rt4 = C.RtLoopCore(
+            str(self.urdf), str(get_end_effector_frame()), 6,
+            {"n": 6, "lo": self.lo, "hi": self.hi, "mode": "mit"},
+        )
+        mock4 = C.MockMotorAbi(6)
+        rt4.set_sink(mock4.make_sink())
+        for i in range(6):
+            mock4.set_state(i, 0.0, 0.0, 0.0, False)
+        ctrl = NativeTeleopController(rt4, self.flat, self.pkg_dirs, joint_map=self.jm)
+        ctrl.arm(q0)
+        rt4.step_once_for_test(1.0)
+        self.assertTrue(np.allclose(ctrl.snapshot()["q_cmd"], q0, atol=1e-6))
+        ctrl.close()
 
 
 if __name__ == "__main__":

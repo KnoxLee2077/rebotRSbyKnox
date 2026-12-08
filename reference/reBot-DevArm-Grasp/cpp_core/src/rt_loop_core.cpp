@@ -805,6 +805,13 @@ RtLoopCore::~RtLoopCore() {
 }
 
 
+void RtLoopCore::teleop_validate_config(
+    const TeleopCoreConfig& cfg, const std::string& urdf_path,
+    const std::string& ee_frame,
+    const std::vector<std::string>& package_dirs) {
+  TeleopCore::validateCollisionSetup(cfg, urdf_path, ee_frame, package_dirs);
+}
+
 void RtLoopCore::teleop_configure(
     const TeleopCoreConfig& cfg,
     const std::vector<std::string>& package_dirs) {
@@ -840,6 +847,9 @@ void RtLoopCore::teleop_push_joint_target(const Eigen::VectorXd& q_goal,
 }
 
 void RtLoopCore::teleop_arm() { if (auto* c = teleop_core_ptr_.load()) c->requestArm(); }
+void RtLoopCore::teleop_arm_with_seed(const Vec6d& q0) {
+  if (auto* c = teleop_core_ptr_.load()) c->requestArmWithSeed(q0);
+}
 void RtLoopCore::teleop_start_align() { if (auto* c = teleop_core_ptr_.load()) c->requestStartAlign(); }
 void RtLoopCore::teleop_cancel_align() { if (auto* c = teleop_core_ptr_.load()) c->requestCancelAlign(); }
 void RtLoopCore::teleop_freeze() { if (auto* c = teleop_core_ptr_.load()) c->requestFreeze(); }
@@ -2442,6 +2452,9 @@ void RtLoopCore::tick_native_teach(double now) {
 void RtLoopCore::step_once_for_test(double now) {
   if (running_.load()) {
     throw std::logic_error("step_once_for_test cannot run during run_loop()");
+  }
+  if (!sink_) {
+    throw std::logic_error("step_once_for_test requires set_sink()");
   }
   tick(now);
 }

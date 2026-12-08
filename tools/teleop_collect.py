@@ -307,8 +307,6 @@ def run_live(
             cfg, hcfg, T_he, camera=camera, detector=_NullDetector(),
             hw_factories=hw.get("runner_hw"), no_estop=False, log_enabled=True,
         )
-        if getattr(runtime.grasp_driver, "_trace", None) is None:
-            raise StartupGateError("500 Hz RtMotionTrace is required but unavailable")
 
         gcfg = ((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
         ik_cfg = (gcfg.get("ik_candidates") or {})
@@ -341,14 +339,19 @@ def run_live(
             except Exception as exc:
                 raise StartupGateError(f"ArmPlanner rigid-body self-collision init failed: {exc}") from exc
 
-        if str(getattr(args, "teleop_backend", "python")) == "cpp":
+        # Pre-power fail-closed config/collision validation runs strictly BEFORE
+        # runtime.connect_and_ready() powers motors or creates GraspDriver.
+        use_cpp_teleop = str(getattr(args, "teleop_backend", "python")) == "cpp"
+        flat_teleop_cfg = None
+        cpp_pkg_dirs = None
+        if use_cpp_teleop:
             from utils.rs_kinematics.model import resolve_urdf
-            from utils.teleop_native import NativeTeleopController, build_flat_teleop_config
+            from utils.teleop_native import (
+                NativeTeleopController,
+                build_flat_teleop_config,
+                validate_native_teleop_config,
+            )
 
-            rt_core = getattr(runtime.grasp_driver, "_rt_core", None)
-            if rt_core is None or not hasattr(rt_core, "teleop_configure"):
-                raise StartupGateError(
-                    "--teleop-backend cpp requires a rebuilt RtLoopCore with teleop_configure")
             cbox = ((cfg.get("scene_3d") or {}).get("camera_box_tcp") or {})
             ml = (cfg.get("robot") or {}).get("motion_limits") or {}
             jerk = ml.get("max_joint_jerk_rad_s3")
@@ -358,12 +361,14 @@ def run_live(
             grip_open_max = tc.gripper_open_max_rad
             if grip_open_max is None:
                 grip_open_max = float(joint_map.joints[6]["follower_limit_rad"][1])
+
             class _TCfgView:
                 pass
+
             tcv = _TCfgView()
             tcv.__dict__.update(dict(tc.__dict__))
             tcv.gripper_open_max_rad = float(grip_open_max)
-            flat = build_flat_teleop_config(
+            flat_teleop_cfg = build_flat_teleop_config(
                 tc=tcv, joint_map_entries=joint_map.joints,
                 joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
                 max_joint_vel=tc.max_joint_vel or runtime._max_jvel,
@@ -378,13 +383,13 @@ def run_live(
                 collision_gripper_q=(0.04, 0.04),
                 camera_bracket=None,
             )
-            _urdf, pkg_dirs, _ = resolve_urdf(None)
+            _urdf, cpp_pkg_dirs, _ = resolve_urdf(None)
             try:
-                bridge = NativeTeleopController(
-                    rt_core, flat, pkg_dirs, joint_map=joint_map,
-                    full_cfg=cfg, T_he=T_he)
+                validate_native_teleop_config(
+                    flat_teleop_cfg, cpp_pkg_dirs, urdf_path=str(_urdf)
+                )
             except Exception as exc:
-                raise StartupGateError(f"cpp teleop core init failed before power-on: {exc}") from exc
+                raise StartupGateError(f"cpp teleop core preflight failed before power-on: {exc}") from exc
         else:
             bridge = TeleopSafetyBridge(
                 tc, joint_map, joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
@@ -393,9 +398,22 @@ def run_live(
                 finger_pts=getattr(runtime.ik, "finger_pts", None), housing_pts=getattr(runtime.ik, "housing_pts", None),
                 fingertip_beyond_tcp_m=tip_beyond, finger_half_thickness_m=fht_m, max_joint_vel=runtime._max_jvel,
             )
-        # Fail-closed configuration of Python/C++ teleop happens strictly
-        # before motor power-on and before the ready-pose motion.
+
+        # GraspDriver (_trace, _rt_core) is constructed inside connect_and_ready().
         runtime.connect_and_ready()
+        if getattr(runtime.grasp_driver, "_trace", None) is None:
+            raise StartupGateError("500 Hz RtMotionTrace is required but unavailable")
+        if use_cpp_teleop:
+            rt_core = getattr(runtime.grasp_driver, "_rt_core", None)
+            if rt_core is None or not hasattr(rt_core, "teleop_configure"):
+                raise StartupGateError(
+                    "--teleop-backend cpp requires a rebuilt RtLoopCore with teleop_configure")
+            try:
+                bridge = NativeTeleopController(
+                    rt_core, flat_teleop_cfg, cpp_pkg_dirs, joint_map=joint_map,
+                    full_cfg=cfg, T_he=T_he)
+            except Exception as exc:
+                raise StartupGateError(f"cpp teleop core init failed before power-on: {exc}") from exc
         q0 = runtime._read_cached_q()
         if q0 is None:
             raise StartupGateError("follower feedback unavailable before arming")
@@ -750,9 +768,13 @@ def run_live(
                             sess._cut_stream(0.20)
                             sess.pause_recording()
                             auto_record_on_active = False
-                            if q_follower is not None:
-                                bridge.arm(q_follower)
-                            last_announced_state = bridge.state
+                            if getattr(bridge, "native_backend", False):
+                                bridge.freeze()
+                                last_announced_state = "ALIGNING"
+                            else:
+                                if q_follower is not None:
+                                    bridge.arm(q_follower)
+                                last_announced_state = bridge.state
                             last_announced_key = None
                             print(
                                 f"[teleop][FREEZE] 已柔刹冻结保持（已录 {sess.recorded_frames} 帧）——"
@@ -1075,6 +1097,7 @@ def main(argv=None) -> int:
     errors = validate_teleop_startup(
         cfg, live=bool(args.live), no_estop=bool(args.no_estop), sim_only=bool(args.sim_only),
         project_root=DEVARM, require_trace=False,
+        teleop_backend=str(args.teleop_backend),
     )
     if args.teleop_backend == "cpp":
         try:

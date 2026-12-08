@@ -56,6 +56,7 @@ def validate_teleop_startup(
     project_root: Path | str,
     require_trace: bool = False,
     grasp_driver: Any = None,
+    teleop_backend: str = "python",
 ) -> list[str]:
     """Pre-power fail-closed gate.  Returns ordered error strings."""
     errors: list[str] = []
@@ -63,6 +64,8 @@ def validate_teleop_startup(
         errors.append("--live and --no-estop are mutually exclusive")
     if live and sim_only:
         errors.append("--live and --sim-only are mutually exclusive")
+    if sim_only and str(teleop_backend).lower() == "cpp":
+        errors.append("--sim-only and --teleop-backend cpp are mutually exclusive (offline native validation uses --selftest or tests/test_cpp_teleop_core_parity.py)")
     estop_cfg = (cfg.get("estop") or {}) if isinstance(cfg, dict) else {}
     if live and (no_estop or estop_cfg.get("enabled", True) is False):
         errors.append("live teleop requires estop.enabled=true")
@@ -564,11 +567,24 @@ class TeleopCollectSession:
         runs the single canonical ``preprocess_vla_image`` crop/resize pass.
         """
         tnow = time.monotonic() if now is None else float(now)
+        ns_live: Optional[dict[str, Any]] = None
+        native_snap_fn = getattr(self.bridge, "snapshot", None)
         with self._record_lock:
             if not self.recording or self.episode_id is None or self.last_output is None:
                 return False
             if self.last_output.state != "ACTIVE" or not self.last_output.recording_allowed:
                 return False
+            if callable(native_snap_fn):
+                try:
+                    ns_live = native_snap_fn()
+                except Exception:
+                    return False
+                if (
+                    not isinstance(ns_live, dict)
+                    or int(ns_live.get("state", 0)) != 2
+                    or not bool(ns_live.get("recording_allowed", False))
+                ):
+                    return False
             if frame_seq is not None and self._last_frame_seq is not None and int(frame_seq) == int(self._last_frame_seq):
                 return False
             if (
@@ -648,11 +664,9 @@ class TeleopCollectSession:
             except Exception:
                 tcp_mat4 = None
                 t_cam2base = None
-        native_snap_fn = getattr(self.bridge, "snapshot", None)
-        if callable(native_snap_fn):
+        if isinstance(ns_live, dict):
             try:
-                ns = native_snap_fn()
-                cand_qd = np.asarray(ns.get("qd_cmd", ()), dtype=np.float64).reshape(-1)[:6]
+                cand_qd = np.asarray(ns_live.get("qd_cmd", ()), dtype=np.float64).reshape(-1)[:6]
                 if cand_qd.size == 6 and np.all(np.isfinite(cand_qd)):
                     qd_meas_arr = cand_qd
             except Exception:
@@ -674,16 +688,33 @@ class TeleopCollectSession:
             except Exception:
                 qd_meas_arr = None
 
-        q_cmd_arr = (
-            last_exec
-            if last_exec is not None
-            else np.asarray(last_out.q_cmd, dtype=np.float64).reshape(6)
-        )
+        q_cmd_arr = None
+        if isinstance(ns_live, dict):
+            try:
+                cand_qc = np.asarray(ns_live.get("q_cmd", ()), dtype=np.float64).reshape(-1)[:6]
+                if cand_qc.size == 6 and np.all(np.isfinite(cand_qc)):
+                    q_cmd_arr = cand_qc
+            except Exception:
+                q_cmd_arr = None
+        if q_cmd_arr is None:
+            q_cmd_arr = (
+                last_exec
+                if last_exec is not None
+                else np.asarray(last_out.q_cmd, dtype=np.float64).reshape(6)
+            )
+        g_tgt_val = float(last_out.grip_rad)
+        if isinstance(ns_live, dict) and ns_live.get("grip_target") is not None:
+            try:
+                cand_gt = float(ns_live["grip_target"])
+                if math.isfinite(cand_gt):
+                    g_tgt_val = cand_gt
+            except Exception:
+                pass
         g_pos_snap, _gtgt_snap, g_state_snap = read_gripper_telemetry(self.grasp_driver)
         g_pos_val = (
             float(grip_pos)
             if grip_pos is not None
-            else (float(g_pos_snap) if g_pos_snap is not None else float(last_out.grip_rad))
+            else (float(g_pos_snap) if g_pos_snap is not None else g_tgt_val)
         )
         g_state_val = str(
             grip_state or g_state_snap or (
@@ -698,8 +729,8 @@ class TeleopCollectSession:
             tcp_mat4=tcp_mat4,
             T_cam2base=t_cam2base,
             grip_pos=g_pos_val,
-            grip_target=float(last_out.grip_rad),
-            gripper_open=bool(float(last_out.grip_rad) > 2.65),
+            grip_target=g_tgt_val,
+            gripper_open=bool(g_tgt_val > 2.65),
             phase=phase,
             color_bgr=wrist_bgr,
             depth_mm=depth,

@@ -89,7 +89,7 @@ uint32_t SafetyGateCore::checkViolations(
         q[i] > cfg_.joint_hi[i] - margin) bits |= TV_JOINT_LIMIT;
   }
   const double floor_lim = cfg_.table_z_m + cfg_.floor_extra_margin_m;
-  double tip_z = kNan, palm_z = kNan, cam_z = kNan;
+  double tip_z = kNan, cam_z = kNan, c3 = -1.0;
   Mat4d T_tcp = Mat4d::Identity();
   try {
     T_tcp = planner.fk(q);
@@ -106,12 +106,12 @@ uint32_t SafetyGateCore::checkViolations(
     const double z_floor = cfg_.table_z_m + std::max(drop_tip, drop_palm) +
         cfg_.floor_extra_margin_m;
     tip_z = p.z() - z_floor;
-    palm_z = tip_z;
     if (p.z() < z_floor) bits |= TV_Z_FLOOR;
     const double cos_tilt = clampd(-tool_x_z, -1.0, 1.0);
     const double tilt_rad = std::acos(cos_tilt);
     if (tilt_rad * 180.0 / kPi > cfg_.max_tilt_deg) bits |= TV_TILT;
     const Mat4d T_cam = cfg_.T_he_comp * T_tcp * cfg_.T_hand_eye;
+    c3 = T_cam(2, 3) - (cfg_.table_z_m + cfg_.camera_min_z_m);
     if (T_cam(2, 3) < cfg_.table_z_m + cfg_.camera_min_z_m)
       bits |= TV_CAMERA_FLOOR;
     cam_z = cameraBoxMinZ(T_tcp);
@@ -122,25 +122,19 @@ uint32_t SafetyGateCore::checkViolations(
   if (self_col_hit) bits |= TV_SELF_COLLISION;
   const double c1 = finite(tip_z) ? tip_z : -1.0;
   const double c2 = finite(cam_z) ? cam_z - floor_lim : -1.0;
-  double c3 = -1.0;
-  try {
-    const Mat4d T_cam = cfg_.T_he_comp * planner.fk(q) * cfg_.T_hand_eye;
-    c3 = T_cam(2, 3) - (cfg_.table_z_m + cfg_.camera_min_z_m);
-  } catch (...) {
-    c3 = -1.0;
-  }
   if (out_min_clearance_z) *out_min_clearance_z = std::min(c1, std::min(c2, c3));
   return bits;
 }
 
 bool SafetyGateCore::lowEscapeAllowed(uint32_t violations,
                                       double clearance_before,
-                                      double clearance_after) const {
+                                      double clearance_after,
+                                      double min_delta) const {
   if ((violations & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR)) == 0)
     return false;
-  if ((violations & TV_HARD_BITS) != 0) return false;
+  if ((violations & (TV_HARD_BITS | TV_TILT)) != 0) return false;
   return finite(clearance_before) && finite(clearance_after) &&
-         clearance_after > clearance_before + 0.0005;
+         clearance_after > clearance_before + min_delta;
 }
 
 Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
@@ -157,7 +151,7 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
   // clearance is legal even though the base itself is already below the soft
   // floor. Hard violations (FK/self/joint) never use this escape.
   if ((base_v & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR)) != 0 &&
-      lowEscapeAllowed(step_v0, base_clear, step_clear)) {
+      lowEscapeAllowed(step_v0, base_clear, step_clear, 1e-6)) {
     return q_step;
   }
   if ((base_v & (TV_FK_ERROR | TV_CAMERA_FK_ERROR)) != 0) return q_base;
@@ -274,8 +268,8 @@ OneEuro6::OneEuro6(double min_cutoff, double beta, double d_cutoff)
     : min_cutoff_(min_cutoff), beta_(beta), d_cutoff_(d_cutoff) {}
 
 double OneEuro6::alpha(double cutoff, double dt) {
-  const double tau = 1.0 / (2.0 * kPi * cutoff);
-  return 1.0 / (1.0 + tau / std::max(dt, 1e-9));
+  const double tau = 1.0 / (2.0 * kPi * std::max(cutoff, 1e-6));
+  return 1.0 / (1.0 + tau / std::max(dt, 1e-6));
 }
 
 Vec6d OneEuro6::filter(const Vec6d& x, double t) {
@@ -287,7 +281,7 @@ Vec6d OneEuro6::filter(const Vec6d& x, double t) {
     return x_;
   }
   double dt = t - t_;
-  if (!(dt > 1e-9)) dt = 1e-3;
+  if (!(dt >= 1e-3)) dt = 1e-3;
   t_ = t;
   const Vec6d xdot = (x - x_) / dt;
   const double ad = alpha(d_cutoff_, dt);
@@ -335,6 +329,11 @@ void SelfCollisionGuard::stop() {
 
 void SelfCollisionGuard::publishProbe(const Vec6d& q) {
   probe_.write(q);
+  if (checks_.load(std::memory_order_acquire) == 0) {
+    wake_seq_.fetch_add(1, std::memory_order_acq_rel);
+    cv_.notify_one();
+    return;
+  }
   Vec6d checked;
   if (hit_.load(std::memory_order_acquire) && last_checked_slot_.read(checked)) {
     double mx = 0.0;
@@ -382,46 +381,82 @@ void OnlineC2Tracker::reset(const Vec6d& q, const Vec6d& qd, const Vec6d& qdd) {
 
 double OnlineC2Tracker::stopDistanceWithJerk(double v, double a, double a_b,
                                              double j_m) {
-  // Numerically simulate the physically available constant-jerk braking
-  // profile. This avoids the common sqrt(2ad) mistake: when the current
-  // acceleration still points along the motion, jerk delay contributes real
-  // additional travel before full braking authority is reached.
+  // Exact O(1) closed-form 3-phase constant-jerk stopping distance bringing
+  // (v, a) smoothly to rest (v = 0, a = 0). Zero time-stepping loop.
+  if (a_b <= 0.0 || j_m <= 0.0) return 0.0;
   const double s = (std::abs(v) > 1e-12) ? (v > 0.0 ? 1.0 : -1.0)
                    : (std::abs(a) > 1e-12 ? (a > 0.0 ? 1.0 : -1.0) : 0.0);
-  if (s == 0.0 || a_b <= 0.0 || j_m <= 0.0) return 0.0;
-  double x = 0.0;
+  if (s == 0.0) return 0.0;
   double vv = std::abs(v);
-  double aa = a * s;
-  if (std::abs(v) <= 1e-12) aa = std::abs(aa);
-  const double dt = 0.0005;
-  for (int k = 0; k < 4000; ++k) {
-    if (vv <= 1e-9 && aa <= 0.0) return std::max(0.0, x);
-    const double a_des = -a_b;
-    const double jerk = clampd((a_des - aa) / dt, -j_m, j_m);
-    const double aa_next = aa + jerk * dt;
-    const double vv_next = vv + aa * dt + 0.5 * jerk * dt * dt;
-    x += vv * dt + 0.5 * aa * dt * dt + (jerk * dt * dt * dt) / 6.0;
-    aa = aa_next;
-    vv = vv_next;
-    if (vv <= 0.0) return std::max(0.0, x);
+  double aa = (std::abs(v) > 1e-12) ? (a * s) : std::abs(a);
+  aa = std::max(aa, -a_b);
+  double x = 0.0;
+  if (aa > 0.0) {
+    const double t0 = aa / j_m;
+    x += vv * t0 + 0.5 * aa * t0 * t0 - (aa * aa * aa) / (6.0 * j_m * j_m);
+    vv += 0.5 * aa * aa / j_m;
+    aa = 0.0;
   }
-  return std::numeric_limits<double>::infinity();
+  const double v_min_recover = (aa * aa) / (2.0 * j_m);
+  if (vv < v_min_recover) {
+    const double disc = std::max(0.0, aa * aa - 2.0 * j_m * vv);
+    const double tz = (-aa - std::sqrt(disc)) / j_m;
+    x += vv * tz + 0.5 * aa * tz * tz + (j_m * tz * tz * tz) / 6.0;
+    return std::max(0.0, x);
+  }
+  const double v_reach_ab = (2.0 * a_b * a_b - aa * aa) / (2.0 * j_m);
+  if (vv >= v_reach_ab) {
+    const double t1 = (a_b + aa) / j_m;
+    const double v1 = vv + (aa * aa - a_b * a_b) / (2.0 * j_m);
+    const double d1 = vv * t1 + 0.5 * aa * t1 * t1 - (j_m * t1 * t1 * t1) / 6.0;
+    const double v2 = (a_b * a_b) / (2.0 * j_m);
+    const double d2 = (v1 * v1 - v2 * v2) / (2.0 * a_b);
+    const double d3 = (a_b * a_b * a_b) / (6.0 * j_m * j_m);
+    return std::max(0.0, x + d1 + d2 + d3);
+  }
+  const double ap = std::sqrt(std::max(0.0, j_m * vv + 0.5 * aa * aa));
+  const double t1 = (ap + aa) / j_m;
+  const double d1 = vv * t1 + 0.5 * aa * t1 * t1 - (j_m * t1 * t1 * t1) / 6.0;
+  const double d3 = (ap * ap * ap) / (6.0 * j_m * j_m);
+  return std::max(0.0, x + d1 + d3);
 }
 
-double OnlineC2Tracker::safeSpeedEnvelopeWithAccel(double d_rem, double v,
+double OnlineC2Tracker::safeSpeedEnvelopeWithAccel(double d_rem, double /*v*/,
                                                    double a, double a_b,
                                                    double j_m) {
-  if (d_rem <= 0.0) return 0.0;
-  double lo = 0.0;
-  double hi = std::max(3.0, std::abs(v) + 1.0);
-  for (int it = 0; it < 24; ++it) {
-    const double mid = 0.5 * (lo + hi);
-    if (stopDistanceWithJerk(mid, a, a_b, j_m) <= d_rem)
-      lo = mid;
-    else
-      hi = mid;
+  if (d_rem <= 0.0 || a_b <= 0.0 || j_m <= 0.0) return 0.0;
+  const double a0 = std::max(0.0, a);
+  const double tj = a_b / j_m;
+  if (a0 == 0.0) {
+    if (d_rem >= a_b * tj * tj) {
+      const double b = 0.5 * a_b * tj;
+      return std::max(0.0, -b + std::sqrt(b * b + 2.0 * a_b * d_rem));
+    }
+    return std::max(0.0, std::cbrt(j_m * d_rem * d_rem));
   }
-  return lo;
+  if (stopDistanceWithJerk(0.0, a0, a_b, j_m) >= d_rem) return 0.0;
+  const double t0 = a0 / j_m;
+  const double v_boost = 0.5 * a0 * a0 / j_m;
+  const double d_eff = d_rem + (a0 * a0 * a0) / (6.0 * j_m * j_m);
+  const double vz_thresh = a_b * tj;
+  const double d_eff_thresh = t0 * vz_thresh + a_b * tj * tj;
+  double vz = 0.0;
+  if (d_eff >= d_eff_thresh) {
+    const double b = a_b * (0.5 * tj + t0);
+    vz = -b + std::sqrt(b * b + 2.0 * a_b * d_eff);
+  } else {
+    const double sj = std::sqrt(j_m);
+    const double c2 = t0 * sj;
+    const double c0 = std::max(0.0, d_eff * sj);
+    double u = std::cbrt(c0);
+    for (int it = 0; it < 6; ++it) {
+      const double f = u * u * u + c2 * u * u - c0;
+      const double fp = 3.0 * u * u + 2.0 * c2 * u;
+      if (fp > 1e-18) u = std::max(0.0, u - f / fp);
+    }
+    vz = u * u;
+  }
+  return std::max(0.0, vz - v_boost);
 }
 
 double OnlineC2Tracker::safeSpeedEnvelope(double d_rem, double a_b, double j_m) {
@@ -462,116 +497,170 @@ Vec6d OnlineC2Tracker::integrateLimited(const Vec6d& v_des, double dt) const {
 Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
                             double dt, IkPlannerCore& planner,
                             const SafetyGateCore& gate, bool self_col_hit,
-                            double max_abs_vel) {
+                            double max_abs_vel, bool brake_mode) {
   dt = std::max(dt, 1e-6);
   const Vec6d err = q_goal - q_;
   const double margin = cfg_.safety.joint_margin_deg * kPi / 180.0;
   const double tau = std::max(0.06, 4.0 * dt);
 
-  Vec6d v_base;
-  for (int j = 0; j < 6; ++j) {
-    double ff = 0.0;
-    if (qd_goal[j] * err[j] > 0.0) ff = qd_goal[j];
-    v_base[j] = err[j] / tau + ff;
-  }
-
-  // Synchronized scaling: compute one scalar for the whole desired velocity
-  // vector, so per-axis braking/limits cannot reshape a coupled Cartesian move.
+  std::array<double, 6> cap_pos{};
+  std::array<double, 6> cap_neg{};
+  std::array<double, 6> lo_lim{};
+  std::array<double, 6> hi_lim{};
+  Vec6d v_base = Vec6d::Zero();
   double scale = 1.0;
-  std::array<double, 6> axis_caps{};
+
   for (int j = 0; j < 6; ++j) {
     const double ab = 0.85 * cfg_.max_joint_acc[j];
     const double jm = cfg_.max_joint_jerk[j];
-    double cap = cfg_.max_joint_vel[j] * cfg_.vel_scale;
-    if (max_abs_vel > 0.0) cap = std::min(cap, max_abs_vel);
+    double vmax = cfg_.max_joint_vel[j] * cfg_.vel_scale;
+    if (max_abs_vel > 0.0) vmax = std::min(vmax, max_abs_vel);
 
-    const double sgn_err = err[j] >= 0.0 ? 1.0 : -1.0;
-    if (std::abs(err[j]) > 1e-10) {
-      // Ignore acceleration opposite the goal (it only helps); acceleration
-      // toward the goal is part of the stopping distance.
-      const double a_toward = std::abs(qdd_[j]);
-      const double v_toward = std::abs(qd_[j]);
-      cap = std::min(cap, safeSpeedEnvelopeWithAccel(
-                              std::abs(err[j]), v_toward, a_toward, ab, jm));
+    lo_lim[j] = cfg_.safety.joint_lo[j] + margin;
+    hi_lim[j] = cfg_.safety.joint_hi[j] - margin;
+    const double d_hi = std::max(0.0, hi_lim[j] - q_[j] - 2e-4);
+    const double d_lo = std::max(0.0, q_[j] - lo_lim[j] - 2e-4);
+    double c_pos = std::min(
+        vmax,
+        safeSpeedEnvelopeWithAccel(
+            std::max(0.0, d_hi - 2.0 * std::max(0.0, qd_[j]) * dt -
+                              std::max(0.0, qdd_[j]) * dt * dt),
+            qd_[j], std::max(0.0, qdd_[j]), ab, jm));
+    double c_neg = -std::min(
+        vmax,
+        safeSpeedEnvelopeWithAccel(
+            std::max(0.0, d_lo - 2.0 * std::max(0.0, -qd_[j]) * dt -
+                              std::max(0.0, -qdd_[j]) * dt * dt),
+            -qd_[j], std::max(0.0, -qdd_[j]), ab, jm));
+
+    if (!brake_mode) {
+      double ff = 0.0;
+      if (qd_goal[j] * err[j] > 0.0) ff = qd_goal[j];
+      v_base[j] = err[j] / tau + ff;
+      if (err[j] > 1e-10) {
+        c_pos = std::min(
+            c_pos,
+            safeSpeedEnvelopeWithAccel(
+                std::max(0.0, err[j] - 2.0 * std::max(0.0, qd_[j]) * dt),
+                qd_[j], std::max(0.0, qdd_[j]), ab, jm));
+      } else if (err[j] < -1e-10) {
+        c_neg = std::max(
+            c_neg,
+            -safeSpeedEnvelopeWithAccel(
+                std::max(0.0, -err[j] - 2.0 * std::max(0.0, -qd_[j]) * dt),
+                -qd_[j], std::max(0.0, -qdd_[j]), ab, jm));
+      }
+      const double dir_cap = v_base[j] >= 0.0 ? c_pos : -c_neg;
+      if (std::abs(v_base[j]) > 1e-12)
+        scale = std::min(scale, dir_cap / std::abs(v_base[j]));
     }
-    const double lo = cfg_.safety.joint_lo[j] + margin;
-    const double hi = cfg_.safety.joint_hi[j] - margin;
-    const double d_hi = hi - q_[j];
-    const double d_lo = q_[j] - lo;
-    cap = std::min(cap, safeSpeedEnvelopeWithAccel(
-                            d_hi, std::max(0.0, qd_[j]),
-                            std::max(0.0, qdd_[j]), ab, jm));
-    cap = std::min(cap, safeSpeedEnvelopeWithAccel(
-                            d_lo, std::max(0.0, -qd_[j]),
-                            std::max(0.0, -qdd_[j]), ab, jm));
-    cap = std::max(0.0, cap);
-    axis_caps[j] = cap;
-    if (std::abs(v_base[j]) > 1e-12)
-      scale = std::min(scale, cap / std::abs(v_base[j]));
-  }
-  scale = clampd(scale, 0.0, 1.0);
-  Vec6d v_des = v_base * scale;
-
-  // TCP speed is scaled before jerk/acceleration smoothing; never overwrite
-  // the actual command velocity discontinuously.
-  try {
-    const double ee = planner.eeSpeed(q_, v_des).first;
-    if (std::isfinite(ee) && ee > cfg_.max_tcp_vel_m_s)
-      v_des *= cfg_.max_tcp_vel_m_s / std::max(ee, 1e-12);
-  } catch (...) {
-    v_des.setZero();
+    cap_pos[j] = std::max(0.0, c_pos);
+    cap_neg[j] = std::min(0.0, c_neg);
   }
 
-  auto commit_candidate = [&](const Vec6d& vd) {
+  Vec6d v_des = Vec6d::Zero();
+  if (!brake_mode) {
+    scale = clampd(scale, 0.0, 1.0);
+    v_des = v_base * scale;
+    for (int j = 0; j < 6; ++j)
+      v_des[j] = clampd(v_des[j], cap_neg[j], cap_pos[j]);
+    // TCP speed is scaled before jerk/acceleration smoothing; never overwrite
+    // the actual command velocity discontinuously.
+    try {
+      const double ee = planner.eeSpeed(q_, v_des).first;
+      if (std::isfinite(ee) && ee > cfg_.max_tcp_vel_m_s)
+        v_des *= cfg_.max_tcp_vel_m_s / std::max(ee, 1e-12);
+    } catch (...) {
+      v_des.setZero();
+    }
+  }
+
+  auto integrate_axis = [&](int j, double vd_j) {
+    const double amax = cfg_.max_joint_acc[j];
+    const double jmax = cfg_.max_joint_jerk[j];
+    const double dv = vd_j - qd_[j];
+    double jerk = 0.0;
+    if (std::abs(dv) < 1e-13 && std::abs(qdd_[j]) <= jmax * dt) {
+      jerk = clampd(-qdd_[j] / dt, -jmax, jmax);
+    } else {
+      const double s = dv >= 0.0 ? 1.0 : -1.0;
+      const double a_dir = s * qdd_[j];
+      const double rem_dv = std::abs(dv) - 0.5 * a_dir * dt;
+      double a_env_s;
+      if (rem_dv <= 0.0) {
+        a_env_s = -amax;
+      } else {
+        const double jdt = jmax * dt;
+        a_env_s = std::min(
+            amax, -jdt + std::sqrt(jdt * jdt + 2.0 * jmax * rem_dv));
+      }
+      double a_des = s * a_env_s;
+      const double a_lin = clampd(dv / dt, -amax, amax);
+      if (s * a_lin < a_env_s && s * a_lin >= -amax) a_des = a_lin;
+      jerk = clampd((a_des - qdd_[j]) / dt, -jmax, jmax);
+    }
+    const double qdd_next = clampd(qdd_[j] + jerk * dt, -amax, amax);
+    const double qd_next = qd_[j] + qdd_[j] * dt + 0.5 * jerk * dt * dt;
+    const double q_next = q_[j] + qd_[j] * dt + 0.5 * qdd_[j] * dt * dt +
+                          (jerk * dt * dt * dt) / 6.0;
+    return std::array<double, 3>{q_next, qd_next, qdd_next};
+  };
+
+  auto commit_candidate = [&](const Vec6d& vd, bool check_axis_stop) {
     std::array<Vec6d, 3> out{q_, qd_, qdd_};
     for (int j = 0; j < 6; ++j) {
-      double a_des = clampd((vd[j] - qd_[j]) / dt,
-                            -cfg_.max_joint_acc[j], cfg_.max_joint_acc[j]);
-      const double jerk = clampd((a_des - qdd_[j]) / dt,
-                                 -cfg_.max_joint_jerk[j], cfg_.max_joint_jerk[j]);
-      double qdd_next = qdd_[j] + jerk * dt;
-      double qd_next = qd_[j] + qdd_[j] * dt + 0.5 * jerk * dt * dt;
-      // Velocity limits are hard command invariants. Jerk-limited shaping is
-      // primary; if integration overshoots the cap because acceleration cannot
-      // be removed instantaneously, clamp velocity and make position consistent
-      // with the clamped trapezoid rather than emitting an illegal command.
-      const double vc = axis_caps[j];
-      if (vc >= 0.0 && std::abs(qd_next) > vc) {
-        qd_next = std::copysign(vc, qd_next);
-        qdd_next = (qd_next - qd_[j]) / dt;
+      auto step_j = integrate_axis(j, vd[j]);
+      if (check_axis_stop && !brake_mode) {
+        const double ab = 0.85 * cfg_.max_joint_acc[j];
+        const double jm = cfg_.max_joint_jerk[j];
+        const double vn = step_j[1];
+        const double an = step_j[2];
+        const double sgn = (std::abs(vn) > 1e-12) ? (vn > 0.0 ? 1.0 : -1.0)
+                           : (std::abs(an) > 1e-12 ? (an > 0.0 ? 1.0 : -1.0) : 0.0);
+        const double qs_j = step_j[0] + sgn * (stopDistanceWithJerk(vn, an, ab, jm) + 0.5 * std::abs(vn) * dt);
+        const bool over_goal =
+            (err[j] > 0.0 && vn > 0.0 && qs_j > q_goal[j]) ||
+            (err[j] < 0.0 && vn < 0.0 && qs_j < q_goal[j]);
+        const bool over_lim =
+            (vn > 0.0 && qs_j > hi_lim[j]) || (vn < 0.0 && qs_j < lo_lim[j]);
+        if (over_goal || over_lim) step_j = integrate_axis(j, 0.0);
       }
-      const double q_next = q_[j] + 0.5 * (qd_[j] + qd_next) * dt;
-      out[0][j] = q_next;
-      out[1][j] = qd_next;
-      out[2][j] = qdd_next;
+      out[0][j] = step_j[0];
+      out[1][j] = step_j[1];
+      out[2][j] = step_j[2];
     }
     return out;
   };
 
   auto validate_candidate = [&](const std::array<Vec6d, 3>& cand,
                                 uint32_t* viol_out) {
-    double clear_before = -1.0, clear_next = -1.0, clear_stop = -1.0;
-    (void)gate.checkViolations(q_, planner, self_col_hit, &clear_before);
+    double clear_next = -1.0, clear_stop = -1.0;
     const uint32_t vn = gate.checkViolations(cand[0], planner, self_col_hit, &clear_next);
-    const Vec6d qs = predictStopPoint(cand[0], cand[1], cand[2]);
+    const Vec6d qs = predictStopPoint(cand[0], cand[1], cand[2]) + 0.5 * dt * cand[1];
     const uint32_t vs = gate.checkViolations(qs, planner, self_col_hit, &clear_stop);
-    const bool next_ok = !vn || gate.lowEscapeAllowed(vn, clear_before, clear_next);
-    const bool stop_ok = !vs || gate.lowEscapeAllowed(vs, clear_before, clear_stop);
     *viol_out = vn | vs;
+    if (!vn && !vs) return true;
+    double clear_before = -1.0;
+    (void)gate.checkViolations(q_, planner, self_col_hit, &clear_before);
+    const bool next_ok = !vn || gate.lowEscapeAllowed(vn, clear_before, clear_next, 1e-11);
+    const bool stop_ok = !vs || (gate.lowEscapeAllowed(vs, clear_before, clear_stop, 1e-11) &&
+                                 clear_stop >= clear_next - 1e-9);
     return next_ok && stop_ok;
   };
 
   uint32_t viol = 0;
-  auto cand = commit_candidate(v_des);
+  auto cand = commit_candidate(v_des, !brake_mode);
   if (!validate_candidate(cand, &viol)) {
-    cand = commit_candidate(Vec6d::Zero());
-    uint32_t viol_stop = 0;
-    if (!validate_candidate(cand, &viol_stop)) {
-      // If the machine was already inside a doomed state, maximum braking is
-      // still the safest feasible action. Never hard-zero velocity here.
-      viol |= viol_stop;
-    } else {
-      viol = viol_stop;
+    if (!brake_mode) {
+      cand = commit_candidate(Vec6d::Zero(), false);
+      uint32_t viol_stop = 0;
+      if (!validate_candidate(cand, &viol_stop)) {
+        // Already inside a doomed state or braking past soft floor: keep pure
+        // jerk-limited braking and surface the violation bits.
+        viol |= viol_stop;
+      } else {
+        viol = viol_stop;
+      }
     }
   }
   last_violations_ = viol;
@@ -607,6 +696,28 @@ TeleopCore::TeleopCore(const TeleopCoreConfig& cfg, IkPlannerCore& rt_planner,
   resetFilters();
 }
 
+void TeleopCore::validateCollisionSetup(
+    const TeleopCoreConfig& cfg, const std::string& urdf_path,
+    const std::string& ee_frame, const std::vector<std::string>& package_dirs) {
+  cfg.validate();
+  IkPlannerCore planner(urdf_path, ee_frame, 6, IkParams{}, 0.0);
+  Eigen::VectorXd grip_q(2);
+  grip_q << cfg.collision_gripper_q[0], cfg.collision_gripper_q[1];
+  std::optional<CollisionBoxSpec> bracket;
+  if (cfg.collision_camera_bracket_enabled) {
+    CollisionBoxSpec b;
+    b.size_m = cfg.collision_camera_bracket_size_m;
+    b.xyz_m = cfg.collision_camera_bracket_xyz_m;
+    b.rpy = cfg.collision_camera_bracket_rpy;
+    bracket = b;
+  }
+  planner.initCollisionModel(package_dirs, grip_q, bracket);
+  if (!planner.collisionReady()) {
+    throw std::runtime_error(
+        "teleop cpp collision model unavailable (fail-closed)");
+  }
+}
+
 TeleopCore::~TeleopCore() = default;
 
 void TeleopCore::pushLeaderSample(const std::array<double, 7>& raw_deg,
@@ -616,6 +727,7 @@ void TeleopCore::pushLeaderSample(const std::array<double, 7>& raw_deg,
   s.t_mono = t_mono;
   s.ok = ok;
   s.err_code = err_code;
+  s.epoch = leader_push_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
   leader_slot_.write(s);
   leader_t_mono_.store(t_mono, std::memory_order_relaxed);
 }
@@ -627,10 +739,17 @@ void TeleopCore::pushJointTarget(const Vec6d& q_goal, const Vec6d& qd_goal,
   s.qd_goal = qd_goal;
   s.t_mono = t_mono;
   s.ok = ok;
+  s.epoch = joint_push_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
   joint_target_slot_.write(s);
 }
 
 void TeleopCore::requestArm() {
+  ownership_wanted_.store(true, std::memory_order_release);
+  commands_.fetch_or(CMD_ARM, std::memory_order_acq_rel);
+}
+void TeleopCore::requestArmWithSeed(const Vec6d& q0) {
+  arm_seed_slot_.write(q0);
+  has_arm_seed_req_.store(true, std::memory_order_release);
   ownership_wanted_.store(true, std::memory_order_release);
   commands_.fetch_or(CMD_ARM, std::memory_order_acq_rel);
 }
@@ -649,23 +768,18 @@ void TeleopCore::requestPrecision(bool enabled) {
 }
 
 double TeleopCore::unwrapDeg(double angle_deg, double lo_deg, double hi_deg) {
-  const double width = hi_deg - lo_deg;
-  double best = angle_deg;
-  double best_cost = std::numeric_limits<double>::infinity();
-  for (int k = 0; k <= 8; ++k) {
+  // Exact match to JointMapCalibration.unwrap_deg: wrap into center +- 180 deg.
+  const double center = 0.5 * (lo_deg + hi_deg);
+  const double lo = center - 180.0;
+  const double hi = center + 180.0;
+  const double v = angle_deg;
+  for (int k = 0; k < 64; ++k) {
     for (double sign : {1.0, -1.0}) {
-      const double cand = angle_deg + sign * k * 360.0;
-      if (cand >= lo_deg - 1e-9 && cand <= hi_deg + 1e-9) {
-        const double cost = std::abs(cand - angle_deg);
-        if (cost < best_cost) {
-          best_cost = cost;
-          best = cand;
-        }
-      }
+      const double cand = v + sign * k * 360.0;
+      if (cand >= lo && cand <= hi) return cand;
     }
   }
-  (void)width;
-  return best;
+  return v - std::round((v - center) / 360.0) * 360.0;
 }
 
 double TeleopCore::unwrapContinuousDeg(double angle_deg, double ref_deg) {
@@ -677,7 +791,9 @@ double TeleopCore::unwrapContinuousDeg(double angle_deg, double ref_deg) {
 
 double TeleopCore::unwrapCenterDeg(int joint_idx) const {
   const JointMapEntry& e = cfg_.joints[joint_idx];
-  const double center_rad = 0.5 * (e.follower_limit_rad[0] + e.follower_limit_rad[1]);
+  const double lo_rad = cfg_.safety.joint_lo[joint_idx];
+  const double hi_rad = cfg_.safety.joint_hi[joint_idx];
+  const double center_rad = 0.5 * (lo_rad + hi_rad);
   return e.leader_zero_deg +
       ((center_rad - e.follower_zero_rad) / (e.direction * e.scale)) * 180.0 / kPi;
 }
@@ -689,26 +805,9 @@ std::pair<Vec6d, double> TeleopCore::mapLeader(
   std::array<double, 6> unw{};
   for (int j = 0; j < 6; ++j) {
     const JointMapEntry& e = cfg_.joints[j];
-    double raw = leader_deg[e.leader_id];
-    double a;
-    if (!has_prev_unwrapped_) {
-      a = unwrapContinuousDeg(raw, unwrapCenterDeg(j));
-    } else {
-      a = unwrapContinuousDeg(raw, prev_unwrapped_deg_[j]);
-      if ((j == 1 || j == 2) &&
-          (a < e.leader_range_deg[0] - 1e-9 || a > e.leader_range_deg[1] + 1e-9)) {
-        const double center = unwrapCenterDeg(j);
-        for (int k = -2; k <= 2; ++k) {
-          const double cand = a + 360.0 * k;
-          if (cand >= e.leader_range_deg[0] - 1e-9 &&
-              cand <= e.leader_range_deg[1] + 1e-9 &&
-              std::abs(cand - center) < std::abs(a - center)) {
-            a = cand;
-            break;
-          }
-        }
-      }
-    }
+    const double raw = leader_deg[e.leader_id];
+    const double ref = !has_prev_unwrapped_ ? unwrapCenterDeg(j) : prev_unwrapped_deg_[j];
+    const double a = unwrapContinuousDeg(raw, ref);
     unw[j] = a;
     q[j] = e.follower_zero_rad + e.direction * e.scale *
            (a - e.leader_zero_deg) * kPi / 180.0;
@@ -745,6 +844,7 @@ void TeleopCore::resetFilters() {
   axis_still_since_.fill(0.0);
   has_prev_grip_raw_ = false;
   pinch_hold_until_ = 0.0;
+  precision_mode_.store(false, std::memory_order_release);
   has_prec_anchor_ = false;
   has_prev_q_target_ = false;
   last_qd_target_.setZero();
@@ -759,6 +859,8 @@ void TeleopCore::enterFault(int reason_code) {
   qd_target_.setZero();
   braking_to_hold_ = true;
   has_q_safe_ = true;
+  last_recording_allowed_ = false;
+  last_bridge_violations_ = 0;
 }
 
 void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
@@ -775,14 +877,25 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
     braking_to_hold_ = true;
     shutdown_pending_ = shutdown;
     has_q_safe_ = true;
+    last_recording_allowed_ = false;
+    last_bridge_violations_ = 0;
   };
 
   // ARM is applied before START_ALIGN in the same command batch; otherwise a
   // back-to-back arm()+start_align() pair would erase the align request.
   if (bits & CMD_ARM) {
+    Vec6d seed_q = q_cmd_;
+    bool have_seed = false;
+    if (has_arm_seed_req_.exchange(false, std::memory_order_acq_rel)) {
+      Vec6d tmp;
+      if (arm_seed_slot_.read(tmp) && tmp.allFinite()) {
+        seed_q = tmp;
+        have_seed = true;
+      }
+    }
     if (state() == TELEOP_DISARMED || state() == TELEOP_FAULT_HOLD) {
       ownership_wanted_.store(true, std::memory_order_release);
-      q_safe_ = meas_ok ? qm : q_cmd_;
+      q_safe_ = meas_ok ? qm : (have_seed ? seed_q : (has_q_safe_ ? q_safe_ : q_cmd_));
       q_cmd_ = q_safe_;
       qd_cmd_.setZero();
       qdd_cmd_.setZero();
@@ -794,7 +907,11 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
       has_prev_unwrapped_ = false;
       active_target_source_ = 0;
       braking_to_hold_ = false;
+      freeze_hold_ = false;
       shutdown_pending_ = false;
+      last_recording_allowed_ = false;
+      last_align_err_deg_ = 0.0;
+      last_bridge_violations_ = 0;
       reason_code_ = 0;
       state_.store(TELEOP_ALIGNING, std::memory_order_release);
       align_active_.store(false, std::memory_order_release);
@@ -802,18 +919,35 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
   }
   if ((bits & CMD_CLEAR_ESTOP) && state() == TELEOP_ESTOP_HOLD) {
     state_.store(TELEOP_ALIGNING, std::memory_order_release);
+    freeze_hold_ = false;
     resetFilters();
     has_prev_unwrapped_ = false;
+    last_recording_allowed_ = false;
+    last_bridge_violations_ = 0;
+    if (!braking_to_hold_ && meas_ok) {
+      q_safe_ = qm;
+      q_cmd_ = qm;
+      qd_cmd_.setZero();
+      qdd_cmd_.setZero();
+      q_target_ = qm;
+      qd_target_.setZero();
+      tracker_.reset(qm, Vec6d::Zero(), Vec6d::Zero());
+    }
   }
   if (bits & CMD_START_ALIGN) {
-    if (state() == TELEOP_ALIGNING) align_active_.store(true, std::memory_order_release);
+    if (state() == TELEOP_ALIGNING) {
+      freeze_hold_ = false;
+      align_active_.store(true, std::memory_order_release);
+    }
   }
   if (bits & CMD_CANCEL_ALIGN) {
     if (state() == TELEOP_ALIGNING) begin_brake(TELEOP_ALIGNING, false);
   }
   if (bits & CMD_FREEZE) {
-    if (state() == TELEOP_ACTIVE || state() == TELEOP_ALIGNING)
+    if (state() == TELEOP_ACTIVE || state() == TELEOP_ALIGNING) {
+      freeze_hold_ = true;
       begin_brake(TELEOP_ALIGNING, false);
+    }
   }
   if (bits & CMD_DISARM) {
     if (state() != TELEOP_DISARMED) begin_brake(-1, true);
@@ -915,7 +1049,7 @@ BridgeStepResult TeleopCore::processLeaderSample(
 
   bool just_engaged = false;
   if (st0 == TELEOP_ALIGNING) {
-    if (err_deg <= cfg_.engage_tol_deg) {
+    if (!freeze_hold_ && err_deg <= cfg_.engage_tol_deg) {
       state_.store(TELEOP_ACTIVE, std::memory_order_release);
       align_active_.store(false, std::memory_order_release);
       last_active_t_ = tnow;
@@ -1143,6 +1277,7 @@ void TeleopCore::publishState(const BridgeStepResult& out) {
 BridgeStepResult TeleopCore::stepBridgePure(
     const std::array<double, 7>& leader_deg, const Vec6d& q_follower,
     double now) {
+  applyCommands(q_follower.data(), true);
   return processLeaderSample(leader_deg, q_follower, now, true);
 }
 
@@ -1157,6 +1292,13 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   out.state = state();
   out.q_cmd = q_cmd_;
   out.grip_rad = grip_safe_;
+  if (out.state == TELEOP_ACTIVE && !braking_to_hold_) {
+    out.recording_allowed = last_recording_allowed_;
+    out.align_err_deg = last_align_err_deg_;
+    out.violations = last_bridge_violations_;
+  } else if (out.state == TELEOP_ALIGNING) {
+    out.align_err_deg = last_align_err_deg_;
+  }
 
   if (!meas_ok && state() != TELEOP_DISARMED && !braking_to_hold_) enterFault(1);
 
@@ -1168,7 +1310,8 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
     if (!ls.ok) {
       if (active_target_source_ == 1 && state() != TELEOP_DISARMED && !braking_to_hold_)
         enterFault(2);
-    } else if (ls.t_mono != last_leader_t_mono_processed_) {
+    } else if (ls.epoch != last_leader_epoch_processed_ ||
+               ls.t_mono != last_leader_t_mono_processed_) {
       leader = ls.raw_deg;
       fresh_leader = true;
     }
@@ -1176,17 +1319,23 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   JointTargetSample js;
   bool fresh_joint = false;
   if (joint_target_slot_.read(js)) {
-    fresh_joint = (js.t_mono != last_joint_t_mono_processed_) && js.ok;
+    fresh_joint = (js.epoch != last_joint_epoch_processed_ ||
+                   js.t_mono != last_joint_t_mono_processed_) &&
+                  js.ok;
   }
 
   if (!braking_to_hold_ && fresh_joint) {
+    last_joint_epoch_processed_ = js.epoch;
     last_joint_t_mono_processed_ = js.t_mono;
     last_joint_ok_t_ = now;
     active_target_source_ = 2;
     q_target_ = js.q_goal;
     qd_target_ = js.qd_goal;
+    last_recording_allowed_ = false;
+    last_bridge_violations_ = 0;
     if (state() == TELEOP_ALIGNING) state_.store(TELEOP_ACTIVE, std::memory_order_release);
   } else if (!braking_to_hold_ && fresh_leader && (state() == TELEOP_ALIGNING || state() == TELEOP_ACTIVE)) {
+    last_leader_epoch_processed_ = ls.epoch;
     last_leader_t_mono_processed_ = ls.t_mono;
     active_target_source_ = 1;
     BridgeStepResult br = processLeaderSample(leader, meas_ok ? qm : q_cmd_, now, true);
@@ -1197,10 +1346,14 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
       q_target_ = br.q_cmd;
       qd_target_ = br.qd_target;
     }
+    last_align_err_deg_ = br.align_err_deg;
+    last_recording_allowed_ = (br.state == TELEOP_ACTIVE) ? br.recording_allowed : false;
+    last_bridge_violations_ = (br.state == TELEOP_ACTIVE) ? br.violations : 0u;
     out.state = br.state;
-    out.align_err_deg = br.align_err_deg;
-    out.recording_allowed = br.recording_allowed;
+    out.align_err_deg = last_align_err_deg_;
+    out.recording_allowed = last_recording_allowed_;
     out.grip_rad = br.grip_rad;
+    out.violations = last_bridge_violations_;
   }
 
   // Staleness is evaluated only for the currently active target source. A
@@ -1216,28 +1369,49 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
     }
   }
 
-  const bool tracking_state =
-      braking_to_hold_ || state() == TELEOP_ACTIVE ||
+  const bool active_tracking =
+      state() == TELEOP_ACTIVE ||
       (state() == TELEOP_ALIGNING && align_active_.load(std::memory_order_acquire));
-  if (tracking_state && meas_ok) {
-    if (collision_guard_->checks() == 0) {
+  if (braking_to_hold_ || (active_tracking && meas_ok)) {
+    if (!braking_to_hold_ && collision_guard_->checks() == 0) {
       // Collision bootstrap is fail-closed: hold the current command without
       // synthesizing feedback or pretending the first check has completed.
       q_target_ = q_cmd_;
       qd_target_.setZero();
       tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
+      last_recording_allowed_ = false;
+      out.recording_allowed = false;
     } else {
+      const bool brake_mode = braking_to_hold_;
       const bool col_hit = collision_guard_->hit();
-      Vec6d gated = gate_.projectSafeStep(q_cmd_, q_target_, planner_, col_hit);
-      const double vel_cap = (state() == TELEOP_ALIGNING &&
+      Vec6d gated = brake_mode
+          ? q_cmd_
+          : gate_.projectSafeStep(q_cmd_, q_target_, planner_, col_hit);
+      const double vel_cap = (!brake_mode && state() == TELEOP_ALIGNING &&
                               align_active_.load(std::memory_order_acquire))
           ? cfg_.align_vel_rad_s : -1.0;
-      const Vec6d q_next = tracker_.step(gated, qd_target_, dt, planner_, gate_,
-                                         col_hit, vel_cap);
+      const Vec6d q_next = tracker_.step(
+          gated, brake_mode ? Vec6d::Zero() : qd_target_, dt, planner_, gate_,
+          col_hit, vel_cap, brake_mode);
       q_cmd_ = q_next;
       qd_cmd_ = tracker_.qd();
       qdd_cmd_ = tracker_.qdd();
-      out.violations = tracker_.lastViolations();
+      const uint32_t tviol = tracker_.lastViolations();
+      out.violations |= tviol;
+      if (!brake_mode) {
+        bool hard_limit_breach = false;
+        if (tviol & TV_JOINT_LIMIT) {
+          for (int i = 0; i < 6; ++i) {
+            if (q_cmd_[i] < cfg_.safety.joint_lo[i] || q_cmd_[i] > cfg_.safety.joint_hi[i])
+              hard_limit_breach = true;
+          }
+        }
+        const bool fatal =
+            (tviol & (TV_FK_ERROR | TV_CAMERA_FK_ERROR | TV_SELF_COLLISION)) != 0 ||
+            (!cfg_.safety.wall_slide_mode && (tviol & TV_JOINT_LIMIT) != 0) ||
+            hard_limit_breach;
+        if (fatal) enterFault(4);
+      }
     }
   } else if (!braking_to_hold_) {
     if (!has_q_safe_) q_safe_ = meas_ok ? qm : q_cmd_;
@@ -1248,21 +1422,27 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   }
 
   if (braking_to_hold_) {
+    out.recording_allowed = false;
     double max_qd = 0.0, max_qdd = 0.0;
     for (int i = 0; i < 6; ++i) {
       max_qd = std::max(max_qd, std::abs(qd_cmd_[i]));
       max_qdd = std::max(max_qdd, std::abs(qdd_cmd_[i]));
     }
-    if (max_qd < 1e-3 && max_qdd < 2e-2) {
+    if (max_qd < 1e-4 && max_qdd < 2e-3) {
       q_safe_ = q_cmd_;
       has_q_safe_ = true;
+      qdd_cmd_.setZero();
       tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
       braking_to_hold_ = false;
       if (shutdown_pending_) {
         shutdown_pending_ = false;
+        freeze_hold_ = false;
         state_.store(TELEOP_DISARMED, std::memory_order_release);
         ownership_wanted_.store(false, std::memory_order_release);
         active_target_source_ = 0;
+        last_recording_allowed_ = false;
+        last_align_err_deg_ = 0.0;
+        last_bridge_violations_ = 0;
         resetFilters();
         has_prev_unwrapped_ = false;
       }
@@ -1271,7 +1451,8 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
 
   out.state = state();
   out.q_cmd = q_cmd_;
-  if (out.grip_rad == 0.0) out.grip_rad = grip_safe_;
+  if (out.state != TELEOP_ACTIVE || braking_to_hold_) out.recording_allowed = false;
+  if (!fresh_leader) out.grip_rad = grip_safe_;
   out.reason_code = reason_code_;
   publishState(out);
   return out;

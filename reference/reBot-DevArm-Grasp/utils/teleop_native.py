@@ -107,6 +107,39 @@ def build_flat_teleop_config(
     }
 
 
+def validate_native_teleop_config(
+    flat_cfg: dict,
+    package_dirs: Sequence[str],
+    *,
+    urdf_path: Optional[str] = None,
+    ee_frame: Optional[str] = None,
+) -> None:
+    """Validate flattened config + Pinocchio/Coal collision setup before power-on."""
+    from cpp_core import _rebot_cpp_core as _C
+
+    if not hasattr(_C.RtLoopCore, "teleop_validate_config"):
+        raise RuntimeError(
+            "RtLoopCore lacks teleop_validate_config (rebuild cpp_core)"
+        )
+    if urdf_path is None:
+        from utils.rs_kinematics.model import resolve_urdf
+
+        urdf_resolved, _, _ = resolve_urdf(None)
+        urdf_path = str(urdf_resolved)
+    if ee_frame is None:
+        from reBotArm_control_py.kinematics.robot_model import (
+            get_end_effector_frame,
+        )
+
+        ee_frame = str(get_end_effector_frame())
+    _C.RtLoopCore.teleop_validate_config(
+        dict(flat_cfg),
+        str(urdf_path),
+        str(ee_frame),
+        [str(p) for p in package_dirs],
+    )
+
+
 class NativeTeleopController:
     """Python-visible facade with the same small control contract as the bridge."""
 
@@ -155,8 +188,13 @@ class NativeTeleopController:
 
     def arm(self, q0: Sequence[float]) -> None:
         q = np.asarray(q0, dtype=np.float64).reshape(6)
+        if not np.all(np.isfinite(q)):
+            raise ValueError("cannot arm teleop controller without finite follower pose")
         self.q_safe = q.copy()
-        self._rt.teleop_arm()
+        try:
+            self._rt.teleop_arm(q)
+        except TypeError:
+            self._rt.teleop_arm()
 
     def freeze(self) -> None:
         self._rt.teleop_freeze()

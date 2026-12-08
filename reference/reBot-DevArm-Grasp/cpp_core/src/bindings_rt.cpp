@@ -761,6 +761,18 @@ void register_rt(py::module_& m) {
                  py::arg("last_cmd") = self.teach_last_cmd());
            })
       // --- 20261208-02 native target-stream/teleop core -------------------
+      .def_static(
+          "teleop_validate_config",
+          [](const py::dict& cfg, const std::string& urdf_path,
+             const std::string& ee_frame,
+             const std::vector<std::string>& package_dirs) {
+            rebot::TeleopCoreConfig c = parse_teleop_core_config(cfg);
+            py::gil_scoped_release g;
+            rebot::RtLoopCore::teleop_validate_config(c, urdf_path, ee_frame,
+                                                      package_dirs);
+          },
+          py::arg("config"), py::arg("urdf_path"), py::arg("ee_frame"),
+          py::arg("package_dirs"))
       .def("teleop_configure",
            [](rebot::RtLoopCore& self, const py::dict& cfg,
               const std::vector<std::string>& package_dirs) {
@@ -788,7 +800,20 @@ void register_rt(py::module_& m) {
       .def("teleop_push_joint_target", &rebot::RtLoopCore::teleop_push_joint_target,
            py::arg("q_goal"), py::arg("qd_goal"), py::arg("t_mono"),
            py::arg("ok") = true)
-      .def("teleop_arm", &rebot::RtLoopCore::teleop_arm)
+      .def("teleop_arm",
+           [](rebot::RtLoopCore& self, py::object q0) {
+             if (q0.is_none()) {
+               self.teleop_arm();
+               return;
+             }
+             const Eigen::VectorXd v = py::cast<Eigen::VectorXd>(q0);
+             if (v.size() != 6 || !v.allFinite())
+               throw py::value_error("teleop_arm q0 must have 6 finite entries");
+             rebot::Vec6d q;
+             for (int i = 0; i < 6; ++i) q[i] = v[i];
+             self.teleop_arm_with_seed(q);
+           },
+           py::arg("q0") = py::none())
       .def("teleop_start_align", &rebot::RtLoopCore::teleop_start_align)
       .def("teleop_cancel_align", &rebot::RtLoopCore::teleop_cancel_align)
       .def("teleop_freeze", &rebot::RtLoopCore::teleop_freeze)
