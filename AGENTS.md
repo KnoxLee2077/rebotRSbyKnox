@@ -143,3 +143,10 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
   - 遥操作采集计划表：`/mnt/rebot/datasets/teleop_plans/`（如 `plan_80_two_round.json`）；
   - LeRobot v3 导出集 / 训练权重 / 离线评测：`/mnt/rebot/datasets/{lerobot_v3,checkpoints,eval_logs}/`；
   - 归档提示：`/mnt/rebot` 为 `ntfs3` 分区，冷归档数万个零散帧文件时优先顺序打包为单个 `.tar` 存放在 `/mnt/rebot/datasets/` 下以防 MFT 碎片。
+
+## 8. 原生 500 Hz 目标流/遥操作核边界（20261208-02）
+
+- `cpp_core` 内目标流核必须目标源无关：leader→follower、关节目标、`hand_servo`、SmolVLA 共用同一 `SafetyGateCore + OnlineC2Tracker`；目标源适配只负责把异步采样写入原子槽。
+- C++ 500 Hz 主环正常路径禁止堆分配、GIL、阻塞 mutex 与未限界同步；自碰撞检查在独立低频线程执行，RT 线程只读取最新原子 hit 位。初始未完成首轮碰撞检查时必须保持 fail-closed，不得当作安全。
+- `teleop_native` 是 L2 薄接口；配置唯一真源仍由入口层 `parse_teleop_config` 与 `JointMapCalibration.load` 解析后扁平化注入。C++ 不内置第二套业务默认值，缺项/NaN 必须上电前 fail-closed。
+- `--teleop-backend` 默认保持 `python`；`cpp` 只能显式选择，初始化或扩展能力缺失时不得静默回退 Python。

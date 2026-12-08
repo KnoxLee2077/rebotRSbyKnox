@@ -763,6 +763,8 @@ RtLoopCore::RtLoopCore(const std::string& urdf_path,
                        const std::string& ee_frame, int n_ctrl,
                        const RtLoopConfig& cfg)
     : cfg_(cfg),
+      urdf_path_(urdf_path),
+      ee_frame_(ee_frame),
       planner_(urdf_path, ee_frame, n_ctrl, IkParams{}, 0.0) {
   if (cfg_.lo.size() != cfg_.n || cfg_.hi.size() != cfg_.n)
     throw std::runtime_error("RtLoopCore: lo/hi limit vectors must be n");
@@ -800,6 +802,126 @@ RtLoopCore::~RtLoopCore() {
   py::gil_scoped_acquire g;
   owned_cb_ = py::object();
   gripper_cb_ = py::object();
+}
+
+
+void RtLoopCore::teleop_configure(
+    const TeleopCoreConfig& cfg,
+    const std::vector<std::string>& package_dirs) {
+  if (teleop_core_owner_)
+    throw std::logic_error("RtLoopCore teleop core is already configured");
+  auto core = std::make_unique<TeleopCore>(cfg, planner_, urdf_path_, ee_frame_,
+                                           package_dirs);
+  TeleopCore* raw = core.get();
+  teleop_core_owner_ = std::move(core);
+  teleop_core_ptr_.store(raw, std::memory_order_release);
+  teleop_enabled_.store(false, std::memory_order_release);
+}
+
+void RtLoopCore::teleop_push_leader_sample(
+    const std::array<double, 7>& raw_deg, double t_mono, bool ok,
+    int err_code) {
+  TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire);
+  if (!c) throw std::logic_error("teleop core is not configured");
+  c->pushLeaderSample(raw_deg, t_mono, ok, err_code);
+}
+
+void RtLoopCore::teleop_push_joint_target(const Eigen::VectorXd& q_goal,
+                                          const Eigen::VectorXd& qd_goal,
+                                          double t_mono, bool ok) {
+  TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire);
+  if (!c) throw std::logic_error("teleop core is not configured");
+  Vec6d q = Vec6d::Zero(), qd = Vec6d::Zero();
+  for (int i = 0; i < 6; ++i) {
+    if (i < q_goal.size()) q[i] = q_goal[i];
+    if (i < qd_goal.size()) qd[i] = qd_goal[i];
+  }
+  c->pushJointTarget(q, qd, t_mono, ok);
+}
+
+void RtLoopCore::teleop_arm() { if (auto* c = teleop_core_ptr_.load()) c->requestArm(); }
+void RtLoopCore::teleop_start_align() { if (auto* c = teleop_core_ptr_.load()) c->requestStartAlign(); }
+void RtLoopCore::teleop_cancel_align() { if (auto* c = teleop_core_ptr_.load()) c->requestCancelAlign(); }
+void RtLoopCore::teleop_freeze() { if (auto* c = teleop_core_ptr_.load()) c->requestFreeze(); }
+void RtLoopCore::teleop_disarm() { if (auto* c = teleop_core_ptr_.load()) c->requestDisarm(); }
+void RtLoopCore::teleop_clear_estop() { if (auto* c = teleop_core_ptr_.load()) c->requestClearEstop(); }
+void RtLoopCore::teleop_estop() { if (auto* c = teleop_core_ptr_.load()) c->requestEstop(); }
+void RtLoopCore::teleop_set_precision(bool enabled) { if (auto* c = teleop_core_ptr_.load()) c->requestPrecision(enabled); }
+
+BridgeStepResult RtLoopCore::teleop_step_bridge_pure(
+    const std::array<double, 7>& leader_deg, const Eigen::VectorXd& q_follower,
+    double now) {
+  TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire);
+  if (!c) throw std::logic_error("teleop core is not configured");
+  Vec6d q = Vec6d::Zero();
+  for (int i = 0; i < 6 && i < q_follower.size(); ++i) q[i] = q_follower[i];
+  return c->stepBridgePure(leader_deg, q, now);
+}
+
+void RtLoopCore::teleop_publish_snapshot(const BridgeStepResult& out,
+                                         const double q_meas[6], bool meas_ok) {
+  TeleopSnapshotSlot tmp;
+  TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire);
+  if (!c) return;
+  tmp.state = out.state;
+  tmp.violations = out.violations;
+  for (int i = 0; i < 6; ++i) {
+    tmp.q_cmd[i] = out.q_cmd[i];
+    tmp.qd_cmd[i] = c->qdCmd()[i];
+    tmp.qdd_cmd[i] = c->qddCmd()[i];
+    tmp.q_meas[i] = meas_ok ? q_meas[i] : std::numeric_limits<double>::quiet_NaN();
+  }
+  tmp.grip_target = out.grip_rad;
+  tmp.leader_t_mono = c->leaderTmono();
+  tmp.align_err_deg = out.align_err_deg;
+  tmp.recording_allowed = out.recording_allowed;
+  tmp.precision = c->precisionMode();
+  tmp.align_active = c->alignActive();
+  tmp.reason_code = out.reason_code;
+  teleop_snap_.seq.fetch_add(1, std::memory_order_acq_rel);
+  teleop_snap_.state = tmp.state;
+  teleop_snap_.violations = tmp.violations;
+  for (int i = 0; i < 6; ++i) {
+    teleop_snap_.q_cmd[i] = tmp.q_cmd[i];
+    teleop_snap_.qd_cmd[i] = tmp.qd_cmd[i];
+    teleop_snap_.qdd_cmd[i] = tmp.qdd_cmd[i];
+    teleop_snap_.q_meas[i] = tmp.q_meas[i];
+  }
+  teleop_snap_.grip_target = tmp.grip_target;
+  teleop_snap_.leader_t_mono = tmp.leader_t_mono;
+  teleop_snap_.align_err_deg = tmp.align_err_deg;
+  teleop_snap_.recording_allowed = tmp.recording_allowed;
+  teleop_snap_.precision = tmp.precision;
+  teleop_snap_.align_active = tmp.align_active;
+  teleop_snap_.reason_code = tmp.reason_code;
+  teleop_snap_.seq.fetch_add(1, std::memory_order_release);
+}
+
+bool RtLoopCore::teleop_snapshot(TeleopSnapshotSlot& out) const {
+  for (uint32_t spins = 0;; ++spins) {
+    const uint64_t s0 = teleop_snap_.seq.load(std::memory_order_acquire);
+    if (s0 & 1) {
+      if (spins > (1u << 16)) return false;
+      continue;
+    }
+    out.state = teleop_snap_.state;
+    out.violations = teleop_snap_.violations;
+    for (int i = 0; i < 6; ++i) {
+      out.q_cmd[i] = teleop_snap_.q_cmd[i];
+      out.qd_cmd[i] = teleop_snap_.qd_cmd[i];
+      out.qdd_cmd[i] = teleop_snap_.qdd_cmd[i];
+      out.q_meas[i] = teleop_snap_.q_meas[i];
+    }
+    out.grip_target = teleop_snap_.grip_target;
+    out.leader_t_mono = teleop_snap_.leader_t_mono;
+    out.align_err_deg = teleop_snap_.align_err_deg;
+    out.recording_allowed = teleop_snap_.recording_allowed;
+    out.precision = teleop_snap_.precision;
+    out.align_active = teleop_snap_.align_active;
+    out.reason_code = teleop_snap_.reason_code;
+    if (teleop_snap_.seq.load(std::memory_order_acquire) == s0) return true;
+    if (spins > (1u << 12)) std::this_thread::yield();
+  }
 }
 
 void RtLoopCore::add_payload(const std::string& parent_joint, double mass_kg,
@@ -1135,7 +1257,20 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
   }
   a_cmd.setZero();
   bool stream_active = sd.buf >= 0;
-  if (stream_active) {
+  TeleopCore* teleop = teleop_enabled_.load(std::memory_order_acquire)
+      ? teleop_core_ptr_.load(std::memory_order_acquire) : nullptr;
+  if (teleop != nullptr) {
+    BridgeStepResult tout = teleop->tick500Hz(now, cfg_.dt, q_meas, meas_ok);
+    for (int i = 0; i < n; ++i) {
+      q_cmd[i] = tout.q_cmd[i];
+      qd_cmd[i] = teleop->qdCmd()[i];
+      a_cmd[i] = teleop->qddCmd()[i];
+    }
+    shared_.publish(CH_Q_TARGET, q_cmd.data());
+    shared_.publish(CH_QD_TARGET, qd_cmd.data());
+    teleop_publish_snapshot(tout, q_meas, meas_ok);
+    stream_active = false;
+  } else if (stream_active) {
     Eigen::VectorXd qs(6), qds(6);
     bool finished = false;
     if (stream_.eval(sd, now, qs, qds, finished)) {

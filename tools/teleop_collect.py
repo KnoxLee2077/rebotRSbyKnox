@@ -245,9 +245,12 @@ def run_live(
         move_to_standard_handoff,
     )
     from utils.transforms import pose6d_to_mat4
+    from utils.camera_utils import hand_eye_compensation_matrix
+    from utils.base_frame_grasp import PALM_HOUSING_BACK_X_M, PALM_HOUSING_HALF_Z_M
 
     hw = dict(hw_factories or {})
     runtime = None
+    bridge = None
     leader = None
     recorder = None
     cam_raw = None
@@ -339,13 +342,58 @@ def run_live(
             except Exception as exc:
                 raise StartupGateError(f"ArmPlanner rigid-body self-collision init failed: {exc}") from exc
 
-        bridge = TeleopSafetyBridge(
-            tc, joint_map, joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
-            fk_tcp_fn=runtime.ik.fk_tcp, full_cfg=cfg, T_hand_eye=T_he,
-            cpp_planner=getattr(runtime.ik, "_planner", None), arm_planner=arm_planner,
-            finger_pts=getattr(runtime.ik, "finger_pts", None), housing_pts=getattr(runtime.ik, "housing_pts", None),
-            fingertip_beyond_tcp_m=tip_beyond, finger_half_thickness_m=fht_m, max_joint_vel=runtime._max_jvel,
-        )
+        if str(getattr(args, "teleop_backend", "python")) == "cpp":
+            from utils.rs_kinematics.model import resolve_urdf
+            from utils.teleop_native import NativeTeleopController, build_flat_teleop_config
+
+            rt_core = getattr(runtime.grasp_driver, "_rt_core", None)
+            if rt_core is None or not hasattr(rt_core, "teleop_configure"):
+                raise StartupGateError(
+                    "--teleop-backend cpp requires a rebuilt RtLoopCore with teleop_configure")
+            cbox = ((cfg.get("scene_3d") or {}).get("camera_box_tcp") or {})
+            ml = (cfg.get("robot") or {}).get("motion_limits") or {}
+            jerk = ml.get("max_joint_jerk_rad_s3")
+            if not isinstance(jerk, (list, tuple)) or len(jerk) != 6:
+                raise StartupGateError("robot.motion_limits.max_joint_jerk_rad_s3 must be a 6-vector for cpp teleop")
+            acc_vec = [float(tc.max_joint_acc_arm)] * 3 + [float(tc.max_joint_acc_wrist)] * 3
+            grip_open_max = tc.gripper_open_max_rad
+            if grip_open_max is None:
+                grip_open_max = float(joint_map.joints[6]["follower_limit_rad"][1])
+            class _TCfgView:
+                pass
+            tcv = _TCfgView()
+            tcv.__dict__.update(dict(tc.__dict__))
+            tcv.gripper_open_max_rad = float(grip_open_max)
+            flat = build_flat_teleop_config(
+                tc=tcv, joint_map_entries=joint_map.joints,
+                joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
+                max_joint_vel=tc.max_joint_vel or runtime._max_jvel,
+                max_joint_acc=acc_vec, max_joint_jerk=jerk,
+                T_hand_eye=T_he, T_he_comp=hand_eye_compensation_matrix(cfg),
+                cam_box_size_m=cbox.get("size_m"),
+                cam_box_offset_m=cbox.get("center_offset_from_cam_m"),
+                fingertip_beyond_tcp_m=tip_beyond,
+                finger_half_thickness_m=fht_m,
+                palm_half_z_m=PALM_HOUSING_HALF_Z_M,
+                palm_back_x_m=PALM_HOUSING_BACK_X_M,
+                collision_gripper_q=(0.04, 0.04),
+                camera_bracket=None,
+            )
+            _urdf, pkg_dirs, _ = resolve_urdf(None)
+            try:
+                bridge = NativeTeleopController(
+                    rt_core, flat, pkg_dirs, joint_map=joint_map,
+                    full_cfg=cfg, T_he=T_he)
+            except Exception as exc:
+                raise StartupGateError(f"cpp teleop core init failed before power-on: {exc}") from exc
+        else:
+            bridge = TeleopSafetyBridge(
+                tc, joint_map, joint_lo=runtime.ik.lo, joint_hi=runtime.ik.hi,
+                fk_tcp_fn=runtime.ik.fk_tcp, full_cfg=cfg, T_hand_eye=T_he,
+                cpp_planner=getattr(runtime.ik, "_planner", None), arm_planner=arm_planner,
+                finger_pts=getattr(runtime.ik, "finger_pts", None), housing_pts=getattr(runtime.ik, "housing_pts", None),
+                fingertip_beyond_tcp_m=tip_beyond, finger_half_thickness_m=fht_m, max_joint_vel=runtime._max_jvel,
+            )
         q0 = runtime._read_cached_q()
         if q0 is None:
             raise StartupGateError("follower feedback unavailable before arming")
@@ -860,6 +908,11 @@ def run_live(
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_term)
             except Exception:
                 pass
+        if bridge is not None and callable(getattr(bridge, "close", None)):
+            try:
+                bridge.close()
+            except Exception:
+                pass
         if leader is not None:
             leader.close()
         if recorder is not None:
@@ -919,6 +972,7 @@ def _parse_damping_cli(text: str) -> int | list[int]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--teleop-backend", choices=("python", "cpp"), default="python", help="teleop execution backend; python remains the production default")
     p.add_argument("--live", action="store_true", help="powered hardware run (fail-closed startup gates)")
     p.add_argument("--sim-only", action="store_true")
     p.add_argument("--no-estop", action="store_true")
@@ -1020,6 +1074,13 @@ def main(argv=None) -> int:
         cfg, live=bool(args.live), no_estop=bool(args.no_estop), sim_only=bool(args.sim_only),
         project_root=DEVARM, require_trace=False,
     )
+    if args.teleop_backend == "cpp":
+        try:
+            from cpp_core import _rebot_cpp_core as _C
+            if not hasattr(_C.RtLoopCore, "teleop_configure"):
+                errors.append("--teleop-backend cpp unavailable: RtLoopCore lacks teleop_configure (rebuild cpp_core)")
+        except Exception as exc:
+            errors.append(f"--teleop-backend cpp unavailable before power-on: {exc}")
     if errors:
         _print_gate_errors(errors)
         return 2

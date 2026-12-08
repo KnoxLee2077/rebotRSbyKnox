@@ -247,6 +247,10 @@ class TeleopCollectSession:
             self.auto_align_active = False
             return False
         self.auto_align_active = True
+        if getattr(self.bridge, "native_backend", False):
+            start_fn = getattr(self.bridge, "start_auto_align", None)
+            if callable(start_fn):
+                start_fn()
         self._last_align_replan_t = 0.0
         self._last_align_leader_deg = (
             np.asarray(leader_positions_deg, dtype=np.float64).reshape(7).copy()
@@ -259,6 +263,10 @@ class TeleopCollectSession:
         was = self.auto_align_active
         self.auto_align_active = False
         self._last_align_leader_deg = None
+        if was and getattr(self.bridge, "native_backend", False):
+            cancel_fn = getattr(self.bridge, "cancel_auto_align", None)
+            if callable(cancel_fn):
+                cancel_fn()
         if was and cut_stream:
             self._cut_stream(0.25)
 
@@ -278,6 +286,11 @@ class TeleopCollectSession:
         out = self.bridge.update(leader_positions_deg, qf, now=tnow)
         with self._record_lock:
             self.last_output = out
+        if getattr(self.bridge, "native_backend", False):
+            if out.state == "ACTIVE":
+                self.auto_align_active = False
+                self._last_align_leader_deg = None
+            return out
         if out.state == "ACTIVE":
             self.auto_align_active = False
             self._last_align_leader_deg = None
@@ -383,6 +396,15 @@ class TeleopCollectSession:
         qf = np.asarray(q_follower, dtype=np.float64).reshape(6)
         if np.all(np.isfinite(qf)):
             self._last_q_follower = qf.copy()
+        if getattr(self.bridge, "native_backend", False):
+            out = self.bridge.execute_sample(
+                leader_positions_deg, qf, now=tnow,
+                grasp_driver=self.grasp_driver, teleop_cfg=self.tcfg)
+            arr = np.asarray(leader_positions_deg, dtype=np.float64).reshape(7)
+            self.last_leader_raw = arr.copy()
+            self._last_exec_target = np.asarray(out.q_cmd, dtype=np.float64).reshape(6).copy()
+            self.last_output = out
+            return out
         pre_qsafe = None if self.bridge.q_safe is None else np.asarray(self.bridge.q_safe, dtype=np.float64).copy()
         pre_grip = float(self.bridge.grip_safe)
         pre_state = self.bridge.state

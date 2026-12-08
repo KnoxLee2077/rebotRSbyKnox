@@ -41,6 +41,7 @@
 
 #include "ik_planner_core.hpp"
 #include "seqlock_vec.hpp"
+#include "teleop_core.hpp"
 
 namespace rebot {
 
@@ -594,6 +595,7 @@ class RtLoopCore {
     estop_active_.store(true);
     estop_latched_.store(true);
     if (cfg_.native_owned_branch) on_native_estop_triggered();
+    if (auto* c = teleop_core_ptr_.load(std::memory_order_acquire)) c->requestEstop();
   }
 
   // --- N3 zero-GIL native estop / teach controls -------------------------
@@ -705,6 +707,48 @@ class RtLoopCore {
   }
   int n() const { return cfg_.n; }
 
+  // --- 20261208-02 native target-stream/teleop arbitration ---------------
+  struct TeleopSnapshotSlot {
+    std::atomic<uint64_t> seq{0};
+    int state{0};
+    uint32_t violations{0};
+    double q_cmd[6]{};
+    double qd_cmd[6]{};
+    double qdd_cmd[6]{};
+    double q_meas[6]{};
+    double grip_target{0.0};
+    double leader_t_mono{0.0};
+    double align_err_deg{0.0};
+    bool recording_allowed{false};
+    bool precision{false};
+    bool align_active{false};
+    int reason_code{0};
+  };
+  void teleop_configure(const TeleopCoreConfig& cfg,
+                        const std::vector<std::string>& package_dirs);
+  bool teleop_configured() const {
+    return teleop_core_ptr_.load(std::memory_order_acquire) != nullptr;
+  }
+  void teleop_set_enabled(bool enabled) { teleop_enabled_.store(enabled, std::memory_order_release); }
+  bool teleop_enabled() const { return teleop_enabled_.load(std::memory_order_acquire); }
+  void teleop_push_leader_sample(const std::array<double, 7>& raw_deg,
+                                 double t_mono, bool ok, int err_code);
+  void teleop_push_joint_target(const Eigen::VectorXd& q_goal,
+                                const Eigen::VectorXd& qd_goal,
+                                double t_mono, bool ok);
+  void teleop_arm();
+  void teleop_start_align();
+  void teleop_cancel_align();
+  void teleop_freeze();
+  void teleop_disarm();
+  void teleop_clear_estop();
+  void teleop_estop();
+  void teleop_set_precision(bool enabled);
+  BridgeStepResult teleop_step_bridge_pure(const std::array<double, 7>& leader_deg,
+                                           const Eigen::VectorXd& q_follower,
+                                           double now);
+  bool teleop_snapshot(TeleopSnapshotSlot& out) const;
+
  private:
   void tick(double now);
   void tick_normal(double now, double q_meas[6], bool meas_ok);
@@ -716,6 +760,8 @@ class RtLoopCore {
   void record_q_meas(double now, const double q_meas[6], bool meas_ok);
   void monitor_tick(double now, const RtStream::Desc& sd,
                     const double q_meas[6], bool meas_ok);
+  void teleop_publish_snapshot(const BridgeStepResult& out,
+                               const double q_meas[6], bool meas_ok);
   void compute_gravity(const double* q_src, double* tau_out);
   double axis_friction(int j, double now, const RtStream::Desc& sd,
                        double qd_cmd, double q_cmd_j,
@@ -727,6 +773,12 @@ class RtLoopCore {
                                 const double q_cmd[6]);
 
   RtLoopConfig cfg_;
+  std::string urdf_path_;
+  std::string ee_frame_;
+  std::unique_ptr<TeleopCore> teleop_core_owner_;
+  std::atomic<TeleopCore*> teleop_core_ptr_{nullptr};
+  std::atomic<bool> teleop_enabled_{false};
+  TeleopSnapshotSlot teleop_snap_;
   RtSharedState shared_;
   RtStream stream_;
   RtMotionTrace trace_;
