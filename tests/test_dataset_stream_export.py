@@ -667,5 +667,58 @@ class LeRobotExporterCoreTests(unittest.TestCase):
             self.assertEqual(2, cm.exception.code)
 
 
+    def test_uniform_grid_gap_policy_warn_longest_run_and_skip_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            info = exporter._make_synthetic_episode(root, "ep_gap", base_t=400.0)
+            npz_path = info["ep_dir"] / "demo_trajectory.npz"
+            with np.load(str(npz_path), allow_pickle=True) as z:
+                payload = {k: z[k] for k in z.files}
+            n = len(payload["t_cam_mono"])
+            # Uniform 30 Hz samples with grid slots 4..7 missing: exactly the
+            # 2600->8 silent-cropping failure mode this policy must expose.
+            slots = np.array([0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18][:n], dtype=np.float64)
+            if len(slots) < n:
+                slots = np.concatenate([slots, slots[-1] + 1 + np.arange(n - len(slots))])
+            t = 400.0 + slots / 30.0
+            payload["t_mono"] = t
+            payload["t_cam_mono"] = t
+            payload["t_q_mono"] = t
+            np.savez_compressed(str(npz_path), **payload)
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                longest = exporter.align_episode_frames(
+                    info["ep_dir"], target_fps=30.0, resample_mode="uniform", gap_policy="longest_run",
+                )
+            self.assertIn("grid_gap", stderr.getvalue())
+            self.assertGreater(longest["frames_after_noop"], 0)
+            self.assertEqual("", str(longest.get("skip_reason") or ""))
+
+            skipped = exporter.align_episode_frames(
+                info["ep_dir"], target_fps=30.0, resample_mode="uniform",
+                gap_policy="skip_episode", max_gap_drop_ratio=0.02,
+            )
+            self.assertEqual(0, int(skipped["frames_after_noop"]))
+            self.assertEqual("grid_gap", str(skipped.get("skip_reason")))
+            rep = skipped["gap_report"]
+            self.assertTrue(bool(rep["skipped"]))
+            self.assertGreaterEqual(int(rep["dropped_frames"]), 3)
+            self.assertGreater(float(rep["drop_ratio"]), 0.02)
+
+            with self.assertRaises(ValueError):
+                exporter.align_episode_frames(info["ep_dir"], target_fps=30.0, resample_mode="uniform", gap_policy="bad")
+            with self.assertRaises(ValueError):
+                exporter.align_episode_frames(info["ep_dir"], target_fps=30.0, resample_mode="uniform", max_gap_drop_ratio=1.5)
+
+    def test_teleop_dataset_gate_selftest(self):
+        proc = subprocess.run(
+            [sys.executable, str(_DEVARM / "scripts" / "checks" / "teleop_dataset_gate_offline_check.py"), "--selftest"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("SELFTEST PASS", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

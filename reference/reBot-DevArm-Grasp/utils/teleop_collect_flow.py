@@ -11,6 +11,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 try:
+    from .camera_utils import compose_cam_to_base_transform
     from .dataset_recorder import DatasetRecorder, read_gripper_telemetry
     from .hand_servo_core import (
         HandServoConfig,
@@ -20,6 +21,7 @@ try:
     )
     from .teleop_bridge import BridgeOutput, JointMapCalibration, TeleopConfig, parse_teleop_config
 except ImportError:  # pragma: no cover
+    from camera_utils import compose_cam_to_base_transform
     from dataset_recorder import DatasetRecorder, read_gripper_telemetry
     from hand_servo_core import (
         HandServoConfig,
@@ -179,6 +181,8 @@ class TeleopCollectSession:
         self._record_lock = threading.RLock()
         self._last_frame_seq: Optional[int] = None
         self._last_cam_exp_mono: Optional[float] = None
+        self._next_record_due: Optional[float] = None
+        self._last_record_ref: Optional[float] = None
         self.auto_align_active = False
         self._last_align_leader_deg: Optional[np.ndarray] = None
         self._last_align_replan_t = 0.0
@@ -222,6 +226,8 @@ class TeleopCollectSession:
             self._last_record_t = 0.0
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
+            self._next_record_due = None
+            self._last_record_ref = None
             return self.episode_id
 
     def begin_recording(self) -> None:
@@ -400,7 +406,11 @@ class TeleopCollectSession:
                 q0, qd0, qdd0, exp_gen = qf, np.zeros(6), np.zeros(6), 0
             qgoal = np.asarray(out.q_cmd, dtype=np.float64).reshape(6).copy()
             j1_moving = ev is not None and abs(float(qd0[0])) >= 0.03
-            if not j1_moving:
+            has_soft_dz = (
+                float(getattr(self.tcfg, "leader_deadzone_deg", 0.0)) > 0.0
+                and bool(getattr(self.tcfg, "soft_deadzone_enabled", True))
+            )
+            if not j1_moving and not has_soft_dz:
                 qgoal = apply_j1_deadzone(qgoal, q0, self.hcfg)
             min_dur_s = float(getattr(self.tcfg, "chunk_min_duration_s", 0.08))
             hor_s = max(min_dur_s + 0.04, min(0.16, float(getattr(self.hcfg, "chunk_horizon_s", 0.30))))
@@ -546,8 +556,21 @@ class TeleopCollectSession:
                 and float(t_cam_mono) <= float(self._last_cam_exp_mono) + 1e-6
             ):
                 return False
-            if tnow - self._last_record_t < 1.0 / float(self.tcfg.record_fps) - 1e-6:
+            t_ref = (
+                float(t_cam_mono)
+                if (t_cam_mono is not None and math.isfinite(float(t_cam_mono)))
+                else float(tnow)
+            )
+            period = 1.0 / float(self.tcfg.record_fps)
+            if self._next_record_due is not None and t_ref < self._next_record_due - 0.25 * period:
                 return False
+            if self._last_record_ref is not None and t_ref < self._last_record_ref + 0.75 * period:
+                return False
+            if self._next_record_due is None:
+                self._next_record_due = t_ref + period
+            else:
+                self._next_record_due = max(self._next_record_due + period, t_ref + 0.5 * period)
+            self._last_record_ref = t_ref
             self._last_record_t = tnow
             if frame_seq is not None:
                 self._last_frame_seq = int(frame_seq)
@@ -582,6 +605,44 @@ class TeleopCollectSession:
         if q_meas_arr is None:
             q_meas_arr = np.asarray(last_out.q_cmd, dtype=np.float64).reshape(6)
 
+        tcp_mat4: Optional[np.ndarray] = None
+        t_cam2base: Optional[np.ndarray] = None
+        qd_meas_arr: Optional[np.ndarray] = None
+        fk_fn = getattr(self.ik, "fk_tcp", None)
+        if callable(fk_fn):
+            try:
+                cand_tcp = np.asarray(fk_fn(q_meas_arr), dtype=np.float64).reshape(4, 4)
+                if np.all(np.isfinite(cand_tcp)):
+                    tcp_mat4 = cand_tcp
+                    t_he = getattr(self.bridge, "T_he", None)
+                    fcfg = getattr(self.bridge, "full_cfg", None)
+                    if t_he is not None:
+                        cand_c2b = np.asarray(
+                            compose_cam_to_base_transform(tcp_mat4, t_he, fcfg),
+                            dtype=np.float64,
+                        ).reshape(4, 4)
+                        if np.all(np.isfinite(cand_c2b)):
+                            t_cam2base = cand_c2b
+            except Exception:
+                tcp_mat4 = None
+                t_cam2base = None
+        eval_fn = getattr(self.stream, "eval_state_at", None)
+        if callable(eval_fn):
+            try:
+                now_pc = time.perf_counter()
+                t_eval = (
+                    float(t_cam_mono)
+                    if (t_cam_mono is not None and math.isfinite(float(t_cam_mono)) and abs(float(t_cam_mono) - now_pc) < 1.0)
+                    else now_pc
+                )
+                ev_q = eval_fn(t_eval)
+                if ev_q is not None and len(ev_q) >= 2 and ev_q[1] is not None:
+                    cand_qd = np.asarray(ev_q[1], dtype=np.float64).reshape(-1)[:6]
+                    if cand_qd.size == 6 and np.all(np.isfinite(cand_qd)):
+                        qd_meas_arr = cand_qd
+            except Exception:
+                qd_meas_arr = None
+
         q_cmd_arr = (
             last_exec
             if last_exec is not None
@@ -602,6 +663,9 @@ class TeleopCollectSession:
             eid,
             q_meas=q_meas_arr,
             q_cmd=q_cmd_arr,
+            qd_meas=qd_meas_arr,
+            tcp_mat4=tcp_mat4,
+            T_cam2base=t_cam2base,
             grip_pos=g_pos_val,
             grip_target=float(last_out.grip_rad),
             gripper_open=bool(float(last_out.grip_rad) > 2.65),
@@ -637,6 +701,8 @@ class TeleopCollectSession:
             self._episode_start_mono = None
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
+            self._next_record_due = None
+            self._last_record_ref = None
         trace_dump_fn = None
         tr = getattr(self.grasp_driver, "_trace", None)
         if tr is not None and callable(getattr(tr, "dump", None)):
@@ -661,6 +727,8 @@ class TeleopCollectSession:
             self._episode_start_mono = None
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
+            self._next_record_due = None
+            self._last_record_ref = None
         if eid is not None and hasattr(self.recorder, "discard_episode"):
             self.recorder.discard_episode(eid)
         elif eid is not None and hasattr(self.recorder, "push_control"):

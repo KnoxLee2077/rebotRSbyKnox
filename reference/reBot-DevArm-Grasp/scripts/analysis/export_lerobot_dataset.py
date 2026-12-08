@@ -36,6 +36,7 @@ from utils.dataset_recorder import preprocess_vla_image  # noqa: E402
 DEFAULT_TASK_TEMPLATE = "grasp {target_class}"
 ACTION_MODES = ("abs_joint", "delta_joint")
 VALID_SPLITS = ("all", "train", "val_in_dist", "val_holdout")
+GAP_POLICIES = ("longest_run", "skip_episode")
 
 
 def _parse_csv_tokens(raw: Optional[str | Sequence[str]]) -> list[str]:
@@ -324,9 +325,15 @@ def _build_resampled_alignment(
     action_mode: str,
     task_str: str,
     base_skip_counts: dict[str, int],
+    gap_policy: str = "longest_run",
+    max_gap_drop_ratio: float = 0.02,
 ) -> dict[str, Any]:
     if fps_eff <= 0.0 or not math.isfinite(float(fps_eff)):
         raise ValueError(f"target_fps must be positive finite, got {fps_eff!r}")
+    if str(gap_policy) not in GAP_POLICIES:
+        raise ValueError(f"gap_policy must be one of {GAP_POLICIES}, got {gap_policy!r}")
+    if not math.isfinite(float(max_gap_drop_ratio)) or not (0.0 <= float(max_gap_drop_ratio) <= 1.0):
+        raise ValueError(f"max_gap_drop_ratio must be finite in [0.0, 1.0], got {max_gap_drop_ratio!r}")
     period_s = 1.0 / float(fps_eff)
     max_img_dt_ms = (0.5 * 1000.0 / float(fps_eff)) if max_image_dt_ms is None else float(max_image_dt_ms)
     if not math.isfinite(max_img_dt_ms) or max_img_dt_ms < 0.0:
@@ -372,6 +379,16 @@ def _build_resampled_alignment(
             "dt_grid_img_max_ms": None,
             "duplicate_image_frames": 0,
             "unique_image_ratio": 0.0,
+            "gap_report": {
+                "episode_id": str(manifest.get("episode_id") or ep_path.name),
+                "runs_count": 0,
+                "dropped_frames": 0,
+                "total_grid_frames": 0,
+                "drop_ratio": 0.0,
+                "policy": str(gap_policy),
+                "skipped": False,
+            },
+            "skip_reason": "",
         }
 
     # Interpolation sources: demo rows are prefiltered to finite/strictly time-
@@ -390,6 +407,16 @@ def _build_resampled_alignment(
     gp_demo = gp_all[finite_mask]
     gt_demo = gt_all[finite_mask]
 
+    gap_report: dict[str, Any] = {
+        "episode_id": str(manifest.get("episode_id") or ep_path.name),
+        "runs_count": 0,
+        "dropped_frames": 0,
+        "total_grid_frames": 0,
+        "drop_ratio": 0.0,
+        "policy": str(gap_policy),
+        "skipped": False,
+    }
+    skip_reason = ""
     rows: list[dict[str, Any]] = []
     img_dt_ms_vals: list[float] = []
     used_images: set[int] = set()
@@ -508,11 +535,32 @@ def _build_resampled_alignment(
             last_k = gk
         if cur:
             runs.append(cur)
+        total_rows = sum(len(r) for r in runs)
         best = max(runs, key=len)
-        dropped = sum(len(r) for r in runs) - len(best)
-        if dropped:
+        dropped = total_rows - len(best)
+        drop_ratio = float(dropped) / float(max(total_rows, 1))
+        gap_report.update({
+            "runs_count": len(runs),
+            "dropped_frames": int(dropped),
+            "total_grid_frames": int(total_rows),
+            "drop_ratio": round(drop_ratio, 6),
+        })
+        if dropped > 0 or len(runs) > 1:
             skip_counts["grid_gap"] += int(dropped)
-        rows = list(best)
+            print(
+                f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
+                f"grid_gap runs={len(runs)} dropped={dropped}/{total_rows} "
+                f"({drop_ratio * 100.0:.2f}%) policy={gap_policy}",
+                file=sys.stderr,
+            )
+            if gap_policy == "skip_episode" and drop_ratio > float(max_gap_drop_ratio):
+                rows = []
+                skip_reason = "grid_gap"
+                gap_report["skipped"] = True
+            else:
+                rows = list(best)
+        else:
+            rows = list(best)
 
     m_frames = len(rows)
     states = np.zeros((m_frames, 7), dtype=np.float32)
@@ -555,6 +603,8 @@ def _build_resampled_alignment(
         "dt_grid_img_max_ms": dt_max,
         "duplicate_image_frames": int(skip_counts["duplicate_image_frames"]),
         "unique_image_ratio": float(unique_ratio),
+        "gap_report": gap_report,
+        "skip_reason": skip_reason,
         "action_semantics": "next_grid_q_cmd_at_t_plus_1_over_fps",
     }
     out.update(cam_dt_stats)
@@ -576,6 +626,8 @@ def align_episode_frames(
     trim_static_ends: bool = True,
     trim_pad_frames: int = 2,
     max_image_dt_ms: Optional[float] = None,
+    gap_policy: str = "longest_run",
+    max_gap_drop_ratio: float = 0.02,
 ) -> dict[str, Any]:
     """Align demo frames with 500 Hz ``trace.npz``, filter no-op steps, and build 7D state/action."""
     if action_mode not in ACTION_MODES:
@@ -588,6 +640,10 @@ def align_episode_frames(
         raise ValueError(f"max_trace_dt_ms must be >= 0 and finite, got {max_trace_dt_ms!r}")
     if str(resample_mode) not in ("uniform", "exposure_anchored", "legacy_noop"):
         raise ValueError(f"resample_mode must be one of ('uniform','exposure_anchored','legacy_noop'), got {resample_mode!r}")
+    if str(gap_policy) not in GAP_POLICIES:
+        raise ValueError(f"gap_policy must be one of {GAP_POLICIES}, got {gap_policy!r}")
+    if not math.isfinite(float(max_gap_drop_ratio)) or not (0.0 <= float(max_gap_drop_ratio) <= 1.0):
+        raise ValueError(f"max_gap_drop_ratio must be finite in [0.0, 1.0], got {max_gap_drop_ratio!r}")
     if target_fps is not None:
         if isinstance(target_fps, bool) or not isinstance(target_fps, (int, float)) or not math.isfinite(float(target_fps)) or float(target_fps) <= 0.0:
             raise ValueError(f"target_fps must be positive finite or None, got {target_fps!r}")
@@ -751,6 +807,8 @@ def align_episode_frames(
             action_mode=action_mode,
             task_str=task_str,
             base_skip_counts=skip_counts,
+            gap_policy=str(gap_policy),
+            max_gap_drop_ratio=float(max_gap_drop_ratio),
         )
 
     kept_indices: list[int] = []
@@ -889,6 +947,8 @@ def export_dataset(
     global_crop_mode: str = "roi",
     wrist_roi: Optional[tuple[float, float, float, float]] = None,
     global_roi: Optional[tuple[float, float, float, float]] = (0.15, 0.20, 0.85, 0.90),
+    gap_policy: str = "longest_run",
+    max_gap_drop_ratio: float = 0.02,
 ) -> dict[str, Any]:
     """Export aligned episodes into a standard LeRobot v3.0 dataset on disk."""
     if no_global and require_global:
@@ -912,6 +972,10 @@ def export_dataset(
         raise ValueError(f"resample_mode must be one of ('uniform','exposure_anchored','legacy_noop'), got {resample_mode!r}")
     if str(split) not in VALID_SPLITS:
         raise ValueError(f"split must be one of {VALID_SPLITS}, got {split!r}")
+    if str(gap_policy) not in GAP_POLICIES:
+        raise ValueError(f"gap_policy must be one of {GAP_POLICIES}, got {gap_policy!r}")
+    if not math.isfinite(float(max_gap_drop_ratio)) or not (0.0 <= float(max_gap_drop_ratio) <= 1.0):
+        raise ValueError(f"max_gap_drop_ratio must be finite in [0.0, 1.0], got {max_gap_drop_ratio!r}")
     ep_dirs = discover_episodes(input_dir, only_ok=only_ok, task_modes=task_modes, split=split)
     if not ep_dirs:
         raise ValueError(f"no eligible completed episodes found under {input_dir}")
@@ -931,6 +995,8 @@ def export_dataset(
             trim_static_ends=trim_static_ends,
             trim_pad_frames=trim_pad_frames,
             max_image_dt_ms=max_image_dt_ms,
+            gap_policy=str(gap_policy),
+            max_gap_drop_ratio=float(max_gap_drop_ratio),
         )
         for ep_dir in ep_dirs
     ]
@@ -959,6 +1025,8 @@ def export_dataset(
                     trim_static_ends=trim_static_ends,
                     trim_pad_frames=trim_pad_frames,
                     max_image_dt_ms=max_image_dt_ms,
+                    gap_policy=str(gap_policy),
+                    max_gap_drop_ratio=float(max_gap_drop_ratio),
                 )
                 for ep_dir in ep_dirs
             ]
@@ -1081,6 +1149,27 @@ def export_dataset(
         "cam_dt_max_ms": (float(np.max(cam_dt_values["cam_dt_max_ms"])) if cam_dt_values["cam_dt_max_ms"] else None),
         "feature_keys": list(features.keys()),
     }
+    gap_reports = [ep.get("gap_report") for ep in pre_aligned if ep.get("gap_report") is not None]
+    episodes_skipped_grid_gap = sum(1 for ep in pre_aligned if ep.get("skip_reason") == "grid_gap")
+    gap_report_path = out_path / "export_gap_report.json"
+    gap_summary = {
+        "gap_policy": str(gap_policy),
+        "max_gap_drop_ratio": float(max_gap_drop_ratio),
+        "episodes_with_gaps": sum(
+            1 for rep in gap_reports
+            if int(rep.get("dropped_frames", 0) or 0) > 0 or int(rep.get("runs_count", 0) or 0) > 1
+        ),
+        "episodes_skipped_grid_gap": int(episodes_skipped_grid_gap),
+        "episodes": gap_reports,
+    }
+    gap_report_path.write_text(
+        json.dumps(gap_summary, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    summary["gap_policy"] = str(gap_policy)
+    summary["max_gap_drop_ratio"] = float(max_gap_drop_ratio)
+    summary["episodes_skipped_grid_gap"] = int(episodes_skipped_grid_gap)
+    summary["gap_report_path"] = str(gap_report_path)
     (out_path / "export_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -1279,6 +1368,36 @@ def run_selftest() -> int:
         assert al_uniform["max_image_dt_ms"] <= (0.5 * 1000.0 / 15.0) + 1e-9
         assert al_uniform["action_semantics"] == "next_grid_q_cmd_at_t_plus_1_over_fps"
 
+        # 20261208-01 T2: a uniform-grid hole is explicit metadata/policy, never
+        # silent longest-run truncation.  longest_run remains the compatibility
+        # fallback; skip_episode is the strict production export policy.
+        gap_info = _make_synthetic_episode(raw_root, "ep_gap", base_t=400.0)
+        gap_npz = gap_info["ep_dir"] / "demo_trajectory.npz"
+        with np.load(str(gap_npz), allow_pickle=True) as z:
+            gap_payload = {k: z[k] for k in z.files}
+        n_gap = len(gap_payload["t_cam_mono"])
+        slots = np.array([0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18][:n_gap], dtype=np.float64)
+        if len(slots) < n_gap:
+            slots = np.concatenate([slots, slots[-1] + 1 + np.arange(n_gap - len(slots))])
+        t_gap = 400.0 + slots / 30.0
+        gap_payload["t_mono"] = t_gap
+        gap_payload["t_cam_mono"] = t_gap
+        gap_payload["t_q_mono"] = t_gap
+        np.savez_compressed(str(gap_npz), **gap_payload)
+        al_gap_long = align_episode_frames(
+            gap_info["ep_dir"], target_fps=30.0, resample_mode="uniform", gap_policy="longest_run",
+        )
+        al_gap_skip = align_episode_frames(
+            gap_info["ep_dir"], target_fps=30.0, resample_mode="uniform",
+            gap_policy="skip_episode", max_gap_drop_ratio=0.02,
+        )
+        assert al_gap_long["frames_after_noop"] > 0
+        assert str(al_gap_long.get("skip_reason") or "") == ""
+        assert al_gap_skip["frames_after_noop"] == 0
+        assert str(al_gap_skip.get("skip_reason")) == "grid_gap"
+        assert bool(al_gap_skip["gap_report"]["skipped"])
+        assert int(al_gap_skip["gap_report"]["dropped_frames"]) >= 3
+
         # Optional live LeRobot v3.0 roundtrip when running inside rebot-vla.
         try:
             from lerobot.datasets.lerobot_dataset import LeRobotDataset  # noqa: F401
@@ -1359,6 +1478,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wrist-roi", default=None, help="normalized x0,y0,x1,y1 wrist crop ROI")
     p.add_argument("--global-roi", default="0.15,0.20,0.85,0.90", help="normalized x0,y0,x1,y1 global fisheye ROI")
     p.add_argument("--resample-mode", choices=("uniform", "exposure_anchored", "legacy_noop"), default="uniform")
+    p.add_argument("--gap-policy", choices=GAP_POLICIES, default="longest_run", help="uniform grid-gap episode policy")
+    p.add_argument("--max-gap-drop-ratio", type=float, default=0.02, help="skip_episode drop ratio threshold")
     p.add_argument("--max-image-dt-ms", type=float, default=None, help="grid-to-image tolerance (default 0.5/fps)")
     p.add_argument("--trim-static-ends", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--trim-pad-frames", type=int, default=2)
@@ -1404,6 +1525,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         global_crop_mode=str(args.global_crop_mode),
         wrist_roi=parse_roi_norm(args.wrist_roi),
         global_roi=parse_roi_norm(args.global_roi),
+        gap_policy=str(args.gap_policy),
+        max_gap_drop_ratio=float(args.max_gap_drop_ratio),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

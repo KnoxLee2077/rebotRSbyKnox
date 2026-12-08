@@ -69,7 +69,7 @@
 | `smolvla_ablation_report.py` | **[selftest]** SmolVLA G1~G4 成对 CRN 消融：精确 McNemar、Wilson CI、安全一票否决与 underpowered 标注（20261204-01 Rev.1）。 |
 | `generate_placement_plan.py` | **[selftest]** 20261203-01 生成 3×3 摆放格 7×10 train + 2×5 val_holdout 共 80 条采集清单与纠偏样本规则；纯离线。 |
 
-## `checks/`（37 个，纯离线校验）
+## `checks/`（24 个，纯离线校验）
 
 全部 `*_offline_check.py`，假臂/假相机或纯数据回放，不触硬件。
 常规运行：`python scripts/checks/<name>.py`（cwd 建议为
@@ -112,5 +112,6 @@
 | `smooth_timing_offline_check.py` | `deadline_control_loop` tick 间隔直方图检查。 |
 | `smooth_traj_cpp_offline_check.py` | 20261124-04 T6：C++ 相移/融合轨迹落盘回放复算。 |
 | `table_span_offline_check.py` | 桌面跨度测量 + 工作区/IK 检查（Task 1&2）。 |
+| `teleop_dataset_gate_offline_check.py` | **[selftest]** 20261208-01 T10 遥操作 VLA 数据集 8 项质量门禁（fps/断帧/500Hz 加速度/J1 冻结/腕部跳变/单次合爪/位姿非 NaN/元数据）。 |
 | `touch_exit_offline_check.py` | **[selftest]** 触碰脚本 Q 退出须抬升→ready→结束；含子进程回归。 |
 | `visual_servo_offline_check.py` | 腕部视觉伺服 property-based + 示例检查。 |

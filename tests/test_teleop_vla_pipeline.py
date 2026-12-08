@@ -270,6 +270,12 @@ class FlowAndCalibAndRecorderTests(unittest.TestCase):
         self.assertTrue(np.allclose(fr["q_meas"], q_meas))
         self.assertFalse(np.allclose(fr["q_meas"], fr["q_cmd"]))
         self.assertEqual(fr["color_bgr"].shape, (480, 848, 3))
+        self.assertEqual(fr["qd_meas"].shape, (6,))
+        self.assertEqual(fr["tcp_mat4"].shape, (4, 4))
+        self.assertEqual(fr["T_cam2base"].shape, (4, 4))
+        self.assertTrue(np.all(np.isfinite(fr["qd_meas"])))
+        self.assertTrue(np.all(np.isfinite(fr["tcp_mat4"])))
+        self.assertTrue(np.all(np.isfinite(fr["T_cam2base"])))
         # swap_late does not break ACTIVE.
         stream.schedule_swap = lambda *a, **k: -1
         out_late = sess.execute_sample([2.1, 0, 0, 0, 0, 0, 30], q_meas, now=1.12)
@@ -280,6 +286,45 @@ class FlowAndCalibAndRecorderTests(unittest.TestCase):
         self.assertTrue(stream.cuts)
         sess.finish_episode(ok=True)
         self.assertIsNotNone(rec.ctrl[-1][2]["trace_dump_fn"])
+
+    def test_t3_real_recorder_npz_pose_and_qd_fields_are_finite(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "datasets"
+            dcfg = parse_dataset_log_config(
+                {"root_dir": str(root), "require_mount_root": None, "save_trace": False},
+                cli_enabled=True, cli_stream=True, cli_stream_fps=30.0,
+            )
+            rec = DatasetRecorder(dcfg, project_root=Path(td))
+            cal = JointMapCalibration(_map_payload())
+            tc = parse_teleop_config({"enabled": True})
+            ik = teleop_collect._FakeIK()
+            br = TeleopSafetyBridge(tc, cal, joint_lo=ik.lo, joint_hi=ik.hi, fk_tcp_fn=ik.fk_tcp)
+            br.arm(np.zeros(6))
+            sess = TeleopCollectSession(
+                bridge=br, recorder=rec, stream=teleop_collect._FakeStream(),
+                grasp_driver=teleop_collect._FakeGripper(), ik=ik, teleop_cfg=tc,
+            )
+            sess.start_episode(placement_slot="G1")
+            sess.execute_sample([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+            sess.begin_recording()
+            t = 1.10
+            self.assertTrue(sess.handle_camera_frame(
+                np.zeros((24, 32, 3), np.uint8), now=t, t_cam_mono=t, q_meas=np.zeros(6),
+            ))
+            sess.finish_episode(ok=True)
+            res = rec.close(timeout_s=5.0)
+            self.assertTrue(res["completed"], res)
+            npz_hits = list(root.rglob("demo_trajectory.npz"))
+            self.assertEqual(len(npz_hits), 1)
+            with np.load(str(npz_hits[0]), allow_pickle=True) as z:
+                for key in ("qd_meas", "tcp_mat4", "T_cam2base"):
+                    self.assertIn(key, z.files)
+                    arr = np.asarray(z[key], dtype=np.float64)
+                    self.assertTrue(np.all(np.isfinite(arr)), key)
+                self.assertEqual(np.asarray(z["tcp_mat4"]).shape, (1, 4, 4))
+                self.assertEqual(np.asarray(z["T_cam2base"]).shape, (1, 4, 4))
+                self.assertEqual(np.asarray(z["qd_meas"]).shape, (1, 6))
 
     def test_cross_env_preprocess_max_diff_le_1(self):
         vla_py = Path("/home/knox/miniforge3/envs/rebot-vla/bin/python")
@@ -656,6 +701,7 @@ class LeaderArmReaderTests(unittest.TestCase):
             "engage_tol_deg": 8.0,
             "leader_filter_alpha": 0.5,
             "leader_deadzone_deg": 1.0,
+            "soft_deadzone_enabled": False,
         })
         br = TeleopSafetyBridge(
             cfg_f, cal, joint_lo=[-1.0] * 6, joint_hi=[1.0] * 6, fk_tcp_fn=_fk, max_joint_vel=[5.0] * 6,
@@ -1413,6 +1459,259 @@ class TeleopSimWebTests(unittest.TestCase):
                 self.assertGreater(float(np.linalg.norm(np.array(l6_after) - np.array(l6_before))), 0.01)
         finally:
             rt.close()
+
+
+class TeleopSafetyRegressions20261208Tests(unittest.TestCase):
+    def _bridge(self, cfg_raw=None, fk=None):
+        cfg = parse_teleop_config({"enabled": True, "max_tilt_deg": 135.0, **(cfg_raw or {})})
+        return TeleopSafetyBridge(
+            cfg, JointMapCalibration(_map_payload()), joint_lo=[-3.0] * 6, joint_hi=[3.0] * 6,
+            fk_tcp_fn=(fk or _fk),
+        )
+
+    def test_t10_dataset_gate_selftest(self):
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, str(DEVARM / "scripts" / "checks" / "teleop_dataset_gate_offline_check.py"), "--selftest"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("SELFTEST PASS", proc.stdout)
+
+    def test_t1_record_grid_60hz_and_post_stall_no_catchup_burst(self):
+        tc = parse_teleop_config({"enabled": True, "record_fps": 30.0})
+        br = TeleopSafetyBridge(tc, JointMapCalibration(_map_payload()), joint_lo=teleop_collect._FakeIK.lo, joint_hi=teleop_collect._FakeIK.hi, fk_tcp_fn=teleop_collect._FakeIK().fk_tcp)
+        br.arm(np.zeros(6))
+        sess = TeleopCollectSession(bridge=br, recorder=teleop_collect._FakeRecorder(), stream=teleop_collect._FakeStream(), grasp_driver=teleop_collect._FakeGripper(), ik=teleop_collect._FakeIK(), teleop_cfg=tc)
+        sess.start_episode(placement_slot="G1")
+        sess.execute_sample([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=99.9)
+        sess.begin_recording()
+        img = np.zeros((8, 8, 3), np.uint8)
+        accepted = []
+        for i in range(600):
+            t = 100.0 + i / 60.0
+            if sess.handle_camera_frame(img, now=t, t_cam_mono=t):
+                accepted.append(t)
+        self.assertGreaterEqual(len(accepted), 285)
+        fps = (len(accepted) - 1) / (accepted[-1] - accepted[0])
+        self.assertGreaterEqual(fps, 29.5)
+        self.assertLessEqual(fps, 30.5)
+        dms = np.diff(accepted) * 1000.0
+        self.assertGreaterEqual(float(dms.min()), 25.0)
+
+        # A 200 ms input stall must not cause two immediate catch-up writes.
+        stall_t = accepted[-1] + 0.200
+        post = []
+        for i in range(90):
+            t = stall_t + i / 60.0
+            if sess.handle_camera_frame(img, now=t, t_cam_mono=t):
+                post.append(t)
+        self.assertGreaterEqual(len(post), 20)
+        self.assertGreaterEqual(float(np.diff(post).min() * 1000.0), 25.0)
+
+    def test_t5_soft_deadzone_bypasses_j1_hard_freeze(self):
+        def ramp(soft):
+            br = self._bridge({
+                "soft_deadzone_enabled": soft, "leader_deadzone_deg": 0.5,
+                "cruise_brake_mode": True,
+            })
+            br.arm(np.zeros(6))
+            vals = []
+            for k in range(30):
+                out = br.update([0.05 * k, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0 + 0.02 * k)
+                vals.append(float(np.degrees(out.q_cmd[0])))
+            return np.asarray(vals)
+
+        soft_vals = ramp(True)
+        hard_vals = ramp(False)
+        self.assertLessEqual(float(np.diff(soft_vals).max()), 0.051)
+        self.assertGreater(float(np.diff(hard_vals).max()), 0.45)
+        self.assertGreater(float(soft_vals[-1]), 0.80)
+
+
+        # The execute/planner path must bypass the legacy J1 hard deadzone only
+        # when the continuous soft deadzone is enabled.
+        from unittest import mock
+        calls = {}
+        for soft in (True, False):
+            tc = parse_teleop_config({
+                "enabled": True, "soft_deadzone_enabled": soft, "leader_deadzone_deg": 0.28,
+                "cruise_brake_mode": True, "max_tilt_deg": 135.0,
+            })
+            ik = teleop_collect._FakeIK()
+            br = TeleopSafetyBridge(tc, JointMapCalibration(_map_payload()), joint_lo=ik.lo, joint_hi=ik.hi, fk_tcp_fn=ik.fk_tcp)
+            br.arm(np.zeros(6))
+            sess = TeleopCollectSession(bridge=br, recorder=teleop_collect._FakeRecorder(), stream=teleop_collect._FakeStream(), grasp_driver=teleop_collect._FakeGripper(), ik=ik, teleop_cfg=tc)
+            sess.start_episode()
+            sess.execute_sample([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+            with mock.patch("utils.teleop_collect_flow.apply_j1_deadzone", side_effect=lambda qgoal, q0, hcfg: qgoal) as patched:
+                sess.execute_sample([1, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.02)
+            calls[soft] = patched.call_count
+        self.assertEqual(calls[True], 0)
+        self.assertEqual(calls[False], 1)
+
+    def test_t6_raw_trigger_outer_zone_and_ramped_pinch_release(self):
+        br = self._bridge({
+            "pinch_hold_s": 0.20, "pinch_trigger_deg_s": 15.0,
+            "pinch_release_ramp_s": 0.10, "gripper_leader_open_ratio": 0.65,
+            "cruise_brake_mode": True,
+        })
+        br.arm(np.zeros(6))
+        br.update([0, 0, 0, 0, 0, 0, 50.0], np.zeros(6), now=1.0)
+        out = br.update([0, 0, 0, 3, 3, 3, 49.5], np.zeros(6), now=1.02)
+        self.assertTrue(np.allclose(out.q_cmd[3:6], 0.0, atol=1e-12))
+        vals = []
+        for k in range(1, 18):
+            t = 1.02 + k * 0.02
+            out = br.update([0, 0, 0, 5, 5, 5, 49.5], np.zeros(6), now=t)
+            vals.append(float(np.degrees(out.q_cmd[3])))
+        inc = np.diff(vals)
+        ramp_inc = inc[np.abs(inc) > 1e-9]
+        self.assertTrue(np.all(ramp_inc <= 0.95 + 1e-9), ramp_inc)
+        self.assertAlmostEqual(vals[-1], 5.0, places=6)
+        with self.assertRaises(ValueError):
+            parse_teleop_config({"pinch_trigger_deg_s": 0.5})
+        with self.assertRaises(ValueError):
+            parse_teleop_config({"pinch_release_ramp_s": -0.1})
+
+    def test_t7_camera_box_high_tilt_low_box_and_upward_escape(self):
+        R_low = np.array([
+            [-0.5288118988975357, 0.37377348436629837, 0.7620048280483914],
+            [-0.8338951222034359, -0.061631017185327874, -0.5484710957616805],
+            [-0.15804081988429183, -0.9254701508451679, 0.34427910065079853],
+        ])
+        z0 = 0.0945
+        def fk_low(q):
+            T = np.eye(4)
+            T[:3, :3] = R_low
+            T[2, 3] = z0 + float(q[0])
+            return T
+        br = self._bridge({"floor_extra_margin_m": 0.04, "camera_min_z_m": 0.08}, fk=fk_low)
+        viol = br._q_safety_violations(np.zeros(6), now=1.0)
+        self.assertNotIn("camera_box_floor", viol)
+        down = np.array([-0.006, 0, 0, 0, 0, 0])
+        deep_down = np.array([-0.025, 0, 0, 0, 0, 0])
+        up = np.array([0.006, 0, 0, 0, 0, 0])
+        self.assertIn("camera_box_floor", br._q_safety_violations(down, now=1.0))
+        self.assertNotIn("camera_box_floor", br._q_safety_violations(up, now=1.0))
+        ok_down, reason_down = br.validate_quintic_chunk(np.stack([np.zeros(6), deep_down]), dt=0.002)
+        ok_up, reason_up = br.validate_quintic_chunk(np.stack([np.zeros(6), up]), dt=0.002)
+        self.assertFalse(ok_down)
+        self.assertIn("traj_camera_box_clearance", reason_down)
+        self.assertTrue(ok_up, reason_up)
+
+        # If tracking lag already put the box slightly below the trajectory
+        # threshold, downward continuation is rejected but a monotone upward
+        # escape is explicitly allowed.
+        z_low = z0 - 0.022
+        def fk_escape(q):
+            T = np.eye(4)
+            T[:3, :3] = R_low
+            T[2, 3] = z_low + float(q[0])
+            return T
+        br_escape = self._bridge({"floor_extra_margin_m": 0.04, "camera_min_z_m": 0.08}, fk=fk_escape)
+        esc_down = np.array([-0.005, 0, 0, 0, 0, 0])
+        esc_up = np.array([0.015, 0, 0, 0, 0, 0])
+        ok_ed, reason_ed = br_escape.validate_quintic_chunk(np.stack([np.zeros(6), esc_down]), dt=0.002)
+        ok_eu, reason_eu = br_escape.validate_quintic_chunk(np.stack([np.zeros(6), esc_up]), dt=0.002)
+        self.assertFalse(ok_ed)
+        self.assertTrue(ok_eu, reason_eu)
+
+        # High-air tilt in the production 85..115 deg band remains legal.
+        th = math.radians(-10.0)  # tool-x tilt is 100 deg in this convention
+        Ry = np.array([[math.cos(th), 0, math.sin(th)], [0, 1, 0], [-math.sin(th), 0, math.cos(th)]])
+        def fk_high(q):
+            T = np.eye(4)
+            T[:3, :3] = Ry
+            T[2, 3] = 0.25
+            return T
+        br_high = self._bridge({}, fk=fk_high)
+        self.assertNotIn("camera_box_floor", br_high._q_safety_violations(np.zeros(6), now=1.0))
+        self.assertNotIn("tilt", br_high._q_safety_violations(np.zeros(6), now=1.0))
+        br_rest = self._bridge({})
+        self.assertEqual(br_rest._q_safety_violations(np.zeros(6), now=1.0), [])
+
+        bad_full = {"scene_3d": {"camera_box_tcp": {"size_m": [0.0, 0.1, 0.04], "center_offset_from_cam_m": [0, 0, 0]}}}
+        with self.assertRaises(ValueError):
+            TeleopSafetyBridge(
+                parse_teleop_config({"enabled": True}), JointMapCalibration(_map_payload()),
+                joint_lo=[-3] * 6, joint_hi=[3] * 6, fk_tcp_fn=_fk, full_cfg=bad_full,
+            )
+
+    def test_t9_self_collision_cache_invalidates_on_main_arm_motion(self):
+        class Planner:
+            def __init__(self):
+                self.calls = 0
+            def _collision_check_q(self, q, scene=None, block_mode="none"):
+                self.calls += 1
+                return ["link3-link5"] if float(q[0]) > 0.2 else []
+        planner = Planner()
+        cfg = parse_teleop_config({"enabled": True, "max_tilt_deg": 135.0})
+        br = TeleopSafetyBridge(cfg, JointMapCalibration(_map_payload()), joint_lo=[-3] * 6, joint_hi=[3] * 6, fk_tcp_fn=_fk, arm_planner=planner)
+        hit = br._q_safety_violations(np.array([0.3, 0, 0, 0, 0, 0]), now=1.0)
+        self.assertIn("self_collision:link3-link5", hit)
+        micro = br._q_safety_violations(np.array([0.3 + math.radians(0.1), 0, 0, 0, 0, 0]), now=1.005)
+        self.assertIn("self_collision:link3-link5", micro)
+        self.assertEqual(planner.calls, 1)
+        cleared = br._q_safety_violations(np.zeros(6), now=1.006)
+        self.assertNotIn("self_collision:link3-link5", cleared)
+        self.assertEqual(planner.calls, 2)
+
+    def test_t8_floor_projection_no_upbounce_or_xy_reversal_real_urdf(self):
+        sys.path.insert(0, str(DEVARM.parent / "reBotArm_control_py"))
+        from utils.ik_candidates import ArmPlanner, FingerGeom, MotionLimits
+        from utils.base_frame_grasp import fingertip_floor_drop_m, palm_housing_floor_drop_m
+
+        planner = ArmPlanner(
+            np.eye(4), MotionLimits(),
+            FingerGeom(half_span_m=0.045, beyond_tcp_m=0.029, finger_len_m=0.088, half_thickness_m=0.008),
+            lambda x, y: 0.0,
+        )
+        full = {"scene_3d": {"camera_box_tcp": {"size_m": [0.001, 0.001, 0.001], "center_offset_from_cam_m": [0, 0, 0]}}}
+        cfg = parse_teleop_config({
+            "enabled": True, "max_tilt_deg": 175.0, "joint_margin_deg": 0.0,
+            "floor_extra_margin_m": 0.01, "camera_min_z_m": 0.03,
+        })
+        br = TeleopSafetyBridge(
+            cfg, JointMapCalibration(_map_payload()), joint_lo=planner.lo, joint_hi=planner.hi,
+            fk_tcp_fn=planner.fk, full_cfg=full, fingertip_beyond_tcp_m=0.029, finger_half_thickness_m=0.008,
+        )
+        def zfloor(T):
+            R = T[:3, :3]
+            return max(
+                float(fingertip_floor_drop_m(R, fingertip_beyond_tcp_m=0.029, finger_half_thickness_m=0.008)),
+                float(palm_housing_floor_drop_m(R)),
+            ) + 0.01
+
+        rng = np.random.default_rng(3)
+        cases = []
+        for _ in range(20000):
+            q = rng.uniform(planner.lo, planner.hi)
+            clear = float(planner.fk(q)[2, 3] - zfloor(planner.fk(q)))
+            if not (0.002 <= clear <= 0.005) or br._q_safety_violations(q):
+                continue
+            for s2 in (-1, 1):
+                for s3 in (-1, 1):
+                    qs = q.copy()
+                    qs[1] += s2 * 0.05
+                    qs[2] += s3 * 0.05
+                    if br._q_safety_violations(qs):
+                        cases.append((q.copy(), qs.copy()))
+                        break
+                if cases:
+                    break
+            if len(cases) >= 3:
+                break
+        self.assertGreaterEqual(len(cases), 3)
+        for q, qs in cases[:3]:
+            pw = planner.fk(qs)[:3, 3] - planner.fk(q)[:3, 3]
+            qp = br._project_safe_step(q, qs, now=1.0)
+            pg = planner.fk(qp)[:3, 3] - planner.fk(q)[:3, 3]
+            self.assertLessEqual(float(pg[2] - max(0.0, float(pw[2]))), 0.002 + 1e-9)
+            xy_dot = float(pg[0] * pw[0] + pg[1] * pw[1])
+            self.assertGreaterEqual(xy_dot, -1e-6)
+            if abs(float(pw[0])) + abs(float(pw[1])) > 1e-4:
+                self.assertGreater(xy_dot, 1e-9)
 
 
 if __name__ == "__main__":

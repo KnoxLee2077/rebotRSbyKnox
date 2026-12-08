@@ -113,6 +113,7 @@ class TeleopConfig:
     leader_damping_power_mw: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0)
     leader_filter_alpha: float = 1.0
     leader_deadzone_deg: float = 0.0
+    soft_deadzone_enabled: bool = True
     leader_one_euro_min_cutoff: float = 0.0
     leader_one_euro_beta: float = 0.0
     chunk_min_duration_s: float = 0.08
@@ -125,6 +126,8 @@ class TeleopConfig:
     hover_lock_wrist_deg: float = 0.0
     hover_lock_hold_s: float = 0.25
     pinch_hold_s: float = 0.0
+    pinch_trigger_deg_s: float = 15.0
+    pinch_release_ramp_s: float = 0.10
     precision_scale: float = 0.40
 
 
@@ -158,6 +161,9 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
     cruise_brake = r.get("cruise_brake_mode", False)
     if not isinstance(cruise_brake, bool):
         raise ValueError(f"teleop.cruise_brake_mode must be bool, got {cruise_brake!r}")
+    soft_deadzone = r.get("soft_deadzone_enabled", True)
+    if not isinstance(soft_deadzone, bool):
+        raise ValueError(f"teleop.soft_deadzone_enabled must be bool, got {soft_deadzone!r}")
     mjv_raw = r.get("max_joint_vel", None)
     mjv_parsed: Optional[tuple[float, ...]] = None
     if mjv_raw is not None:
@@ -205,6 +211,7 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
         leader_damping_power_mw=normalize_leader_damping_mw(r.get("leader_damping_power_mw", 0)),
         leader_filter_alpha=_num(r, "leader_filter_alpha", 1.0, 0.05, 1.0),
         leader_deadzone_deg=_num(r, "leader_deadzone_deg", 0.0, 0.0, 5.0),
+        soft_deadzone_enabled=soft_deadzone,
         leader_one_euro_min_cutoff=_num(r, "leader_one_euro_min_cutoff", 0.0, 0.0, 20.0),
         leader_one_euro_beta=_num(r, "leader_one_euro_beta", 0.0, 0.0, 20.0),
         chunk_min_duration_s=_num(r, "chunk_min_duration_s", 0.08, 0.04, 0.50),
@@ -217,6 +224,8 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
         hover_lock_wrist_deg=_num(r, "hover_lock_wrist_deg", 0.0, 0.0, 5.0),
         hover_lock_hold_s=_num(r, "hover_lock_hold_s", 0.25, 0.05, 2.0),
         pinch_hold_s=_num(r, "pinch_hold_s", 0.0, 0.0, 1.0),
+        pinch_trigger_deg_s=_num(r, "pinch_trigger_deg_s", 15.0, 2.0, 60.0),
+        pinch_release_ramp_s=_num(r, "pinch_release_ramp_s", 0.10, 0.0, 0.50),
         precision_scale=_num(r, "precision_scale", 0.40, 0.10, 1.0),
     )
 
@@ -571,6 +580,21 @@ class TeleopSafetyBridge:
         else:
             fht_val = finger_half_thickness_m
         self.finger_half_thickness_m = float(fht_val)
+        cbox = (self.full_cfg.get("scene_3d") or {}).get("camera_box_tcp") or {}
+        raw_size = cbox.get("size_m", (0.045, 0.098, 0.042))
+        raw_off = cbox.get("center_offset_from_cam_m", (-0.008, 0.0, 0.004))
+        size_arr = np.asarray(raw_size, dtype=np.float64).reshape(-1)
+        off_arr = np.asarray(raw_off, dtype=np.float64).reshape(-1)
+        if size_arr.size != 3 or not np.all(np.isfinite(size_arr)) or np.any(size_arr <= 0.0):
+            raise ValueError(f"scene_3d.camera_box_tcp.size_m must be 3 positive finite numbers, got {raw_size!r}")
+        if off_arr.size != 3 or not np.all(np.isfinite(off_arr)):
+            raise ValueError(f"scene_3d.camera_box_tcp.center_offset_from_cam_m must be 3 finite numbers, got {raw_off!r}")
+        self._cam_box_offset = off_arr.copy()
+        hx, hy, hz = 0.5 * size_arr
+        self._cam_box_local_corners = np.array([
+            [-hx, -hy, -hz], [+hx, -hy, -hz], [+hx, +hy, -hz], [-hx, +hy, -hz],
+            [-hx, -hy, +hz], [+hx, -hy, +hz], [+hx, +hy, +hz], [-hx, +hy, +hz],
+        ], dtype=np.float64)
         self.state = "DISARMED"
         self.q_safe: Optional[np.ndarray] = None
         self._q_filt: Optional[np.ndarray] = None
@@ -587,6 +611,7 @@ class TeleopSafetyBridge:
         self._axis_moving: np.ndarray = np.zeros(6, dtype=bool)
         self._axis_still_since: np.ndarray = np.zeros(6, dtype=np.float64)
         self._prev_grip_map: Optional[float] = None
+        self._prev_grip_raw_deg: Optional[float] = None
         self._pinch_hold_until: float = 0.0
         self.precision_mode: bool = False
         self._prec_leader_anchor: Optional[np.ndarray] = None
@@ -599,7 +624,7 @@ class TeleopSafetyBridge:
         self._last_active_t: Optional[float] = None
         self.last_reason = "disarmed"
         self._last_collision_check_t = 0.0
-        self._collision_cache: tuple[float, list[str]] = (0.0, [])
+        self._collision_cache: tuple[float, list[str], Optional[np.ndarray]] = (0.0, [], None)
 
     def map_leader_continuous(
         self,
@@ -628,6 +653,7 @@ class TeleopSafetyBridge:
         self._axis_moving[:] = False
         self._axis_still_since[:] = 0.0
         self._prev_grip_map = None
+        self._prev_grip_raw_deg = None
         self._pinch_hold_until = 0.0
         self.precision_mode = False
         self._prec_leader_anchor = None
@@ -687,6 +713,12 @@ class TeleopSafetyBridge:
             self._prev_unwrapped_deg = None
             self.last_reason = "align_required"
 
+    def _camera_box_corners_z(self, T_tcp: np.ndarray) -> np.ndarray:
+        R = T_tcp[:3, :3]
+        center_tcp = self.T_he[:3, 3] + self._cam_box_offset
+        c_w_z = float(R[2, :] @ center_tcp + T_tcp[2, 3])
+        return self._cam_box_local_corners @ R[2, :] + c_w_z
+
     def _q_safety_violations(self, q: np.ndarray, now: float = 0.0) -> list[str]:
         out: list[str] = []
         margin = math.radians(float(self.cfg.joint_margin_deg))
@@ -722,23 +754,33 @@ class TeleopSafetyBridge:
                 out.append("camera_floor")
         except Exception:
             out.append("camera_fk_error")
+        cam_box_min_z = float(np.min(self._camera_box_corners_z(T_tcp)))
+        if cam_box_min_z < float(self.cfg.table_z_m) + float(self.cfg.floor_extra_margin_m):
+            out.append("camera_box_floor")
         # Low-frequency rigid-body self collision gate; endpoint checks are
         # forced by validate_quintic_chunk.  scene=None/block_mode='none' is
         # the exact production ArmPlanner private contract reused here.
-        if self.arm_planner is not None and now - self._last_collision_check_t >= 1.0 / float(self.cfg.self_collision_check_hz):
-            try:
-                ens = getattr(self.arm_planner, "_ensure_collision_model", None)
-                if callable(ens) and getattr(self.arm_planner, "_cm", None) is None:
-                    ens()
-                hits = list(self.arm_planner._collision_check_q(q, scene=None, block_mode="none"))
-            except Exception:
-                hits = ["self_collision_check_error"]
-            self._last_collision_check_t = now
-            self._collision_cache = (now, hits)
-            if hits:
-                out.append("self_collision:" + str(hits[0]))
-        elif self.arm_planner is not None and self._collision_cache[1]:
-            out.append("self_collision:" + str(self._collision_cache[1][0]))
+        if self.arm_planner is not None:
+            period_c = 1.0 / float(self.cfg.self_collision_check_hz)
+            moved_out = bool(
+                self._collision_cache[1]
+                and self._collision_cache[2] is not None
+                and float(np.max(np.abs(q - self._collision_cache[2]))) > math.radians(0.5)
+            )
+            if (now - self._last_collision_check_t >= period_c) or moved_out:
+                try:
+                    ens = getattr(self.arm_planner, "_ensure_collision_model", None)
+                    if callable(ens) and getattr(self.arm_planner, "_cm", None) is None:
+                        ens()
+                    hits = list(self.arm_planner._collision_check_q(q, scene=None, block_mode="none"))
+                except Exception:
+                    hits = ["self_collision_check_error"]
+                self._last_collision_check_t = now
+                self._collision_cache = (now, hits, np.asarray(q, dtype=np.float64).copy())
+                if hits:
+                    out.append("self_collision:" + str(hits[0]))
+            elif self._collision_cache[1]:
+                out.append("self_collision:" + str(self._collision_cache[1][0]))
         return out
 
     def validate_quintic_chunk(self, Q: np.ndarray, *, dt: float = 0.01) -> tuple[bool, str]:
@@ -768,6 +810,23 @@ class TeleopSafetyBridge:
         # with both endpoints always included.
         stride = max(1, int(round((1.0 / float(self.cfg.self_collision_check_hz)) / max(float(dt), 1e-3))))
         rows = sorted(set(list(range(0, len(arr), stride)) + [len(arr) - 1]))
+        lim_box = float(self.cfg.table_z_m) + 0.5 * float(self.cfg.floor_extra_margin_m)
+        try:
+            z_samples = [
+                float(np.min(self._camera_box_corners_z(
+                    np.asarray(self.fk_tcp_fn(arr[ri]), dtype=np.float64).reshape(4, 4)
+                )))
+                for ri in rows
+            ]
+        except Exception as exc:
+            return False, f"traj_camera_box_error:{exc}"
+        z0, z_end = z_samples[0], z_samples[-1]
+        if z0 >= lim_box:
+            if min(z_samples) < lim_box:
+                return False, "traj_camera_box_clearance"
+        else:
+            if min(z_samples) < z0 - 0.002 or z_end < z0 - 0.0005:
+                return False, "traj_camera_box_clearance"
         if self.arm_planner is not None:
             ens = getattr(self.arm_planner, "_ensure_collision_model", None)
             if callable(ens) and getattr(self.arm_planner, "_cm", None) is None:
@@ -816,13 +875,26 @@ class TeleopSafetyBridge:
                 lo_s = mid
             else:
                 hi_s = mid
+        p_base = np.asarray(self.fk_tcp_fn(q_base), dtype=np.float64)[:3, 3]
+        p_step = np.asarray(self.fk_tcp_fn(q_step), dtype=np.float64)[:3, 3]
+        dp_want = p_step - p_base
+        xy_want = math.hypot(float(dp_want[0]), float(dp_want[1]))
+        p_best = np.asarray(self.fk_tcp_fn(q_best), dtype=np.float64)[:3, 3]
         for j in (0, 5, 4, 3, 2, 1):
             if abs(float(q_step[j] - q_best[j])) < 1e-9:
                 continue
             cand = q_best.copy()
             cand[j] = q_step[j]
-            if not self._q_safety_violations(cand, now=now):
-                q_best = cand
+            if self._q_safety_violations(cand, now=now):
+                continue
+            p_cand = np.asarray(self.fk_tcp_fn(cand), dtype=np.float64)[:3, 3]
+            dp_j = p_cand - p_best
+            if float(dp_want[2]) <= 0.0 and float(dp_j[2]) > 0.002:
+                continue
+            if xy_want > 1e-4 and float(dp_j[0] * dp_want[0] + dp_j[1] * dp_want[1]) < -1e-6:
+                continue
+            q_best = cand
+            p_best = p_cand
         return q_best
 
     def update(self, leader_positions_deg: Optional[Sequence[float]], q_follower: Sequence[float], *, now: Optional[float] = None) -> BridgeOutput:
@@ -944,7 +1016,12 @@ class TeleopSafetyBridge:
         else:
             if float(self.cfg.leader_deadzone_deg) > 0.0 and self.q_safe is not None:
                 dz = math.radians(float(self.cfg.leader_deadzone_deg))
-                q_target = np.where(np.abs(q_target - self.q_safe) < dz, self.q_safe, q_target)
+                if bool(self.cfg.soft_deadzone_enabled):
+                    diff = q_target - self.q_safe
+                    adiff = np.abs(diff)
+                    q_target = np.where(adiff <= dz, self.q_safe, self.q_safe + np.sign(diff) * (adiff - dz))
+                else:
+                    q_target = np.where(np.abs(q_target - self.q_safe) < dz, self.q_safe, q_target)
             if float(self.cfg.leader_filter_alpha) < 1.0:
                 if self._q_filt is None or just_engaged:
                     self._q_filt = self.q_safe.copy()
@@ -955,12 +1032,28 @@ class TeleopSafetyBridge:
         # induced by squeezing/releasing the gripper trigger (continuous soft
         # threshold so intentional >4 deg wrist moves ramp without a step jump).
         if float(self.cfg.pinch_hold_s) > 0.0:
-            if not just_engaged and self._prev_grip_map is not None:
-                if abs(float(grip_map) - self._prev_grip_map) / max(dt, 1e-3) > 1.5:
-                    self._pinch_hold_until = max(self._pinch_hold_until, tnow + float(self.cfg.pinch_hold_s))
+            grow = self.joint_map.joints[6]
+            g_closed = float(grow.get("leader_closed_deg", grow["leader_range_deg"][0]))
+            g_open = float(grow.get("leader_open_deg", grow["leader_range_deg"][1]))
+            grip_raw_deg = self.joint_map.unwrap_deg(
+                float(leader_positions_deg[6]), [min(g_closed, g_open), max(g_closed, g_open)]
+            )
+            ramp_s = float(self.cfg.pinch_release_ramp_s)
+            if not just_engaged and self._prev_grip_raw_deg is not None:
+                if abs(grip_raw_deg - self._prev_grip_raw_deg) / max(dt, 1e-3) > float(self.cfg.pinch_trigger_deg_s):
+                    self._pinch_hold_until = max(
+                        self._pinch_hold_until,
+                        tnow + float(self.cfg.pinch_hold_s) + ramp_s,
+                    )
+            self._prev_grip_raw_deg = float(grip_raw_deg)
             self._prev_grip_map = float(grip_map)
             if tnow <= self._pinch_hold_until and self.q_safe is not None:
-                pinch_guard = math.radians(4.0)
+                if ramp_s > 0.0:
+                    rem = max(0.0, self._pinch_hold_until - tnow)
+                    scale = min(1.0, rem / ramp_s)
+                else:
+                    scale = 1.0
+                pinch_guard = math.radians(4.0) * scale
                 for j in (3, 4, 5):
                     diff_j = float(q_target[j] - self.q_safe[j])
                     adiff_j = abs(diff_j)

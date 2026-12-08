@@ -51,6 +51,7 @@ CHECKS = {
     "rs_kin_offline_check.py", "safe_rest_offline_check.py",
     "smooth_offline_check.py", "smooth_timing_offline_check.py",
     "smooth_traj_cpp_offline_check.py", "table_span_offline_check.py",
+    "teleop_dataset_gate_offline_check.py",
     "touch_exit_offline_check.py", "visual_servo_offline_check.py",
 }
 MOVED = {n[:-3]: c for c, s in (("calib", CALIB), ("analysis", ANALYSIS),
@@ -150,7 +151,7 @@ class LayoutTest(unittest.TestCase):
                 names, d)
             self.assertEqual(len(names),
                              {"calib": 14, "analysis": 21,
-                              "checks": 23}[d])
+                              "checks": 24}[d])
 
     def test_all_moved_compile(self):
         for p in self.moved_files:

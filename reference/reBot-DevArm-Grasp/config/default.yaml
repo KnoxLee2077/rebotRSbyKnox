@@ -1206,12 +1206,15 @@ teleop:
   hover_lock_wrist_deg: 0.0       # 默认关闭手腕悬停锁
   hover_lock_hold_s: 0.25         # 悬停重锁时间 (秒)
   pinch_hold_s: 0.20              # 捏/松扳机 0.20s 瞬时软抗扰（滤除捏扳机带歪手腕 J4~J6 <=4° 串扰，平时移动 0 延迟）
+  pinch_trigger_deg_s: 15.0       # 主臂扳机原始角速度触发阈值 (°/s，实测静止 P90=8°/s，留 ~2x 余量且绕开 open_ratio=0.65 盲区)
+  pinch_release_ramp_s: 0.10      # 护盾主窗口结束后 4° 护带线性退场时长 (s，消除到期单拍 +4° 跳变)
   precision_scale: 0.40           # C 键可选精调减速挡（平时 1:1，按 C 才进 0.4x 精调）
   leader_damping_power_mw: [0, 0, 0, 0, 0, 0, 0]  # 本机 reBot Arm 102 为无电机纯编码器版主臂（发阻尼无电磁力矩，默认置 0 保持 status=0）；若换带电机舵机可由 --leader-damping-mw 开启
   leader_one_euro_min_cutoff: 1.6 # 双态自适应 One-Euro：静止悬停 1.6Hz 强滤微颤，动手 beta=10 瞬间放开至 >15Hz 零滞后跟手
   leader_one_euro_beta: 10.0      # 高速度响应斜率（快速移动几乎零滞后）
   leader_filter_alpha: 0.65       # 仅在 leader_one_euro_min_cutoff=0 时生效的固定低通系数
   leader_deadzone_deg: 0.28       # 连续软死区 (度，消除静止编码器跳字与人手微颤，无起步阶跃)
+  soft_deadzone_enabled: true      # 软死区默认开启；开启后旁路 J1 硬死区冻结逻辑，避免慢速拖动粘滞跳变
 
 # 20261204-01 Rev.1: isolated-loopback SmolVLA handoff grasp.  Default is
 # hard-disabled; only tools/smolvla_live.py enables this section in memory.
