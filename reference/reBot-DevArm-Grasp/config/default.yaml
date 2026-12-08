@@ -1175,15 +1175,17 @@ teleop:
   map_path: "config/calibration/teleop/leader_102_map.json"
   poll_hz: 50.0
   record_fps: 30.0
-  vel_scale: 0.35
+  vel_scale: 0.95
+  max_joint_vel: [1.5, 1.5, 1.5, 2.0, 2.0, 2.0]  # 遥操作独立跟手限速 (大臂 86°/s、腕部 115°/s)，不影响自动抓取 0.9 rad/s
+  cruise_brake_mode: true         # 30ms 连续速度巡航 + 150ms 安全柔刹尾（消除每 20ms 准备停车的滞后，整条含刹停尾过碰撞校验）
   engage_tol_deg: 8.0
-  align_vel_rad_s: 0.35
+  align_vel_rad_s: 0.65
   disconnect_timeout_s: 0.10
   table_z_m: 0.0
-  floor_extra_margin_m: 0.04
+  floor_extra_margin_m: 0.010
   camera_min_z_m: 0.08
-  max_tilt_deg: 75.0
-  joint_margin_deg: 5.0
+  max_tilt_deg: 135.0
+  joint_margin_deg: 2.0
   self_collision_check_hz: 10.0
   j1_min_active_vel_rad_s: 0.25
   gripper_move_tau_limit_nm: 1.00
@@ -1192,6 +1194,24 @@ teleop:
   gripper_kd: 0.20
   gripper_hold_err_rad: 0.15
   gripper_open_stall_ticks: 10
+  gripper_leader_open_ratio: 0.65 # 主臂扳机张开到标定行程 65%（约 35°）即全开，人手无需掰到机械死点
+  gripper_open_max_rad: 4.75      # 从臂夹爪最大张开角硬封顶 (rad，绝不超过 4.75 rad 护机械止挡)
+  chunk_min_duration_s: 0.06      # 50 Hz 快速同步换段（彻底消除拖慢滞后）
+  wall_slide_mode: true           # 碰软限位/虚拟墙逐轴钳位滑行，留在 ACTIVE 不踢回冻死
+  max_lead_deg: 18.0              # 巡航+柔刹前瞻窗口（支持满速跟手不脱节，同时防失控超前）
+  max_tcp_vel_m_s: 1.20           # 匹配 1.5 rad/s 大臂巡航线速度
+  max_joint_acc_arm: 5.5          # 大臂 J1~J3 同步加速度上限 (rad/s²)
+  max_joint_acc_wrist: 7.0        # 手腕 J4~J6 同步加速度上限 (rad/s²)
+  hover_lock_arm_deg: 0.0         # 默认关闭悬停粘滞锁（避免起步发涩/阻力感）
+  hover_lock_wrist_deg: 0.0       # 默认关闭手腕悬停锁
+  hover_lock_hold_s: 0.25         # 悬停重锁时间 (秒)
+  pinch_hold_s: 0.20              # 捏/松扳机 0.20s 瞬时软抗扰（滤除捏扳机带歪手腕 J4~J6 <=4° 串扰，平时移动 0 延迟）
+  precision_scale: 0.40           # C 键可选精调减速挡（平时 1:1，按 C 才进 0.4x 精调）
+  leader_damping_power_mw: [0, 0, 0, 0, 0, 0, 0]  # 本机 reBot Arm 102 为无电机纯编码器版主臂（发阻尼无电磁力矩，默认置 0 保持 status=0）；若换带电机舵机可由 --leader-damping-mw 开启
+  leader_one_euro_min_cutoff: 1.6 # 双态自适应 One-Euro：静止悬停 1.6Hz 强滤微颤，动手 beta=10 瞬间放开至 >15Hz 零滞后跟手
+  leader_one_euro_beta: 10.0      # 高速度响应斜率（快速移动几乎零滞后）
+  leader_filter_alpha: 0.65       # 仅在 leader_one_euro_min_cutoff=0 时生效的固定低通系数
+  leader_deadzone_deg: 0.28       # 连续软死区 (度，消除静止编码器跳字与人手微颤，无起步阶跃)
 
 # 20261204-01 Rev.1: isolated-loopback SmolVLA handoff grasp.  Default is
 # hard-disabled; only tools/smolvla_live.py enables this section in memory.
@@ -1234,7 +1254,7 @@ smolvla_hybrid:
   global_crop_mode: "roi"
   global_roi: [0.15, 0.20, 0.85, 0.90]
   table_z_m: 0.0
-  floor_extra_margin_m: 0.04
+  floor_extra_margin_m: 0.010
   camera_min_z_m: 0.08
   max_tilt_deg: 75.0
   joint_margin_deg: 5.0

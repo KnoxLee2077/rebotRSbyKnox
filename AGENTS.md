@@ -80,6 +80,7 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
 | 上游完整性校验 | `scripts/verify_sources.py` + `provenance/upstream-lock.json`（`ALLOWED_LOCAL_MODS` 登记本机适配） |
 | 任务书与交接总台账 | `docs/taskbooks/README.md`（按 `YYYYMMDD-NN_task_<topic>.md` 统一归档所有任务书与交接记录） |
 | 架构分层与目录规范 | `docs/ARCHITECTURE.md`（L0~L5 分层、C++ 准入六条、后端开关矩阵；`tests/test_layering.py` 门禁） |
+| 数据集与计划总目录 | `/mnt/rebot/datasets/`（`grasp_episodes/`、`teleop_plans/`、`lerobot_v3/`、`checkpoints/`；勿占 Linux `/` 系统盘） |
 | 总线/挂载 | `scripts/can_up_linux.sh`、`tools/rebot-automount/`、`tools/check_env.py` |
 | 已知隐患 | 官方 `JointGroup.get_positions()` 无反馈回退 `0.0`、`GravityCompensation.start()` 有 `disable_all()` 断电窗口——真机护栏参考 `backup/pre-purge-20261107` 的 `src/rebot_rs/gravity_comp.py` |
 
@@ -134,3 +135,11 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
 ## 6. 审计/体检大输出存档约定（2026-11-30 起）
 
 - 大段代码、完整 `git diff`、原始日志/JSON 报告、配置全文、grep 命中清单等审计素材**不再贴到对话里**，统一写入 `/mnt/rebot/rebotRS/audit-dumps/*.md`（可随时整目录清理，文件名建议 `YYYYMMDD-NN_<topic>_audit.md`），回复中只给文件路径与关键结论索引。
+
+## 7. 数据集与大文件存储约定（2026-12-08 起，硬性要求）
+
+- **严禁占用 Linux 系统盘 `/`（如 `/home/knox/...`）存放数据集或大包**：所有采集样本、导出的训练数据集、采集计划、评测产物与归档大包，一律存放在挂载数据盘 **`/mnt/rebot/datasets/`** 下（预训练模型缓存放 `/mnt/rebot/vla_cache/`）：
+  - 原始抓取 / 遥操作样本：`/mnt/rebot/datasets/grasp_episodes/`（与 `config/default.yaml` 默认 `dataset_log.root_dir: "../../../datasets/grasp_episodes"` 对齐；运行 `tools/teleop_collect.py` 时**不要传 `--workspace-dir /home/knox/...`**）；
+  - 遥操作采集计划表：`/mnt/rebot/datasets/teleop_plans/`（如 `plan_80_two_round.json`）；
+  - LeRobot v3 导出集 / 训练权重 / 离线评测：`/mnt/rebot/datasets/{lerobot_v3,checkpoints,eval_logs}/`；
+  - 归档提示：`/mnt/rebot` 为 `ntfs3` 分区，冷归档数万个零散帧文件时优先顺序打包为单个 `.tar` 存放在 `/mnt/rebot/datasets/` 下以防 MFT 碎片。

@@ -192,7 +192,8 @@ class FloorDropConfigWiringTests(unittest.TestCase):
         cal = _teleop_cal()
         T_down = np.eye(4, dtype=np.float64)
         T_down[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
-        T_down[:3, 3] = [0.35, 0.0, 0.055]  # < 0.029 + 0.040 = 0.069, > 0.005 + 0.040 = 0.045
+        # Midpoint between old 5 mm and Fin-Ray 29 mm fingertip drop above margin:
+        T_down[:3, 3] = [0.35, 0.0, 0.017 + float(tcfg.floor_extra_margin_m)]
         T_he = np.eye(4, dtype=np.float64)
         T_he[2, 3] = -0.20  # keep camera high enough so only z_floor triggers
 

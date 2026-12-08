@@ -221,7 +221,7 @@ class TeleopCppSimRuntime:
             mode="mit",
             use_gravity_ff=False,
             vel_ff_gain=1.0,
-            vel_ff_max=1.5,
+            vel_ff_max=2.5,
             lo=self.ik.lo,
             hi=self.ik.hi,
             monitor=dict(
@@ -407,7 +407,7 @@ class TeleopCppSimRuntime:
             return out.copy()
         if self._mode == "test_table_hit":
             alpha = min(1.0, max(0.0, (now - self._mode_t0) / 0.7))
-            q_low = self.q_ready + np.array([0.0, 0.52, -0.38, -0.30, 0.0, 0.0], dtype=np.float64)
+            q_low = self.q_ready + np.array([0.0, 0.72, -0.42, -0.30, 0.0, 0.0], dtype=np.float64)
             q_cmd = self._table_dip_start_q + alpha * (q_low - self._table_dip_start_q)
             self._leader_deg = leader_deg_for_follower_q(self.joint_map, q_cmd, 0.0)
             return self._leader_deg.copy()

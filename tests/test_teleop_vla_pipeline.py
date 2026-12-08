@@ -566,6 +566,747 @@ class LeaderArmReaderTests(unittest.TestCase):
         self.assertFalse(sm_no_raw.ok)
         self.assertEqual(sm_no_raw.error, "servo_1_stale")
 
+    def test_leader_damping_and_filtering_contracts(self) -> None:
+        from types import SimpleNamespace
+        from utils.teleop_bridge import (
+            FASHIONSTAR_STOP_MODE_DAMPING,
+            MAX_LEADER_DAMPING_MW,
+            normalize_leader_damping_mw,
+        )
+
+        # Config parsing: scalar / 6-seq / 7-seq + fail-closed invalid values.
+        self.assertEqual(normalize_leader_damping_mw(None), (0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(normalize_leader_damping_mw(500), (500, 500, 500, 500, 500, 500, 0))
+        self.assertEqual(
+            normalize_leader_damping_mw([650, 650, 550, 400, 400, 350]),
+            (650, 650, 550, 400, 400, 350, 0),
+        )
+        cfg_ok = parse_teleop_config({
+            "enabled": True,
+            "leader_damping_power_mw": [650, 650, 550, 400, 400, 350, 0],
+            "leader_filter_alpha": 0.4,
+            "leader_deadzone_deg": 0.35,
+        })
+        self.assertEqual(cfg_ok.leader_damping_power_mw, (650, 650, 550, 400, 400, 350, 0))
+        self.assertAlmostEqual(cfg_ok.leader_filter_alpha, 0.4)
+        self.assertAlmostEqual(cfg_ok.leader_deadzone_deg, 0.35)
+        for bad_raw in (
+            {"leader_damping_power_mw": True},
+            {"leader_damping_power_mw": -10},
+            {"leader_damping_power_mw": MAX_LEADER_DAMPING_MW + 1},
+            {"leader_damping_power_mw": [500, 500]},
+            {"leader_damping_power_mw": [500, False, 500, 500, 500, 500, 0]},
+            {"leader_damping_power_mw": [500, 500, 500, 500, 500, 500, MAX_LEADER_DAMPING_MW + 100]},
+            {"leader_filter_alpha": 0.01},
+            {"leader_filter_alpha": 1.2},
+            {"leader_deadzone_deg": -0.1},
+            {"leader_deadzone_deg": 6.0},
+        ):
+            with self.assertRaises(ValueError):
+                parse_teleop_config(bad_raw)
+
+        # LeaderArmReader damping call sequence and close() unlock.
+        class _DampBus:
+            def __init__(self):
+                self.calls = []
+                self.mon = {i: SimpleNamespace(angle_deg=0.0, reliable=True, status=0) for i in range(7)}
+
+            def set_loss_threshold(self, t): self.calls.append(("loss", t))
+            def ping(self, sid): self.calls.append(("ping", sid)); return True
+            def unlock(self, sid): self.calls.append(("unlock", sid))
+            def reset_multi_turn(self, sid): self.calls.append(("reset", sid))
+            def set_stop_mode(self, sid, mode, power): self.calls.append(("stop_mode", sid, mode, power))
+            def sync_monitor(self, sids): return {sid: self.mon[sid] for sid in sids}
+            def close(self): self.calls.append(("close",))
+
+        dbus = _DampBus()
+        rdr = LeaderArmReader("/dev/ttyUSB0", 1_000_000, list(range(7)), bus=dbus, damping_power_mw=500)
+        rdr.connect()
+        reset_idx = max(i for i, c in enumerate(dbus.calls) if c[0] == "reset")
+        stop_calls = [(i, c) for i, c in enumerate(dbus.calls) if c[0] == "stop_mode"]
+        self.assertEqual(len(stop_calls), 6)
+        for idx, c in stop_calls:
+            self.assertGreater(idx, reset_idx)
+            self.assertEqual(c[2], FASHIONSTAR_STOP_MODE_DAMPING)
+            self.assertEqual(c[3], 500)
+        self.assertIn(("unlock", 6), dbus.calls[reset_idx:])
+        self.assertFalse(any(c[0] == "stop_mode" and c[1] == 6 for c in dbus.calls))
+        dbus.calls.clear()
+        rdr.close()
+        for sid in range(7):
+            self.assertIn(("unlock", sid), dbus.calls)
+        self.assertEqual(dbus.calls[-1], ("close",))
+
+        # Fail-closed when damping_power_mw > 0 and bus lacks set_stop_mode.
+        class _NoStopBus:
+            def ping(self, sid): return True
+            def unlock(self, sid): pass
+            def reset_multi_turn(self, sid): pass
+            def close(self): pass
+
+        rdr_no_stop = LeaderArmReader("/dev/ttyUSB0", 1_000_000, list(range(7)), bus=_NoStopBus(), damping_power_mw=300)
+        with self.assertRaises(RuntimeError):
+            rdr_no_stop.connect()
+
+        # TeleopSafetyBridge deadzone + EMA filtering + ALIGNING raw err_deg + reset.
+        cal = JointMapCalibration(_map_payload())
+        cfg_f = parse_teleop_config({
+            "enabled": True,
+            "vel_scale": 0.85,
+            "engage_tol_deg": 8.0,
+            "leader_filter_alpha": 0.5,
+            "leader_deadzone_deg": 1.0,
+        })
+        br = TeleopSafetyBridge(
+            cfg_f, cal, joint_lo=[-1.0] * 6, joint_hi=[1.0] * 6, fk_tcp_fn=_fk, max_joint_vel=[5.0] * 6,
+        )
+        br.arm(np.zeros(6))
+        out_al = br.update([12.0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+        self.assertEqual(out_al.state, "ALIGNING")
+        self.assertAlmostEqual(out_al.align_err_deg, 12.0, places=5)
+        out_act = br.update([0.0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.02)
+        self.assertEqual(out_act.state, "ACTIVE")
+        # Sub-deadzone (< 1.0 deg) jitter around q_safe=0 is suppressed.
+        out_dz = br.update([0.5, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.04)
+        self.assertAlmostEqual(float(out_dz.q_cmd[0]), 0.0, places=9)
+        # Step change (4.0 deg) is smoothed by EMA (alpha=0.5 -> ~2.0 deg).
+        out_ema = br.update([4.0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.06)
+        self.assertAlmostEqual(math.degrees(float(out_ema.q_cmd[0])), 2.0, places=3)
+        self.assertIsNotNone(br._q_filt)
+        br.disarm()
+        self.assertIsNone(br._q_filt)
+        br.arm(np.zeros(6))
+        self.assertIsNone(br._q_filt)
+
+        # CLI parsing for damping / filter / deadzone flags.
+        args = teleop_collect.build_parser().parse_args([
+            "--leader-damping-mw", "650,650,550,400,400,350,0",
+            "--leader-filter-alpha", "0.45",
+            "--leader-deadzone-deg", "0.3",
+        ])
+        self.assertEqual(teleop_collect._parse_damping_cli(args.leader_damping_mw), [650, 650, 550, 400, 400, 350, 0])
+        self.assertAlmostEqual(args.leader_filter_alpha, 0.45)
+        self.assertAlmostEqual(args.leader_deadzone_deg, 0.3)
+        self.assertEqual(teleop_collect._parse_damping_cli("500"), 500)
+        with self.assertRaises(teleop_collect.StartupGateError):
+            teleop_collect._parse_damping_cli("-10")
+        rc_bad = teleop_collect.main(["--sim-only", "--leader-damping-mw", "bad"])
+        self.assertEqual(rc_bad, 2)
+
+    def test_damped_near_zero_bit0_and_fault_bits_fail_closed(self) -> None:
+        from types import SimpleNamespace
+
+        class _FakeDampBus:
+            def __init__(self):
+                self.mon = {i: SimpleNamespace(angle_deg=float(i * 5.0 + 2.0), reliable=True, status=1 if i < 6 else 0) for i in range(7)}
+                self.raw_vals = {i: -0.1 for i in range(7)}
+
+            def set_loss_threshold(self, t): pass
+            def ping(self, sid): return True
+            def unlock(self, sid): pass
+            def reset_multi_turn(self, sid): pass
+            def set_stop_mode(self, sid, mode, power): pass
+            def sync_monitor(self, sids): return {sid: self.mon[sid] for sid in sids}
+            def read_raw_angle(self, sid): return self.raw_vals[sid]
+            def close(self): pass
+
+        bus = _FakeDampBus()
+        rdr = LeaderArmReader("/dev/ttyUSB0", 1_000_000, list(range(7)), bus=bus, damping_power_mw=500)
+        rdr.connect()
+
+        # Near-zero reliable=False with status=1 (BIT0 executing damping) on damped ID 1 succeeds.
+        bus.mon[1] = SimpleNamespace(angle_deg=-5.0, reliable=False, status=1)
+        bus.raw_vals[1] = -0.12
+        sm_ok = rdr.read()
+        self.assertTrue(sm_ok.ok)
+        self.assertAlmostEqual(float(sm_ok.positions_deg[1]), -0.12, places=6)
+
+        # Any fault bit (BIT1=2, BIT2=4, BIT0+BIT2=5, BIT7=0x80) still fails closed.
+        for bad_st in (2, 4, 5, 0x80):
+            bus.mon[1] = SimpleNamespace(angle_deg=-0.1, reliable=False, status=bad_st)
+            sm_bad = rdr.read()
+            self.assertFalse(sm_bad.ok, f"status={bad_st} must fail closed")
+            self.assertEqual(sm_bad.error, "servo_1_stale")
+
+        # Unlocked gripper axis (ID 6, damping=0) with status=1 still fails closed.
+        bus.mon[1] = SimpleNamespace(angle_deg=5.0, reliable=True, status=1)
+        bus.mon[6] = SimpleNamespace(angle_deg=0.0, reliable=False, status=1)
+        bus.raw_vals[6] = 0.0
+        sm_grip = rdr.read()
+        self.assertFalse(sm_grip.ok)
+        self.assertEqual(sm_grip.error, "servo_6_stale")
+
+    def test_run_live_announces_fault_hold_and_recovers_with_a_key(self) -> None:
+        import contextlib
+        import io
+        import json
+        import tempfile
+        import time
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps(_map_payload()), encoding="utf-8")
+            cfg = dict(yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")))
+            cfg["teleop"] = {
+                **dict(cfg.get("teleop") or {}),
+                "map_path": str(mpath),
+                "poll_hz": 50.0,
+                "disconnect_timeout_s": 0.02,
+            }
+
+            class _FakeLeader:
+                def __init__(self, *a, **k):
+                    self.calls = 0
+
+                def connect(self): pass
+                def close(self): pass
+
+                def read(self):
+                    self.calls += 1
+                    # Ticks 1..2: OK (aligned at 0 deg)
+                    # Ticks 3..5: leader stale fault (> disconnect_timeout_s=0.02s triggers FAULT_HOLD)
+                    # Ticks 6..8: leader OK again -> A key triggers recovery
+                    if 3 <= self.calls <= 5:
+                        if self.calls == 4:
+                            time.sleep(0.03)
+                        return type("S", (), {"ok": False, "positions_deg": None, "error": "servo_1_stale"})()
+                    return type("S", (), {"ok": True, "positions_deg": np.array([0.0, 0, 0, 0, 0, 0, 30.0]), "error": ""})()
+
+            class _FakeTapCam:
+                def get_frame(self):
+                    time.sleep(0.01)
+                    return np.zeros((480, 848, 3), np.uint8), np.full((480, 848), 400, np.uint16)
+                def warm_up(self, n): pass
+                def set_tap(self, fn): pass
+                def close(self): pass
+
+            class _FakePlanner:
+                lo = np.full(6, -2.5); hi = np.full(6, 2.5)
+                finger_pts = None; housing_pts = None
+                def fk_tcp(self, q): return teleop_collect._FakeIK().fk_tcp(q)
+                class _P:
+                    def solve_ik_checked(self, T, seed, m): return np.zeros(6), "ok"
+                    def margin_deg(self, q): return 20.0
+                    def task_sv_min(self, q): return 0.25
+                _planner = _P()
+
+            class _FakeRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera
+                    self.ik = _FakePlanner()
+                    self.T_he = np.eye(4)
+                    self.robot = None
+                    self._max_jvel = [0.9] * 6
+                    self._ready_cfg = {}
+                    self.estop = type("E", (), {"latched": False})()
+                    gd = teleop_collect._FakeGripper()
+                    gd._trace = teleop_collect._FakeTrace()
+                    self.grasp_driver = gd
+                    self.controller = type("C", (), {"_smooth_stream": teleop_collect._FakeStream()})()
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self):
+                    if self.camera is not None:
+                        self.camera.close()
+
+            class _FakeRec:
+                def __init__(self, *a, **k): self.enabled = True; self.disabled_reason = ""
+                def begin_episode(self, **k): return "ep_test"
+                def push_demo_frame(self, *a, **k): return True
+                def end_episode(self, *a, **k): pass
+                def close(self, **k): pass
+
+            class _FakeArmPl:
+                def _ensure_collision_model(self): return True
+                def _collision_check_q(self, *a, **k): return []
+
+            keys = {6: "a", 8: "q"}
+            buf = io.StringIO()
+            args = teleop_collect.build_parser().parse_args(["--live"])
+            with contextlib.redirect_stdout(buf):
+                rc = teleop_collect.run_live(
+                    args, cfg, max_loops=8,
+                    hw_factories={
+                        "check_can": lambda iface="can0": None,
+                        "resolve_backend": lambda *a: "cpp",
+                        "open_wrist_camera": lambda *a, **k: _FakeTapCam(),
+                        "load_hand_eye": lambda: np.eye(4),
+                        "LiveHandServoRunner": _FakeRunner,
+                        "ArmPlanner": _FakeArmPl,
+                        "DatasetRecorder": _FakeRec,
+                        "LeaderArmReader": _FakeLeader,
+                        "move_ready": lambda *a, **k: None,
+                        "read_key": lambda i: keys.get(i),
+                    },
+                )
+            self.assertEqual(rc, 0)
+            out_text = buf.getvalue()
+            self.assertIn("[teleop][HOLD]", out_text)
+            self.assertIn("servo_1_stale", out_text)
+            self.assertIn("recovered from FAULT_HOLD", out_text)
+
+    def test_wall_slide_auto_align_drift_and_space_q_workflow(self) -> None:
+        import contextlib
+        import io
+        import json
+        import tempfile
+        import time
+        import yaml
+
+        # 1. wall_slide_mode: per-axis joint clamp & z_floor sliding stay ACTIVE.
+        cal = JointMapCalibration(_map_payload())
+        cfg_ws = parse_teleop_config({
+            "enabled": True,
+            "vel_scale": 0.60,
+            "joint_margin_deg": 2.0,
+            "floor_extra_margin_m": 0.010,
+            "wall_slide_mode": True,
+            "chunk_min_duration_s": 0.08,
+        })
+        self.assertTrue(cfg_ws.wall_slide_mode)
+        self.assertAlmostEqual(cfg_ws.chunk_min_duration_s, 0.08)
+
+        def fk_wall(q):
+            T = _fk(q)
+            # Pushing J2 > 0.01 rad dips below z_floor; J1 remains completely safe.
+            if float(q[1]) > 0.01:
+                T[2, 3] = 0.005
+            return T
+
+        br = TeleopSafetyBridge(
+            cfg_ws, cal,
+            joint_lo=[-1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+            joint_hi=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            fk_tcp_fn=fk_wall,
+        )
+        br.arm(np.zeros(6))
+        out0 = br.update([0, 0, 0, 0, 0, 0, 30], np.zeros(6), now=1.0)
+        self.assertEqual(out0.state, "ACTIVE")
+        # Push J4 past -1.0 rad (-57.3 deg) while moving J1 -> J4 clamped, J1 moves, stays ACTIVE!
+        out_j4 = br.update([5.0, 0, 0, -80.0, 0, 0, 30], np.zeros(6), now=1.02)
+        self.assertEqual(out_j4.state, "ACTIVE")
+        self.assertTrue(out_j4.recording_allowed)
+        self.assertIn("joint_limit", out_j4.violations)
+        self.assertGreater(float(out_j4.q_cmd[0]), 0.0)
+        self.assertGreaterEqual(float(out_j4.q_cmd[3]), -1.0 + math.radians(2.0) - 1e-6)
+        # Push J2 deep below z_floor while moving J1 -> J1 slides safely, stays ACTIVE, reports z_floor!
+        q_before_wall = out_j4.q_cmd.copy()
+        out_z = br.update([12.0, 30.0, 0, 0, 0, 0, 30], q_before_wall, now=1.04)
+        self.assertEqual(out_z.state, "ACTIVE")
+        self.assertTrue(out_z.recording_allowed)
+        self.assertIn("z_floor", out_z.violations)
+        self.assertGreater(float(out_z.q_cmd[0]), float(q_before_wall[0]))
+        self.assertLessEqual(float(out_z.q_cmd[1]), 0.01 + 1e-6)
+
+        # 2. step_auto_align tolerates slow cumulative drift (>15 deg) but cancels on sudden >25 deg yank.
+        br2 = TeleopSafetyBridge(cfg_ws, cal, joint_lo=[-1.5] * 6, joint_hi=[1.5] * 6, fk_tcp_fn=_fk)
+        br2.arm(np.zeros(6))
+        sess2 = TeleopCollectSession(
+            bridge=br2, recorder=teleop_collect._FakeRecorder(),
+            stream=teleop_collect._FakeStream(), grasp_driver=teleop_collect._FakeGripper(),
+            ik=teleop_collect._FakeIK(), teleop_cfg=cfg_ws,
+        )
+        self.assertTrue(sess2.enable_auto_align([30.0, 0, 0, 0, 0, 0, 30.0]))
+        for step_i in range(4):
+            # 6 deg per tick = 24 deg total cumulative drift (>15 deg old limit), should stay active.
+            sess2.step_auto_align([30.0 + (step_i + 1) * 6.0, 0, 0, 0, 0, 0, 30.0], np.zeros(6), now=2.0 + step_i * 0.02)
+            self.assertTrue(sess2.auto_align_active)
+        # Sudden 30 deg single-tick yank cancels auto-align safely.
+        out_yank = sess2.step_auto_align([85.0, 0, 0, 0, 0, 0, 30.0], np.zeros(6), now=2.2)
+        self.assertFalse(sess2.auto_align_active)
+        self.assertEqual(out_yank.reason, "auto_align_leader_moved")
+
+        # 3. Simplified Space toggle (start+record -> freeze) + Q (auto-save + joint-space return).
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps(_map_payload()), encoding="utf-8")
+            cfg = dict(yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")))
+            cfg["teleop"] = {**dict(cfg.get("teleop") or {}), "map_path": str(mpath), "poll_hz": 50.0}
+            seen = {"ended_ok": None, "joint_ret": False}
+
+            class _FakeLeader:
+                def __init__(self, *a, **k):
+                    self.n = 0
+                def connect(self): pass
+                def close(self): pass
+                def read(self):
+                    self.n += 1
+                    # Start unaligned (20 deg) on tick 1 so Space initiates auto-align,
+                    # then converge within engage_tol_deg on tick 2+.
+                    deg0 = 20.0 if self.n == 1 else 2.0
+                    return type("S", (), {"ok": True, "positions_deg": np.array([deg0, 0, 0, 0, 0, 0, 30.0]), "error": ""})()
+
+            class _FakeTapCam:
+                def __init__(self): self.tap = None
+                def get_frame(self):
+                    time.sleep(0.01)
+                    return np.zeros((480, 848, 3), np.uint8), np.full((480, 848), 400, np.uint16)
+                def warm_up(self, n): pass
+                def set_tap(self, fn): self.tap = fn
+                def close(self): pass
+
+            class _FakePlanner:
+                lo = np.full(6, -2.5); hi = np.full(6, 2.5)
+                finger_pts = None; housing_pts = None
+                def fk_tcp(self, q): return teleop_collect._FakeIK().fk_tcp(q)
+                class _P:
+                    def solve_ik_checked(self, T, seed, m): return np.zeros(6), "ok"
+                    def margin_deg(self, q): return 20.0
+                    def task_sv_min(self, q): return 0.25
+                _planner = _P()
+
+            class _FakeRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera
+                    self.ik = _FakePlanner()
+                    self.T_he = np.eye(4)
+                    self.robot = None
+                    self._max_jvel = [0.9] * 6
+                    self._ready_cfg = {}
+                    self.estop = type("E", (), {"latched": False})()
+                    gd = teleop_collect._FakeGripper()
+                    gd._trace = teleop_collect._FakeTrace()
+                    self.grasp_driver = gd
+                    self.controller = type("C", (), {"_smooth_stream": teleop_collect._FakeStream()})()
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self):
+                    if self.camera is not None:
+                        self.camera.close()
+
+            class _FakeRec:
+                def __init__(self, *a, **k): self.enabled = True; self.disabled_reason = ""
+                def begin_episode(self, **k): return "ep_space_test"
+                def push_demo_frame(self, *a, **k): return True
+                def end_episode(self, eid, **k): seen["ended_ok"] = k.get("ok")
+                def discard_episode(self, eid): seen["ended_ok"] = "discarded"
+                def close(self, **k): pass
+
+            class _FakeArmPl:
+                def _ensure_collision_model(self): return True
+                def _collision_check_q(self, *a, **k): return []
+
+            tap_cam = _FakeTapCam()
+
+            def _read_key(loop_i):
+                if loop_i == 1:
+                    return " "  # start align -> auto-record
+                if loop_i == 3 and tap_cam.tap is not None:
+                    # Push one synthetic frame so recorded_frames > 0
+                    tap_cam.tap(np.zeros((480, 848, 3), np.uint8), None, {"tap_seq": 1, "t_mono_arrival": 1.0}, 1.0)
+                    return None
+                if loop_i == 4:
+                    return " "  # freeze
+                if loop_i == 5:
+                    return "q"  # save + joint-space return
+                return None
+
+            buf = io.StringIO()
+            args = teleop_collect.build_parser().parse_args(["--live"])
+            with contextlib.redirect_stdout(buf):
+                rc = teleop_collect.run_live(
+                    args, cfg, max_loops=7,
+                    hw_factories={
+                        "check_can": lambda iface="can0": None,
+                        "resolve_backend": lambda *a: "cpp",
+                        "open_wrist_camera": lambda *a, **k: tap_cam,
+                        "load_hand_eye": lambda: np.eye(4),
+                        "LiveHandServoRunner": _FakeRunner,
+                        "ArmPlanner": _FakeArmPl,
+                        "DatasetRecorder": _FakeRec,
+                        "LeaderArmReader": _FakeLeader,
+                        "move_ready": lambda *a, **k: None,
+                        "joint_return_ready": lambda: (seen.__setitem__("joint_ret", True) or True),
+                        "read_key": _read_key,
+                    },
+                )
+            self.assertEqual(rc, 0)
+            out_s = buf.getvalue()
+            self.assertIn("[teleop][FREEZE]", out_s)
+            self.assertTrue(seen["joint_ret"])
+            self.assertTrue(seen["ended_ok"])
+
+    def test_continuous_unwrap_no_360_flip_on_j3_past_180(self):
+        # Match real RS J2/J3 URDF [0, pi] with J3 direction=-1 and symmetric
+        # leader_range_deg=[-120, 120]: bending leader past -180 deg must clamp
+        # at upper limit (~178 deg), never wrap +360 deg into lower limit (+2 deg).
+        payload = _map_payload()
+        payload["joints"][1]["leader_range_deg"] = [-120.2, 119.8]
+        payload["joints"][2]["direction"] = -1.0
+        payload["joints"][2]["leader_range_deg"] = [-120.2, 119.8]
+        cal = JointMapCalibration(payload)
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "wall_slide_mode": True,
+            "joint_margin_deg": 2.0,
+            "vel_scale": 0.70,
+            "max_lead_deg": 5.0,
+        })
+        lo = [-2.8, 0.0, 0.0, -1.57, -1.57, -3.14]
+        hi = [2.8, math.pi, math.pi, 1.57, 1.57, 3.14]
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=lo, joint_hi=hi, fk_tcp_fn=_fk)
+        q_start = np.array([0.0, math.radians(90.0), math.radians(170.0), 0.0, 0.0, 0.0])
+        br.arm(q_start)
+        t = 1.0
+        q_cur = q_start.copy()
+        for raw_j3 in (-172.0, -179.5, -181.1, -203.0, -244.9):
+            out = br.update([0.0, 90.0, raw_j3, 0.0, 0.0, 0.0, 30.0], q_cur, now=t)
+            self.assertEqual(out.state, "ACTIVE")
+            self.assertGreaterEqual(math.degrees(float(out.q_cmd[2])), 169.9)
+            self.assertLessEqual(math.degrees(float(out.q_cmd[2])), 178.1)
+            q_cur = out.q_cmd.copy()
+            t += 0.02
+
+    def test_max_lead_deg_caps_windup_and_sheds_lead_on_reversal(self):
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "wall_slide_mode": True,
+            "vel_scale": 0.70,
+            "max_lead_deg": 5.0,
+        })
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-2.5] * 6, joint_hi=[2.5] * 6, fk_tcp_fn=_fk)
+        q_cur = np.zeros(6)
+        br.arm(q_cur)
+        br.update([0, 0, 0, 0, 0, 0, 30], q_cur, now=1.0)
+        # Hold q_follower stationary while pulling leader +40 deg for 30 ticks:
+        # q_safe must stay capped near max_lead_deg (~5.8 deg on J1..J3), not wind up 15+ deg.
+        t = 1.02
+        for _ in range(30):
+            out = br.update([40.0, 40.0, 0, 0, 0, 0, 30], q_cur, now=t)
+            t += 0.02
+        self.assertLessEqual(math.degrees(float(out.q_cmd[0] - q_cur[0])), 6.2)
+        self.assertLessEqual(math.degrees(float(out.q_cmd[1] - q_cur[1])), 6.2)
+        # Reversing leader past q_cur immediately sheds opposite-sign phantom lead.
+        out_rev = br.update([-10.0, -10.0, 0, 0, 0, 0, 30], q_cur, now=t)
+        self.assertLess(float(out_rev.q_cmd[0]), float(q_cur[0]))
+        self.assertLess(float(out_rev.q_cmd[1]), float(q_cur[1]))
+
+    def test_step_auto_align_updates_last_leader_raw(self):
+        cal = JointMapCalibration(_map_payload())
+        tc = parse_teleop_config({"enabled": True, "wall_slide_mode": True})
+        br = TeleopSafetyBridge(tc, cal, joint_lo=teleop_collect._FakeIK.lo, joint_hi=teleop_collect._FakeIK.hi, fk_tcp_fn=teleop_collect._FakeIK().fk_tcp)
+        br.arm(np.zeros(6))
+        sess = TeleopCollectSession(
+            bridge=br,
+            recorder=teleop_collect._FakeRecorder(),
+            stream=teleop_collect._FakeStream(),
+            grasp_driver=teleop_collect._FakeGripper(),
+            ik=teleop_collect._FakeIK(),
+            teleop_cfg=tc,
+        )
+        sess.enable_auto_align([15.0, 0, 0, 0, 0, 0, 30.0])
+        sess.step_auto_align([15.0, 0, 0, 0, 0, 0, 30.0], np.zeros(6), now=1.0)
+        self.assertIsNotNone(sess.last_leader_raw)
+        self.assertAlmostEqual(float(sess.last_leader_raw[0]), 15.0, places=5)
+
+    def test_one_euro_and_soft_deadzone_suppress_hand_tremor(self):
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "wall_slide_mode": True,
+            "vel_scale": 0.70,
+            "leader_damping_power_mw": [3000, 3600, 3000, 2200, 1800, 1600, 0],
+            "leader_one_euro_min_cutoff": 1.2,
+            "leader_one_euro_beta": 3.0,
+            "leader_deadzone_deg": 0.45,
+        })
+        self.assertEqual(cfg.leader_damping_power_mw, (3000, 3600, 3000, 2200, 1800, 1600, 0))
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-2.5] * 6, joint_hi=[2.5] * 6, fk_tcp_fn=_fk)
+        q_cur = np.zeros(6)
+        br.arm(q_cur)
+        br.update([0, 0, 0, 0, 0, 0, 30], q_cur, now=1.0)
+        # Inject 8 Hz +/-0.6 deg human hand tremor around 0 deg: denoiser + soft
+        # deadzone must hold output virtually stationary (peak < 0.15 deg).
+        peak_deg = 0.0
+        t = 1.02
+        for k in range(50):
+            tremor = 0.6 * math.sin(2.0 * math.pi * 8.0 * (k * 0.02))
+            out = br.update([tremor, -tremor, 0, 0, 0, 0, 30.0 + 0.05 * tremor], q_cur, now=t)
+            peak_deg = max(peak_deg, math.degrees(float(np.max(np.abs(out.q_cmd)))))
+            t += 0.02
+        self.assertLess(peak_deg, 0.15)
+        # Intentional steady move (+25 deg) must still track cleanly past deadzone.
+        for _ in range(30):
+            out = br.update([25.0, 0, 0, 0, 0, 0, 30.0], q_cur, now=t)
+            q_cur = out.q_cmd.copy()
+            t += 0.02
+        self.assertGreater(math.degrees(float(out.q_cmd[0])), 15.0)
+
+    def test_gripper_leader_open_ratio_and_max_rad_cap(self):
+        # Map trigger travel 0.1..54.0 deg with follower limit 0..5.3 rad.
+        payload = _map_payload()
+        payload["joints"][6]["leader_closed_deg"] = 0.1
+        payload["joints"][6]["leader_open_deg"] = 54.0
+        payload["joints"][6]["leader_range_deg"] = [-10.0, 64.0]
+        payload["joints"][6]["follower_limit_rad"] = [0.0, 5.3]
+        cal = JointMapCalibration(payload)
+
+        # Default (ratio=1.0, max_rad=None) stays backward-compatible.
+        _, g_default_full = cal.map_leader([0, 0, 0, 0, 0, 0, 54.0])
+        self.assertAlmostEqual(g_default_full, 5.3, places=6)
+
+        # Configured ergonomic open ratio (0.65 -> full open at ~35.1 deg) + hard cap 4.75 rad.
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "gripper_leader_open_ratio": 0.65,
+            "gripper_open_max_rad": 4.75,
+        })
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-2.5] * 6, joint_hi=[2.5] * 6, fk_tcp_fn=_fk)
+        br.arm(np.zeros(6))
+        out_closed = br.update([0, 0, 0, 0, 0, 0, 0.1], np.zeros(6), now=1.0)
+        self.assertAlmostEqual(out_closed.grip_rad, 0.0, places=6)
+        half_deg = 0.1 + 0.5 * 0.65 * (54.0 - 0.1)
+        out_half = br.update([0, 0, 0, 0, 0, 0, half_deg], np.zeros(6), now=1.02)
+        self.assertAlmostEqual(out_half.grip_rad, 0.5 * 4.75, places=5)
+        full_comfortable_deg = 0.1 + 0.65 * (54.0 - 0.1)
+        out_comfort = br.update([0, 0, 0, 0, 0, 0, full_comfortable_deg], np.zeros(6), now=1.04)
+        self.assertAlmostEqual(out_comfort.grip_rad, 4.75, places=6)
+        # Pulling all the way to mechanical stop (54 deg) must remain hard-capped at 4.75 rad.
+        out_wide = br.update([0, 0, 0, 0, 0, 0, 54.0], np.zeros(6), now=1.06)
+        self.assertAlmostEqual(out_wide.grip_rad, 4.75, places=6)
+
+        # Fail-closed validation on invalid ratio / cap.
+        for bad in (
+            {"gripper_leader_open_ratio": 0.2},
+            {"gripper_leader_open_ratio": 1.2},
+            {"gripper_leader_open_ratio": True},
+            {"gripper_open_max_rad": 0.1},
+            {"gripper_open_max_rad": 5.6},
+            {"gripper_open_max_rad": False},
+        ):
+            with self.assertRaises(ValueError):
+                parse_teleop_config(bad)
+
+    def test_hover_lock_pinch_hold_precision_and_inertia_acc_caps(self):
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "wall_slide_mode": True,
+            "vel_scale": 0.45,
+            "max_joint_acc_arm": 1.4,
+            "max_joint_acc_wrist": 2.0,
+            "leader_one_euro_min_cutoff": 0.8,
+            "leader_one_euro_beta": 2.0,
+            "leader_deadzone_deg": 0.45,
+            "hover_lock_arm_deg": 1.2,
+            "hover_lock_wrist_deg": 1.6,
+            "hover_lock_hold_s": 0.15,
+            "pinch_hold_s": 0.25,
+            "precision_scale": 0.40,
+        })
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=[-2.5] * 6, joint_hi=[2.5] * 6, fk_tcp_fn=_fk)
+        sess = TeleopCollectSession(
+            bridge=br,
+            recorder=teleop_collect._FakeRecorder(),
+            stream=teleop_collect._FakeStream(),
+            grasp_driver=teleop_collect._FakeGripper(),
+            ik=teleop_collect._FakeIK(),
+            teleop_cfg=cfg,
+        )
+        self.assertEqual(sess.max_joint_acc_vec, [1.4, 1.4, 1.4, 2.0, 2.0, 2.0])
+
+        q_cur = np.zeros(6)
+        br.arm(q_cur)
+        br.update([0, 0, 0, 0, 0, 0, 30.0], q_cur, now=1.0)
+        # 1) Hover lock: +/-0.9 deg arm & +/-1.3 deg wrist wobble stays locked at 0.
+        t = 1.02
+        for _ in range(10):
+            out = br.update([0.9, -0.9, 0.8, 1.3, -1.3, 1.2, 30.0], q_cur, now=t)
+            self.assertAlmostEqual(float(np.max(np.abs(out.q_cmd))), 0.0, places=9)
+            t += 0.02
+        # 2) Pinch-hold: rapid gripper squeeze suppresses <=4 deg wrist (J4..J6) wobble,
+        # while larger intentional wrist turns (>4 deg) ramp smoothly without a step jump.
+        out_pinch = br.update([0, 0, 0, 3.5, -3.5, 3.0, 5.0], q_cur, now=t)
+        self.assertAlmostEqual(float(np.max(np.abs(out_pinch.q_cmd[3:6]))), 0.0, places=9)
+        for step_p in range(1, 5):
+            out_pinch_ramp = br.update([0, 0, 0, 14.0, 0, 0, 5.0], q_cur, now=t + 0.02 * step_p)
+        self.assertGreater(math.degrees(float(out_pinch_ramp.q_cmd[3])), 0.5)
+        self.assertLess(math.degrees(float(out_pinch_ramp.q_cmd[3])), 10.0)
+        t += 0.35
+        # 3) Precision mode (0.40x): moving leader +20 deg moves follower <= ~8 deg.
+        self.assertTrue(br.toggle_precision_mode(True))
+        for _ in range(40):
+            out_p = br.update([20.0, 0, 0, 0, 0, 0, 5.0], q_cur, now=t)
+            q_cur = out_p.q_cmd.copy()
+            t += 0.02
+        j1_deg = math.degrees(float(out_p.q_cmd[0]))
+        self.assertGreater(j1_deg, 4.0)
+        self.assertLess(j1_deg, 9.0)
+        self.assertFalse(br.toggle_precision_mode(False))
+
+    def test_cruise_brake_mode_tracks_fast_human_swing_with_safe_stop_tail(self):
+        from utils.hand_servo_core import plan_teleop_cruise_brake_chunk
+
+        cal = JointMapCalibration(_map_payload())
+        cfg = parse_teleop_config({
+            "enabled": True,
+            "wall_slide_mode": True,
+            "cruise_brake_mode": True,
+            "vel_scale": 0.95,
+            "max_joint_vel": [1.5, 1.5, 1.5, 2.0, 2.0, 2.0],
+            "max_joint_acc_arm": 5.5,
+            "max_joint_acc_wrist": 7.0,
+            "max_lead_deg": 18.0,
+            "leader_one_euro_min_cutoff": 2.5,
+            "leader_one_euro_beta": 10.0,
+            "leader_deadzone_deg": 0.20,
+        })
+        self.assertEqual(cfg.max_joint_vel, (1.5, 1.5, 1.5, 2.0, 2.0, 2.0))
+        self.assertTrue(cfg.cruise_brake_mode)
+        for bad in (
+            {"max_joint_vel": [1.5, 1.5]},
+            {"max_joint_vel": [3.0, 1.5, 1.5, 2.0, 2.0, 2.0]},
+            {"max_joint_vel": [0.1, 1.5, 1.5, 2.0, 2.0, 2.0]},
+            {"cruise_brake_mode": "yes"},
+        ):
+            with self.assertRaises(ValueError):
+                parse_teleop_config(bad)
+
+        lo = [-2.5] * 6
+        hi = [2.5] * 6
+        br = TeleopSafetyBridge(cfg, cal, joint_lo=lo, joint_hi=hi, fk_tcp_fn=_fk)
+        q0 = np.zeros(6)
+        qd0 = np.zeros(6)
+        qdd0 = np.zeros(6)
+        br.arm(q0)
+        br.update([0, 0, 0, 0, 0, 0, 30.0], q0, now=1.0)
+
+        max_vel_deg = 0.0
+        t_reach_58 = None
+        for step in range(1, 65):  # 1.28 s at 50 Hz
+            dt_t = step * 0.02
+            s = min(1.0, dt_t / 0.80)
+            leader_j2 = 60.0 * (10.0 * s**3 - 15.0 * s**4 + 6.0 * s**5)
+            out = br.update([0.0, leader_j2, 0.0, 0.0, 0.0, 0.0, 30.0], q0, now=1.0 + dt_t)
+            self.assertEqual(out.state, "ACTIVE")
+            ch = plan_teleop_cruise_brake_chunk(
+                q0, qd0, qdd0, out.q_cmd,
+                qd_goal=br.last_qd_target,
+                dt=0.01,
+                max_joint_vel=cfg.max_joint_vel,
+                max_joint_acc_vec=[5.5, 5.5, 5.5, 7.0, 7.0, 7.0],
+                vel_scale=cfg.vel_scale,
+                joint_lo=lo,
+                joint_hi=hi,
+            )
+            self.assertTrue(ch["ok"])
+            self.assertTrue(np.allclose(ch["V"][-1], 0.0, atol=1e-9))
+            self.assertTrue(np.allclose(ch["A"][-1], 0.0, atol=1e-9))
+            self.assertGreaterEqual(ch["duration_s"], 0.14)
+            idx = min(2, len(ch["Q"]) - 1)
+            q0, qd0, qdd0 = ch["Q"][idx], ch["V"][idx], ch["A"][idx]
+            max_vel_deg = max(max_vel_deg, abs(math.degrees(float(qd0[1]))))
+            if t_reach_58 is None and math.degrees(float(q0[1])) >= 58.0:
+                t_reach_58 = dt_t
+        self.assertIsNotNone(t_reach_58)
+        self.assertLessEqual(float(t_reach_58), 1.05)
+        self.assertGreaterEqual(max_vel_deg, 70.0)
+        self.assertAlmostEqual(math.degrees(float(q0[1])), 60.0, delta=0.8)
+
 
 class TeleopSimWebTests(unittest.TestCase):
     def test_cpp_500hz_tracking_safety_and_http_ui(self) -> None:
@@ -604,7 +1345,7 @@ class TeleopSimWebTests(unittest.TestCase):
             rt.step_once()
             rt.handle_control({"action": "test_table_hit"})
             caught = ""
-            for _ in range(95):
+            for _ in range(160):
                 st = rt.step_once()
                 if st.get("caught_violation"):
                     caught = st["caught_violation"]

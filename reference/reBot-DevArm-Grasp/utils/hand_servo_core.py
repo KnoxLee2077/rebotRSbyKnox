@@ -936,6 +936,7 @@ def plan_hand_servo_quintic_chunk(
     j1_min_active_vel_rad_s: float = 0.0,
     joint_lo: Optional[Sequence[float]] = None,
     joint_hi: Optional[Sequence[float]] = None,
+    allow_cruise_init: bool = False,
 ) -> dict[str, Any]:
     q0a = np.asarray(q0, dtype=np.float64).reshape(-1)
     qda = np.asarray(qd0, dtype=np.float64).reshape(-1)
@@ -955,18 +956,24 @@ def plan_hand_servo_quintic_chunk(
     acc_caps = np.maximum(acc_caps, 1e-3)
     dq = q1a - q0a
     dur = float(min_duration_s)
-    dur = max(dur, float(np.max(1.875 * np.abs(dq) / vmax)) if n else dur)
-    dur = max(dur, float(np.max(np.sqrt(6.0 * np.abs(dq) / acc_caps))) if n else dur)
+    if allow_cruise_init:
+        dur = max(dur, float(np.max(np.abs(dq) / vmax)) if n else dur)
+    else:
+        dur = max(dur, float(np.max(1.875 * np.abs(dq) / vmax)) if n else dur)
+        dur = max(dur, float(np.max(np.sqrt(6.0 * np.abs(dq) / acc_caps))) if n else dur)
     tcp_dist = None
     if fk_fn is not None and max_tcp_vel_m_s > 0.0:
         p0 = np.asarray(fk_fn(q0a), dtype=np.float64)[:3, 3]
         p1 = np.asarray(fk_fn(q1a), dtype=np.float64)[:3, 3]
         tcp_dist = float(np.linalg.norm(p1 - p0))
-        dur = max(dur, 1.875 * tcp_dist / float(max_tcp_vel_m_s))
-    dur = max(dur, min(float(horizon_s), 0.10))
+        tcp_k = 1.0 if allow_cruise_init else 1.875
+        dur = max(dur, tcp_k * tcp_dist / float(max_tcp_vel_m_s))
+    if not allow_cruise_init:
+        dur = max(dur, min(float(horizon_s), 0.10))
 
     Q = V = A = np.zeros((2, n), dtype=np.float64)
-    for _attempt in range(8):
+    max_iters = 12 if allow_cruise_init else 8
+    for _attempt in range(max_iters):
         nrows = max(2, int(math.ceil(dur / float(dt))) + 1)
         dur_eff = float(nrows - 1) * float(dt)
         ts = np.linspace(0.0, dur_eff, nrows)
@@ -1015,7 +1022,8 @@ def plan_hand_servo_quintic_chunk(
         if (v_ratio <= 1.02 and a_ratio <= 1.15) or dur_eff >= 4.0:
             dur = dur_eff
             break
-        dur = min(4.0, dur_eff * max(1.20, v_ratio * 1.05))
+        grow = max(1.20, v_ratio * 1.05, math.sqrt(max(a_ratio, 1.0)) * 1.05) if allow_cruise_init else max(1.20, v_ratio * 1.05)
+        dur = min(4.0, dur_eff * grow)
     else:
         dur = float(Q.shape[0] - 1) * float(dt)
 
@@ -1026,3 +1034,159 @@ def plan_hand_servo_quintic_chunk(
         if lo_a.shape[0] == n and hi_a.shape[0] == n:
             ok = bool(np.all(Q >= lo_a[None, :] - 1e-6) and np.all(Q <= hi_a[None, :] + 1e-6))
     return {"ok": ok, "Q": Q, "V": V, "A": A, "dt": float(dt), "duration_s": float(dur), "tcp_dist_m": tcp_dist}
+
+
+def plan_teleop_cruise_brake_chunk(
+    q0: Sequence[float],
+    qd0: Sequence[float],
+    qdd0: Sequence[float],
+    q_goal: Sequence[float],
+    *,
+    qd_goal: Optional[Sequence[float]] = None,
+    dt: float = 0.01,
+    max_joint_vel: Optional[Sequence[float]] = None,
+    max_joint_acc: float = 5.5,
+    max_joint_acc_vec: Optional[Sequence[float]] = None,
+    max_tcp_vel_m_s: float = 0.0,
+    fk_fn: Any = None,
+    vel_scale: float = 1.0,
+    cruise_s: float = 0.03,
+    look_s: float = 0.04,
+    joint_lo: Optional[Sequence[float]] = None,
+    joint_hi: Optional[Sequence[float]] = None,
+) -> dict[str, Any]:
+    """Two-stage C2 quintic teleop chunk: short live cruise + verified brake tail.
+
+    Stage A (``cruise_s``, default 30 ms) tracks ``(q_goal, qd_goal)`` smoothly
+    without braking to zero every 20 ms tick, while Stage B (~120..250 ms)
+    appends a full C2 deceleration tail to ``V[-1] = 0, A[-1] = 0`` so any
+    disconnect, freeze, or wall encounter decelerates safely along a
+    pre-validated path.
+    """
+    q0a = np.asarray(q0, dtype=np.float64).reshape(-1)
+    qda = np.asarray(qd0, dtype=np.float64).reshape(-1)
+    qdda = np.asarray(qdd0, dtype=np.float64).reshape(-1)
+    q1a = np.asarray(q_goal, dtype=np.float64).reshape(-1)
+    n = q0a.shape[0]
+    if not (qda.shape[0] == qdda.shape[0] == q1a.shape[0] == n) or not np.all(
+        np.isfinite(np.concatenate([q0a, qda, qdda, q1a]))
+    ):
+        raise ValueError("teleop cruise-brake inputs must be finite equal-length vectors")
+    vmax = np.asarray(max_joint_vel if max_joint_vel is not None else [1.5] * n, dtype=np.float64).reshape(-1)[:n]
+    if vmax.shape[0] != n or np.any(vmax <= 0.0):
+        raise ValueError("max_joint_vel must be positive length-n")
+    vmax = vmax * float(np.clip(vel_scale, 0.05, 1.0))
+    if max_joint_acc_vec is not None:
+        amax = np.asarray(max_joint_acc_vec, dtype=np.float64).reshape(-1)[:n]
+    else:
+        amax = np.full(n, float(max_joint_acc), dtype=np.float64)
+    amax = np.maximum(amax, 1e-3)
+
+    lo_a = None if joint_lo is None else np.asarray(joint_lo, dtype=np.float64).reshape(-1)[:n]
+    hi_a = None if joint_hi is None else np.asarray(joint_hi, dtype=np.float64).reshape(-1)[:n]
+
+    dt_f = max(0.002, float(dt))
+    nA = max(2, int(round(max(float(cruise_s), dt_f) / dt_f)) + 1)
+    tA = float(nA - 1) * dt_f
+    dq = q1a - q0a
+    if qd_goal is not None:
+        v_ff = np.clip(0.70 * np.asarray(qd_goal, dtype=np.float64).reshape(-1)[:n], -vmax, vmax)
+    else:
+        v_ff = np.zeros(n, dtype=np.float64)
+
+    a_brake = 0.65 * amax
+    v_brake_env = np.sqrt(2.0 * a_brake * np.abs(dq))
+    v_catch = np.sign(dq) * np.minimum(np.abs(dq) / max(float(look_s), dt_f), v_brake_env)
+    # Taper velocity feedforward inside braking range so the trajectory stops
+    # cleanly at q_goal without overshooting or penetrating virtual walls.
+    v_des = np.clip(v_ff + v_catch, -vmax, vmax)
+    v_cap = np.minimum(vmax, v_brake_env)
+    v_des = np.where((v_des * dq) >= 0.0, np.sign(dq) * np.minimum(np.abs(v_des), v_cap), v_catch)
+
+    dv_lim = 0.90 * amax * tA
+    v_mid = np.clip(v_des, qda - dv_lim, qda + dv_lim)
+    v_mid = np.clip(v_mid, -vmax, vmax)
+    q_mid = q0a + 0.5 * (qda + v_mid) * tA
+    # Never let Stage A cross past safety-checked q_goal when moving toward it.
+    same_a = ((q1a - q0a) * (q_mid - q0a)) >= 0.0
+    over_a = same_a & (np.abs(q_mid - q0a) > np.abs(dq))
+    q_mid = np.where(over_a, q1a, q_mid)
+    v_mid = np.where(over_a, 0.0, v_mid)
+    if lo_a is not None and hi_a is not None:
+        q_mid = np.clip(q_mid, lo_a + 1e-4, hi_a - 1e-4)
+
+    tcp_dist = None
+    if fk_fn is not None and float(max_tcp_vel_m_s) > 0.0:
+        p0 = np.asarray(fk_fn(q0a), dtype=np.float64)[:3, 3]
+        pm = np.asarray(fk_fn(q_mid), dtype=np.float64)[:3, 3]
+        tcp_dist = float(np.linalg.norm(pm - p0))
+        tcp_vel = tcp_dist / max(tA, 1e-6)
+        if tcp_vel > float(max_tcp_vel_m_s) * 1.05:
+            sc = float(max_tcp_vel_m_s) / tcp_vel
+            v_mid = qda + sc * (v_mid - qda)
+            q_mid = q0a + 0.5 * (qda + v_mid) * tA
+            if lo_a is not None and hi_a is not None:
+                q_mid = np.clip(q_mid, lo_a + 1e-4, hi_a - 1e-4)
+
+    tsA = np.linspace(0.0, tA, nA)
+    QA = np.zeros((nA, n), dtype=np.float64)
+    VA = np.zeros_like(QA)
+    AA = np.zeros_like(QA)
+    T2, T3, T4, T5 = tA * tA, tA ** 3, tA ** 4, tA ** 5
+    M = np.array([[T3, T4, T5], [3.0 * T2, 4.0 * T3, 5.0 * T4], [6.0 * tA, 12.0 * T2, 20.0 * T3]], dtype=np.float64)
+    for j in range(n):
+        a0, a1, a2 = float(q0a[j]), float(qda[j]), 0.5 * float(qdda[j])
+        b0 = float(q_mid[j]) - (a0 + a1 * tA + a2 * T2)
+        b1 = float(v_mid[j]) - (a1 + 2.0 * a2 * tA)
+        b2 = -2.0 * a2
+        a3, a4, a5 = np.linalg.solve(M, np.array([b0, b1, b2], dtype=np.float64))
+        QA[:, j] = a0 + a1 * tsA + a2 * tsA**2 + a3 * tsA**3 + a4 * tsA**4 + a5 * tsA**5
+        VA[:, j] = a1 + 2.0 * a2 * tsA + 3.0 * a3 * tsA**2 + 4.0 * a4 * tsA**3 + 5.0 * a5 * tsA**4
+        AA[:, j] = 2.0 * a2 + 6.0 * a3 * tsA + 12.0 * a4 * tsA**2 + 20.0 * a5 * tsA**3
+
+    def _bounded_q_stop(t_b: float) -> np.ndarray:
+        qs = q_mid + 0.5 * v_mid * t_b
+        rem = q1a - q_mid
+        same_b = (rem * (qs - q_mid)) >= 0.0
+        over_b = same_b & (np.abs(qs - q_mid) > np.abs(rem))
+        qs = np.where(over_b, q1a, qs)
+        if lo_a is not None and hi_a is not None:
+            qs = np.clip(qs, lo_a + 1e-4, hi_a - 1e-4)
+        return qs
+
+    t_brake = max(0.12, float(np.max(1.875 * np.abs(v_mid) / amax)) if n else 0.12)
+    q_stop = _bounded_q_stop(t_brake)
+
+    QB = VB = AB = np.zeros((2, n), dtype=np.float64)
+    for _attempt in range(8):
+        nB = max(2, int(math.ceil(t_brake / dt_f)) + 1)
+        tB = float(nB - 1) * dt_f
+        tsB = np.linspace(0.0, tB, nB)
+        QB = np.zeros((nB, n), dtype=np.float64)
+        VB = np.zeros_like(QB)
+        AB = np.zeros_like(QB)
+        for j in range(n):
+            c = _quintic_coeffs(q_mid[j], v_mid[j], 0.0, q_stop[j], tB)
+            QB[:, j] = c[0] + c[1] * tsB + c[2] * tsB**2 + c[3] * tsB**3 + c[4] * tsB**4 + c[5] * tsB**5
+            VB[:, j] = c[1] + 2.0 * c[2] * tsB + 3.0 * c[3] * tsB**2 + 4.0 * c[4] * tsB**3 + 5.0 * c[5] * tsB**4
+            AB[:, j] = 2.0 * c[2] + 6.0 * c[3] * tsB + 12.0 * c[4] * tsB**2 + 20.0 * c[5] * tsB**3
+        vr = float(np.max(np.abs(VB) / vmax[None, :]))
+        ar = float(np.max(np.abs(AB) / amax[None, :]))
+        if (vr <= 1.08 and ar <= 1.30) or tB >= 1.5:
+            break
+        t_brake = min(1.5, tB * max(1.20, vr * 1.05, math.sqrt(max(ar, 1.0)) * 1.05))
+        q_stop = _bounded_q_stop(t_brake)
+
+    Q = np.vstack([QA, QB[1:]])
+    V = np.vstack([VA, VB[1:]])
+    A = np.vstack([AA, AB[1:]])
+    Q[-1] = q_stop
+    V[0] = qda
+    V[-1] = 0.0
+    A[0] = qdda
+    A[-1] = 0.0
+    ok = bool(np.all(np.isfinite(Q)) and np.all(np.isfinite(V)) and np.all(np.isfinite(A)))
+    if ok and lo_a is not None and hi_a is not None:
+        ok = bool(np.all(Q >= lo_a[None, :] - 1e-6) and np.all(Q <= hi_a[None, :] + 1e-6))
+    dur_total = float(Q.shape[0] - 1) * dt_f
+    return {"ok": ok, "Q": Q, "V": V, "A": A, "dt": dt_f, "duration_s": dur_total, "tcp_dist_m": tcp_dist}

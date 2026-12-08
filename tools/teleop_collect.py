@@ -236,10 +236,15 @@ def run_live(
         read_global_cam_bgr,
     )
     from utils.global_cam_flow import init_global_cam_session
-    from utils.hand_servo_core import parse_hand_servo_config
-    from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye
+    from utils.hand_servo_core import parse_hand_servo_config, plan_hand_servo_quintic_chunk
+    from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye, resolve_sim_cam_q
     from utils.safe_exit import _move_ready
-    from utils.smolvla_hybrid_flow import move_to_standard_handoff
+    from utils.smolvla_hybrid_flow import (
+        _cpp_ptp_cfg_from_runtime,
+        _stream_wait_done,
+        move_to_standard_handoff,
+    )
+    from utils.transforms import pose6d_to_mat4
 
     hw = dict(hw_factories or {})
     runtime = None
@@ -359,8 +364,33 @@ def run_live(
             grasp_driver=runtime.grasp_driver, ik=runtime.ik, teleop_cfg=tc,
         )
         leader_cls = hw.get("LeaderArmReader", LeaderArmReader)
-        leader = leader_cls(tc.leader_port, tc.leader_baudrate, joint_map.leader_ids())
+        leader = leader_cls(
+            tc.leader_port,
+            tc.leader_baudrate,
+            joint_map.leader_ids(),
+            damping_power_mw=tc.leader_damping_power_mw,
+        )
         leader.connect()
+        if (
+            any(p > 0 for p in tc.leader_damping_power_mw)
+            or tc.leader_one_euro_min_cutoff > 0.0
+            or tc.leader_filter_alpha < 1.0
+            or tc.leader_deadzone_deg > 0.0
+        ):
+            flt_desc = (
+                f"one_euro=(fc={tc.leader_one_euro_min_cutoff:.2f}Hz,beta={tc.leader_one_euro_beta:.2f})"
+                if tc.leader_one_euro_min_cutoff > 0.0
+                else f"filter_alpha={tc.leader_filter_alpha:.2f}"
+            )
+            print(
+                f"[teleop] leader {flt_desc} deadzone={tc.leader_deadzone_deg:.2f}deg "
+                f"vel_scale={tc.vel_scale:.2f} acc=({tc.max_joint_acc_arm:.1f}/{tc.max_joint_acc_wrist:.1f}) "
+                f"hover_lock=({tc.hover_lock_arm_deg:.1f}/{tc.hover_lock_wrist_deg:.1f}deg) "
+                f"pinch_hold={tc.pinch_hold_s:.2f}s damping_mw={list(tc.leader_damping_power_mw)} "
+                f"gripper_open_ratio={tc.gripper_leader_open_ratio:.2f} "
+                f"gripper_max_rad={tc.gripper_open_max_rad if tc.gripper_open_max_rad is not None else 'map'}",
+                flush=True,
+            )
 
         def _on_wrist_tap(color_bgr, depth_mm, meta, t_arrival):
             if not sess.recording:
@@ -420,11 +450,156 @@ def run_live(
             orig_term = termios.tcgetattr(stdin_fd)
             tty.setcbreak(stdin_fd)
 
+        def _joint_space_return_to_ready(vel_scale_ret: float = 0.45) -> bool:
+            """Safe joint-space return to ready before safe_exit so deep wrist
+            poses (J4 near -85 deg) never get stranded by Cartesian lift IK."""
+            if "joint_return_ready" in hw:
+                return bool(hw["joint_return_ready"]())
+            if runtime is None or (runtime.estop is not None and getattr(runtime.estop, "latched", False)):
+                return False
+            q_cur = runtime._read_cached_q()
+            if q_cur is None:
+                return False
+            q_cur = np.asarray(q_cur, dtype=np.float64).reshape(6)
+            rc = dict(getattr(runtime, "_ready_cfg", {}) or {})
+            if not rc:
+                return False
+            T_ready = pose6d_to_mat4(
+                float(rc.get("x", 0.27)), float(rc.get("y", -0.12)), float(rc.get("z", 0.30)),
+                float(rc.get("roll", 0.0)), float(rc.get("pitch", 1.25)), float(rc.get("yaw", -0.44)),
+            )
+            planner = getattr(getattr(runtime, "ik", None), "_planner", None)
+            q_ready = None
+            if planner is not None and callable(getattr(planner, "solve_ik_checked", None)):
+                try:
+                    q_ik, _ = planner.solve_ik_checked(T_ready, q_cur, math.radians(3.0))
+                    if q_ik is not None:
+                        cand = np.asarray(q_ik, dtype=np.float64).reshape(6)
+                        if np.all(np.isfinite(cand)):
+                            q_ready = cand
+                except Exception:
+                    q_ready = None
+            if q_ready is None:
+                try:
+                    q_ready = resolve_sim_cam_q("ready", cfg=cfg, robot=getattr(runtime, "robot", None))
+                except Exception:
+                    return False
+            if float(np.max(np.abs(q_ready - q_cur))) <= math.radians(3.0):
+                return True
+            Q = V = A = None
+            dur_s = 1.2
+            if planner is not None and callable(getattr(planner, "plan_phase_sync_ptp", None)):
+                try:
+                    pcfg = _cpp_ptp_cfg_from_runtime(runtime, vel_scale=vel_scale_ret, table_z_m=tc.table_z_m)
+                    res = planner.plan_phase_sync_ptp(np.asarray(T_ready, dtype=np.float64), q_cur, q_ready, pcfg)
+                    if res.get("ok"):
+                        Q = np.asarray(res["Q"], dtype=np.float64)
+                        V = np.asarray(res["V"], dtype=np.float64)
+                        A = np.asarray(res["A"], dtype=np.float64)
+                        dur_s = float(res.get("duration_s", max(0.05, len(Q) * 0.01)))
+                except Exception:
+                    Q = None
+            if Q is None:
+                try:
+                    ch = plan_hand_servo_quintic_chunk(
+                        q_cur, np.zeros(6), np.zeros(6), q_ready,
+                        dt=0.01,
+                        max_joint_vel=getattr(runtime, "_max_jvel", [0.9, 0.9, 0.9, 1.5, 1.5, 1.5]),
+                        max_joint_acc_vec=[4.0] * 6,
+                        max_tcp_vel_m_s=0.30,
+                        fk_fn=getattr(runtime.ik, "fk_tcp", None),
+                        min_duration_s=0.80,
+                        horizon_s=3.5,
+                        vel_scale=float(vel_scale_ret),
+                        joint_lo=getattr(runtime.ik, "lo", [-2.9] * 6),
+                        joint_hi=getattr(runtime.ik, "hi", [2.9] * 6),
+                    )
+                    if ch.get("ok", True):
+                        Q = np.asarray(ch["Q"], dtype=np.float64)
+                        V = np.asarray(ch["V"], dtype=np.float64)
+                        A = np.asarray(ch["A"], dtype=np.float64)
+                        dur_s = float(ch.get("duration_s", max(0.05, len(Q) * 0.01)))
+                except Exception:
+                    return False
+            if Q is None:
+                return False
+            if arm_planner is not None:
+                try:
+                    if hasattr(arm_planner, "check_collision_traj") and bool(getattr(arm_planner, "_col_enabled", False)):
+                        ok_c, _ = arm_planner.check_collision_traj(Q, None, block_mode="none", interpolate=False, use_cpp=bool(getattr(arm_planner, "_col_use_cpp", False)))
+                        if not ok_c:
+                            return False
+                    elif hasattr(arm_planner, "_collision_check_q"):
+                        for row in Q[::5]:
+                            if arm_planner._collision_check_q(row, scene=None, block_mode="none"):
+                                return False
+                except Exception:
+                    return False
+            print(f"[teleop][Exit] 关节空间平滑回 ready（约 {dur_s:.1f}s，绕开深弯笛卡尔 IK 死区）...", flush=True)
+            runtime._wait_stream_cut("teleop_exit_ready", stop_s=0.15, wait_s=0.30)
+            stream.load(Q, 0.01, t0=time.perf_counter() + 0.002, V=V, A=A)
+            if hasattr(stream, "active"):
+                wres = _stream_wait_done(runtime, duration_s=dur_s)
+                return wres == "ok"
+            return True
+
         print(
-            "[teleop] LIVE ACTIVE. Keys: H=handoff/ready, A=auto-align toggle, S=start/record, "
-            "Y/Enter=save-ok, F=save-fail, X=discard, R=re-align, Space=cancel align, Q=safe-exit. ALIGNING 不录帧。",
+            "[teleop] 就绪（已冻结保持）。极简操作：Space = 开始控制/录帧 ↔ 再次按 Space = 柔刹冻结；"
+            "Q = 保存并安全回位关机。（进阶键：C精调减速挡0.4x / Y保存下一条 / X丢弃 / H交接位 / A自动对齐 / S录帧 / R回位）",
             flush=True,
         )
+        last_announced_state: str | None = bridge.state
+        last_announced_key: tuple | None = None
+        last_warn_t = 0.0
+        last_hud_t = 0.0
+        auto_record_on_active = False
+
+        def _announce_state(out_obj, *, leader_err: str = "") -> None:
+            nonlocal last_announced_state, last_announced_key, last_warn_t
+            if out_obj is None:
+                return
+            st = str(out_obj.state)
+            rsn = str(out_obj.reason or "")
+            viols = tuple(getattr(out_obj, "violations", ()) or ())
+            err_deg = float(getattr(out_obj, "align_err_deg", 0.0) or 0.0)
+            now_m = time.monotonic()
+            key = (st, rsn, viols, leader_err if st == "FAULT_HOLD" else "")
+            if key == last_announced_key and (not viols or now_m - last_warn_t < 2.0):
+                return
+            if st == "ACTIVE" and not viols:
+                if last_announced_state != "ACTIVE":
+                    print(f"[teleop][ACTIVE] 进入实时跟随（主从偏差 {err_deg:.1f}deg）", flush=True)
+            elif st == "ACTIVE" and viols:
+                print(
+                    f"[teleop][WALL] 贴紧虚拟墙滑动（{'+'.join(viols)}）——保持跟手不冻死，往回轻拉即可离开边界",
+                    flush=True,
+                )
+                last_warn_t = now_m
+            elif st == "ALIGNING" and (
+                last_announced_state in ("ACTIVE", "FAULT_HOLD", "ESTOP_HOLD")
+                or rsn.startswith("auto_align_")
+            ):
+                v_note = f", viol={'+'.join(viols)}" if viols else ""
+                print(
+                    f"[teleop][PAUSE] 暂停跟随 -> ALIGNING（原因: {rsn}{v_note}, 偏差={err_deg:.1f}deg）——"
+                    "机械臂已柔刹保持；按 Space/A 自动对齐继续，按 Q 安全退出",
+                    flush=True,
+                )
+                last_warn_t = now_m
+            elif st == "FAULT_HOLD":
+                extra_err = f", leader={leader_err}" if leader_err else ""
+                print(
+                    f"[teleop][HOLD] 进入保护保持 FAULT_HOLD（原因: {rsn}{extra_err}）——"
+                    "机械臂原地刚性保持；确认正常后按 Space/A 原地恢复对齐，按 Q 安全折叠退出",
+                    flush=True,
+                )
+                last_warn_t = now_m
+            elif st == "ESTOP_HOLD":
+                print("[teleop][ESTOP] 急停保持中——请确认安全后按 Q 走安全退出", flush=True)
+                last_warn_t = now_m
+            last_announced_state = st
+            last_announced_key = key
+
         period = 1.0 / float(tc.poll_hz)
         loop_count = 0
         while not quit_requested and (max_loops is None or loop_count < int(max_loops)):
@@ -432,26 +607,84 @@ def run_live(
             t0 = time.monotonic()
             if runtime.estop is not None and getattr(runtime.estop, "latched", False):
                 sess.cancel_auto_align(cut_stream=False)
+                auto_record_on_active = False
                 bridge.estop()
             elif bridge.state == "ESTOP_HOLD":
                 bridge.clear_estop()
             sample = leader.read()
             q_follower = runtime._read_cached_q()
+            out_loop = None
+            leader_err = "" if sample.ok else str(getattr(sample, "error", "") or "leader_read_failed")
             if q_follower is None:
                 sess.cancel_auto_align(cut_stream=False)
-                bridge.update(None, bridge.q_safe if bridge.q_safe is not None else np.zeros(6))
-                sess._cut_stream(0.12)
+                out_loop = bridge.update(None, bridge.q_safe if bridge.q_safe is not None else np.zeros(6))
+                sess._cut_stream(0.25)
             elif sess.auto_align_active:
                 prev_st = bridge.state
-                out_al = sess.step_auto_align(sample.positions_deg if sample.ok else None, q_follower)
-                if prev_st != "ACTIVE" and out_al.state == "ACTIVE":
-                    print(f"[teleop] auto-align converged -> ACTIVE (err={out_al.align_err_deg:.2f}deg)", flush=True)
+                out_loop = sess.step_auto_align(sample.positions_deg if sample.ok else None, q_follower)
+                if prev_st != "ACTIVE" and out_loop.state == "ACTIVE":
+                    print(f"[teleop] auto-align converged -> ACTIVE (err={out_loop.align_err_deg:.2f}deg)", flush=True)
             elif sample.ok and sample.positions_deg is not None:
-                sess.execute_sample(sample.positions_deg, q_follower)
+                out_loop = sess.execute_sample(sample.positions_deg, q_follower)
             else:
-                bridge.update(None, q_follower)
+                out_loop = bridge.update(None, q_follower)
                 if bridge.state in ("FAULT_HOLD", "ESTOP_HOLD"):
-                    sess._cut_stream(0.12)
+                    sess._cut_stream(0.25)
+                elif t0 - last_warn_t >= 1.0:
+                    print(f"[teleop][WARN] 主臂读数抖动: {leader_err}", flush=True)
+                    last_warn_t = t0
+
+            if auto_record_on_active and out_loop is not None and out_loop.state == "ACTIVE":
+                auto_record_on_active = False
+                if sess.episode_id is None:
+                    meta = plan_episodes[plan_idx] if plan_idx < len(plan_episodes) else {}
+                    if meta:
+                        print(
+                            f"[teleop] plan #{meta.get('episode_seq')} slot={meta.get('placement_slot')} "
+                            f"split={meta.get('split_tag')} rec={meta.get('is_recovery_demo')} "
+                            f"note={meta.get('operator_note', '')}",
+                            flush=True,
+                        )
+                    sess.start_episode(
+                        placement_slot=str(meta.get("placement_slot", "")),
+                        split_tag=str(meta.get("split_tag", "train")),
+                        task_text=str(meta.get("task_text", "grasp the wooden block")),
+                        is_recovery_demo=bool(meta.get("is_recovery_demo", False)),
+                    )
+                if not sess.recording:
+                    sess.begin_recording()
+                    print(
+                        f"[teleop][ACTIVE] 已进入跟手控制（正在录制 {sess.episode_id}）——再按 Space 冻结，Q 保存并安全退出",
+                        flush=True,
+                    )
+
+            _announce_state(out_loop, leader_err=leader_err)
+
+            if (
+                out_loop is not None
+                and max_loops is None
+                and t0 - last_hud_t >= 1.0
+                and bridge.state == "ACTIVE"
+                and q_follower is not None
+            ):
+                last_hud_t = t0
+                try:
+                    T_now = runtime.ik.fk_tcp(q_follower)
+                    tip_z_mm = (float(T_now[2, 3]) + float(T_now[2, 0]) * tip_beyond) * 1000.0
+                    j4_lim_deg = min(
+                        math.degrees(float(q_follower[3] - runtime.ik.lo[3])),
+                        math.degrees(float(runtime.ik.hi[3] - q_follower[3])),
+                    )
+                    wall_s = "+".join(out_loop.violations) if out_loop.violations else "ok"
+                    rec_s = f"REC({sess.recorded_frames})" if sess.recording else "LIVE"
+                    prec_s = f" [PREC {tc.precision_scale:.2f}x]" if getattr(bridge, "precision_mode", False) else ""
+                    print(
+                        f"[teleop][HUD] {rec_s}{prec_s} err={out_loop.align_err_deg:4.1f}deg "
+                        f"tip_z={tip_z_mm:5.1f}mm J4_margin={j4_lim_deg:4.1f}deg wall={wall_s}",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
 
             try:
                 ch = None
@@ -462,8 +695,43 @@ def run_live(
                 if ch is not None:
                     ch = str(ch).lower()
                     if ch == " " or ch == "space":
-                        sess.cancel_auto_align(cut_stream=True)
-                        print("[teleop] auto-align cancelled by operator", flush=True)
+                        if sess.auto_align_active or bridge.state == "ACTIVE":
+                            sess.cancel_auto_align(cut_stream=False)
+                            sess._cut_stream(0.20)
+                            sess.pause_recording()
+                            auto_record_on_active = False
+                            if q_follower is not None:
+                                bridge.arm(q_follower)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
+                            print(
+                                f"[teleop][FREEZE] 已柔刹冻结保持（已录 {sess.recorded_frames} 帧）——"
+                                "再按 Space 继续控制，Y 保存并下一条，X 丢弃，Q 保存并安全退出",
+                                flush=True,
+                            )
+                        elif (
+                            bridge.state in ("ALIGNING", "FAULT_HOLD")
+                            and not (runtime.estop is not None and getattr(runtime.estop, "latched", False))
+                            and q_follower is not None
+                            and sample.ok
+                            and sample.positions_deg is not None
+                        ):
+                            if bridge.state == "FAULT_HOLD":
+                                bridge.arm(q_follower)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
+                            auto_record_on_active = True
+                            if sess.enable_auto_align(sample.positions_deg):
+                                print("[teleop] 开始平滑对齐 -> 即将进入跟手控制（随时再按 Space 冻结）", flush=True)
+                    elif ch == "c" and bridge.state == "ACTIVE":
+                        on = bridge.toggle_precision_mode()
+                        if on:
+                            print(
+                                f"[teleop][PRECISION] 精调减速挡 ON（{tc.precision_scale:.2f}x 缩放，主臂动 10° 从臂细腻动 {10.0 * tc.precision_scale:.1f}°）——再按 C 恢复 1:1",
+                                flush=True,
+                            )
+                        else:
+                            print("[teleop][PRECISION] 精调减速挡 OFF（恢复 1:1 平滑跟随）", flush=True)
                     elif ch == "h" and not sess.recording:
                         sess.cancel_auto_align(cut_stream=False)
                         bridge.disarm()
@@ -472,10 +740,24 @@ def run_live(
                         q_after = runtime._read_cached_q()
                         if q_after is not None:
                             bridge.arm(q_after)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
                     elif ch == "a":
                         if sess.auto_align_active:
                             sess.cancel_auto_align(cut_stream=True)
                             print("[teleop] auto-align paused", flush=True)
+                        elif (
+                            bridge.state == "FAULT_HOLD"
+                            and not (runtime.estop is not None and getattr(runtime.estop, "latched", False))
+                            and q_follower is not None
+                            and sample.ok
+                            and sample.positions_deg is not None
+                        ):
+                            bridge.arm(q_follower)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
+                            if sess.enable_auto_align(sample.positions_deg):
+                                print("[teleop] recovered from FAULT_HOLD -> smooth auto-align started (any Space/A cancels)", flush=True)
                         elif bridge.state == "ALIGNING" and sample.ok and sample.positions_deg is not None:
                             if sess.enable_auto_align(sample.positions_deg):
                                 print("[teleop] smooth auto-align started (any Space/A cancels)", flush=True)
@@ -510,10 +792,15 @@ def run_live(
                         if tc.episode_scope == "handoff_grasp":
                             bridge.disarm()
                             runtime._wait_stream_cut("teleop_lift", stop_s=0.15, wait_s=0.35)
-                            hw.get("move_ready", _move_ready)(runtime.controller, runtime._ready_cfg)
+                            if "move_ready" in hw:
+                                hw["move_ready"](runtime.controller, runtime._ready_cfg)
+                            elif not _joint_space_return_to_ready(vel_scale_ret=0.45):
+                                _move_ready(runtime.controller, runtime._ready_cfg)
                             q_after = runtime._read_cached_q()
                             if q_after is not None:
                                 bridge.arm(q_after)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
                             print("[teleop] C++ lifted held object to ready (no mid-air release); confirm clear before next episode", flush=True)
                     elif ch == "f" and sess.episode_id is not None:
                         sess.cancel_auto_align(cut_stream=False)
@@ -531,6 +818,8 @@ def run_live(
                         _move_to_handoff_or_ready()
                         q_after = runtime._read_cached_q()
                         bridge.arm(q_after if q_after is not None else bridge.q_safe)
+                        last_announced_state = bridge.state
+                        last_announced_key = None
                         print("[teleop] re-positioned & re-armed ALIGNING", flush=True)
                     elif ch == "q":
                         sess.cancel_auto_align(cut_stream=True)
@@ -543,7 +832,19 @@ def run_live(
                 time.sleep(rem)
 
         if sess.episode_id is not None:
-            sess.finish_episode(ok=False, abort_reason="operator_quit")
+            n_frames = int(getattr(sess, "recorded_frames", 0))
+            if n_frames > 0:
+                sess.finish_episode(ok=True)
+                plan_idx += 1
+                print(f"[teleop] 已自动保存当前样本（{n_frames} 帧）", flush=True)
+            else:
+                sess.discard_episode()
+                print("[teleop] 当前样本未录帧，已自动丢弃空目录", flush=True)
+        if runtime is not None and not (runtime.estop is not None and getattr(runtime.estop, "latched", False)):
+            try:
+                _joint_space_return_to_ready(vel_scale_ret=0.45)
+            except Exception as exc:
+                print(f"[teleop][WARN] joint-space return to ready skipped: {exc}", file=sys.stderr, flush=True)
         return 0
     except Exception as exc:
         print(f"[teleop][FATAL] live startup/runtime failed: {exc}", file=sys.stderr)
@@ -557,11 +858,6 @@ def run_live(
         if stdin_fd is not None and orig_term is not None:
             try:
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_term)
-            except Exception:
-                pass
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
             except Exception:
                 pass
         if leader is not None:
@@ -578,6 +874,8 @@ def run_live(
                 pass
         if runtime is not None:
             try:
+                if quit_requested and hasattr(signal, "SIGINT"):
+                    signal.signal(signal.SIGINT, signal.SIG_IGN)
                 if getattr(runtime, "grasp_driver", None) is not None and runtime.grasp_driver.is_teleop_holding():
                     print("[teleop][Exit] 夹爪处于阻抗持物状态——携物经 safe_exit 落座支撑位后才允许松爪", file=sys.stderr, flush=True)
                 runtime.close()
@@ -588,6 +886,35 @@ def run_live(
                 camera.close()
             except Exception:
                 pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+
+
+def _parse_damping_cli(text: str) -> int | list[int]:
+    raw = str(text).strip()
+    if not raw:
+        raise StartupGateError("--leader-damping-mw must not be empty")
+    if "," in raw:
+        parts = [p.strip() for p in raw.split(",")]
+        if any(not p for p in parts):
+            raise StartupGateError(f"invalid --leader-damping-mw: {text!r}")
+        try:
+            vals = [int(p) for p in parts]
+        except ValueError as exc:
+            raise StartupGateError(f"invalid --leader-damping-mw: {text!r}") from exc
+        if any(v < 0 for v in vals):
+            raise StartupGateError(f"--leader-damping-mw values must be >= 0: {text!r}")
+        return vals
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise StartupGateError(f"invalid --leader-damping-mw: {text!r}") from exc
+    if val < 0:
+        raise StartupGateError(f"--leader-damping-mw must be >= 0: {text!r}")
+    return val
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -596,10 +923,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sim-only", action="store_true")
     p.add_argument("--no-estop", action="store_true")
     p.add_argument("--leader-port", default=None)
+    p.add_argument(
+        "--leader-damping-mw",
+        default=None,
+        help="leader arm FashionStar 0x12 damping power in mW: single int for J1-J6 or 6/7 comma-separated ints; 0=free unlock",
+    )
+    p.add_argument(
+        "--leader-filter-alpha",
+        type=float,
+        default=None,
+        help="EMA smoothing alpha in (0.05, 1.0]; lower=smoother",
+    )
+    p.add_argument(
+        "--leader-deadzone-deg",
+        type=float,
+        default=None,
+        help="per-joint continuous soft deadzone in degrees [0, 5]",
+    )
+    p.add_argument(
+        "--leader-one-euro-cutoff",
+        type=float,
+        default=None,
+        help="One-Euro denoiser min cutoff in Hz [0, 20]; 0 disables One-Euro and uses EMA",
+    )
+    p.add_argument(
+        "--leader-one-euro-beta",
+        type=float,
+        default=None,
+        help="One-Euro denoiser speed slope beta [0, 20]",
+    )
     p.add_argument("--plan", default=None)
     p.add_argument("--vel-scale", type=float, default=None)
     p.add_argument("--episode-scope", choices=("handoff_grasp", "full_pick_place"), default=None)
     p.add_argument("--gripper-mode", choices=("impedance", "binary_grasp"), default=None)
+    p.add_argument(
+        "--gripper-open-ratio",
+        type=float,
+        default=None,
+        help="fraction of leader trigger travel [0.35, 1.0] that maps to full follower open (e.g. 0.65)",
+    )
+    p.add_argument(
+        "--gripper-max-rad",
+        type=float,
+        default=None,
+        help="hard upper cap on follower gripper open angle in rad [0.5, 5.3] (e.g. 4.75)",
+    )
     p.add_argument("--handoff-mode", choices=("auto", "ready"), default="auto", help="H/R key target pose in handoff_grasp")
     p.add_argument("--global-cam", action="store_true")
     p.add_argument("--workspace-dir", default=None, help="override hot workspace root (writes episodes_hot/ and checks >=8GB free)")
@@ -622,6 +990,24 @@ def main(argv=None) -> int:
         terr["episode_scope"] = args.episode_scope
     if args.gripper_mode is not None:
         terr["gripper_mode"] = args.gripper_mode
+    try:
+        if args.leader_damping_mw is not None:
+            terr["leader_damping_power_mw"] = _parse_damping_cli(args.leader_damping_mw)
+        if args.leader_filter_alpha is not None:
+            terr["leader_filter_alpha"] = float(args.leader_filter_alpha)
+        if args.leader_deadzone_deg is not None:
+            terr["leader_deadzone_deg"] = float(args.leader_deadzone_deg)
+        if args.leader_one_euro_cutoff is not None:
+            terr["leader_one_euro_min_cutoff"] = float(args.leader_one_euro_cutoff)
+        if args.leader_one_euro_beta is not None:
+            terr["leader_one_euro_beta"] = float(args.leader_one_euro_beta)
+        if args.gripper_open_ratio is not None:
+            terr["gripper_leader_open_ratio"] = float(args.gripper_open_ratio)
+        if args.gripper_max_rad is not None:
+            terr["gripper_open_max_rad"] = float(args.gripper_max_rad)
+    except StartupGateError as exc:
+        _print_gate_errors([str(exc)])
+        return 2
     cfg["teleop"] = terr
     try:
         apply_workspace_dir(cfg, args.workspace_dir)

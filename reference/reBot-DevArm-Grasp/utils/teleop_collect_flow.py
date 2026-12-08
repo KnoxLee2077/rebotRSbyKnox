@@ -12,11 +12,21 @@ import numpy as np
 
 try:
     from .dataset_recorder import DatasetRecorder, read_gripper_telemetry
-    from .hand_servo_core import HandServoConfig, apply_j1_deadzone, plan_hand_servo_quintic_chunk
+    from .hand_servo_core import (
+        HandServoConfig,
+        apply_j1_deadzone,
+        plan_hand_servo_quintic_chunk,
+        plan_teleop_cruise_brake_chunk,
+    )
     from .teleop_bridge import BridgeOutput, JointMapCalibration, TeleopConfig, parse_teleop_config
 except ImportError:  # pragma: no cover
     from dataset_recorder import DatasetRecorder, read_gripper_telemetry
-    from hand_servo_core import HandServoConfig, apply_j1_deadzone, plan_hand_servo_quintic_chunk
+    from hand_servo_core import (
+        HandServoConfig,
+        apply_j1_deadzone,
+        plan_hand_servo_quintic_chunk,
+        plan_teleop_cruise_brake_chunk,
+    )
     from teleop_bridge import BridgeOutput, JointMapCalibration, TeleopConfig, parse_teleop_config
 
 
@@ -127,8 +137,22 @@ class TeleopCollectSession:
         self.ik = ik
         self.tcfg = teleop_cfg
         self.hcfg = hand_cfg or HandServoConfig()
-        self.max_joint_vel = list(max_joint_vel or [0.9, 0.9, 0.9, 1.5, 1.5, 1.5])
-        self.max_joint_acc_vec = list(max_joint_acc_vec or [4.0] * 6)
+        cfg_mjv = getattr(teleop_cfg, "max_joint_vel", None)
+        if cfg_mjv is not None:
+            self.max_joint_vel = [float(v) for v in cfg_mjv]
+        else:
+            self.max_joint_vel = list(max_joint_vel or [0.9, 0.9, 0.9, 1.5, 1.5, 1.5])
+        base_acc = [float(v) for v in (max_joint_acc_vec or [4.0] * 6)]
+        acc_arm = float(getattr(teleop_cfg, "max_joint_acc_arm", 0.0))
+        acc_wrist = float(getattr(teleop_cfg, "max_joint_acc_wrist", 0.0))
+        if acc_arm > 0.0 or acc_wrist > 0.0:
+            for j in range(min(3, len(base_acc))):
+                if acc_arm > 0.0:
+                    base_acc[j] = acc_arm
+            for j in range(3, len(base_acc)):
+                if acc_wrist > 0.0:
+                    base_acc[j] = acc_wrist
+        self.max_joint_acc_vec = base_acc
         self.wrist_target_wh = wrist_target_wh
         self.global_target_wh = global_target_wh
         self.wrist_crop_mode = wrist_crop_mode
@@ -143,6 +167,7 @@ class TeleopCollectSession:
         self.lookup_q_fn = lookup_q_fn
         self.episode_id: Optional[str] = None
         self.recording = False
+        self.recorded_frames = 0
         self.last_output: Optional[BridgeOutput] = None
         self.last_leader_raw: Optional[np.ndarray] = None
         self._last_q_follower: Optional[np.ndarray] = None
@@ -158,7 +183,7 @@ class TeleopCollectSession:
         self._last_align_leader_deg: Optional[np.ndarray] = None
         self._last_align_replan_t = 0.0
 
-    def _cut_stream(self, stop_s: float = 0.12) -> None:
+    def _cut_stream(self, stop_s: float = 0.25) -> None:
         if self._stream_stopped:
             return
         cut_fn = getattr(self.stream, "cut", None)
@@ -193,6 +218,7 @@ class TeleopCollectSession:
             self._episode_start_mono = time.monotonic()
             self.episode_id = self.recorder.begin_episode(task_mode="teleop", target_class="object", extra_meta=meta)
             self.recording = False
+            self.recorded_frames = 0
             self._last_record_t = 0.0
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
@@ -205,6 +231,10 @@ class TeleopCollectSession:
             if getattr(self.bridge, "state", "") != "ACTIVE":
                 raise RuntimeError("ALIGNING/FAULT states must never record; ACTIVE required")
             self.recording = True
+
+    def pause_recording(self) -> None:
+        with self._record_lock:
+            self.recording = False
 
     def enable_auto_align(self, leader_positions_deg: Optional[Sequence[float]] = None) -> bool:
         if getattr(self.bridge, "state", "") != "ALIGNING":
@@ -224,7 +254,7 @@ class TeleopCollectSession:
         self.auto_align_active = False
         self._last_align_leader_deg = None
         if was and cut_stream:
-            self._cut_stream(0.12)
+            self._cut_stream(0.25)
 
     def step_auto_align(
         self,
@@ -253,6 +283,7 @@ class TeleopCollectSession:
         if not np.all(np.isfinite(leader_deg)):
             self.cancel_auto_align(cut_stream=True)
             return out
+        self.last_leader_raw = leader_deg.copy()
         if self._last_align_leader_deg is None:
             self._last_align_leader_deg = leader_deg.copy()
         elif float(np.max(np.abs(leader_deg - self._last_align_leader_deg))) > 15.0:
@@ -268,12 +299,21 @@ class TeleopCollectSession:
             with self._record_lock:
                 self.last_output = out_mv
             return out_mv
+        else:
+            self._last_align_leader_deg = leader_deg.copy()
         if (tnow - self._last_align_replan_t) < 0.095:
             return out
 
         try:
-            q_map, _ = self.bridge.joint_map.map_leader(leader_deg)
-            horizon_s = 0.30
+            map_fn = getattr(self.bridge, "map_leader_continuous", None)
+            if callable(map_fn):
+                q_map, _ = map_fn(leader_deg, update_state=False)
+            else:
+                q_map, _ = self.bridge.joint_map.map_leader(leader_deg)
+            if bool(getattr(self.tcfg, "wall_slide_mode", False)):
+                margin = math.radians(float(self.tcfg.joint_margin_deg))
+                q_map = np.clip(q_map, self.bridge.lo + margin, self.bridge.hi - margin)
+            horizon_s = 0.22
             stream_now = time.perf_counter()
             t_swap = stream_now + float(getattr(self.hcfg, "swap_lead_s", 0.018))
             ev = self.stream.eval_state_at(t_swap) if callable(getattr(self.stream, "eval_state_at", None)) else None
@@ -288,13 +328,14 @@ class TeleopCollectSession:
                 viols = viol_fn(q_goal, now=tnow)
                 if viols:
                     raise RuntimeError(",".join(viols))
-            align_scale = min(float(self.tcfg.vel_scale), max(0.05, float(self.tcfg.align_vel_rad_s) / 0.9))
+            align_scale = min(max(float(self.tcfg.vel_scale), 0.50), max(0.10, float(self.tcfg.align_vel_rad_s) / 0.9))
+            tcp_vel_cap = float(getattr(self.tcfg, "max_tcp_vel_m_s", 0.0)) or float(getattr(self.hcfg, "max_tcp_vel_m_s", 0.30))
             ch = plan_hand_servo_quintic_chunk(
                 q0, qd0, qdd0, q_goal, dt=0.01, max_joint_vel=self.max_joint_vel,
                 max_joint_acc_vec=self.max_joint_acc_vec,
-                max_tcp_vel_m_s=getattr(self.hcfg, "max_tcp_vel_m_s", 0.30),
+                max_tcp_vel_m_s=tcp_vel_cap,
                 fk_fn=self.ik.fk_tcp,
-                min_duration_s=0.24, horizon_s=horizon_s,
+                min_duration_s=0.14, horizon_s=horizon_s,
                 vel_scale=align_scale,
                 j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
                 joint_lo=self.ik.lo, joint_hi=self.ik.hi,
@@ -344,7 +385,7 @@ class TeleopCollectSession:
         self.last_leader_raw = arr.copy()
         if out.state != "ACTIVE" or not out.recording_allowed:
             if out.state in ("FAULT_HOLD", "ESTOP_HOLD") or out.violations:
-                self._cut_stream(0.12)
+                self._cut_stream(0.25)
             self.last_output = out
             return out
         # Reuse hand_servo_flow's proven execution contract: eval at swap time,
@@ -361,22 +402,67 @@ class TeleopCollectSession:
             j1_moving = ev is not None and abs(float(qd0[0])) >= 0.03
             if not j1_moving:
                 qgoal = apply_j1_deadzone(qgoal, q0, self.hcfg)
-            ch = plan_hand_servo_quintic_chunk(
-                q0, qd0, qdd0, qgoal, dt=0.01, max_joint_vel=self.max_joint_vel,
-                max_joint_acc_vec=self.max_joint_acc_vec,
-                max_tcp_vel_m_s=getattr(self.hcfg, "max_tcp_vel_m_s", 0.30),
-                fk_fn=self.ik.fk_tcp,
-                min_duration_s=getattr(self.hcfg, "min_chunk_duration_s", 0.24),
-                horizon_s=getattr(self.hcfg, "chunk_horizon_s", 0.30),
-                vel_scale=float(self.tcfg.vel_scale),
-                j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
-                joint_lo=self.ik.lo, joint_hi=self.ik.hi,
-            )
-            if not ch.get("ok", True):
-                raise RuntimeError("quintic_limits")
-            ok, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
-            if not ok:
-                raise RuntimeError(why)
+            min_dur_s = float(getattr(self.tcfg, "chunk_min_duration_s", 0.08))
+            hor_s = max(min_dur_s + 0.04, min(0.16, float(getattr(self.hcfg, "chunk_horizon_s", 0.30))))
+            tcp_vel_cap = float(getattr(self.tcfg, "max_tcp_vel_m_s", 0.0)) or float(getattr(self.hcfg, "max_tcp_vel_m_s", 0.30))
+            if bool(getattr(self.tcfg, "cruise_brake_mode", False)):
+                ch = plan_teleop_cruise_brake_chunk(
+                    q0, qd0, qdd0, qgoal,
+                    qd_goal=getattr(self.bridge, "last_qd_target", None),
+                    dt=0.01,
+                    max_joint_vel=self.max_joint_vel,
+                    max_joint_acc_vec=self.max_joint_acc_vec,
+                    max_tcp_vel_m_s=tcp_vel_cap,
+                    fk_fn=self.ik.fk_tcp,
+                    vel_scale=float(self.tcfg.vel_scale),
+                    cruise_s=0.03,
+                    look_s=0.04,
+                    joint_lo=self.ik.lo,
+                    joint_hi=self.ik.hi,
+                )
+                ok_cb = bool(ch.get("ok", True))
+                if ok_cb:
+                    ok_cb, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
+                else:
+                    why = "quintic_limits"
+                if not ok_cb:
+                    # Near virtual floor/walls, fall back to exact endpoint stop
+                    # at the already-projected safe qgoal instead of cutting stream.
+                    ch = plan_hand_servo_quintic_chunk(
+                        q0, qd0, qdd0, qgoal, dt=0.01, max_joint_vel=self.max_joint_vel,
+                        max_joint_acc_vec=self.max_joint_acc_vec,
+                        max_tcp_vel_m_s=tcp_vel_cap,
+                        fk_fn=self.ik.fk_tcp,
+                        min_duration_s=min_dur_s,
+                        horizon_s=hor_s,
+                        vel_scale=float(self.tcfg.vel_scale),
+                        j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
+                        joint_lo=self.ik.lo, joint_hi=self.ik.hi,
+                        allow_cruise_init=True,
+                    )
+                    if not ch.get("ok", True):
+                        raise RuntimeError("quintic_limits")
+                    ok, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
+                    if not ok:
+                        raise RuntimeError(why)
+            else:
+                ch = plan_hand_servo_quintic_chunk(
+                    q0, qd0, qdd0, qgoal, dt=0.01, max_joint_vel=self.max_joint_vel,
+                    max_joint_acc_vec=self.max_joint_acc_vec,
+                    max_tcp_vel_m_s=tcp_vel_cap,
+                    fk_fn=self.ik.fk_tcp,
+                    min_duration_s=min_dur_s,
+                    horizon_s=hor_s,
+                    vel_scale=float(self.tcfg.vel_scale),
+                    j1_min_active_vel_rad_s=float(self.tcfg.j1_min_active_vel_rad_s),
+                    joint_lo=self.ik.lo, joint_hi=self.ik.hi,
+                    allow_cruise_init=True,
+                )
+                if not ch.get("ok", True):
+                    raise RuntimeError("quintic_limits")
+                ok, why = self.bridge.validate_quintic_chunk(ch["Q"], dt=float(ch.get("dt", 0.01)))
+                if not ok:
+                    raise RuntimeError(why)
             if callable(getattr(self.stream, "cancel_pending", None)):
                 self.stream.cancel_pending()
             if ev is not None and callable(getattr(self.stream, "schedule_swap", None)):
@@ -413,10 +499,13 @@ class TeleopCollectSession:
                     self._binary_closed = False
         except Exception as exc:
             # Roll back bridge acceptance and soft-brake stream on real rejects.
-            self._cut_stream(0.12)
+            self._cut_stream(0.25)
             self.bridge.q_safe = pre_qsafe if pre_qsafe is not None else qf.copy()
             self.bridge.grip_safe = pre_grip
-            self.bridge.state = "ALIGNING" if pre_state == "ACTIVE" else pre_state
+            if bool(getattr(self.tcfg, "wall_slide_mode", False)) and pre_state == "ACTIVE":
+                self.bridge.state = "ACTIVE"
+            else:
+                self.bridge.state = "ALIGNING" if pre_state == "ACTIVE" else pre_state
             self.bridge.last_reason = f"execute_reject:{exc}"
             out = BridgeOutput(self.bridge.state, self.bridge.q_safe.copy(), self.bridge.grip_safe, self.bridge.last_reason, out.align_err_deg, False, (str(exc),))
         self.last_output = out
@@ -509,7 +598,7 @@ class TeleopCollectSession:
                 "teleop_impedance" if self.tcfg.gripper_mode == "impedance" else "position"
             )
         )
-        return bool(self.recorder.push_demo_frame(
+        ok = bool(self.recorder.push_demo_frame(
             eid,
             q_meas=q_meas_arr,
             q_cmd=q_cmd_arr,
@@ -525,6 +614,10 @@ class TeleopCollectSession:
             t_q_mono=(tnow if q_ts is None else float(q_ts)),
             leader_raw=last_leader,
         ))
+        if ok:
+            with self._record_lock:
+                self.recorded_frames += 1
+        return ok
 
     def finish_episode(
         self,
@@ -540,6 +633,7 @@ class TeleopCollectSession:
             since = self._episode_start_mono
             self.episode_id = None
             self.recording = False
+            self.recorded_frames = 0
             self._episode_start_mono = None
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
@@ -563,6 +657,7 @@ class TeleopCollectSession:
             eid = self.episode_id
             self.episode_id = None
             self.recording = False
+            self.recorded_frames = 0
             self._episode_start_mono = None
             self._last_frame_seq = None
             self._last_cam_exp_mono = None
