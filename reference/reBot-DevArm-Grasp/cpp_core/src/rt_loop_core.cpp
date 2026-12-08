@@ -1259,6 +1259,7 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
   bool stream_active = sd.buf >= 0;
   TeleopCore* teleop = teleop_enabled_.load(std::memory_order_acquire)
       ? teleop_core_ptr_.load(std::memory_order_acquire) : nullptr;
+  if (teleop != nullptr && !teleop->isOwningCommand()) teleop = nullptr;
   if (teleop != nullptr) {
     BridgeStepResult tout = teleop->tick500Hz(now, cfg_.dt, q_meas, meas_ok);
     for (int i = 0; i < n; ++i) {

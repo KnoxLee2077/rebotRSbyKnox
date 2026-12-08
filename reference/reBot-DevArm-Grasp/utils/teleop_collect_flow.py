@@ -648,8 +648,17 @@ class TeleopCollectSession:
             except Exception:
                 tcp_mat4 = None
                 t_cam2base = None
+        native_snap_fn = getattr(self.bridge, "snapshot", None)
+        if callable(native_snap_fn):
+            try:
+                ns = native_snap_fn()
+                cand_qd = np.asarray(ns.get("qd_cmd", ()), dtype=np.float64).reshape(-1)[:6]
+                if cand_qd.size == 6 and np.all(np.isfinite(cand_qd)):
+                    qd_meas_arr = cand_qd
+            except Exception:
+                qd_meas_arr = None
         eval_fn = getattr(self.stream, "eval_state_at", None)
-        if callable(eval_fn):
+        if callable(eval_fn) and qd_meas_arr is None:
             try:
                 now_pc = time.perf_counter()
                 t_eval = (

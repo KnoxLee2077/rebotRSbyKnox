@@ -180,6 +180,7 @@ struct AtomicSampleSlot {
   bool read(T& out) const {
     for (uint32_t spins = 0;; ++spins) {
       const uint64_t s0 = seq.load(std::memory_order_acquire);
+      if (s0 == 0) return false;
       if (s0 & 1) {
         if (spins > (1u << 16)) return false;
         continue;
@@ -236,8 +237,8 @@ class SelfCollisionGuard {
   std::condition_variable cv_;
   std::thread th_;
   double period_s_ = 0.1;
-  Vec6d last_checked_ = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
-  bool has_last_checked_ = false;
+  AtomicSampleSlot<Vec6d> last_checked_slot_;
+  std::atomic<uint64_t> wake_seq_{0};
 };
 
 class OnlineC2Tracker {
@@ -246,7 +247,7 @@ class OnlineC2Tracker {
   void reset(const Vec6d& q, const Vec6d& qd, const Vec6d& qdd);
   Vec6d step(const Vec6d& q_goal, const Vec6d& qd_goal, double dt,
              IkPlannerCore& planner, const SafetyGateCore& gate,
-             bool self_col_hit);
+             bool self_col_hit, double max_abs_vel = -1.0);
   const Vec6d& q() const { return q_; }
   const Vec6d& qd() const { return qd_; }
   const Vec6d& qdd() const { return qdd_; }
@@ -256,10 +257,12 @@ class OnlineC2Tracker {
   static double stopDistanceWithJerk(double v, double a, double a_b,
                                      double j_m);
   static double safeSpeedEnvelope(double d_rem, double a_b, double j_m);
+  static double safeSpeedEnvelopeWithAccel(double d_rem, double v, double a,
+                                           double a_b, double j_m);
 
  private:
   Vec6d integrateLimited(const Vec6d& v_des, double dt) const;
-  const TeleopCoreConfig& cfg_;
+  const TeleopCoreConfig cfg_;
   Vec6d q_ = Vec6d::Zero();
   Vec6d qd_ = Vec6d::Zero();
   Vec6d qdd_ = Vec6d::Zero();
@@ -300,6 +303,7 @@ class TeleopCore {
   double gripTarget() const { return grip_target_.load(std::memory_order_relaxed); }
   uint32_t violations() const { return violations_.load(std::memory_order_relaxed); }
   bool alignActive() const { return align_active_.load(std::memory_order_acquire); }
+  bool isOwningCommand() const { return ownership_wanted_.load(std::memory_order_acquire); }
   double alignErrDeg() const { return align_err_deg_.load(std::memory_order_relaxed); }
   double leaderTmono() const { return leader_t_mono_.load(std::memory_order_relaxed); }
   uint64_t collisionChecks() const;
@@ -343,6 +347,7 @@ class TeleopCore {
   AtomicSampleSlot<JointTargetSample> joint_target_slot_;
   std::atomic<int> commands_{0};
   std::atomic<bool> precision_req_{false};
+  std::atomic<bool> ownership_wanted_{false};
   std::atomic<int> state_{TELEOP_DISARMED};
   std::atomic<bool> align_active_{false};
   std::atomic<bool> precision_mode_{false};
@@ -357,6 +362,14 @@ class TeleopCore {
   Vec6d qdd_cmd_ = Vec6d::Zero();
   Vec6d q_target_ = Vec6d::Zero();
   Vec6d qd_target_ = Vec6d::Zero();
+  Vec6d last_q_map_ = Vec6d::Zero();
+  bool has_last_q_map_ = false;
+  int active_target_source_ = 0;  // 0 none, 1 leader, 2 joint
+  bool braking_to_hold_ = false;
+  bool shutdown_pending_ = false;
+  double last_joint_ok_t_ = -1.0;
+  double prev_grip_map_ = 0.0;
+  bool has_prev_grip_map_ = false;
   Vec6d q_map_last_ = Vec6d::Zero();
   Vec6d q_filt_ = Vec6d::Zero();
   bool has_q_safe_ = false;

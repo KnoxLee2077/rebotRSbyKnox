@@ -307,7 +307,6 @@ def run_live(
             cfg, hcfg, T_he, camera=camera, detector=_NullDetector(),
             hw_factories=hw.get("runner_hw"), no_estop=False, log_enabled=True,
         )
-        runtime.connect_and_ready()
         if getattr(runtime.grasp_driver, "_trace", None) is None:
             raise StartupGateError("500 Hz RtMotionTrace is required but unavailable")
 
@@ -394,6 +393,9 @@ def run_live(
                 finger_pts=getattr(runtime.ik, "finger_pts", None), housing_pts=getattr(runtime.ik, "housing_pts", None),
                 fingertip_beyond_tcp_m=tip_beyond, finger_half_thickness_m=fht_m, max_joint_vel=runtime._max_jvel,
             )
+        # Fail-closed configuration of Python/C++ teleop happens strictly
+        # before motor power-on and before the ready-pose motion.
+        runtime.connect_and_ready()
         q0 = runtime._read_cached_q()
         if q0 is None:
             raise StartupGateError("follower feedback unavailable before arming")

@@ -109,8 +109,75 @@ class CppTeleopCoreParityTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(qcmd)))
         self.assertTrue(np.all(qcmd >= self.lo - 1e-9))
         self.assertTrue(np.all(qcmd <= self.hi + 1e-9))
-        self.assertIn(snap["state"], (0, 1, 2, 3, 4))
+        self.assertIn(snap["state"], (1, 2), f"unexpected fault/estop state {snap}")
         self.assertEqual(0, int(rt.gil_acquires()))
+
+    def test_zero_disable_values_are_valid(self):
+        flat = dict(self.flat)
+        flat["pinch_hold_s"] = 0.0
+        flat["pinch_release_ramp_s"] = 0.0
+        flat["leader_one_euro_min_cutoff"] = 0.0
+        rt = make_rt(flat, self.lo, self.hi)
+        self.assertIsNotNone(rt)
+
+    def test_target_persists_between_50hz_samples_and_freeze_is_not_hard_zero(self):
+        rt = make_rt(self.flat, self.lo, self.hi)
+        mock = C.MockMotorAbi(6)
+        rt.set_sink(mock.make_sink())
+        for i in range(6):
+            mock.set_state(i, 0.0, 0.0, 0.0, True)
+        mock.set_freeze_plant(False)
+        rt.teleop_set_enabled(True)
+        rt.teleop_arm()
+        rt.teleop_start_align()
+        rt.step_once_for_test(time.monotonic())
+        time.sleep(0.30)
+        rt.step_once_for_test(time.monotonic())
+        leader = [float(j["leader_zero_deg"]) for j in self.jm.joints]
+        leader[0] += 15.0
+        base = time.monotonic()
+        qds = []
+        states = []
+        for k in range(300):
+            t = base + k * 0.002
+            if k % 10 == 0:
+                rt.teleop_push_leader_sample(leader, t, True, 0)
+            rt.step_once_for_test(t)
+            snap = rt.teleop_snapshot()
+            states.append(int(snap["state"]))
+            qds.append(np.asarray(snap["qd_cmd"], dtype=np.float64).copy())
+        self.assertNotIn(3, states)
+        self.assertNotIn(4, states)
+        moving = sum(np.max(np.abs(v)) > 1e-4 for v in qds)
+        self.assertGreater(moving, 200, "500 Hz target must persist between 50 Hz pushes")
+        self.assertLessEqual(max(float(np.max(np.abs(v))) for v in qds),
+                             float(self.flat["align_vel_rad_s"]) + 1e-6)
+        rt.teleop_freeze()
+        t = base + 0.6
+        rt.step_once_for_test(t)
+        first = np.asarray(rt.teleop_snapshot()["qd_cmd"], dtype=np.float64)
+        self.assertGreater(np.max(np.abs(first)), 1e-3,
+                           "freeze must be jerk-limited braking, not one-tick velocity zeroing")
+
+    def test_disarm_releases_rtstream_ownership_after_braking(self):
+        rt = make_rt(self.flat, self.lo, self.hi)
+        mock = C.MockMotorAbi(6)
+        rt.set_sink(mock.make_sink())
+        for i in range(6):
+            mock.set_state(i, 0.0, 0.0, 0.0, True)
+        mock.set_freeze_plant(False)
+        rt.teleop_set_enabled(True)
+        rt.teleop_arm()
+        rt.step_once_for_test(time.monotonic())
+        rt.teleop_disarm()
+        base = time.monotonic()
+        final = None
+        for k in range(1500):
+            rt.step_once_for_test(base + k * 0.002)
+            final = rt.teleop_snapshot()
+            if int(final["state"]) == 0:
+                break
+        self.assertEqual(0, int(final["state"]), "disarm did not finish soft handoff")
 
 
 if __name__ == "__main__":

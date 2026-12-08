@@ -133,6 +133,9 @@ class NativeTeleopController:
             finally:
                 self._enabled = False
 
+    def snapshot(self) -> dict:
+        return self._snap()
+
     def _snap(self) -> dict:
         s = self._rt.teleop_snapshot()
         if s is None:
@@ -160,6 +163,17 @@ class NativeTeleopController:
 
     def disarm(self) -> None:
         self._rt.teleop_disarm()
+        # Native disarm is a jerk-limited braking handoff, not an instantaneous
+        # velocity zero. Wait until the core reaches DISARMED and releases
+        # RtStream ownership so H/R/Y/Q recovery trajectories are not swallowed.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                if int(self._snap().get("state", 0)) == 0:
+                    return
+            except Exception:
+                return
+            time.sleep(0.005)
 
     def estop(self) -> None:
         self._rt.teleop_estop()
