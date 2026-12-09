@@ -185,6 +185,7 @@ class GraspDriver:
         deep_check_config: Optional[dict] = None,
         inertia_ff: Optional[dict] = None,
         payload: Optional[dict] = None,
+        estop_config: Optional[dict] = None,
     ) -> None:
         self._arm = arm
         self._controller = controller
@@ -343,11 +344,19 @@ class GraspDriver:
         # E-STOP (utils/estop.py): None = feature off, behaviour unchanged.
         self._estop: Any = None
         self._estop_after_teach = False
+        # 20261209-03 T2: the estop yaml dict, injected by main.py /
+        # hand_servo_flow.py — the single source for rt.configure_native_estop
+        # (no hardcoded decel/ramp numbers in this file).
+        self._estop_cfg_src = dict(estop_config or {})
         # Smooth streaming (utils/smooth_motion.py): the SDK sender thread is
         # replaced per instance; the control thread interpolates (C1 Hermite)
         # at its real tick time and sends MIT velocity feed-forward.
         from utils.smooth_motion import DEFAULTS as _SM_DEFAULTS, SetpointStream
         self._smooth_cfg = {**_SM_DEFAULTS, **(motion_config or {})}
+        # 20261209-03 T2: the zero-GIL native branch flag rides in
+        # motion_config (main.py merges robot.motion_smoothing as-is).
+        self._native_owned_branch = bool(
+            self._smooth_cfg.get("native_owned_branch", False))
         self._smooth_stats: dict = {}
         self._stream: Any = None
         # One-shot ease-out arming for the NEXT streamed move only:
@@ -416,6 +425,23 @@ class GraspDriver:
                 raise ValueError(
                     "rt_backend='cpp' does not support robot.deep_check "
                     "(non-null timeout_ms/period_ticks)")
+            # 20261209-03 T2: explicit estop passthrough — the C++ ctor
+            # defaults (20.0 rad/s² / 0.08 s) must never silently diverge
+            # from the yaml estop section when the native branch runs.
+            # The base table is utils.estop.DEFAULTS (single source of
+            # truth) so the rt_cfg below is always fully populated.
+            from utils.estop import DEFAULTS as _ES_DEFAULTS
+            _es_full = {**_ES_DEFAULTS, **self._estop_cfg_src}
+            if self._native_owned_branch:
+                _es_req = ("freeze_decel_rad_s2", "freeze_max_ramp_s",
+                           "pause_ramp_s", "resume_ramp_s")
+                _es_missing = [k for k in _es_req
+                               if k not in self._estop_cfg_src]
+                if _es_missing:
+                    raise ValueError(
+                        "native_owned_branch requires explicit estop_config "
+                        f"with {', '.join(_es_req)}; "
+                        f"missing: {', '.join(_es_missing)}")
             from utils.rt_backend import RtStreamFacade, build_rt_loop_core
             rt_cfg = {
                 "dt": 1.0 / float(getattr(controller, "_ctrl_rate", 500.0)),
@@ -475,6 +501,19 @@ class GraspDriver:
                     "acc_clip": float(self._iner_acc_clip),
                     "tau_clip": np.asarray(self._iner_tau_clip,
                                            dtype=np.float64),
+                },
+                "native_owned_branch": bool(self._native_owned_branch),
+                # 20261209-03 T2: full yaml-driven estop table — the C++
+                # engine only ever sees values the operator configured.
+                "estop": {
+                    "freeze_decel_rad_s2": float(
+                        _es_full["freeze_decel_rad_s2"]),
+                    "freeze_max_ramp_s": float(_es_full["freeze_max_ramp_s"]),
+                    "pause_ramp_s": float(_es_full["pause_ramp_s"]),
+                    "resume_ramp_s": float(_es_full["resume_ramp_s"]),
+                    "retrace_dt": 0.01,
+                    "hold_only": bool(
+                        _es_full.get("recovery_mode") == "hold_only"),
                 },
             }
             self._rt_core = build_rt_loop_core(self, controller, self._n,
@@ -709,8 +748,25 @@ class GraspDriver:
                     pass
             rt.set_estop_attached(estop is not None)
             if estop is not None:
-                rt.set_estop_active(bool(estop.owns_arm))
-                rt.set_estop_latched(bool(estop.latched))
+                if getattr(rt, "native_owned_branch", False):
+                    # 20261209-03 T2: the C++ engine owns estop_active_/
+                    # latched_ — never write them here. Push the per-instance
+                    # yaml config instead so a late attach carries
+                    # hold_only/decel exactly (rejected outside ES_IDLE).
+                    _ec = getattr(estop, "cfg", {}) or {}
+                    rt.configure_native_estop({
+                        "freeze_decel_rad_s2": float(
+                            _ec["freeze_decel_rad_s2"]),
+                        "freeze_max_ramp_s": float(_ec["freeze_max_ramp_s"]),
+                        "pause_ramp_s": float(_ec["pause_ramp_s"]),
+                        "resume_ramp_s": float(_ec["resume_ramp_s"]),
+                        "hold_only": bool(
+                            getattr(estop, "recovery_mode", "retrace")
+                            == "hold_only"),
+                    })
+                else:
+                    rt.set_estop_active(bool(estop.owns_arm))
+                    rt.set_estop_latched(bool(estop.latched))
 
     def set_hold_fade(self, f: float) -> None:
         """Scale MIT kp/kd/tau in C++ when rt_backend='cpp'."""
@@ -1209,15 +1265,67 @@ class GraspDriver:
         wires the honest-feedback deep check (per-joint SDO 0x7019 cross-check)
         when the motors support it.
         """
+        prev_tl = getattr(self, "_teach_lock", None)
         self._teach_lock = teach_lock
         # 20261124-01 T7: rt atomic mirrors wants_arm (the bridge polls it
         # anyway; this removes the lag for attach/detach after start()).
         rt = getattr(self, "_rt_core", None)
         if rt is not None:
-            rt.set_teach_active(
-                bool(getattr(teach_lock, "wants_arm",
-                             getattr(teach_lock, "active", False)))
-                if teach_lock is not None else False)
+            if getattr(rt, "native_owned_branch", False):
+                # 20261209-03 T2: the C++ engine owns teach_active_ — never
+                # write it here. Link the proxy + push the full per-session
+                # config (hot-reconfigure is allowed even while running).
+                if prev_tl is not None and prev_tl is not teach_lock:
+                    try:
+                        prev_tl._rt_core = None
+                    except Exception:
+                        pass
+                if teach_lock is not None:
+                    teach_lock._rt_core = rt
+                    rt.configure_native_teach({
+                        "hold_kp": np.asarray(teach_lock._hold_kp,
+                                              dtype=np.float64),
+                        "hold_kd": np.asarray(teach_lock._hold_kd,
+                                              dtype=np.float64),
+                        "comp_kp": np.asarray(teach_lock._comp_kp,
+                                              dtype=np.float64),
+                        "comp_kd": np.asarray(teach_lock._comp_kd,
+                                              dtype=np.float64),
+                        "mask": np.asarray(teach_lock._mask, dtype=bool),
+                        "tau_scale": np.asarray(teach_lock._tau_scale,
+                                                dtype=np.float64),
+                        "joint_lo": None if teach_lock._joint_lo is None
+                        else np.asarray(teach_lock._joint_lo,
+                                        dtype=np.float64),
+                        "joint_hi": None if teach_lock._joint_hi is None
+                        else np.asarray(teach_lock._joint_hi,
+                                        dtype=np.float64),
+                        "ki": float(teach_lock._ki),
+                        "integral_limit": float(teach_lock._integral_limit),
+                        "transition_duration": float(
+                            teach_lock._transition_duration),
+                        "lin_release": float(teach_lock._lin_release),
+                        "ang_release": float(teach_lock._ang_release),
+                        "lin_lock": float(teach_lock._lin_lock),
+                        "ang_lock": float(teach_lock._ang_lock),
+                        "lock_settle_s": float(teach_lock._lock_settle_s),
+                        "vel_filter_tau": float(teach_lock._vel_filter_tau),
+                        "max_valid_sample_dt": float(teach_lock._max_sample_dt),
+                        "integral_clamp_dt": float(
+                            teach_lock._integral_clamp_dt),
+                        "overspeed_rad_s": float(teach_lock._overspeed_rad_s),
+                        "overspeed_sustain_s": float(
+                            teach_lock._overspeed_sustain_s),
+                        "always_follow": bool(teach_lock._always_follow),
+                        "deep_check_period_ticks": int(
+                            self._deep_check_cfg.get("period_ticks")
+                            or teach_lock._deep_check_period),
+                    })
+            else:
+                rt.set_teach_active(
+                    bool(getattr(teach_lock, "wants_arm",
+                                 getattr(teach_lock, "active", False)))
+                    if teach_lock is not None else False)
         if teach_lock is None:
             return
         motors = [self._arm_group._mm[jc.name] for jc in self._arm_group._jcfgs]

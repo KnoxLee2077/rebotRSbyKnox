@@ -295,6 +295,9 @@ ALLOWED_LOCAL_MODS = {
         # + 20261208-03b T2: smolvla_hybrid 追加 enable_3d_shield:false 三态体素走廊
         #   护栏键（unknown_policy/voxel_size/max_occ/max_unknown/halo/exempt pad+box），
         #   全部默认关闭，既有生产键逐位不变。
+        # + 20261209-03 T2: robot.motion_smoothing 追加 native_owned_branch:false
+        #   （RtLoopCore 零 GIL 急停/示教原生分支；须 rt_backend=cpp + 显式
+        #   --native-owned-branch，--legacy 强制 off；既有生产键逐位不变）。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive
@@ -605,6 +608,10 @@ ALLOWED_LOCAL_MODS = {
         #   与 --stop/--teach/--dry-run/--no-estop 互斥）。
         # + 2026-12-02: 清理 52 项零引用重导出，主事件循环迁至 L4 utils/live_loop.py，_side_session_ops 冻结于 74 项。
         # + 20261202-02: 新增默认关闭 --dataset-stream / --dataset-stream-fps，缺 --dataset-log 上电前 exit 2 fail-closed（<=12 行）。
+        # + 20261209-03 T2: 新增默认 None 的 --native-owned-branch（不传读 YAML，
+        #   --legacy 置 False；与 --legacy/--no-estop/--rt-backend!=cpp 互斥并
+        #   上电前 exit 2 fail-closed）；GraspDriver 构造显式传 estop_config=
+        #   dict(cfg.get("estop") or {}) 消除 C++ 默认减速度隐式错配。
         "scripts/main.py",
         # 2026-11-14 safe-exit: finally 块从 controller.end() 改为
         # safe_exit()，避免 Free-J1 后直接回零导致全关节失效
@@ -759,6 +766,12 @@ ALLOWED_LOCAL_MODS = {
         # + 20261204-01 Rev.1: 零额外 CAN I/O 缓存 MotorState.t_mos/t_rotor；新增只读动态相对滑脱、
         #   阻抗 post-close 空抓与温度优先热状态查询，以及 Stage-2 freeze_teleop_gripper_target 写锁；
         #   MIT 输出、四道防失零护栏与既有 CLOSING/HOLDING 语义不改动。
+        # + 20261209-03 T2: GraspDriver.__init__ 新增 estop_config=None；native_owned_branch
+        #   缺 freeze_decel_rad_s2/freeze_max_ramp_s/pause_ramp_s/resume_ramp_s 任一
+        #   即构造前 ValueError fail-closed；rt_cfg 透传 native_owned_branch+完整
+        #   estop 字典；attach_estop 在原生模式下调 rt.configure_native_estop
+        #   （晚挂载 hold_only 亦生效），attach_teach_lock 组装 teach 全参数调
+        #   rt.configure_native_teach 并写 teach_lock._rt_core（None 时清）。
         "drivers/robot/grasp_driver.py",
     },
     "reBotArm_control_py": {
@@ -1581,6 +1594,35 @@ ALLOWED_LOCAL_MODS = {
 #   （默认关闭，仅 --scene-3d-live-map 只读开启）。
 #   reBot-DevArm-Grasp/scripts/main.py — 新增 --scene-3d-live-map 开关与缺 --scene-3d
 #   的 exit 2 fail-closed 门禁（默认运行与已有开关逐位不变）。
+#
+#   20261209-03（RtLoopCore 零 GIL 急停/示教原生接线 T1~T4）：
+#   cpp_core/include/rt_loop_core.hpp + src/rt_loop_core.cpp — RtEstopConfig
+#   增 hold_only；configure_native_estop（仅 ES_IDLE，无锁双缓冲
+#   es_cfg_pending_/es_cfg_active_ seqlock 热拍生效）；configure_native_teach
+#   迁移到 tl_cfg_pending_/tl_active_cfg_（TEACH_OFF 边界换入）；
+#   monitor_tick 火点在 native_owned_branch 下同拍 notify_estop；
+#   hold_only 模式 HOLD 直转 ES_DONE；~MockMotorAbi 注销 g_mock_reg
+#   句柄（修复 mock 先亡于 core 的悬挂指针 UAF）。
+#   cpp_core/src/bindings_rt.cpp — 抽共享 parse_rt_estop_config（构造与
+#   configure_native_estop 复用），新增 configure_native_estop 绑定。
+#   cpp_core/__init__.py — 新增 _NATIVE_OWNED_RT_METHODS（14 符号）与
+#   require_cpp_native_owned()。
+#   utils/estop.py — native_owned 薄代理：trigger 透传 set_estop_paused
+#   并推迟 _plan_worker 至 on_native_frozen；新增 on_native_* 桥回调；
+#   _plan_worker 原生下走 rt.load_estop_retrace。
+#   utils/teach_lock.py — _rt_core/native_owned 薄代理：request_* 转发
+#   C++（finish 0/1/2 → accepted/inactive/not_locked），abort_code→reason
+#   映射，on_native_event + _native_mirror 状态镜像，tick 原生守卫。
+#   utils/rt_backend.py — RtEventBridge.run 原生模式禁覆写
+#   set_estop_active/latched/set_teach_active（仍推 attached/external_running），
+#   全量消费 5 种事件分发 es.on_native_*/tl.on_native_event。
+#   utils/hand_servo_flow.py — 两处 GraspDriver 构造补 estop_config 透传。
+#   utils/live_ui.py — prepare_live_startup 解析 native_owned_branch
+#   （CLI>YAML，--legacy 强制 off）并回写 motion_smoothing；armed 时校验
+#   resolved rt_backend=='cpp' + require_cpp_native_owned()，失败 return None。
+#   tests/test_rt_native_owned.py — 追加 configure gate/hold_only→DONE、
+#   YAML 减速度透传、GraspDriver 全接线、桥+run_loop GIL 竞争闭环、
+#   require_cpp_native_owned 符号门禁与 --native-owned-branch exit 2 用例。
 #
 
 

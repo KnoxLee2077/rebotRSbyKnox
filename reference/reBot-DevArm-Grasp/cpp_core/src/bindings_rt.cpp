@@ -7,6 +7,24 @@
 
 namespace {
 
+// Shared estop-subdict parser (ctor cfg["estop"] + configure_native_estop):
+// only overrides keys present in `ed` — 20261209-03 T1.
+void parse_rt_estop_config(const py::dict& ed,
+                           rebot::RtLoopConfig::RtEstopConfig& dst) {
+  if (ed.contains("freeze_decel_rad_s2"))
+    dst.freeze_decel_rad_s2 = py::cast<double>(ed["freeze_decel_rad_s2"]);
+  if (ed.contains("freeze_max_ramp_s"))
+    dst.freeze_max_ramp_s = py::cast<double>(ed["freeze_max_ramp_s"]);
+  if (ed.contains("pause_ramp_s"))
+    dst.pause_ramp_s = py::cast<double>(ed["pause_ramp_s"]);
+  if (ed.contains("resume_ramp_s"))
+    dst.resume_ramp_s = py::cast<double>(ed["resume_ramp_s"]);
+  if (ed.contains("retrace_dt"))
+    dst.retrace_dt = py::cast<double>(ed["retrace_dt"]);
+  if (ed.contains("hold_only"))
+    dst.hold_only = py::cast<bool>(ed["hold_only"]);
+}
+
 inline std::string resolve_motorbridge_so_path(const std::string& explicit_path) {
   if (!explicit_path.empty()) return explicit_path;
   try {
@@ -319,18 +337,7 @@ void register_rt(py::module_& m) {
                    py::cast<bool>(d["native_owned_branch"]);
              if (d.contains("estop") && !d["estop"].is_none()) {
                const py::dict ed = py::cast<py::dict>(d["estop"]);
-               if (ed.contains("freeze_decel_rad_s2"))
-                 c.estop.freeze_decel_rad_s2 =
-                     py::cast<double>(ed["freeze_decel_rad_s2"]);
-               if (ed.contains("freeze_max_ramp_s"))
-                 c.estop.freeze_max_ramp_s =
-                     py::cast<double>(ed["freeze_max_ramp_s"]);
-               if (ed.contains("pause_ramp_s"))
-                 c.estop.pause_ramp_s = py::cast<double>(ed["pause_ramp_s"]);
-               if (ed.contains("resume_ramp_s"))
-                 c.estop.resume_ramp_s = py::cast<double>(ed["resume_ramp_s"]);
-               if (ed.contains("retrace_dt"))
-                 c.estop.retrace_dt = py::cast<double>(ed["retrace_dt"]);
+               parse_rt_estop_config(ed, c.estop);
              }
              if (c.iner_tau_clip.size() == 0)
                c.iner_tau_clip = Eigen::VectorXd::Constant(c.n, 1.5);
@@ -567,6 +574,17 @@ void register_rt(py::module_& m) {
                  py::arg("T_ramp") = self.estop_T_ramp(),
                  py::arg("progress") = self.estop_progress());
            })
+      // 20261209-03 T1: explicit YAML estop passthrough — fixes the latent
+      // 20.0 rad/s^2 / 0.08 s C++ default vs estop.freeze_* yaml mismatch.
+      // Missing keys keep the currently staged values; ES_IDLE-only inside.
+      .def(
+          "configure_native_estop",
+          [](rebot::RtLoopCore& self, const py::dict& d) {
+            rebot::RtLoopConfig::RtEstopConfig ec = self.native_estop_config();
+            parse_rt_estop_config(d, ec);
+            self.configure_native_estop(ec);
+          },
+          py::arg("cfg"))
       .def(
           "configure_native_teach",
           [](rebot::RtLoopCore& self, const py::dict& d) {

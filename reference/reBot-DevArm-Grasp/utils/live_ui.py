@@ -965,6 +965,38 @@ def prepare_live_startup(
             f"rt_backend={resolved_rt_backend} "
             f"build={_cppb.build_info()}"
         )
+    # 20261209-03 T2: native-owned estop/teach branch — resolve the flag
+    # (explicit --native-owned-branch wins, else YAML key; --legacy forces
+    # it off) and merge the result into robot.motion_smoothing in memory so
+    # GraspDriver picks it up through motion_config. Arming it requires the
+    # resolved cpp rt backend + every N3 symbol — refused pre-power-on.
+    _ms = (cfg.setdefault("robot", {})
+              .setdefault("motion_smoothing", {}))
+    _nob_cli = getattr(args, "native_owned_branch", None)
+    if getattr(args, "legacy", False):
+        native_owned = False
+    elif _nob_cli is not None:
+        native_owned = bool(_nob_cli)
+    else:
+        native_owned = bool(_ms.get("native_owned_branch"))
+    if native_owned:
+        if resolved_rt_backend != "cpp":
+            print(
+                "[Error] native_owned_branch=true requires rt_backend='cpp' "
+                f"(resolved {resolved_rt_backend!r}) — refused pre-power-on"
+            )
+            return None
+        try:
+            from cpp_core import require_cpp_native_owned  # noqa: PLC0415
+            require_cpp_native_owned()
+        except Exception as exc:
+            print(
+                "[Error] native_owned_branch requires rebuilt cpp_core "
+                f"with the N3 symbols: {exc}"
+            )
+            return None
+        print("[N3] native_owned_branch=true (zero-GIL estop/teach engines)")
+    _ms["native_owned_branch"] = native_owned
     if getattr(args, "cpp_vision", False):
         try:
             ops.set_cpp_vision_enabled(True)

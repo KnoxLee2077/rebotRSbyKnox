@@ -65,6 +65,23 @@ INTEGRAL_CLAMP_DT_S = 0.02                  # ex10: min(max(sample_dt,0),0.02)
 
 OFF, SOFTEN, ACTIVE, STIFFEN = "OFF", "SOFTEN", "ACTIVE", "STIFFEN"
 
+# 20261209-03 T3: C++ native teach_state enum -> python state strings
+# (TEACH_* ints must match rt_loop_core.hpp).
+_NATIVE_TEACH_STATES = {0: OFF, 1: SOFTEN, 2: ACTIVE, 3: STIFFEN}
+# EV_TEACH_EVENT code-4 abort_code -> reason text (fault_code mapping in
+# RtLoopCore::tick_native_teach; code 1 is the external request_abort).
+_NATIVE_ABORT_REASONS = {
+    1: "external abort",
+    2: "feedback missing",
+    3: "position out of range",
+    4: "motor fault status",
+    5: "bit-frozen feedback",
+    6: "measurement jump",
+    7: "measured overspeed",
+    8: "SDO deep-check mismatch",
+    9: "teach overspeed",
+}
+
 
 def missing_feedback_reason(
     snaps: list[Any], names: Optional[tuple[str, ...]] = None,
@@ -304,6 +321,13 @@ class TeachLock:
         self.limit_warn: Optional[str] = None  # screen-visible joint-limit warning
         self.timeout_warn = False              # screen-visible overtime flag
 
+        # 20261209-03 T3: native zero-GIL mode — the C++ engine owns the
+        # state machine; these fields only mirror it (bridge-driven).
+        self._rt_core: Any = None          # set by GraspDriver.attach_teach_lock
+        self._native_pend_begin = False
+        self._native_following = False
+        self._native_abort_reason: Optional[str] = None
+
     # ------------------------------------------------------------------
     # UI-facing requests (any thread)
     # ------------------------------------------------------------------
@@ -317,10 +341,19 @@ class TeachLock:
         return self._state != OFF
 
     @property
+    def native_owned(self) -> bool:
+        """20261209-03 T3: True while the C++ zero-GIL engine owns this
+        teach session (rt.native_owned_branch on the attached RtLoopCore)."""
+        rt = self._rt_core
+        return bool(rt is not None and getattr(rt, "native_owned_branch", False))
+
+    @property
     def wants_arm(self) -> bool:
         """Driver routing predicate: tick the session while it is active OR
         while a begin is queued — otherwise the pending T-press could never
         be consumed and the session would never start."""
+        if self.native_owned:
+            return self._state != OFF or self._native_pend_begin
         if self._state != OFF:
             return True
         with self._pending_lock:
@@ -382,6 +415,14 @@ class TeachLock:
 
     def request_begin(self) -> bool:
         """T key. Returns False if a session is already active."""
+        if self.native_owned:
+            rt = self._rt_core
+            try:
+                ok = bool(rt.native_teach_begin())
+            except Exception:
+                ok = False
+            self._native_pend_begin = bool(ok)
+            return ok
         with self._pending_lock:
             if self._state != OFF:
                 return False
@@ -390,6 +431,12 @@ class TeachLock:
 
     def request_finish(self) -> str:
         """Enter key. Accepted only while ACTIVE+LOCKED (task book §1)."""
+        if self.native_owned:
+            try:
+                rc = int(self._rt_core.native_teach_finish())
+            except Exception:
+                return "inactive"
+            return {0: "accepted", 1: "inactive", 2: "not_locked"}.get(rc, "inactive")
         with self._pending_lock:
             if self._state != ACTIVE:
                 return "inactive"
@@ -400,12 +447,25 @@ class TeachLock:
 
     def request_abort(self, reason: str) -> None:
         """Esc key / external abort → STIFFEN without recording."""
+        if self.native_owned:
+            self._native_abort_reason = str(reason)
+            try:
+                self._rt_core.native_teach_abort(1)
+            except Exception:
+                pass
+            return
         with self._pending_lock:
             if self._state in (SOFTEN, ACTIVE):
                 self._pending["abort"] = str(reason)
 
     def request_stiffen(self) -> None:
         """Request transition to STIFFEN unconditionally (without recording abort)."""
+        if self.native_owned:
+            try:
+                self._rt_core.native_teach_stiffen()
+            except Exception:
+                pass
+            return
         with self._pending_lock:
             if self._state in (SOFTEN, ACTIVE):
                 self._pending["stiffen"] = True
@@ -454,6 +514,114 @@ class TeachLock:
             if self._q_stiff is not None:
                 out["drift_2s_deg"] = np.degrees(self._q_stiff_2s - self._q_stiff).tolist()
         return out
+
+    # ------------------------------------------------------------------
+    # native (zero-GIL C++) mirror callbacks (20261209-03 T3)
+    # The C++ engine owns the state machine + guardrails; these handlers
+    # keep state/records/warnings in sync for UI, safe_exit and flows.
+    # ------------------------------------------------------------------
+
+    def _begin_native_session(self) -> None:
+        """Mirror of _consume_pending's begin block for a native SOFTEN
+        entry — the C++ side has no EV event for SOFTEN, so the status
+        poll detects OFF→SOFTEN and resets the session book-keeping."""
+        prev = self.result
+        if prev is not None:
+            self._history.append(prev)
+        self._t_begin = time.monotonic()
+        self._q_freeze = None
+        self._abort_reason = None
+        self._q_taught = None
+        self._T_taught = None
+        self._q_stiff = None
+        self._q_stiff_2s = None
+        self._q_target = None
+        self._integral = np.zeros(self._n)
+        self._warn_low = False
+        self._overspeed_since = None
+        self._temp_warned.clear()
+        self.temp_warn = None
+        self._limit_warned.clear()
+        self.limit_warn = None
+        self._below_table_warned = False
+        self._timeout_warned = False
+        self.timeout_warn = False
+        self._n_attempts += 1
+        self._emit("begin", {"attempt": self._n_attempts})
+        self._log(f"[Teach] begin#{self._n_attempts} (native)")
+
+    def on_native_event(self, code: int, t: float, v: Any) -> None:
+        """EV_TEACH_EVENT mirror: 1=ACTIVE entered, 2=STIFFEN done→OFF,
+        3=FINISH recorded, 4=ABORT (v[1]=fault_code)."""
+        if code == 1:
+            self._state = ACTIVE
+            self._emit("active", {})
+        elif code == 3:
+            q_t = np.asarray(v[1:7], dtype=np.float64)[: self._n]
+            self._q_taught = q_t.copy()
+            try:
+                p, R = self._kin.fk(q_t)
+                T = np.eye(4)
+                T[:3, :3] = R
+                T[:3, 3] = p
+                self._T_taught = T
+            except Exception:
+                pass
+            self._emit("finish", {"q_taught": self._q_taught.tolist()})
+            self._state = STIFFEN
+        elif code == 4:
+            ac = int(v[1]) if len(v) > 1 else 0
+            reason = (self._native_abort_reason if ac == 1 and self._native_abort_reason
+                      else self._NATIVE_ABORT_REASONS.get(ac, f"native abort {ac}"))
+            self._native_abort_reason = None
+            self._abort_reason = reason
+            entry = {"t": time.strftime("%H:%M:%S"), "reason": reason}
+            self._aborts.append(entry)
+            self._emit("abort", entry)
+            self._state = STIFFEN
+            self._log(f"[Teach] 触发 STIFFEN：{reason}")
+        elif code == 2:
+            q_freeze = np.asarray(v[1:7], dtype=np.float64)[: self._n]
+            self._q_freeze = q_freeze
+            self._handover = q_freeze.copy()
+            qs = None
+            rt = self._rt_core
+            if rt is not None:
+                try:
+                    qs = rt.native_teach_status().get("q_stiff")
+                except Exception:
+                    qs = None
+            self._q_stiff = (None if qs is None
+                             else np.asarray(qs, dtype=np.float64)[: self._n])
+            self._state = OFF
+            self._emit("stiffen_done",
+                       {"q_stiff": None if self._q_stiff is None
+                        else self._q_stiff.tolist()})
+
+    def on_native_status(self, st: dict) -> None:
+        """Per-poll mirror of rt.native_teach_status(): SOFTEN entry has no
+        EV event, so the OFF→SOFTEN transition is detected here."""
+        ns = int(st.get("state", 0))
+        prev = self._state
+        self._state = _NATIVE_TEACH_STATES.get(ns, self._state)
+        if ns != 0:
+            self._native_pend_begin = False
+        if prev == OFF and self._state == SOFTEN:
+            self._begin_native_session()
+        self._native_following = bool(st.get("following", self._native_following))
+        if self._state == ACTIVE:
+            self._lock_status = "FOLLOW" if self._native_following else "LOCKED"
+        elif self._state == SOFTEN:
+            self._lock_status = "FOLLOW" if self._always_follow else "STARTUP"
+        if bool(st.get("temp_warn")):
+            self.temp_warn = self.temp_warn or "≥70°C"
+        elif self._state in (OFF, SOFTEN, ACTIVE):
+            self.temp_warn = None
+        self.limit_warn = ("near joint limit" if bool(st.get("limit_warn"))
+                           else None)
+        lc = st.get("last_cmd")
+        if lc is not None:
+            self._last_valid_q = np.asarray(lc, dtype=np.float64)[: self._n]
 
     # ------------------------------------------------------------------
     # example-10 ports (keep bit-for-bit; parity test asserts <1e-9)
@@ -891,6 +1059,10 @@ class TeachLock:
     def tick(self, snaps: list[Any], now: float, dt: float) -> dict[str, Any]:
         """One control tick. All exceptions degrade to STIFFEN — the caller's
         control loop must never die silently on a teach frame."""
+        if self.native_owned:
+            # 20261209-03 T3: the C++ engine owns the MIT frame; a stray
+            # python tick must not run a second state machine.
+            return self._frozen_cmd()
         try:
             return self._tick_inner(snaps, now, dt)
         except Exception as exc:  # §2: exceptions → log + STIFFEN, never pass

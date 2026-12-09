@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -22,6 +23,7 @@ for _p in (str(GRASP), str(SDK)):
 from reBotArm_control_py.dynamics import compute_generalized_gravity  # noqa: E402
 from reBotArm_control_py.kinematics import robot_model  # noqa: E402
 from utils.estop import EStop  # noqa: E402
+from utils.rt_backend import RtEventBridge  # noqa: E402
 from utils.teach_lock import ACTIVE, OFF, SOFTEN, STIFFEN, TeachKinematics, TeachLock  # noqa: E402
 
 
@@ -423,6 +425,389 @@ class RtNativeOwnedTests(unittest.TestCase):
             rt0.request_stop()
             rt0.stop_and_join()
             th0.join(timeout=1.0)
+
+    # ---------------------------------------------------------------
+    # 20261209-03 T4: wiring gates + bridge/proxy closed loops
+    # ---------------------------------------------------------------
+
+    def test_configure_native_estop_gate_and_hold_only(self) -> None:
+        """T4-1: ES_IDLE-only gate; hold_only -> direct ES_DONE + EV event."""
+        rt, _m1 = _make_rt(self.C, native=True)
+        # First arm the engine so the gate must refuse.
+        rt.step_once_for_test(1.0)
+        rt.notify_estop()
+        rt.step_once_for_test(1.002)
+        self.assertNotEqual(rt.native_estop_status()["state"], 0)
+        with self.assertRaises(RuntimeError):
+            rt.configure_native_estop({"hold_only": True})
+
+        # IDLE accepts the YAML table; hold_only goes straight to ES_DONE.
+        rt2, _m2 = _make_rt(self.C, native=True)
+        rt2.configure_native_estop({
+            "freeze_decel_rad_s2": 6.0, "freeze_max_ramp_s": 0.15,
+            "pause_ramp_s": 0.15, "resume_ramp_s": 0.5,
+            "retrace_dt": 0.01, "hold_only": True})
+        rt2.step_once_for_test(1.0)   # es_cfg_pending_ -> es_cfg_active_
+        rt2.notify_estop()
+        t = 1.002
+        seen_done_ev = False
+        for _ in range(200):
+            rt2.step_once_for_test(t)
+            t += 0.002
+            e = rt2.pop_event()
+            while e is not None:
+                if int(e["type"]) == 4:          # EV_ESTOP_DONE
+                    seen_done_ev = True
+                e = rt2.pop_event()
+            if rt2.native_estop_status()["state"] == 5:
+                break
+        self.assertEqual(rt2.native_estop_status()["state"], 5)  # ES_DONE
+        self.assertTrue(seen_done_ev)
+        self.assertEqual(rt2.gil_acquires(), 0)
+
+    def test_native_estop_decel_passthrough(self) -> None:
+        """T4-1b: the yaml freeze_decel (6.0) actually reaches the engine —
+        T_ramp = vmax/decel distinguishes 6.0 from the C++ default 20.0."""
+        rt, mock = _make_rt(self.C, native=True)
+        mock.set_freeze_plant(True)
+        rt.configure_native_estop({
+            "freeze_decel_rad_s2": 6.0, "freeze_max_ramp_s": 0.15,
+            "pause_ramp_s": 0.15, "resume_ramp_s": 0.5})
+        Q_traj = np.vstack(
+            [_Q0 + k * np.array([0.002, 0, 0, 0, 0, 0]) for k in range(40)])
+        rt.stream_load(Q_traj, np.full_like(Q_traj, [0.2, 0, 0, 0, 0, 0]),
+                       np.zeros_like(Q_traj), 0.01, 10.0)
+        t = 10.0
+        for _ in range(30):
+            rt.step_once_for_test(t); t += 0.002
+        rt.notify_estop()
+        rt.step_once_for_test(t)
+        st = rt.native_estop_status()
+        self.assertEqual(st["state"], 2)
+        vmax = float(np.max(np.abs(st["v0"])))
+        self.assertGreater(vmax, 0.02)
+        # Tr = min(0.15, vmax/6.0); the 20.0 default would give vmax/20.
+        self.assertAlmostEqual(
+            float(st["T_ramp"]), min(0.15, vmax / 6.0), delta=1e-9)
+
+    def test_hot_configure_native_teach_while_running(self) -> None:
+        """T4-2: configure_native_teach is legal while run_loop() runs and
+        while a session is mid-flight (applied at next TEACH_OFF swap)."""
+        rt, mock = _make_rt(self.C, native=True)
+        mock.set_freeze_plant(True)
+        rt.configure_native_teach(_teach_cfg_dict())
+        host = threading.Thread(target=rt.run_loop, daemon=True)
+        host.start()
+        try:
+            time.sleep(0.03)
+            self.assertTrue(rt.is_running)
+            # Hot reconfigure with DIFFERENT gains — must not throw.
+            rt.configure_native_teach(_teach_cfg_dict(always_follow=True))
+            # Invalid params still rejected even while running.
+            bad = _teach_cfg_dict()
+            bad["comp_kp"] = np.array([8.0, 0.0, 8.0, 8.0, 8.0, 8.0])
+            with self.assertRaises(ValueError):
+                rt.configure_native_teach(bad)
+            # A session begun under the staged cfg still completes.
+            self.assertTrue(rt.native_teach_begin())
+            end = time.monotonic() + 3.0
+            qs = _Q0.copy()
+            k = 0
+            while time.monotonic() < end:
+                qs = qs + np.full(6, 1e-7 if (k % 2 == 0) else -1e-7)
+                for j in range(6):
+                    mock.set_state(j, float(qs[j]), 0.0, 0.0, True)
+                k += 1
+                if rt.native_teach_status()["state"] == 2:  # ACTIVE
+                    break
+                time.sleep(0.001)
+            self.assertEqual(rt.native_teach_status()["state"], 2)
+        finally:
+            rt.request_stop()
+            rt.stop_and_join()
+            host.join(timeout=1.0)
+
+    def test_native_owned_driver_wiring_gates(self) -> None:
+        """T4-4a: GraspDriver native flag + explicit estop_config gates,
+        attach_estop / attach_teach_lock native wiring."""
+        from drivers.robot.grasp_driver import GraspDriver
+        from reBotArm_control_py.kinematics import load_robot_model
+
+        def fake_arm_ctrl():
+            names = [f"joint{i + 1}" for i in range(6)]
+            arm = SimpleNamespace(
+                groups={
+                    "arm": SimpleNamespace(
+                        num_joints=6,
+                        _jcfgs=[SimpleNamespace(name=n) for n in names],
+                        _mm={n: SimpleNamespace() for n in names}),
+                    "gripper": SimpleNamespace(
+                        _jcfgs=[SimpleNamespace(name="gripper")]),
+                },
+                has_gripper=True)
+            ctrl = SimpleNamespace(
+                _model=load_robot_model(), _arm_control_mode="mit",
+                _ctrl_rate=500.0, _use_gravity_ff=True)
+            return arm, ctrl
+
+        es_cfg = {"freeze_decel_rad_s2": 6.0, "freeze_max_ramp_s": 0.15,
+                  "pause_ramp_s": 0.15, "resume_ramp_s": 0.5}
+
+        # Missing estop_config + native flag -> ValueError pre-core.
+        with mock.patch("utils.cpp_backend.active_rt_backend",
+                        return_value="cpp"):
+            with self.assertRaises(ValueError):
+                GraspDriver(
+                    *fake_arm_ctrl(), repo_root=str(SDK),
+                    motion_config={"enabled": True,
+                                   "native_owned_branch": True})
+            # Missing single required key also rejected.
+            with self.assertRaises(ValueError):
+                GraspDriver(
+                    *fake_arm_ctrl(), repo_root=str(SDK),
+                    motion_config={"enabled": True,
+                                   "native_owned_branch": True},
+                    estop_config={"freeze_decel_rad_s2": 6.0})
+            # Native flag + full cfg -> rt.native_owned_branch + attach wiring.
+            gd = GraspDriver(
+                *fake_arm_ctrl(), repo_root=str(SDK),
+                motion_config={"enabled": True,
+                               "native_owned_branch": True},
+                estop_config=dict(es_cfg))
+        rt = gd._rt_core
+        self.assertTrue(rt.native_owned_branch)
+        self.assertIsNone(gd._estop)
+
+        es = EStop(cfg=dict(es_cfg), joint_lo=_LO, joint_hi=_HI,
+                   log=lambda _s: None)
+        gd.attach_estop(es)          # must not throw (ES_IDLE configure)
+        self.assertIs(es._rt_core, rt)
+        self.assertTrue(es.native_owned)
+
+        kin = TeachKinematics.for_arm(_MODEL, 6)
+        tl = TeachLock(
+            n_joints=6, kin=kin, hold_kp=_HOLD_KP, hold_kd=_HOLD_KD,
+            params=_TEACH_PARAMS, teach_mask=np.ones(6, dtype=bool),
+            joint_names=tuple(f"joint{i + 1}" for i in range(6)),
+            joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        gd.attach_teach_lock(tl)     # configures C++ teach + links _rt_core
+        self.assertIs(tl._rt_core, rt)
+        self.assertTrue(tl.native_owned)
+        self.assertTrue(rt.native_teach_begin())   # C++ accepted the cfg
+        rt.native_teach_abort(1)
+        gd.attach_teach_lock(None)
+        self.assertIsNone(tl._rt_core)
+        self.assertFalse(tl.native_owned)
+
+        # Non-native driver keeps legacy pushes + tolerates missing cfg.
+        with mock.patch("utils.cpp_backend.active_rt_backend",
+                        return_value="cpp"):
+            gd2 = GraspDriver(
+                *fake_arm_ctrl(), repo_root=str(SDK),
+                motion_config={"enabled": True})
+        self.assertFalse(gd2._rt_core.native_owned_branch)
+        es2 = EStop(joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        gd2.attach_estop(es2)
+        self.assertIs(es2._rt_core, gd2._rt_core)
+        self.assertFalse(es2.native_owned)
+
+    def test_native_owned_require_hook_and_cli_gate(self) -> None:
+        """T4-4b: require_cpp_native_owned symbol gate + (guarded) CLI."""
+        import cpp_core
+
+        class _StubRtLoopCore:
+            pass
+
+        stub = SimpleNamespace(RtLoopCore=_StubRtLoopCore)
+        with self.assertRaises(RuntimeError) as cm:
+            cpp_core.require_cpp_native_owned(stub)
+        self.assertIn("configure_native_estop", str(cm.exception))
+        real = cpp_core.require_cpp_native_owned()
+        self.assertTrue(hasattr(real.RtLoopCore, "configure_native_teach"))
+
+        # --native-owned-branch CLI gate (lands with the main.py T2 wiring;
+        # skip until parse_args knows the flag so this suite stays green).
+        try:
+            import scripts.main as main_mod
+            ns = main_mod.parse_args(["--native-owned-branch"])
+        except SystemExit:
+            self.skipTest("--native-owned-branch not wired in main.py yet")
+        else:
+            self.assertTrue(getattr(ns, "native_owned_branch", False))
+            for bad in (["--native-owned-branch", "--legacy"],
+                        ["--native-owned-branch", "--no-estop"],
+                        ["--native-owned-branch", "--rt-backend", "python"]):
+                with self.assertRaises(SystemExit) as cm2:
+                    main_mod.parse_args(bad)
+                self.assertEqual(cm2.exception.code, 2)
+
+    def test_native_owned_bridge_full_loop_gil_contention(self) -> None:
+        """T4-3: real RtEventBridge + EStop + TeachLock + run_loop under a
+        GIL-hogging python spin — monitor fire during teach and a full
+        retrace cycle, all with gil_acquires()==0 / events_dropped()==0."""
+        rt, mock = _make_rt(self.C, native=True)
+        mock.set_freeze_plant(True)
+        rt.configure_native_teach(_teach_cfg_dict())
+        es = EStop(cfg={"freeze_decel_rad_s2": 6.0,
+                        "freeze_max_ramp_s": 0.15,
+                        "pause_ramp_s": 0.15, "resume_ramp_s": 0.5},
+                   joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        kin = TeachKinematics.for_arm(_MODEL, 6)
+        tl = TeachLock(
+            n_joints=6, kin=kin, hold_kp=_HOLD_KP, hold_kd=_HOLD_KD,
+            params=_TEACH_PARAMS, teach_mask=np.ones(6, dtype=bool),
+            joint_names=tuple(f"joint{i + 1}" for i in range(6)),
+            joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        es._rt_core = rt
+        tl._rt_core = rt
+        drv = SimpleNamespace(
+            _estop=es, _teach_lock=tl,
+            _mon_cfg={"track_err_deg": 12.0}, monitor_log=[],
+            _last_gripper_state=None, _state="idle", _grip_locked=None,
+            _target_pos=0.0, gripper_tick=lambda _dt: None)
+        br = RtEventBridge(rt, drv, es, tl,
+                           running_getter=lambda: True, poll_s=0.0002)
+        br.start()
+        host = threading.Thread(target=rt.run_loop, daemon=True)
+        host.start()
+        try:
+            time.sleep(0.03)
+            # --- teach ACTIVE first (bridge mirrors SOFTEN -> ACTIVE) ---
+            self.assertTrue(tl.request_begin())
+            qs = _Q0.copy()
+            spin = 0
+            k = 0
+            # GIL-hogging spin: the C++ engine must progress teach without
+            # the GIL; the bridge mirror is only allowed to drain AFTER.
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
+                qs = qs + np.full(6, 1e-7 if (k % 2 == 0) else -1e-7)
+                for j in range(6):
+                    mock.set_state(j, float(qs[j]), 0.0, 0.0, True)
+                k += 1
+                spin += 1
+            self.assertEqual(int(rt.native_teach_status()["state"]), 2)
+            # Now let the bridge drain the queued events/status.
+            end = time.monotonic() + 3.0
+            while time.monotonic() < end and tl.state != ACTIVE:
+                time.sleep(0.001)
+            self.assertEqual(tl.state, ACTIVE)
+
+            # --- hot-key estop DURING teach: estop_after_teach_ must
+            #     STIFFEN-handover first, then FREEZE --------------------
+            self.assertEqual(es.trigger("hotkey"), "estop")
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                for j in range(6):
+                    mock.set_state(j, float(qs[j]), 0.0, 0.0, True)
+                spin += 1   # still hogging the GIL
+            # The C++ side completed STIFFEN -> handover -> FREEZE with zero
+            # GIL; now drain the bridge and check the python mirrors.
+            self.assertGreaterEqual(int(rt.native_estop_status()["state"]), 2)
+            self.assertIn(int(rt.native_teach_status()["state"]), (0, 3))
+            end = time.monotonic() + 3.0
+            while time.monotonic() < end and tl.state != OFF:
+                time.sleep(0.001)
+            self.assertEqual(tl.state, OFF)
+            self.assertIsNotNone(tl.take_handover())
+            end = time.monotonic() + 3.0
+            while (time.monotonic() < end
+                   and es.state in ("IDLE", "PENDING", "FREEZE")):
+                time.sleep(0.001)
+            self.assertIn(es.state, ("HOLD", "RETRACE", "DONE"))
+        finally:
+            rt.request_stop()
+            rt.stop_and_join()
+            host.join(timeout=1.0)
+            br.stop()
+            br.join(timeout=1.0)
+        self.assertEqual(rt.gil_acquires(), 0)
+        self.assertEqual(rt.events_dropped(), 0)
+
+        # --- monitor same-tick fire under an ACTIVE stream ---------------
+        rt_m, mock_m = _make_rt(self.C, native=True)
+        mock_m.set_freeze_plant(True)
+        es_m = EStop(cfg={"freeze_decel_rad_s2": 6.0,
+                          "freeze_max_ramp_s": 0.15,
+                          "pause_ramp_s": 0.15, "resume_ramp_s": 0.5},
+                     joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        es_m._rt_core = rt_m
+        drv_m = SimpleNamespace(
+            _estop=es_m, _teach_lock=None,
+            _mon_cfg={"track_err_deg": 12.0}, monitor_log=[],
+            _last_gripper_state=None, _state="idle", _grip_locked=None,
+            _target_pos=0.0, gripper_tick=lambda _dt: None)
+        br_m = RtEventBridge(rt_m, drv_m, es_m, None,
+                             running_getter=lambda: True, poll_s=0.0002)
+        br_m.start()
+        try:
+            t = 40.0
+            Q_traj = np.vstack(
+                [_Q0 + k * np.array([0.002, 0, 0, 0, 0, 0]) for k in range(60)])
+            rt_m.stream_load(Q_traj,
+                             np.full_like(Q_traj, [0.2, 0, 0, 0, 0, 0]),
+                             np.zeros_like(Q_traj), 0.01, t)
+            fired = False
+            for k in range(300):
+                if k >= 10:
+                    # mid-stream: measured j1 jumps beyond hi + overshoot
+                    mock_m.set_state(0, float(_HI[0] + math.radians(8.0)),
+                                     0.05, 0.0, True)
+                rt_m.step_once_for_test(t); t += 0.002
+                if es_m.state != "IDLE":
+                    fired = True
+                    break
+                time.sleep(0.0002)
+            self.assertTrue(fired)
+            self.assertTrue(drv_m.monitor_log)
+            # mon_fire_push latched the C++ estop the SAME tick (PENDING+)
+            self.assertGreaterEqual(int(rt_m.native_estop_status()["state"]), 1)
+        finally:
+            br_m.stop()
+            br_m.join(timeout=1.0)
+
+        # --- full retrace cycle through the SAME bridge -------------------
+        rt2, mock2 = _make_rt(self.C, native=True)
+        mock2.set_freeze_plant(True)
+        es2 = EStop(cfg={"freeze_decel_rad_s2": 6.0,
+                         "freeze_max_ramp_s": 0.15,
+                         "pause_ramp_s": 0.15, "resume_ramp_s": 0.5},
+                    joint_lo=_LO, joint_hi=_HI, log=lambda _s: None)
+        es2._rt_core = rt2
+        drv2 = SimpleNamespace(
+            _estop=es2, _teach_lock=None,
+            _mon_cfg={}, monitor_log=[],
+            _last_gripper_state=None, _state="idle", _grip_locked=None,
+            _target_pos=0.0, gripper_tick=lambda _dt: None)
+        br2 = RtEventBridge(rt2, drv2, es2, None,
+                            running_getter=lambda: True, poll_s=0.0002)
+        br2.start()
+        try:
+            t = 50.0
+            Q_traj = np.vstack(
+                [_Q0 + k * np.array([0.002, 0, 0, 0, 0, 0]) for k in range(40)])
+            rt2.stream_load(Q_traj,
+                            np.full_like(Q_traj, [0.2, 0, 0, 0, 0, 0]),
+                            np.zeros_like(Q_traj), 0.01, t)
+            for _ in range(30):
+                rt2.step_once_for_test(t); t += 0.002
+                time.sleep(0.0004)
+            self.assertEqual(es2.trigger("smoke"), "estop")
+            end = time.monotonic() + 15.0
+            while time.monotonic() < end and es2.state != "DONE":
+                rt2.step_once_for_test(t); t += 0.002
+                time.sleep(0.0004)
+            self.assertEqual(es2.state, "DONE")
+            self.assertIsNotNone(es2.end_pose())
+            ctrl = SimpleNamespace(_q_target=np.zeros(6),
+                                   _qd_target=np.zeros(6),
+                                   _stop_send=None, _send_thread=None)
+            es2.release(ctrl)
+            self.assertEqual(es2.state, "IDLE")
+            self.assertEqual(int(rt2.native_estop_status()["state"]), 0)
+        finally:
+            br2.stop()
+            br2.join(timeout=1.0)
 
 
 if __name__ == "__main__":

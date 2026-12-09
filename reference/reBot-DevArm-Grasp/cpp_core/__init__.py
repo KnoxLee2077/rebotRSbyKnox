@@ -152,6 +152,44 @@ def require_cpp_geometry_3d(mod: Optional[Any] = None) -> Any:
     return mod
 
 
+# Task book 20261209-03 T2: the complete RtLoopCore N3 surface the
+# zero-GIL native-owned branch (estop + monitor + teach_lock) needs.
+# Checked attribute-by-attribute on the RtLoopCore CLASS — any missing
+# symbol is a startup exit(2), never a silent partial backend.
+_NATIVE_OWNED_RT_METHODS = (
+    "configure_native_estop", "load_estop_retrace", "set_estop_paused",
+    "force_finish_estop", "release_native_estop", "forget_native_velocity",
+    "native_estop_status", "configure_native_teach", "native_teach_begin",
+    "native_teach_stiffen", "native_teach_finish", "native_teach_abort",
+    "native_teach_status", "gil_acquires")
+
+
+def require_cpp_native_owned(mod: Optional[Any] = None) -> Any:
+    """Validated ``_rebot_cpp_core`` module whose RtLoopCore exposes the
+    complete N3 native-owned API (task book 20261209-03 T2).
+
+    Fail-closed: raises RuntimeError listing the missing symbols when the
+    extension is not compiled or incomplete. Callers mock this hook in
+    tests.
+    """
+    if mod is None:
+        try:
+            mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        except Exception as exc:
+            raise RuntimeError(
+                f"cpp native-owned backend unavailable: {exc!r} "
+                "(build cpp_core first; NO silent fallback)"
+            ) from exc
+    core_cls = getattr(mod, "RtLoopCore", None)
+    missing = [n for n in _NATIVE_OWNED_RT_METHODS
+               if core_cls is None or not hasattr(core_cls, n)]
+    if missing:
+        raise RuntimeError(
+            f"cpp_core._rebot_cpp_core missing native-owned RtLoopCore "
+            f"methods: {missing}")
+    return mod
+
+
 def planner_has(attr: str) -> bool:
     """True iff IkPlannerCore in the compiled extension exposes ``attr``."""
     try:

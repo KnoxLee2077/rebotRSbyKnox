@@ -797,6 +797,8 @@ RtLoopCore::RtLoopCore(const std::string& urdf_path,
   tl_q_taught_ = Eigen::VectorXd::Zero(n);
   tl_q_stiff_ = Eigen::VectorXd::Zero(n);
   tl_last_cmd_ = Eigen::VectorXd::Zero(n);
+  es_cfg_active_ = cfg_.estop;
+  es_cfg_pending_ = cfg_.estop;
 }
 
 RtLoopCore::~RtLoopCore() {
@@ -1016,6 +1018,12 @@ void RtLoopCore::mon_fire_push(int joint, double viol_deg, double meas_deg,
   e.v[3] = err_deg;
   e.v[4] = double(kind);
   events_.push(e);
+  // Same-tick native e-stop: latch + freeze begin this tick instead of
+  // waiting for the python bridge to pop EV_MONITOR_FIRE and call
+  // es.trigger() -> rt.notify_estop() (20261209-03 T1). The event is still
+  // pushed so the bridge logs/plans the recovery; the second notify_estop
+  // the bridge issues is idempotent (latched/fade already set).
+  if (cfg_.native_owned_branch) notify_estop();
 }
 
 void RtLoopCore::record_q_meas(double now, const double q_meas[6],
@@ -1497,6 +1505,8 @@ void RtLoopCore::tick(double now) {
   };
 
   if (cfg_.native_owned_branch) {
+    tl_maybe_swap_cfg();
+    es_maybe_swap_cfg();
     if (es_ring_reset_req_.exchange(false)) {
       es_ring_head_ = 0;
       es_ring_count_ = 0;
@@ -1687,7 +1697,15 @@ void RtLoopCore::run_loop() {
   running_.store(false);
 }
 
-MockMotorAbi::~MockMotorAbi() = default;
+MockMotorAbi::~MockMotorAbi() {
+  // Deregister every handle this mock published: the sink-side lambdas
+  // look handles up in g_mock_reg — a stale entry would hand a dangling
+  // MockMotorAbi* to any core that outlives the mock (20261209-03 T1).
+  std::lock_guard<std::mutex> g(g_mock_reg_mu);
+  auto* m = g_mock_reg();
+  for (auto& mot : motors_) m->erase(&mot);
+  m->erase(&ctrl_token_);
+}
 
 bool RtLoopCore::stop_and_join() {
   stop_.store(true);
@@ -1788,7 +1806,7 @@ double RtLoopCore::estop_progress() const {
   const int idx = es_retrace_idx_.load(std::memory_order_acquire);
   if (idx < 0 || es_retrace_bufs_[idx].rows() < 2) return 0.0;
   const double dur =
-      double(es_retrace_bufs_[idx].rows() - 1) * cfg_.estop.retrace_dt;
+      double(es_retrace_bufs_[idx].rows() - 1) * es_cfg_active_.retrace_dt;
   return std::min(1.0, es_ts_ / std::max(dur, 1e-9));
 }
 
@@ -1846,8 +1864,9 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
     const double Tr =
         (vmax < 0.02)
             ? 0.0
-            : std::min(cfg_.estop.freeze_max_ramp_s,
-                       vmax / std::max(cfg_.estop.freeze_decel_rad_s2, 1e-6));
+            : std::min(es_cfg_active_.freeze_max_ramp_s,
+                       vmax / std::max(es_cfg_active_.freeze_decel_rad_s2,
+                                       1e-6));
     es_q0_ = q0;
     es_v0_ = v0;
     es_T_ramp_ = Tr;
@@ -1890,7 +1909,18 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
     }
   } else if (st == ES_HOLD) {
     q = es_q_hold_;
-    if (es_plan_ready_.load(std::memory_order_acquire)) {
+    if (es_cfg_active_.hold_only) {
+      // recovery_mode="hold_only": never wait for a retrace plan — finish
+      // the e-stop holding the freeze pose (release_native_estop exits).
+      es_q_end_ = es_q_hold_;
+      st = ES_DONE;
+      es_state_.store(ES_DONE);
+      RtEvent ev{};
+      ev.type = EV_ESTOP_DONE;
+      ev.t = now;
+      for (int i = 0; i < n; ++i) ev.v[i] = es_q_end_[i];
+      events_.push(ev);
+    } else if (es_plan_ready_.load(std::memory_order_acquire)) {
       if (!es_plan_ok_.load()) {
         es_state_.store(ES_FAILED);
         es_q_end_ = es_q_hold_;
@@ -1909,10 +1939,11 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
     es_last_tick_ = now;
     if (es_paused_.load()) {
       es_scale_ = std::max(
-          0.0, es_scale_ - dt_step / std::max(cfg_.estop.pause_ramp_s, 1e-6));
+          0.0, es_scale_ - dt_step / std::max(es_cfg_active_.pause_ramp_s, 1e-6));
     } else {
       es_scale_ = std::min(
-          1.0, es_scale_ + dt_step / std::max(cfg_.estop.resume_ramp_s, 1e-6));
+          1.0,
+          es_scale_ + dt_step / std::max(es_cfg_active_.resume_ramp_s, 1e-6));
     }
     es_ts_ += dt_step * es_scale_;
     const int ridx = es_retrace_idx_.load(std::memory_order_acquire);
@@ -1922,7 +1953,7 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
       es_state_.store(ES_DONE);
     } else {
       const Eigen::MatrixXd& Q = es_retrace_bufs_[ridx];
-      const double x = es_ts_ / cfg_.estop.retrace_dt;
+      const double x = es_ts_ / es_cfg_active_.retrace_dt;
       const Eigen::Index i = static_cast<Eigen::Index>(x);
       if (i >= Q.rows() - 1) {
         q = Q.row(Q.rows() - 1).transpose();
@@ -1936,7 +1967,8 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
       } else {
         const double f = x - double(i);
         q = Q.row(i).transpose() + f * (Q.row(i + 1) - Q.row(i)).transpose();
-        qd = ((Q.row(i + 1) - Q.row(i)).transpose() / cfg_.estop.retrace_dt) *
+        qd = ((Q.row(i + 1) - Q.row(i)).transpose() /
+              es_cfg_active_.retrace_dt) *
              es_scale_;
         have_qd = true;
       }
@@ -2031,11 +2063,59 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
   }
 }
 
-void RtLoopCore::configure_native_teach(const RtTeachConfig& cfg) {
-  if (running_.load() || teach_state_.load() != TEACH_OFF) {
+void RtLoopCore::tl_maybe_swap_cfg() {
+  // RT thread only: stage tl_cfg_pending_ -> tl_active_cfg_ while TEACH_OFF.
+  if (teach_state_.load(std::memory_order_acquire) != TEACH_OFF) return;
+  const uint64_t s0 = tl_cfg_seq_.load(std::memory_order_acquire);
+  if (s0 == tl_cfg_applied_seq_ || (s0 & 1)) return;  // none / write in progress
+  tl_active_cfg_ = tl_cfg_pending_;
+  if (tl_cfg_seq_.load(std::memory_order_acquire) != s0) return;  // torn
+  tl_cfg_applied_seq_ = s0;
+}
+
+void RtLoopCore::es_maybe_swap_cfg() {
+  const uint64_t s0 = es_cfg_seq_.load(std::memory_order_acquire);
+  if (s0 == es_cfg_applied_seq_ || (s0 & 1)) return;
+  es_cfg_active_ = es_cfg_pending_;
+  if (es_cfg_seq_.load(std::memory_order_acquire) != s0) return;  // torn
+  es_cfg_applied_seq_ = s0;
+}
+
+void RtLoopCore::configure_native_estop(
+    const RtLoopConfig::RtEstopConfig& cfg) {
+  // ES_IDLE-only (20261209-03 T1): retuning mid-freeze/retrace would corrupt
+  // es_T_ramp_/es_ts_ bookkeeping; stage updates between e-stops instead.
+  if (es_state_.load(std::memory_order_acquire) != ES_IDLE) {
     throw std::logic_error(
-        "configure_native_teach: disallowed while running or active");
+        "configure_native_estop: only allowed while estop engine is ES_IDLE");
   }
+  if (!std::isfinite(cfg.freeze_decel_rad_s2) || cfg.freeze_decel_rad_s2 <= 0.0 ||
+      !std::isfinite(cfg.freeze_max_ramp_s) || cfg.freeze_max_ramp_s < 0.0 ||
+      !std::isfinite(cfg.pause_ramp_s) || cfg.pause_ramp_s <= 0.0 ||
+      !std::isfinite(cfg.resume_ramp_s) || cfg.resume_ramp_s <= 0.0 ||
+      !std::isfinite(cfg.retrace_dt) || cfg.retrace_dt <= 0.0) {
+    throw std::invalid_argument(
+        "configure_native_estop: non-finite or non-positive ramp params");
+  }
+  es_cfg_seq_.fetch_add(1, std::memory_order_relaxed);  // odd: write in progress
+  es_cfg_pending_ = cfg;
+  es_cfg_seq_.fetch_add(1, std::memory_order_release);  // even: committed
+}
+
+RtLoopConfig::RtEstopConfig RtLoopCore::native_estop_config() const {
+  for (;;) {
+    const uint64_t s0 = es_cfg_seq_.load(std::memory_order_acquire);
+    if (s0 & 1) continue;  // writer mid-update (cannot happen under the GIL)
+    const RtLoopConfig::RtEstopConfig c = es_cfg_pending_;
+    if (es_cfg_seq_.load(std::memory_order_acquire) == s0) return c;
+  }
+}
+
+void RtLoopCore::configure_native_teach(const RtTeachConfig& cfg) {
+  // 20261209-03 T1: allowed while the loop is running. The cfg is staged in
+  // tl_cfg_pending_ under the tl_cfg_seq_ seqlock; the RT thread swaps it
+  // into tl_active_cfg_ at the next TEACH_OFF boundary (mid-session edits
+  // therefore apply to the NEXT session, never torn into a live one).
   const int n = cfg_.n;
   if (cfg.n != n || cfg.hold_kp.size() != n || cfg.hold_kd.size() != n ||
       cfg.comp_kp.size() != n || cfg.comp_kd.size() != n ||
@@ -2068,14 +2148,18 @@ void RtLoopCore::configure_native_teach(const RtTeachConfig& cfg) {
       }
     }
   }
-  tl_cfg_ = cfg;
-  if (tl_cfg_.joint_lo.size() == 0) tl_cfg_.joint_lo = cfg_.lo;
-  if (tl_cfg_.joint_hi.size() == 0) tl_cfg_.joint_hi = cfg_.hi;
-  tl_configured_ = true;
+  RtTeachConfig nc = cfg;
+  if (nc.joint_lo.size() == 0) nc.joint_lo = cfg_.lo;
+  if (nc.joint_hi.size() == 0) nc.joint_hi = cfg_.hi;
+  tl_cfg_seq_.fetch_add(1, std::memory_order_relaxed);  // odd
+  tl_cfg_pending_ = nc;
+  tl_cfg_seq_.fetch_add(1, std::memory_order_release);  // even: committed
+  tl_configured_.store(true, std::memory_order_release);
 }
 
 bool RtLoopCore::native_teach_begin() {
-  if (!tl_configured_ || teach_state_.load() != TEACH_OFF) return false;
+  if (!tl_configured_.load(std::memory_order_acquire) ||
+      teach_state_.load() != TEACH_OFF) return false;
   tl_pend_begin_.store(true);
   return true;
 }
@@ -2113,7 +2197,8 @@ std::optional<Eigen::VectorXd> RtLoopCore::teach_q_stiff() const {
 
 void RtLoopCore::tick_native_teach(double now) {
   const int n = cfg_.n;
-  if (!tl_configured_) {
+  if (!tl_configured_.load(std::memory_order_acquire) ||
+      tl_active_cfg_.hold_kp.size() != n) {
     tl_pend_begin_.store(false);
     teach_state_.store(TEACH_OFF);
     teach_active_.store(false);
@@ -2194,9 +2279,9 @@ void RtLoopCore::tick_native_teach(double now) {
       if (spd > kMeasSpeedMaxRadS) fault_code = 7;
     }
   }
-  if (fault_code == 0 && tl_cfg_.deep_check_period_ticks > 0 &&
-      (tl_tick_index_ % tl_cfg_.deep_check_period_ticks) == 0) {
-    const int j = (tl_tick_index_ / tl_cfg_.deep_check_period_ticks) % n;
+  if (fault_code == 0 && tl_active_cfg_.deep_check_period_ticks > 0 &&
+      (tl_tick_index_ % tl_active_cfg_.deep_check_period_ticks) == 0) {
+    const int j = (tl_tick_index_ / tl_active_cfg_.deep_check_period_ticks) % n;
     float sdo_v = 0.0f;
     if (!sink_ || !sink_->sdo_pos_f32(j, sdo_v) || !std::isfinite(sdo_v) ||
         std::abs(double(sdo_v) - q_meas_vec[j]) > kDeepCheckTolRad) {
@@ -2215,9 +2300,9 @@ void RtLoopCore::tick_native_teach(double now) {
     } else {
       tl_q_freeze_ = tl_q_hold_;
     }
-    if (tl_cfg_.always_follow) {
+    if (tl_active_cfg_.always_follow) {
       tl_q_freeze_[0] = std::clamp(
-          tl_q_freeze_[0], tl_cfg_.joint_lo[0], tl_cfg_.joint_hi[0]);
+          tl_q_freeze_[0], tl_active_cfg_.joint_lo[0], tl_active_cfg_.joint_hi[0]);
     }
     tl_kp_trig_ = tl_kp_now_;
     tl_kd_trig_ = tl_kd_now_;
@@ -2257,18 +2342,18 @@ void RtLoopCore::tick_native_teach(double now) {
       tl_q_hold_ = q_meas_vec;
       tl_masked_hold_ = q_meas_vec;
       tl_q_freeze_ = q_meas_vec;
-      tl_kp_now_ = tl_cfg_.hold_kp;
-      tl_kd_now_ = tl_cfg_.hold_kd;
-      tl_kp_trig_ = tl_cfg_.hold_kp;
-      tl_kd_trig_ = tl_cfg_.hold_kd;
+      tl_kp_now_ = tl_active_cfg_.hold_kp;
+      tl_kd_now_ = tl_active_cfg_.hold_kd;
+      tl_kp_trig_ = tl_active_cfg_.hold_kp;
+      tl_kd_trig_ = tl_active_cfg_.hold_kd;
       tl_integral_ = Eigen::VectorXd::Zero(n);
       tl_integral_freeze_ = Eigen::VectorXd::Zero(n);
       tl_q_target_ = q_meas_vec;
-      if (tl_cfg_.always_follow) {
+      if (tl_active_cfg_.always_follow) {
         tl_q_target_[0] = std::clamp(
-            tl_q_target_[0], tl_cfg_.joint_lo[0], tl_cfg_.joint_hi[0]);
+            tl_q_target_[0], tl_active_cfg_.joint_lo[0], tl_active_cfg_.joint_hi[0]);
       }
-      tl_following_.store(tl_cfg_.always_follow);
+      tl_following_.store(tl_active_cfg_.always_follow);
       tl_quiet_since_ = -1.0;
       tl_has_q_prev_ = false;
       tl_sample_t_prev_ = -1.0;
@@ -2312,8 +2397,8 @@ void RtLoopCore::tick_native_teach(double now) {
 
   const int st = teach_state_.load();
   Eigen::VectorXd q_cmd = Eigen::VectorXd::Zero(n);
-  Eigen::VectorXd kp_cmd = tl_cfg_.hold_kp;
-  Eigen::VectorXd kd_cmd = tl_cfg_.hold_kd;
+  Eigen::VectorXd kp_cmd = tl_active_cfg_.hold_kp;
+  Eigen::VectorXd kd_cmd = tl_active_cfg_.hold_kd;
   Eigen::VectorXd tau_cmd = Eigen::VectorXd::Zero(n);
   bool send_frame = true;
 
@@ -2321,13 +2406,13 @@ void RtLoopCore::tick_native_teach(double now) {
     send_frame = false;
     q_cmd = tl_has_last_valid_ ? tl_last_valid_q_ : tl_q_freeze_;
   } else if (st == TEACH_STIFFEN) {
-    const double blend = smoothstep(now - tl_t_stiffen_, tl_cfg_.transition_duration);
-    kp_cmd = tl_kp_trig_ + blend * (tl_cfg_.hold_kp - tl_kp_trig_);
-    kd_cmd = tl_kd_trig_ + blend * (tl_cfg_.hold_kd - tl_kd_trig_);
+    const double blend = smoothstep(now - tl_t_stiffen_, tl_active_cfg_.transition_duration);
+    kp_cmd = tl_kp_trig_ + blend * (tl_active_cfg_.hold_kp - tl_kp_trig_);
+    kd_cmd = tl_kd_trig_ + blend * (tl_active_cfg_.hold_kd - tl_kd_trig_);
     const Eigen::VectorXd& q_tau = (fault_code == 0) ? q_meas_vec : tl_q_freeze_;
     const Eigen::VectorXd g_raw = planner_.gravity(q_tau);
     tau_cmd = g_raw.array() *
-              (1.0 + (1.0 - blend) * (tl_cfg_.tau_scale.array() - 1.0));
+              (1.0 + (1.0 - blend) * (tl_active_cfg_.tau_scale.array() - 1.0));
     tau_cmd += tl_integral_freeze_ * (1.0 - blend);
     q_cmd = tl_q_freeze_;
     if (blend >= 1.0) {
@@ -2364,23 +2449,23 @@ void RtLoopCore::tick_native_teach(double now) {
       const Eigen::VectorXd q_prev = tl_q_prev_;
       tl_q_prev_ = q_meas_vec;
       tl_sample_t_prev_ = now;
-      if (sample_dt <= 0.0 || sample_dt > tl_cfg_.max_valid_sample_dt) {
+      if (sample_dt <= 0.0 || sample_dt > tl_active_cfg_.max_valid_sample_dt) {
         tl_qd_filt_.setZero();
         sample_dt = cfg_.dt;
       } else {
         const Eigen::VectorXd qd_raw = (q_meas_vec - q_prev) / sample_dt;
         const double alpha =
-            1.0 - std::exp(-sample_dt / std::max(tl_cfg_.vel_filter_tau, 1e-6));
+            1.0 - std::exp(-sample_dt / std::max(tl_active_cfg_.vel_filter_tau, 1e-6));
         tl_qd_filt_ += alpha * (qd_raw - tl_qd_filt_);
       }
     }
 
     auto check_active_guardrails = [&]() -> int {
       const double vmax = tl_qd_filt_.cwiseAbs().maxCoeff();
-      if (vmax > tl_cfg_.overspeed_rad_s) {
+      if (vmax > tl_active_cfg_.overspeed_rad_s) {
         if (tl_overspeed_since_ < 0.0) {
           tl_overspeed_since_ = now;
-        } else if (now - tl_overspeed_since_ >= tl_cfg_.overspeed_sustain_s) {
+        } else if (now - tl_overspeed_since_ >= tl_active_cfg_.overspeed_sustain_s) {
           return 9;
         }
       } else {
@@ -2389,8 +2474,8 @@ void RtLoopCore::tick_native_teach(double now) {
       constexpr double kNearLimRad = 5.0 * M_PI / 180.0;
       bool near_lim = false;
       for (int i = 0; i < n; ++i) {
-        if (q_meas_vec[i] - tl_cfg_.joint_lo[i] < kNearLimRad ||
-            tl_cfg_.joint_hi[i] - q_meas_vec[i] < kNearLimRad) {
+        if (q_meas_vec[i] - tl_active_cfg_.joint_lo[i] < kNearLimRad ||
+            tl_active_cfg_.joint_hi[i] - q_meas_vec[i] < kNearLimRad) {
           near_lim = true;
           break;
         }
@@ -2401,31 +2486,31 @@ void RtLoopCore::tick_native_teach(double now) {
 
     if (st == TEACH_SOFTEN) {
       const double blend =
-          smoothstep(std::max(0.0, now - tl_t_begin_), tl_cfg_.transition_duration);
+          smoothstep(std::max(0.0, now - tl_t_begin_), tl_active_cfg_.transition_duration);
       for (int i = 0; i < n; ++i) {
-        const bool m = tl_cfg_.mask[size_t(i)];
-        kp_cmd[i] = m ? (tl_cfg_.hold_kp[i] +
-                         blend * (tl_cfg_.comp_kp[i] - tl_cfg_.hold_kp[i]))
-                      : tl_cfg_.hold_kp[i];
-        kd_cmd[i] = m ? (tl_cfg_.hold_kd[i] +
-                         blend * (tl_cfg_.comp_kd[i] - tl_cfg_.hold_kd[i]))
-                      : tl_cfg_.hold_kd[i];
+        const bool m = tl_active_cfg_.mask[size_t(i)];
+        kp_cmd[i] = m ? (tl_active_cfg_.hold_kp[i] +
+                         blend * (tl_active_cfg_.comp_kp[i] - tl_active_cfg_.hold_kp[i]))
+                      : tl_active_cfg_.hold_kp[i];
+        kd_cmd[i] = m ? (tl_active_cfg_.hold_kd[i] +
+                         blend * (tl_active_cfg_.comp_kd[i] - tl_active_cfg_.hold_kd[i]))
+                      : tl_active_cfg_.hold_kd[i];
         q_cmd[i] =
             m ? (tl_q_hold_[i] + blend * (q_meas_vec[i] - tl_q_hold_[i]))
               : tl_q_hold_[i];
       }
       const Eigen::VectorXd g_raw = planner_.gravity(q_meas_vec);
       tau_cmd =
-          g_raw.array() * (1.0 + blend * (tl_cfg_.tau_scale.array() - 1.0));
+          g_raw.array() * (1.0 + blend * (tl_active_cfg_.tau_scale.array() - 1.0));
       tl_q_target_ = q_meas_vec;
-      if (tl_cfg_.always_follow) {
+      if (tl_active_cfg_.always_follow) {
         tl_q_target_[0] = std::clamp(
-            tl_q_target_[0], tl_cfg_.joint_lo[0], tl_cfg_.joint_hi[0]);
+            tl_q_target_[0], tl_active_cfg_.joint_lo[0], tl_active_cfg_.joint_hi[0]);
         q_cmd[0] =
-            std::clamp(q_cmd[0], tl_cfg_.joint_lo[0], tl_cfg_.joint_hi[0]);
+            std::clamp(q_cmd[0], tl_active_cfg_.joint_lo[0], tl_active_cfg_.joint_hi[0]);
       }
       tl_integral_.setZero();
-      tl_following_.store(tl_cfg_.always_follow);
+      tl_following_.store(tl_active_cfg_.always_follow);
       tl_quiet_since_ = -1.0;
       if (blend >= 1.0) {
         teach_state_.store(TEACH_ACTIVE);
@@ -2441,18 +2526,18 @@ void RtLoopCore::tick_native_teach(double now) {
       // TEACH_ACTIVE
       const auto [lin_spd, ang_spd] = planner_.eeSpeed(q_meas_vec, tl_qd_filt_);
       bool following = tl_following_.load();
-      if (tl_cfg_.always_follow) {
+      if (tl_active_cfg_.always_follow) {
         following = true;
         tl_quiet_since_ = -1.0;
         tl_q_target_ = q_meas_vec;
         tl_q_target_[0] = std::clamp(
-            tl_q_target_[0], tl_cfg_.joint_lo[0], tl_cfg_.joint_hi[0]);
+            tl_q_target_[0], tl_active_cfg_.joint_lo[0], tl_active_cfg_.joint_hi[0]);
         tl_integral_.setZero();
       } else {
         const bool release =
-            (lin_spd > tl_cfg_.lin_release || ang_spd > tl_cfg_.ang_release);
+            (lin_spd > tl_active_cfg_.lin_release || ang_spd > tl_active_cfg_.ang_release);
         const bool quiet =
-            (lin_spd < tl_cfg_.lin_lock && ang_spd < tl_cfg_.ang_lock);
+            (lin_spd < tl_active_cfg_.lin_lock && ang_spd < tl_active_cfg_.ang_lock);
         if (!following && release) {
           following = true;
           tl_quiet_since_ = -1.0;
@@ -2465,7 +2550,7 @@ void RtLoopCore::tick_native_teach(double now) {
           if (quiet) {
             if (tl_quiet_since_ < 0.0) {
               tl_quiet_since_ = now;
-            } else if (now - tl_quiet_since_ >= tl_cfg_.lock_settle_s) {
+            } else if (now - tl_quiet_since_ >= tl_active_cfg_.lock_settle_s) {
               following = false;
               tl_quiet_since_ = -1.0;
               tl_q_target_ = q_meas_vec;
@@ -2478,19 +2563,19 @@ void RtLoopCore::tick_native_teach(double now) {
       tl_following_.store(following);
 
       for (int i = 0; i < n; ++i) {
-        const bool m = tl_cfg_.mask[size_t(i)];
-        kp_cmd[i] = m ? tl_cfg_.comp_kp[i] : tl_cfg_.hold_kp[i];
-        kd_cmd[i] = m ? tl_cfg_.comp_kd[i] : tl_cfg_.hold_kd[i];
+        const bool m = tl_active_cfg_.mask[size_t(i)];
+        kp_cmd[i] = m ? tl_active_cfg_.comp_kp[i] : tl_active_cfg_.hold_kp[i];
+        kd_cmd[i] = m ? tl_active_cfg_.comp_kd[i] : tl_active_cfg_.hold_kd[i];
         q_cmd[i] = m ? tl_q_target_[i] : tl_masked_hold_[i];
       }
       const Eigen::VectorXd g_raw = planner_.gravity(q_meas_vec);
-      tau_cmd = g_raw.array() * tl_cfg_.tau_scale.array();
+      tau_cmd = g_raw.array() * tl_active_cfg_.tau_scale.array();
       if (!following) {
         const double int_dt =
-            std::clamp(sample_dt, 0.0, tl_cfg_.integral_clamp_dt);
-        tl_integral_ += tl_cfg_.ki * (tl_q_target_ - q_meas_vec) * int_dt;
-        tl_integral_ = tl_integral_.cwiseMax(-tl_cfg_.integral_limit)
-                           .cwiseMin(tl_cfg_.integral_limit);
+            std::clamp(sample_dt, 0.0, tl_active_cfg_.integral_clamp_dt);
+        tl_integral_ += tl_active_cfg_.ki * (tl_q_target_ - q_meas_vec) * int_dt;
+        tl_integral_ = tl_integral_.cwiseMax(-tl_active_cfg_.integral_limit)
+                           .cwiseMin(tl_active_cfg_.integral_limit);
       }
       tau_cmd += tl_integral_;
       const int g_code = check_active_guardrails();

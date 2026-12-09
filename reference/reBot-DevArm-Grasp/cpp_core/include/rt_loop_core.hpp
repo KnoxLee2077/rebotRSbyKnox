@@ -521,6 +521,9 @@ struct RtLoopConfig {
     double pause_ramp_s = 0.15;
     double resume_ramp_s = 0.5;
     double retrace_dt = 0.01;
+    // recovery_mode="hold_only": after FREEZE -> HOLD go straight to ES_DONE
+    // (hold the freeze pose until released); no retrace plan is awaited.
+    bool hold_only = false;
   } estop;
 };
 
@@ -620,6 +623,12 @@ class RtLoopCore {
   double estop_progress() const;
 
   void configure_native_teach(const RtTeachConfig& cfg);
+  // Stages a native estop config update (seqlock; applied on the RT thread).
+  // Fixes the latent decel mismatch: without this the engine always used the
+  // RtLoopConfig construction-time defaults.
+  void configure_native_estop(const RtLoopConfig::RtEstopConfig& cfg);
+  // Latest staged estop cfg (python-thread seqlock read; never torn).
+  RtLoopConfig::RtEstopConfig native_estop_config() const;
   bool native_teach_begin();
   void native_teach_stiffen();
   int native_teach_finish();  // 0=accepted, 1=inactive, 2=not_locked
@@ -769,6 +778,11 @@ class RtLoopCore {
   void push_es_ring(double now, const double* q_src);
   void tick_native_estop(double now, double q_meas[6], bool meas_ok);
   void tick_native_teach(double now);
+  // Zero-lock double-buffer swaps (seqlock); called at the top of tick() in
+  // native mode. Teach cfg only swaps while TEACH_OFF so a running session
+  // keeps a coherent tl_active_cfg_ snapshot; estop cfg swaps any tick.
+  void tl_maybe_swap_cfg();
+  void es_maybe_swap_cfg();
   void record_q_meas(double now, const double q_meas[6], bool meas_ok);
   void monitor_tick(double now, const RtStream::Desc& sd,
                     const double q_meas[6], bool meas_ok);
@@ -869,9 +883,20 @@ class RtLoopCore {
   double es_t0_ = 0.0, es_T_ramp_ = 0.0;
   double es_ts_ = 0.0, es_scale_ = 1.0, es_last_tick_ = -1.0;
 
-  // N3 Native Teach engine state
-  RtTeachConfig tl_cfg_;
-  bool tl_configured_ = false;
+  // N3 Native Teach engine state — zero-lock double-buffered config:
+  // configure_native_teach (python thread) writes tl_cfg_pending_ inside a
+  // seqlock (odd = write in progress); the RT thread snapshots it into
+  // tl_active_cfg_ at a TEACH_OFF boundary, so tick_native_teach only ever
+  // reads one consistent copy. Same pattern for the estop ramp params.
+  RtTeachConfig tl_cfg_pending_;
+  RtTeachConfig tl_active_cfg_;
+  std::atomic<uint64_t> tl_cfg_seq_{0};
+  uint64_t tl_cfg_applied_seq_ = 0;
+  RtLoopConfig::RtEstopConfig es_cfg_pending_;
+  RtLoopConfig::RtEstopConfig es_cfg_active_;
+  std::atomic<uint64_t> es_cfg_seq_{0};
+  uint64_t es_cfg_applied_seq_ = 0;
+  std::atomic<bool> tl_configured_{false};
   std::atomic<int> teach_state_{TEACH_OFF};
   std::atomic<bool> tl_pend_begin_{false};
   std::atomic<bool> tl_pend_stiffen_{false};

@@ -22,6 +22,7 @@ from cpp_core import (  # noqa: E402,F401
     planner_has,
     probe_table_plane,
     require_cpp_geometry_3d,
+    require_cpp_native_owned,
     require_cpp_spatial_3d,
     resolve_backend,
     set_planner_backend,

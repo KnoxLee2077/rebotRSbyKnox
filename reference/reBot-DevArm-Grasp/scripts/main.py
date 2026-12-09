@@ -447,6 +447,23 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
+    # 20261209-03 T2: --native-owned-branch arms the zero-GIL estop/teach
+    # engines inside RtLoopCore — only meaningful on the cpp rt backend
+    # with estop wired. Refuse conflicting combos before any power-on,
+    # placed before the --legacy early return so it fires on every branch.
+    if getattr(args, "native_owned_branch", None):
+        _msg = None
+        if getattr(args, "legacy", False):
+            _msg = "--native-owned-branch cannot be combined with --legacy (legacy pins rt_backend=python)"
+        elif getattr(args, "no_estop", False):
+            _msg = "--native-owned-branch cannot be combined with --no-estop"
+        elif getattr(args, "rt_backend", None) not in (None, "cpp"):
+            _msg = "--native-owned-branch requires --rt-backend cpp"
+        if _msg is not None:
+            if parser is not None:
+                parser.error(_msg)
+            print(_msg, file=sys.stderr)
+            raise SystemExit(2)
     if getattr(args, "legacy", False):
         if not getattr(args, "fast", False):
             return args
@@ -580,6 +597,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
              "RtLoopCore in C++; an unavailable build is a pre-power-on "
              "error, never a silent fallback (default: "
              "robot.motion_smoothing.rt_backend or 'python')",
+    )
+    parser.add_argument(
+        "--native-owned-branch",
+        dest="native_owned_branch",
+        action="store_true",
+        default=None,
+        help="20261209-03 T2: arm the zero-GIL native estop/teach engines "
+             "inside RtLoopCore (estop freeze/retrace + monitor same-tick "
+             "trigger + teach-lock live in the 500 Hz C++ branch; python "
+             "EStop/TeachLock become thin proxies). Requires --rt-backend "
+             "cpp; refused with --legacy/--no-estop; estop ramp params are "
+             "passed explicitly via estop_config (default: "
+             "robot.motion_smoothing.native_owned_branch or false)",
     )
     parser.add_argument(
         "--observe-log",
@@ -901,6 +931,7 @@ def main() -> int:
             gripper_config=robot_cfg.get("gripper"),
             repo_root=robot_cfg.get("repo_root"),
             motion_config=robot_cfg.get("motion_smoothing"),
+            estop_config=dict(cfg.get("estop") or {}),
             monitor_config=(cfg.get("estop") or {}).get("monitor"),
             trace_config=robot_cfg.get("motion_trace"),
             friction_ff=robot_cfg.get("friction_ff"),

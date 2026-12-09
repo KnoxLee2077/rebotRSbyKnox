@@ -74,6 +74,11 @@ class EStopAbort(BaseException):
 IDLE, PENDING, FREEZE, HOLD, RETRACE, DONE, FAILED = (
     "IDLE", "PENDING", "FREEZE", "HOLD", "RETRACE", "DONE", "FAILED")
 
+# 20261209-03 T3: C++ native estop_state enum -> python state strings
+# (bridge-driven mirror; ES_* ints must match rt_loop_core.hpp).
+_NATIVE_STATE_MAP = {0: IDLE, 1: PENDING, 2: FREEZE, 3: HOLD,
+                     4: RETRACE, 5: DONE, 6: FAILED}
+
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "recovery_mode": "retrace",              # retrace | hold_only
@@ -318,6 +323,7 @@ class EStop:
         self._worker: Optional[threading.Thread] = None
         self.backend_status: dict[str, str] = {}
         self._rt_core: Any = None
+        self._native_progress = 0.0   # bridged from rt.native_estop_status
 
     # ---- status -----------------------------------------------------------
     @property
@@ -340,7 +346,16 @@ class EStop:
     def paused(self) -> bool:
         return self._paused
 
+    @property
+    def native_owned(self) -> bool:
+        """20261209-03 T3: True while the C++ zero-GIL engine owns this
+        e-stop (rt.native_owned_branch on the attached RtLoopCore)."""
+        rt = self._rt_core
+        return bool(rt is not None and getattr(rt, "native_owned_branch", False))
+
     def progress(self) -> float:
+        if self.native_owned:
+            return float(self._native_progress)
         Q = self._plan
         if self._state == DONE:
             return 1.0
@@ -403,6 +418,12 @@ class EStop:
                 action = "estop"
             elif st == RETRACE:
                 self._paused = not self._paused
+                rt = self._rt_core
+                if self.native_owned and rt is not None:
+                    try:
+                        rt.set_estop_paused(self._paused)
+                    except Exception:
+                        pass
                 self._event("pause" if self._paused else "resume", source=source)
                 action = "pause" if self._paused else "resume"
             else:
@@ -457,6 +478,12 @@ class EStop:
         """Teach hand-over: the arm already sits still at the handover pose."""
         self._ring.clear()
         self._last_sent = None
+        rt = self._rt_core
+        if self.native_owned and rt is not None:
+            try:
+                rt.forget_native_velocity()
+            except Exception:
+                pass
 
     def path_len(self) -> int:
         return len(self._P)
@@ -607,6 +634,18 @@ class EStop:
             self._log(f"[E-STOP] !!! retrace planner failed: {exc} — arm keeps holding")
             self._plan = None
         self._plan_ready = True
+        # 20261209-03 T3: native mode uploads the verified plan to the C++
+        # engine (load_estop_retrace makes it live at ES_HOLD); the python
+        # _plan/_plan_ready flags stay for report/offline parity.
+        rt = self._rt_core
+        if self.native_owned and rt is not None:
+            try:
+                Q_send = (self._plan if self._plan is not None
+                          else np.zeros((0, self.n), dtype=np.float64))
+                rt.load_estop_retrace(np.ascontiguousarray(Q_send, dtype=np.float64),
+                                      bool(self._plan is not None))
+            except Exception as exc:
+                self._log(f"[E-STOP] native retrace upload failed: {exc}")
 
     # ---- main thread ---------------------------------------------------------------
     def wait_finished(self, poll: Optional[Callable[[], None]] = None, timeout: Optional[float] = None) -> bool:
@@ -623,6 +662,12 @@ class EStop:
     def force_finish(self, reason: str = "operator") -> None:
         """Stop waiting for the retrace: the arm keeps HOLDING the pose it
         is at now (no jump), state -> DONE so release() can unlatch."""
+        rt = self._rt_core
+        if self.native_owned and rt is not None:
+            try:
+                rt.force_finish_estop()
+            except Exception:
+                pass
         with self._lock:
             if self.finished or self._state == IDLE:
                 return
@@ -636,6 +681,113 @@ class EStop:
 
     def end_pose(self) -> Optional[np.ndarray]:
         return None if self._q_end is None else self._q_end.copy()
+
+    # ---- native (zero-GIL C++) bridge callbacks (20261209-03 T3) -------------
+    # Driven by RtEventBridge on the rt event queue + native_estop_status()
+    # poll. The C++ engine owns q_out/qd_out/qdd_out and the freeze timing;
+    # these methods only mirror state and fire the python-side side effects.
+
+    def on_native_monitor_trigger(self, reason: str) -> None:
+        """EV_MONITOR_FIRE in native mode: the C++ monitor_tick already
+        latched the e-stop same-tick (notify_estop inside the RT thread) —
+        mirror PENDING + fire hooks, never re-trigger the rt core."""
+        now = time.monotonic()
+        with self._lock:
+            if self._state != IDLE:
+                return
+            self._last_trigger_t = now
+            self.events = []
+            self.report = {"trigger_source": reason, "context": self.context,
+                           "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            self._plan = None
+            self._plan_ready = False
+            self._paused = False
+            self._state = PENDING
+            self._event("trigger", source=reason, context=self.context)
+        self._log(f"\n[E-STOP] !!! EMERGENCY STOP ({reason}) during {self.context} — freezing arm")
+        for h in self._hooks:
+            try:
+                h(reason)
+            except Exception as exc:
+                self._log(f"[E-STOP] hook error: {exc}")
+
+    def on_native_frozen(self, q_hold: np.ndarray, Tr: float, vmax: float) -> None:
+        """EV_ESTOP_FROZEN: C++ captured the exact freeze state — mirror the
+        report fields control_tick would have written and (retrace mode
+        only) kick the python-side plan worker off the native q_hold."""
+        v0 = None
+        rt = self._rt_core
+        if rt is not None:
+            try:
+                v0 = np.asarray(rt.native_estop_status()["v0"], dtype=np.float64)
+            except Exception:
+                v0 = None
+        with self._lock:
+            q_h = np.asarray(q_hold, dtype=np.float64)[: self.n]
+            self._q_hold = q_h
+            self._T_ramp = float(Tr)
+            if v0 is None:
+                v0 = np.zeros(self.n)
+            q0 = q_h - 0.5 * v0 * float(Tr)
+            self._q0 = q0
+            self._v0 = v0
+            self._state = FREEZE
+            self.report.update(
+                q_last_cmd=q0.tolist(), v_cmd=v0.tolist(),
+                v_cmd_max=float(vmax), ramp_s=float(Tr),
+                ramp_travel_deg=math.degrees(float(vmax) * float(Tr) / 2.0),
+                q_hold=q_h.tolist(), path_points=len(self._P))
+            if (self.recovery_mode == "retrace"
+                    and (self._worker is None or not self._worker.is_alive())):
+                self._worker = threading.Thread(
+                    target=self._plan_worker, name="estop-plan", daemon=True)
+                self._worker.start()
+
+    def on_native_done(self, q_end: np.ndarray) -> None:
+        """EV_ESTOP_DONE: native retrace (or hold_only) finished."""
+        with self._lock:
+            self._q_end = np.asarray(q_end, dtype=np.float64)[: self.n]
+            self._q_hold = self._q_end.copy()
+            self._state = DONE
+            self._event("retrace_done" if self.recovery_mode != "hold_only"
+                        else "hold_done")
+        if self.recovery_mode == "hold_only":
+            self._log("[E-STOP] frozen & holding in place "
+                      "(recovery_mode=hold_only — no retrace)")
+        else:
+            self._log("[E-STOP] retrace finished — arm at rest, motion ended")
+
+    def on_native_failed(self) -> None:
+        """ES_FAILED polled by the bridge: the native retrace plan was
+        rejected — the arm keeps holding the freeze pose."""
+        with self._lock:
+            if self.finished or self._state == IDLE:
+                return
+            if self._q_end is None and self._q_hold is not None:
+                self._q_end = self._q_hold.copy()
+            self._state = FAILED
+            self._event("retrace_failed")
+        self._log("[E-STOP] !!! retrace REJECTED — arm keeps holding at "
+                  "the freeze pose")
+
+    def on_native_status(self, st: dict) -> None:
+        """Per-poll mirror of rt.native_estop_status(): state int -> string
+        and the C++ owned output channels -> python fields (UI/trace)."""
+        ns = int(st.get("state", 0))
+        with self._lock:
+            self._state = _NATIVE_STATE_MAP.get(ns, self._state)
+            for key, attr in (("q_out", "_q_out"), ("qd_out", "qd_out"),
+                              ("qdd_out", "qdd_out")):
+                arr = st.get(key)
+                if arr is not None:
+                    setattr(self, attr, np.asarray(arr, dtype=np.float64))
+            if ns in (5, 6):
+                qe = st.get("q_end")
+                if qe is not None:
+                    self._q_end = np.asarray(qe, dtype=np.float64)
+            self._native_progress = float(st.get("progress", 0.0))
+        if ns == 6:
+            self.on_native_failed()
 
     def release(self, controller: Any) -> dict[str, Any]:
         """Main thread, after finished: stop every streaming thread, hand the
@@ -663,8 +815,13 @@ class EStop:
             rt = self._rt_core
             if rt is not None:
                 try:
-                    rt.set_estop_active(False)
-                    rt.set_estop_latched(False)
+                    if self.native_owned:
+                        # native: adopt q_end into the shared command AND
+                        # clear active/latched/outputs in one call.
+                        rt.release_native_estop()
+                    else:
+                        rt.set_estop_active(False)
+                        rt.set_estop_latched(False)
                 except Exception:
                     pass
             self._last_trigger_t = time.monotonic()   # a held key won't re-trigger

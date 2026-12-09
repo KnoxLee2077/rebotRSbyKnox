@@ -809,6 +809,7 @@ class LiveHandServoRunner:
                 trace_config=robot_cfg.get("motion_trace"), friction_ff=robot_cfg.get("friction_ff"),
                 inertia_ff=robot_cfg.get("inertia_ff"), payload=robot_cfg.get("payload"),
                 deep_check_config=robot_cfg.get("deep_check"),
+                estop_config=dict(self.cfg.get("estop") or {}),
             )
         else:
             from reBotArm_control_py.actuator import RebotArm
@@ -822,6 +823,7 @@ class LiveHandServoRunner:
                 trace_config=robot_cfg.get("motion_trace"), friction_ff=robot_cfg.get("friction_ff"),
                 inertia_ff=robot_cfg.get("inertia_ff"), payload=robot_cfg.get("payload"),
                 deep_check_config=robot_cfg.get("deep_check"),
+                estop_config=dict(self.cfg.get("estop") or {}),
             )
 
         self.grasp_driver.start()

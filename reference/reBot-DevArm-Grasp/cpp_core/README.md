@@ -52,6 +52,28 @@
 - **N6 通用多航点 C² 样条 (`smooth_traj_core`)**：在 `IkPlannerCore` 新增 `plan_multi_waypoint_c2`（N-D RDP + odd-reflect 高斯平滑 + 夹持端 C² 三次样条 + 五次时间律 + `gate_limits`/`gate_clearance`，释放 GIL）；由 `utils/place_teach_flow.py::resample_taught_joint_trajectory(..., use_cpp=True)` 显式启用（默认 `false`）。对拍见 `tests/test_cpp_multi_waypoint_c2.py`。
 - **N3 零 GIL 原生急停/示教与 `SCHED_FIFO` 诊断 (`RtLoopCore`)**：新增 `native_owned_branch=False` 默认关闭原生接管分支、`gil_acquires()` 零 GIL 计数器、`rt_sched_applied`/`rt_sched_errno` 调度器反馈与 `step_once_for_test` 确定性单拍接口；重力关节（J2/J3/J5）在 `configure_native_teach` 时硬拒绝 `kp <= 0`。对拍与零 GIL 验证见 `tests/test_rt_native_owned.py`。
 
+## 20261209-03 原生急停/示教生产接线（N3 闭环）
+
+- `RtLoopConfig::estop` 增 `hold_only`；`hold_only=true` 时
+  `ES_FREEZE→ES_HOLD` 直转 `ES_DONE`（保持冻结位等待 release），不再
+  等待回溯计划——用于 `hand_servo` 等 `recovery_mode="hold_only"` 挂载点。
+- `configure_native_estop(cfg)`（绑定同名）：**仅 `ES_IDLE`** 可调用
+  （否则 `logic_error`）；经 seqlock 暂存 `es_cfg_pending_`，RT 线程每拍
+  无锁换入 `es_cfg_active_`。`bindings_rt.cpp` 抽共享
+  `parse_rt_estop_config` 供构造与热配置复用，杜绝 C++ 默认
+  `20.0/0.08` 与 YAML `6.0/0.15` 的隐式错配。
+- `configure_native_teach` 同样迁移为 `tl_cfg_pending_`/`tl_active_cfg_`
+  双缓冲：Python 线程热调不阻塞，RT 线程在 `TEACH_OFF` 边界整表换入。
+- `monitor_tick` 越限火点在 `native_owned_branch` 下同拍
+  `notify_estop()`（硬限位与持续追踪超限两路），不再等 Python 桥回环。
+- `~MockMotorAbi` 注销 `g_mock_reg` 全部句柄——修复 mock 先于 core
+  析构时 sink 回调写悬空 `MockMotorAbi*` 的 UAF（离线 double-free）。
+- Python 侧：`cpp_core.require_cpp_native_owned()` 校验 14 个 N3 符号；
+  `EStop`/`TeachLock` 为 `_rt_core` 薄代理，`RtEventBridge` 原生模式下
+  禁覆写状态原子并全量消费 `EV_ESTOP_FROZEN/DONE/TEACH` 事件；
+  `main.py --native-owned-branch` + YAML `native_owned_branch:false`
+  （与 `--legacy`/`--no-estop`/非 cpp rt_backend 互斥，上电前 exit 2）。
+
 ## 绑定拆分规则
 
 - `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及

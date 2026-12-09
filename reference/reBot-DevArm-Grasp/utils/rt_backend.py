@@ -191,6 +191,12 @@ class RtEventBridge(threading.Thread):
         rt, drv = self._rt, self._driver
         running_getter = self._running_getter
         mon_cfg = getattr(drv, "_mon_cfg", {}) or {}
+        # 20261209-03 T2: native branch owns estop_active_/latched_/
+        # teach_active_ inside the C++ engine — a 0.4 ms poll must NEVER
+        # overwrite them (G3). Only attached + external_running are pushed;
+        # all five event kinds are consumed so native callbacks reach the
+        # python proxies. native_owned_branch is construction-fixed.
+        native_owned = bool(getattr(rt, "native_owned_branch", False))
         while not self._stop_evt.is_set():
             # Dynamic lookup every cycle: main.py calls attach_estop() and
             # attach_teach_lock() AFTER grasp_driver.start() — never cache
@@ -200,15 +206,16 @@ class RtEventBridge(threading.Thread):
             # ---- push python-side mode flags (atomic shadows) -------------
             try:
                 rt.set_estop_attached(es is not None)
-                owns = bool(es.owns_arm) if es is not None else False
-                rt.set_estop_active(owns)
-                rt.set_estop_latched(bool(es.latched) if es is not None else False)
-                wants_attr = getattr(tl, "wants_arm", None) if tl is not None else None
-                wants = (bool(wants_attr() if callable(wants_attr) else
-                              wants_attr) if wants_attr is not None else
-                         bool(getattr(tl, "active", False))
-                         if tl is not None else False)
-                rt.set_teach_active(wants)
+                if not native_owned:
+                    owns = bool(es.owns_arm) if es is not None else False
+                    rt.set_estop_active(owns)
+                    rt.set_estop_latched(bool(es.latched) if es is not None else False)
+                    wants_attr = getattr(tl, "wants_arm", None) if tl is not None else None
+                    wants = (bool(wants_attr() if callable(wants_attr) else
+                                  wants_attr) if wants_attr is not None else
+                             bool(getattr(tl, "active", False))
+                             if tl is not None else False)
+                    rt.set_teach_active(wants)
                 if callable(running_getter):
                     rt.set_external_running(bool(running_getter()))
             except Exception:
@@ -227,7 +234,12 @@ class RtEventBridge(threading.Thread):
                         except Exception:
                             pass
                         try:
-                            es.trigger(reason)
+                            if native_owned and getattr(es, "native_owned", False):
+                                # C++ monitor_tick already latched same-tick —
+                                # mirror only, never re-trigger the rt core.
+                                es.on_native_monitor_trigger(reason)
+                            else:
+                                es.trigger(reason)
                         except Exception:
                             pass
                     elif et == 1 and es is not None:    # es.record batch
@@ -237,8 +249,41 @@ class RtEventBridge(threading.Thread):
                                       float(e["t"]))
                         except Exception:
                             pass
+                    elif native_owned and et == 3 and es is not None:
+                        # EV_ESTOP_FROZEN: v[0..5]=q_hold v[6]=Tr v[7]=vmax
+                        try:
+                            es.on_native_frozen(
+                                np.asarray(e["v"][:6], dtype=np.float64),
+                                float(e["v"][6]), float(e["v"][7]))
+                        except Exception:
+                            pass
+                    elif native_owned and et == 4 and es is not None:
+                        # EV_ESTOP_DONE: v[0..5]=q_end
+                        try:
+                            es.on_native_done(
+                                np.asarray(e["v"][:6], dtype=np.float64))
+                        except Exception:
+                            pass
+                    elif native_owned and et == 5 and tl is not None:
+                        # EV_TEACH_EVENT: v[0]=code v[1..6]=payload
+                        try:
+                            tl.on_native_event(int(e["v"][0]),
+                                               float(e["t"]), e["v"])
+                        except Exception:
+                            pass
             except Exception:
                 pass
+            # ---- native status mirrors (state has no EV for SOFTEN/HOLD) --
+            # on_native_status also advances ES_FAILED(6) -> on_native_failed
+            # so wait_finished() wakes even if the DONE event never fires.
+            if native_owned:
+                try:
+                    if es is not None and getattr(es, "native_owned", False):
+                        es.on_native_status(rt.native_estop_status())
+                    if tl is not None and getattr(tl, "native_owned", False):
+                        tl.on_native_status(rt.native_teach_status())
+                except Exception:
+                    pass
             # ---- latest-wins gripper tick ---------------------------------
             try:
                 self._grip_seq, dt = rt.grip_poll(self._grip_seq)

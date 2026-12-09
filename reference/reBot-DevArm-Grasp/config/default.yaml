@@ -85,6 +85,13 @@ robot:
     # send loops + owned estop/teach branch + gripper via the event
     # bridge). Same fail-closed rule as planner_backend.
     rt_backend: "python"
+    # 20261209-03 T2: zero-GIL native estop/teach engines inside RtLoopCore.
+    # false = python EStop/TeachLock proxies own the state bit-for-bit
+    # (legacy). true only takes effect together with rt_backend:"cpp" —
+    # CLI flag --native-owned-branch overrides this key in memory; under
+    # --legacy it is forced off. Estop ramp params themselves are passed
+    # explicitly through estop_config (no hidden C++ defaults).
+    native_owned_branch: false
   # Per-tick recorder for the 500 Hz loop (utils/motion_trace.py, default off;
   # IK -> Log/ik/*/motion_trace.npz, normal G -> Log/trace/*_normal.npz)
   motion_trace:
