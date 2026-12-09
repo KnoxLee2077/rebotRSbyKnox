@@ -203,7 +203,7 @@ class Scene3DWorker:
             reset_dq_deg=self._cfg.temporal_reset_dq_deg,
             min_depth_m=self._cfg.min_depth_m,
             max_depth_m=self._cfg.max_depth_m,
-            rust_backend=bool(getattr(self._cfg, "rust_backend", False)),
+            cpp_backend=bool(getattr(self._cfg, "cpp_backend", False)),
         )
         self._calibrator = DesktopFoundationCalibrator()
         self._empty_ref = EmptyTableReference()
@@ -215,7 +215,7 @@ class Scene3DWorker:
             from utils.live_world_map import PersistentWorldMap  # noqa: PLC0415
 
             self._live_map = PersistentWorldMap(
-                self._cfg.persistent_map, use_rust=bool(getattr(self._cfg, "rust_backend", False))
+                self._cfg.persistent_map, use_cpp=bool(getattr(self._cfg, "cpp_backend", False))
             )
 
         self._logger = Scene3DLogger(
@@ -358,7 +358,7 @@ class Scene3DWorker:
                     from utils.live_world_map import PersistentWorldMap  # noqa: PLC0415
 
                     self._live_map = PersistentWorldMap(
-                        new_cfg.persistent_map, use_rust=bool(getattr(new_cfg, "rust_backend", False))
+                        new_cfg.persistent_map, use_cpp=bool(getattr(new_cfg, "cpp_backend", False))
                     )
             self._cfg = new_cfg
             self._show_raw = show_raw
@@ -678,12 +678,12 @@ class Scene3DWorker:
         mesh_info: dict[str, Any] = {"enabled": bool(cfg.mesh_enabled)}
         mesh_packet = b""
         if cfg.mesh_enabled:
-            if getattr(cfg, "rust_backend", False):
+            if getattr(cfg, "cpp_backend", False):
                 try:
-                    from rust_core import require_rust_core  # noqa: PLC0415
+                    from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-                    rc = require_rust_core()
-                    raw_pkt, raw_info = rc.build_mesh_packed(
+                    cc = require_cpp_spatial_3d()
+                    raw_pkt, raw_info = cc.build_mesh_packed(
                         np.ascontiguousarray(bgr_s, dtype=np.uint8),
                         np.ascontiguousarray(med_mm_s, dtype=np.float32),
                         np.ascontiguousarray(K_s, dtype=np.float64),
@@ -753,7 +753,7 @@ class Scene3DWorker:
         vs_c, us_c = np.nonzero(valid_clean)
         if len(us_c) > 0:
             z_c = med_mm_s[vs_c, us_c].astype(np.float64) * 0.001
-            pts_w = backproject_pixels(vs_c, us_c, z_c, K_s, T_corr, use_rust=bool(getattr(cfg, "rust_backend", False)))
+            pts_w = backproject_pixels(vs_c, us_c, z_c, K_s, T_corr, use_cpp=bool(getattr(cfg, "cpp_backend", False)))
             rgb_w = bgr_s[vs_c, us_c][:, ::-1].astype(np.float32) * (1.0 / 255.0)
             uv_full = np.column_stack([us_c.astype(np.float32) * stride, vs_c.astype(np.float32) * stride])
             if not cfg.plane_correction_enabled and plane_base is not None and plane_base.get("ok"):
@@ -775,7 +775,7 @@ class Scene3DWorker:
             vs_r, us_r = np.nonzero(raw_valid)
             if len(us_r) > 0:
                 z_r = raw_mm_s[vs_r, us_r].astype(np.float64) * 0.001
-                pts_r = backproject_pixels(vs_r, us_r, z_r, K_s, T_corr, use_rust=bool(getattr(cfg, "rust_backend", False))).astype(np.float32)
+                pts_r = backproject_pixels(vs_r, us_r, z_r, K_s, T_corr, use_cpp=bool(getattr(cfg, "cpp_backend", False))).astype(np.float32)
                 rgb_r = bgr_s[vs_r, us_r][:, ::-1].astype(np.float32) * (1.0 / 255.0)
                 raw_xyzrgb = _downsample_points(np.column_stack([pts_r, rgb_r]), min(16000, cfg.max_render_points))
             else:

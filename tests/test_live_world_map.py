@@ -86,10 +86,10 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_scene_3d_config({"scene_3d": {"persistent_map": {"voxel_size_m": True}}})
 
-    def test_python_vs_rust_bit_exact_multiview_parity(self) -> None:
+    def test_python_vs_cpp_bit_exact_multiview_parity(self) -> None:
         cfg = _small_cfg()
-        py_map = PersistentWorldMap(cfg, use_rust=False)
-        rs_map = PersistentWorldMap(cfg, use_rust=True)
+        py_map = PersistentWorldMap(cfg, use_cpp=False)
+        cpp_map = PersistentWorldMap(cfg, use_cpp=True)
         K, T1 = _cam_pair()
         rng = np.random.default_rng(20261202)
         T2 = T1.copy()
@@ -103,38 +103,38 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
             sm[0, 0] = True
             qd = 0.01 if step % 2 == 0 else 0.30
             r_py = py_map.integrate_frame(dm, bgr, K, T_cb, self_mask=sm, max_qd_rad_s=qd)
-            r_rs = rs_map.integrate_frame(dm, bgr, K, T_cb, self_mask=sm, max_qd_rad_s=qd)
-            self.assertEqual(r_py["mode"], r_rs["mode"])
-            self.assertEqual(r_py["seq"], r_rs["seq"])
-            self.assertEqual(r_py["n_occ_cells"], r_rs["n_occ_cells"])
-            self.assertEqual(r_py["n_free_cells"], r_rs["n_free_cells"])
+            r_cpp = cpp_map.integrate_frame(dm, bgr, K, T_cb, self_mask=sm, max_qd_rad_s=qd)
+            self.assertEqual(r_py["mode"], r_cpp["mode"])
+            self.assertEqual(r_py["seq"], r_cpp["seq"])
+            self.assertEqual(r_py["n_occ_cells"], r_cpp["n_occ_cells"])
+            self.assertEqual(r_py["n_free_cells"], r_cpp["n_free_cells"])
 
         snap_py = py_map.snapshot_arrays()
-        snap_rs = rs_map.snapshot_arrays()
-        np.testing.assert_array_equal(snap_py["log_odds"], snap_rs["log_odds"])
-        np.testing.assert_array_equal(snap_py["state"], snap_rs["state"])
-        np.testing.assert_array_equal(snap_py["last_seen_seq"], snap_rs["last_seen_seq"])
+        snap_cpp = cpp_map.snapshot_arrays()
+        np.testing.assert_array_equal(snap_py["log_odds"], snap_cpp["log_odds"])
+        np.testing.assert_array_equal(snap_py["state"], snap_cpp["state"])
+        np.testing.assert_array_equal(snap_py["last_seen_seq"], snap_cpp["last_seen_seq"])
 
         # OBB query + display ESDF parity
         rm = np.eye(3)[None, :, :]
         ctrs = np.array([[0.40, 0.0, 0.11], [0.90, 0.90, 0.90]], dtype=np.float64)
         szs = np.array([[0.03, 0.03, 0.03], [0.02, 0.02, 0.02]], dtype=np.float64)
         q_py = py_map.query_obb_batch(np.repeat(rm, 2, axis=0), ctrs, szs, use_inflated=True)
-        q_rs = rs_map.query_obb_batch(np.repeat(rm, 2, axis=0), ctrs, szs, use_inflated=True)
-        np.testing.assert_array_equal(q_py, q_rs)
+        q_cpp = cpp_map.query_obb_batch(np.repeat(rm, 2, axis=0), ctrs, szs, use_inflated=True)
+        np.testing.assert_array_equal(q_py, q_cpp)
 
         d_py = py_map.export_display(0.10, min_height_m=0.01)
-        d_rs = rs_map.export_display(0.10, min_height_m=0.01)
-        np.testing.assert_allclose(d_py["esdf_slice"], d_rs["esdf_slice"], atol=1e-6)
-        self.assertAlmostEqual(d_py["esdf_slice_z_m"], d_rs["esdf_slice_z_m"], places=9)
-        np.testing.assert_allclose(d_py["occ_xyzrgb"], d_rs["occ_xyzrgb"], atol=1e-6)
+        d_cpp = cpp_map.export_display(0.10, min_height_m=0.01)
+        np.testing.assert_allclose(d_py["esdf_slice"], d_cpp["esdf_slice"], atol=1e-6)
+        self.assertAlmostEqual(d_py["esdf_slice_z_m"], d_cpp["esdf_slice_z_m"], places=9)
+        np.testing.assert_allclose(d_py["occ_xyzrgb"], d_cpp["occ_xyzrgb"], atol=1e-6)
 
     def test_ablation_thin_wall_frustum_memory_speed_and_obb(self) -> None:
         K, T1 = _cam_pair()
-        for use_rust in (False, True):
-            with self.subTest(use_rust=use_rust):
+        for use_cpp in (False, True):
+            with self.subTest(use_cpp=use_cpp):
                 # 1. Object removal ablation back to FREE
-                mp = PersistentWorldMap(_small_cfg(no_carve_band_m=0.032), use_rust=use_rust)
+                mp = PersistentWorldMap(_small_cfg(no_carve_band_m=0.032), use_cpp=use_cpp)
                 occ_dm = np.full((8, 8), 350.0, dtype=np.float64)  # z = 0.15 (iz=7)
                 bgr = np.full((8, 8, 3), 180, dtype=np.uint8)
                 for _ in range(3):
@@ -148,8 +148,8 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
                 self.assertEqual(int(mp.snapshot_arrays()["state"][idx]), MAP_FREE)
 
                 # 2. no_carve_band_m protects 5mm-style thin wall under +22mm view jitter
-                mp_prot = PersistentWorldMap(_small_cfg(no_carve_band_m=0.035), use_rust=use_rust)
-                mp_bare = PersistentWorldMap(replace(mp_prot.cfg, no_carve_band_m=0.005), use_rust=use_rust)
+                mp_prot = PersistentWorldMap(_small_cfg(no_carve_band_m=0.035), use_cpp=use_cpp)
+                mp_bare = PersistentWorldMap(replace(mp_prot.cfg, no_carve_band_m=0.005), use_cpp=use_cpp)
                 for m in (mp_prot, mp_bare):
                     for _ in range(2):
                         m.integrate_frame(occ_dm, bgr, K, T1, max_qd_rad_s=0.0)
@@ -185,8 +185,8 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
 
     def test_n9_benchmark_424x240_vs_python(self) -> None:
         cfg = parse_live_world_map_config({"enabled": True, "voxel_size_m": 0.008})
-        py_map = PersistentWorldMap(cfg, use_rust=False)
-        rs_map = PersistentWorldMap(cfg, use_rust=True)
+        py_map = PersistentWorldMap(cfg, use_cpp=False)
+        cpp_map = PersistentWorldMap(cfg, use_cpp=True)
         K = np.array([[305.0, 0.0, 212.0], [0.0, 305.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
         T = np.array([
             [1.0, 0.0, 0.0, 0.44],
@@ -198,7 +198,7 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
         dm[100:140, 180:240] = 440.0
         bgr = np.full((240, 424, 3), 140, dtype=np.uint8)
 
-        py_ms, rs_ms = [], []
+        py_ms, cpp_ms = [], []
         for _ in range(4):
             t0 = time.perf_counter()
             py_map.integrate_frame(dm, bgr, K, T, max_qd_rad_s=0.0)
@@ -206,21 +206,21 @@ class TestLiveWorldMapParityAndBehavior(unittest.TestCase):
             py_ms.append((time.perf_counter() - t0) * 1000.0)
 
             t0 = time.perf_counter()
-            rs_map.integrate_frame(dm, bgr, K, T, max_qd_rad_s=0.0)
-            rs_map.export_display(0.06)
-            rs_ms.append((time.perf_counter() - t0) * 1000.0)
+            cpp_map.integrate_frame(dm, bgr, K, T, max_qd_rad_s=0.0)
+            cpp_map.export_display(0.06)
+            cpp_ms.append((time.perf_counter() - t0) * 1000.0)
 
         py_med = statistics.median(py_ms)
-        rs_med = statistics.median(rs_ms)
-        print(f"[N9 bench] 375k PersistentWorldMap integrate+export median: Python={py_med:.2f} ms, Rust={rs_med:.2f} ms ({py_med / max(rs_med, 1e-6):.1f}x)")
-        self.assertLess(rs_med, 35.0)
-        self.assertLess(rs_med, py_med)
+        cpp_med = statistics.median(cpp_ms)
+        print(f"[N9 bench] 375k PersistentWorldMap integrate+export median: Python={py_med:.2f} ms, C++={cpp_med:.2f} ms ({py_med / max(cpp_med, 1e-6):.1f}x)")
+        self.assertLess(cpp_med, 35.0)
+        self.assertLess(cpp_med, py_med)
 
 
 class TestN9ConnectedComponentsWorkerAndGates(unittest.TestCase):
-    def test_extract_3d_objects_rust_cc_parity(self) -> None:
-        cfg_py = Scene3DConfig(rust_backend=False, track_enabled=False, object_min_voxels=4)
-        cfg_rs = Scene3DConfig(rust_backend=True, track_enabled=False, object_min_voxels=4)
+    def test_extract_3d_objects_cpp_cc_parity(self) -> None:
+        cfg_py = Scene3DConfig(cpp_backend=False, track_enabled=False, object_min_voxels=4)
+        cfg_cpp = Scene3DConfig(cpp_backend=True, track_enabled=False, object_min_voxels=4)
         nx, ny, nz = cfg_py.grid_shape()
         occ = np.zeros((nx, ny, nz), dtype=bool)
         # Two separated boxes + 1 tiny below min_voxels
@@ -233,9 +233,9 @@ class TestN9ConnectedComponentsWorkerAndGates(unittest.TestCase):
         empty_uv = np.zeros((0, 2), dtype=np.float32)
 
         o_py = extract_3d_objects(vox, empty_pts, empty_h, empty_uv, cfg_py)
-        o_rs = extract_3d_objects(vox, empty_pts, empty_h, empty_uv, cfg_rs)
+        o_cpp = extract_3d_objects(vox, empty_pts, empty_h, empty_uv, cfg_cpp)
         self.assertEqual(len(o_py), 2)
-        self.assertEqual(o_py, o_rs)
+        self.assertEqual(o_py, o_cpp)
 
     def test_scene3d_worker_default_off_vs_live_map_and_latency_fuser(self) -> None:
         # 1. Default Scene3DWorker keeps persistent_map off
@@ -309,10 +309,10 @@ class TestN9ConnectedComponentsWorkerAndGates(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--scene-3d-live-map", proc.stderr + proc.stdout)
 
-        # PersistentWorldMap(use_rust=True) fails closed when PersistentWorldMapCore missing
-        with mock.patch("rust_core.require_rust_core", return_value=types.SimpleNamespace()):
+        # PersistentWorldMap(use_cpp=True) fails closed when PersistentWorldMapCore missing
+        with mock.patch("cpp_core.require_cpp_spatial_3d", side_effect=RuntimeError("missing PersistentWorldMapCore")):
             with self.assertRaises(RuntimeError):
-                PersistentWorldMap(_small_cfg(), use_rust=True)
+                PersistentWorldMap(_small_cfg(), use_cpp=True)
 
 
 if __name__ == "__main__":

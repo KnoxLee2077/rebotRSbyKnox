@@ -181,7 +181,7 @@ def backproject_depth_base(depth_mm: np.ndarray, K: np.ndarray, T_cam2base: np.n
         return np.empty((0, 3), dtype=np.float64)
     vs, us = np.nonzero(valid)
     z = mm[vs, us].astype(np.float64) * 0.001
-    return backproject_pixels(vs, us, z, K, T_cam2base, use_rust=False)
+    return backproject_pixels(vs, us, z, K, T_cam2base, use_cpp=False)
 
 
 def rim_error_fields(est: CylinderRimEstimate, ref: CylinderRimEstimate) -> dict[str, Any]:

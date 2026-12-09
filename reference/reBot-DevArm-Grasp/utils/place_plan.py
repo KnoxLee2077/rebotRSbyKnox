@@ -110,7 +110,7 @@ try:
         PlaceSurfaceCandidate,
         PlaceSurfaceDecision,
         _PreparedPlaceSurface,
-        _call_rust_place_yaws,
+        _call_cpp_place_yaws,
         _evaluate_surface_yaw,
         _fit_tilted_plane_from_cells,
         _median_known_3x3,
@@ -165,7 +165,7 @@ except ImportError:  # pragma: no cover
         PlaceSurfaceCandidate,
         PlaceSurfaceDecision,
         _PreparedPlaceSurface,
-        _call_rust_place_yaws,
+        _call_cpp_place_yaws,
         _evaluate_surface_yaw,
         _fit_tilted_plane_from_cells,
         _median_known_3x3,
@@ -397,9 +397,15 @@ def _parse_closed_loop_config(raw: Any) -> PlaceClosedLoopConfig:
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError("pick_and_place.closed_loop.enabled must be bool")
-    rust_backend = raw.get("rust_backend", False)
-    if not isinstance(rust_backend, bool):
-        raise ValueError("pick_and_place.closed_loop.rust_backend must be bool")
+    _retired_key = "rust_" + "backend"
+    if _retired_key in raw:
+        raise ValueError(
+            f"pick_and_place.closed_loop.{_retired_key} was retired in 20261208-03a; "
+            "use pick_and_place.closed_loop.cpp_backend"
+        )
+    cpp_backend = raw.get("cpp_backend", False)
+    if not isinstance(cpp_backend, bool):
+        raise ValueError("pick_and_place.closed_loop.cpp_backend must be bool")
     corridor_native_backend = raw.get("corridor_native_backend", False)
     if not isinstance(corridor_native_backend, bool):
         raise ValueError("pick_and_place.closed_loop.corridor_native_backend must be bool")
@@ -429,7 +435,7 @@ def _parse_closed_loop_config(raw: Any) -> PlaceClosedLoopConfig:
         raise ValueError(f"pick_and_place.closed_loop.cloud_stride_px must be 1..8, got {stride!r}")
     return PlaceClosedLoopConfig(
         enabled=enabled,
-        rust_backend=rust_backend,
+        cpp_backend=cpp_backend,
         corridor_native_backend=corridor_native_backend,
         roi_radius_m=_num(raw.get("roi_radius_m", 0.11), "closed_loop.roi_radius_m", min_val=0.06, max_val=0.16),
         grid_resolution_m=_num(raw.get("grid_resolution_m", 0.005), "closed_loop.grid_resolution_m", min_val=0.003, max_val=0.012),

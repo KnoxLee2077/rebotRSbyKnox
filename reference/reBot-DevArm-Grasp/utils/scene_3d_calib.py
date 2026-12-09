@@ -44,28 +44,28 @@ class DepthTemporalDenoiser:
         reset_dq_deg: float = 0.30,
         min_depth_m: float = 0.14,
         max_depth_m: float = 0.95,
-        rust_backend: bool = False,
+        cpp_backend: bool = False,
     ) -> None:
         self.window = max(1, int(window))
         self.reset_dq_deg = float(reset_dq_deg)
         self.min_depth_m = float(min_depth_m)
         self.max_depth_m = float(max_depth_m)
-        self.rust_backend = bool(rust_backend)
+        self.cpp_backend = bool(cpp_backend)
         self._buf: deque[np.ndarray] = deque(maxlen=self.window)
         self._shape: Optional[tuple[int, int]] = None
         self._last_q: Optional[np.ndarray] = None
-        self._rust_tm = None
-        if self.rust_backend:
-            from rust_core import require_rust_core  # noqa: PLC0415
+        self._cpp_tm = None
+        if self.cpp_backend:
+            from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-            self._rust_tm = require_rust_core().TemporalMedian(
+            self._cpp_tm = require_cpp_spatial_3d().TemporalMedian(
                 self.window, self.min_depth_m, self.max_depth_m
             )
 
     def reset(self) -> None:
         self._buf.clear()
-        if self._rust_tm is not None:
-            self._rust_tm.reset()
+        if self._cpp_tm is not None:
+            self._cpp_tm.reset()
 
     def push(
         self,
@@ -106,11 +106,11 @@ class DepthTemporalDenoiser:
         raw_noself_valid = raw_valid & (~self_mask if self_mask is not None else True)
         raw_mm_out = np.where(raw_noself_valid, mm, 0.0).astype(np.float32)
 
-        if enable_temporal and self.window > 1 and self._rust_tm is not None:
-            med_flat, val_flat = self._rust_tm.push(np.ascontiguousarray(mm, dtype=np.float32))
+        if enable_temporal and self.window > 1 and self._cpp_tm is not None:
+            med_flat, val_flat = self._cpp_tm.push(np.ascontiguousarray(mm, dtype=np.float32))
             med_mm = np.asarray(med_flat, dtype=np.float32).reshape(mm.shape)
             valid_med = np.asarray(val_flat, dtype=bool).reshape(mm.shape)
-            buf_fill = int(self._rust_tm.count)
+            buf_fill = int(self._cpp_tm.count)
         elif enable_temporal and self.window > 1:
             self._buf.append(np.where(raw_valid, mm, np.nan).astype(np.float32))
             buf_len = len(self._buf)
@@ -153,7 +153,7 @@ class DepthTemporalDenoiser:
                     tol_mm=float(neighbor_tol_mm),
                     rel_tol=float(neighbor_rel_tol),
                     min_count=int(neighbor_min_count),
-                    use_rust=self.rust_backend,
+                    use_cpp=self.cpp_backend,
                 )
             else:
                 fp = flying_pixels(
@@ -595,17 +595,17 @@ def extract_3d_objects(
             h_xy = np.where(tmp_h > 0.0, tmp_h, h_xy)
 
     h_xy_mm = h_xy * 1000.0
-    rust_on = bool(getattr(cfg, "rust_backend", False))
+    cpp_on = bool(getattr(cfg, "cpp_backend", False))
     raw_blobs_info: list[tuple[np.ndarray, int, bool]] = []
-    if rust_on:
-        from rust_core import require_rust_live_map  # noqa: PLC0415
+    if cpp_on:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        rc_cc = require_rust_live_map().occ_connected_components_stats_core(
+        cc_res = require_cpp_spatial_3d().occ_connected_components_stats_core(
             np.ascontiguousarray(occ, dtype=bool),
             int(cfg.object_min_voxels),
         )
-        lab_cc = np.asarray(rc_cc["labels"], dtype=np.int32)
-        n_vox_arr = np.asarray(rc_cc["n_voxels"], dtype=np.int64)
+        lab_cc = np.asarray(cc_res["labels"], dtype=np.int32)
+        n_vox_arr = np.asarray(cc_res["n_voxels"], dtype=np.int64)
         for cid_0 in range(len(n_vox_arr)):
             comp = lab_cc == (cid_0 + 1)
             raw_blobs_info.append((comp, int(n_vox_arr[cid_0]), False))

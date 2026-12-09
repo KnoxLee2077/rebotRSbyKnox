@@ -859,14 +859,13 @@ def prepare_live_startup(
         or (dataset_log_cfg.enabled and dataset_log_cfg.save_trace)
     )
 
-    # 20261130-03 T3: wire scene_3d.rust_backend and pick_and_place.closed_loop.rust_backend
-    # (opt-in, default false, fail-closed on missing wheel/ABI/exports or --no-estop).
-    # estop.rust_guard.enabled remains permanently reserved for the L5 offline checker.
-    if getattr(args, "scene_3d_rust", False):
+    # 20261208-03a: wire scene_3d.cpp_backend and pick_and_place.closed_loop.cpp_backend
+    # (opt-in, default false, fail-closed on missing exports, retired keys, or --no-estop).
+    if getattr(args, "scene_3d_cpp", False):
         if not (bool(getattr(args, "scene_3d", False)) or bool((cfg.get("scene_3d") or {}).get("enabled", False))):
-            print("[Error] --scene-3d-rust only applies together with --scene-3d")
+            print("[Error] --scene-3d-cpp only applies together with --scene-3d")
             return None
-        cfg.setdefault("scene_3d", {})["rust_backend"] = True
+        cfg.setdefault("scene_3d", {})["cpp_backend"] = True
     if getattr(args, "scene_3d_live_map", False):
         if not (bool(getattr(args, "scene_3d", False)) or bool((cfg.get("scene_3d") or {}).get("enabled", False))):
             print("[Error] --scene-3d-live-map only applies together with --scene-3d")
@@ -874,69 +873,80 @@ def prepare_live_startup(
         _pm_sec = cfg.setdefault("scene_3d", {}).setdefault("persistent_map", {})
         if isinstance(_pm_sec, dict):
             _pm_sec["enabled"] = True
-    if getattr(args, "place_rust", False):
+    if getattr(args, "place_cpp", False):
         if not eff_place:
-            print("[Error] --place-rust only applies together with --place or --auto-clear")
+            print("[Error] --place-cpp only applies together with --place or --auto-clear")
             return None
         _pp_mut = cfg.setdefault("pick_and_place", {})
         if isinstance(_pp_mut, dict):
-            _pp_mut.setdefault("closed_loop", {})["rust_backend"] = True
+            _pp_mut.setdefault("closed_loop", {})["cpp_backend"] = True
 
     _s3d_sec = cfg.get("scene_3d") or {}
     _pp_sec = cfg.get("pick_and_place") or {}
     _pp_cl = (_pp_sec.get("closed_loop") or {}) if isinstance(_pp_sec, dict) else {}
+    _pp_cont = (_pp_sec.get("container") or {}) if isinstance(_pp_sec, dict) else {}
     _estop_sec = cfg.get("estop") or {}
-    _estop_rg = (_estop_sec.get("rust_guard") or {}) if isinstance(_estop_sec, dict) else {}
-    _rust_specs = (
-        ("scene_3d.rust_backend", _s3d_sec, "rust_backend"),
-        ("pick_and_place.closed_loop.rust_backend", _pp_cl, "rust_backend"),
-        ("estop.rust_guard.enabled", _estop_rg, "enabled"),
+    _retired_backend_key = "rust_" + "backend"
+    _retired_guard_key = "rust_" + "guard"
+    _retired_keys = []
+    if isinstance(_s3d_sec, dict) and _retired_backend_key in _s3d_sec:
+        _retired_keys.append(f"scene_3d.{_retired_backend_key} (use scene_3d.cpp_backend)")
+    if isinstance(_pp_cl, dict) and _retired_backend_key in _pp_cl:
+        _retired_keys.append(f"pick_and_place.closed_loop.{_retired_backend_key} (use cpp_backend)")
+    if isinstance(_pp_cont, dict) and _retired_backend_key in _pp_cont:
+        _retired_keys.append(f"pick_and_place.container.{_retired_backend_key} (use cpp_backend)")
+    if isinstance(_estop_sec, dict) and _retired_guard_key in _estop_sec:
+        _retired_keys.append(f"estop.{_retired_guard_key}")
+    if _retired_keys:
+        print(
+            "[Error] Retired Rust config key(s) detected (removed in 20261208-03a): "
+            f"{', '.join(_retired_keys)}."
+        )
+        return None
+
+    _cpp_3d_specs = (
+        ("scene_3d.cpp_backend", _s3d_sec, "cpp_backend"),
+        ("pick_and_place.closed_loop.cpp_backend", _pp_cl, "cpp_backend"),
+        ("pick_and_place.container.cpp_backend", _pp_cont, "cpp_backend"),
     )
-    rust_bad = []
-    rust_enabled = []
-    rust_guard_on = False
-    for _name, _sec, _key in _rust_specs:
+    cpp_3d_bad = []
+    cpp_3d_enabled = []
+    for _name, _sec, _key in _cpp_3d_specs:
         if isinstance(_sec, dict) and _key in _sec:
             _val = _sec[_key]
             if not isinstance(_val, bool):
-                rust_bad.append(f"{_name}={_val!r}")
+                cpp_3d_bad.append(f"{_name}={_val!r}")
             elif _val:
-                if _name == "estop.rust_guard.enabled":
-                    rust_guard_on = True
-                else:
-                    rust_enabled.append(_name)
-    if rust_bad:
+                cpp_3d_enabled.append(_name)
+    if cpp_3d_bad:
         print(
-            "[Error] Rust flag(s) must be booleans (true/false): "
-            f"{', '.join(rust_bad)}."
+            "[Error] C++ 3D flag(s) must be booleans (true/false): "
+            f"{', '.join(cpp_3d_bad)}."
         )
         return None
-    if rust_guard_on:
-        print(
-            "[Error] estop.rust_guard.enabled is reserved for offline L5 checks "
-            "(scripts/checks/estop_offline_check.py --rust-guard) and must stay false."
-        )
-        return None
-    if rust_enabled:
+    if cpp_3d_enabled:
         estop_off = bool(getattr(args, "no_estop", False)) or (
             isinstance(_estop_sec, dict) and _estop_sec.get("enabled") is False
         )
         if estop_off:
             print(
-                f"[Error] Rust backend(s) {', '.join(rust_enabled)} cannot run with "
+                f"[Error] C++ 3D backend(s) {', '.join(cpp_3d_enabled)} cannot run with "
                 "--no-estop or estop.enabled=false."
             )
             return None
         try:
-            from rust_core import require_rust_core  # noqa: PLC0415
+            from cpp_core import build_info, require_cpp_geometry_3d, require_cpp_spatial_3d  # noqa: PLC0415
 
-            _rc = require_rust_core()
-            print(
-                f"[Rust] active={', '.join(rust_enabled)} "
-                f"core={getattr(_rc, '__version__', '?')} abi={getattr(_rc, '__abi__', '?')}"
-            )
+            if "scene_3d.cpp_backend" in cpp_3d_enabled or "pick_and_place.closed_loop.cpp_backend" in cpp_3d_enabled:
+                require_cpp_spatial_3d()
+            if (
+                "pick_and_place.closed_loop.cpp_backend" in cpp_3d_enabled
+                or "pick_and_place.container.cpp_backend" in cpp_3d_enabled
+            ):
+                require_cpp_geometry_3d()
+            print(f"[cpp-3d] active={', '.join(cpp_3d_enabled)} build={build_info()}")
         except Exception as exc:
-            print(f"[Error] Rust backend requested ({', '.join(rust_enabled)}) but rust_core unavailable: {exc}")
+            print(f"[Error] C++ 3D backend requested ({', '.join(cpp_3d_enabled)}) but cpp_core unavailable: {exc}")
             return None
 
     try:
@@ -1184,13 +1194,13 @@ def prepare_live_startup(
         if _pm_estop_off:
             print("[Error] --scene-3d-live-map / scene_3d.persistent_map cannot run with --no-estop or estop.enabled=false")
             return None
-        if scene_3d_cfg.rust_backend:
+        if scene_3d_cfg.cpp_backend:
             try:
-                from rust_core import require_rust_live_map  # noqa: PLC0415
+                from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-                require_rust_live_map()
+                require_cpp_spatial_3d()
             except Exception as exc:
-                print(f"[Error] scene_3d.persistent_map with rust_backend=true missing PersistentWorldMapCore: {exc}")
+                print(f"[Error] scene_3d.persistent_map with cpp_backend=true missing PersistentWorldMapCore: {exc}")
                 return None
     # 20261129-02: opt-in Orbbec SDK native depth filter chain (Spatial +
     # Temporal + HoleFilling) BEFORE cam.open() in main(); runtime hot-toggle

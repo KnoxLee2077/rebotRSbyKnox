@@ -117,7 +117,7 @@ class PlaceClosedLoopConfig:
     defaults encode the 2026-11-27 anti-creep and no-blind-drop constraints.
     """
     enabled: bool = True
-    rust_backend: bool = False
+    cpp_backend: bool = False
     corridor_native_backend: bool = False
     roi_radius_m: float = 0.11
     grid_resolution_m: float = 0.005
@@ -478,12 +478,12 @@ def _prepare_place_surface_cloud(
     nu = max(5, int(math.floor((2.0 * rx) / res)) + 1)
     nv = max(5, int(math.floor((2.0 * ry) / res)) + 1)
 
-    rust_mod = None
-    if bool(getattr(cl, "rust_backend", False)):
-        from rust_core import require_rust_core  # noqa: PLC0415
+    cpp_mod = None
+    if bool(getattr(cl, "cpp_backend", False)):
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        rust_mod = require_rust_core()
-        gb = rust_mod.place_grid_build(
+        cpp_mod = require_cpp_geometry_3d()
+        gb = cpp_mod.place_grid_build(
             np.ascontiguousarray(us.astype(np.int64)),
             np.ascontiguousarray(vs.astype(np.int64)),
             np.ascontiguousarray(z_m, dtype=np.float64),
@@ -640,8 +640,8 @@ def _prepare_place_surface_cloud(
                 plane_normal=plane_n, plane_d=plane_d, plane_tilt_deg=plane_tilt_deg,
             )
 
-    if rust_mod is not None:
-        gf = rust_mod.place_grid_finish(
+    if cpp_mod is not None:
+        gf = cpp_mod.place_grid_finish(
             np.ascontiguousarray(H.reshape(-1), dtype=np.float64),
             np.ascontiguousarray(known.reshape(-1), dtype=bool),
             np.ascontiguousarray(inside.reshape(-1), dtype=bool),
@@ -795,7 +795,7 @@ def _surface_yaw_geom_params(
     }
 
 
-def _call_rust_place_yaws(
+def _call_cpp_place_yaws(
     surf: _PreparedPlaceSurface,
     strict_masks: np.ndarray,
     soft_masks: np.ndarray,
@@ -803,7 +803,7 @@ def _call_rust_place_yaws(
     cl: Any,
     preferred_xy_m: Optional[tuple[float, float]],
 ) -> list[dict[str, Any]]:
-    from rust_core import require_rust_core  # noqa: PLC0415
+    from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
     if preferred_xy_m is not None:
         px, py = float(preferred_xy_m[0]), float(preferred_xy_m[1])
@@ -811,7 +811,7 @@ def _call_rust_place_yaws(
         px, py = float(surf.center_xy[0]), float(surf.center_xy[1])
     cx0, cy0 = float(surf.center_xy[0]), float(surf.center_xy[1])
     pn = np.asarray(surf.plane_normal, dtype=np.float64)
-    return list(require_rust_core().place_evaluate_yaws_batch(
+    return list(require_cpp_geometry_3d().place_evaluate_yaws_batch(
         np.ascontiguousarray(surf.inside),
         np.ascontiguousarray(surf.blocked_strict),
         np.ascontiguousarray(surf.obstacle_only),
@@ -890,8 +890,8 @@ def _evaluate_surface_yaw(
     )
 
     flat_thr = float(cl.flatness_max_range_m)
-    if bool(getattr(cl, "rust_backend", False)):
-        batch = _call_rust_place_yaws(
+    if bool(getattr(cl, "cpp_backend", False)):
+        batch = _call_cpp_place_yaws(
             surf, strict_mask[None, :, :], soft_mask[None, :, :],
             cl=cl, preferred_xy_m=preferred_xy_m,
         )
@@ -1059,7 +1059,7 @@ def analyze_place_depth_multi_yaw(
     pooled_outward_dot: list[float] = []
     any_too_big = False
     per_yaw_cands: list[tuple[float, list[PlaceSurfaceCandidate]]] = []
-    if bool(getattr(cl, "rust_backend", False)) and yaw_schedule:
+    if bool(getattr(cl, "cpp_backend", False)) and yaw_schedule:
         geom = _surface_yaw_geom_params(
             surf, place_cfg,
             grasp_tilt_deg=grasp_tilt_deg,
@@ -1082,7 +1082,7 @@ def analyze_place_depth_multi_yaw(
                 )
                 strict_masks.append(sm)
                 soft_masks.append(sf)
-            batch = _call_rust_place_yaws(
+            batch = _call_cpp_place_yaws(
                 surf, np.stack(strict_masks), np.stack(soft_masks),
                 cl=cl, preferred_xy_m=preferred_xy_m,
             )

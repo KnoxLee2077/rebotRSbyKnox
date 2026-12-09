@@ -361,18 +361,18 @@ def _symmetric_nn_stats(
     *,
     max_pts: int = 8000,
     max_dist_m: float = 0.050,
-    use_rust: bool = False,
+    use_cpp: bool = False,
 ) -> dict[str, Any]:
     """Mutual nearest-neighbor 3D/XY/Z residuals within max_dist_m."""
     p1 = _uniform_downsample(np.asarray(pts1, dtype=np.float64), max_pts)
     p2 = _uniform_downsample(np.asarray(pts2, dtype=np.float64), max_pts)
     if len(p1) < 20 or len(p2) < 20:
         return {"n_overlap": 0}
-    if use_rust:
-        from rust_core import require_rust_nbv_overlap  # noqa: PLC0415
+    if use_cpp:
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        rc = require_rust_nbv_overlap()
-        out = rc.symmetric_nn_stats_core(
+        cc = require_cpp_geometry_3d()
+        out = cc.symmetric_nn_stats_core(
             np.ascontiguousarray(p1, dtype=np.float64),
             np.ascontiguousarray(p2, dtype=np.float64),
             int(max_pts),
@@ -415,17 +415,17 @@ def _estimate_trimmed_shift_mm(
     max_pts: int = 6000,
     max_dist_m: float = 0.045,
     iters: int = 15,
-    use_rust: bool = False,
+    use_cpp: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Trimmed translation ICP estimating shift needed on View 2 to align View 1."""
     p1 = _uniform_downsample(np.asarray(pts1, dtype=np.float64), max_pts)
     p2 = _uniform_downsample(np.asarray(pts2, dtype=np.float64), max_pts)
     if len(p1) < 40 or len(p2) < 40:
         return None
-    if use_rust:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if use_cpp:
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        out = require_rust_core().trimmed_icp_rigid(
+        out = require_cpp_geometry_3d().trimmed_icp_rigid(
             np.ascontiguousarray(p1), np.ascontiguousarray(p2),
             [float(max_dist_m)], max_iters=int(iters),
             bidirectional=False, step_mode="median",
@@ -479,7 +479,7 @@ def evaluate_two_view_overlap(
     view2: CapturedView,
     *,
     workspace_xy: Optional[tuple[tuple[float, float], tuple[float, float]]] = None,
-    rust_backend: bool = False,
+    cpp_backend: bool = False,
 ) -> dict[str, Any]:
     """Compute quantitative static alignment diagnostics & clear pass/warn/fail verdict."""
     T1 = view1.T_cam2base_raw
@@ -542,11 +542,11 @@ def evaluate_two_view_overlap(
                 if diffs:
                     table_z_max_diff_mm = float(max(diffs))
 
-    fg_stats = _symmetric_nn_stats(view1.pts_fg, view2.pts_fg, use_rust=rust_backend)
-    scene_stats = _symmetric_nn_stats(view1.pts_all, view2.pts_all, use_rust=rust_backend)
+    fg_stats = _symmetric_nn_stats(view1.pts_fg, view2.pts_fg, use_cpp=cpp_backend)
+    scene_stats = _symmetric_nn_stats(view1.pts_all, view2.pts_all, use_cpp=cpp_backend)
     icp_est = None
     if fg_stats.get("n_overlap", 0) >= 60:
-        icp_est = _estimate_trimmed_shift_mm(view1.pts_fg, view2.pts_fg, use_rust=rust_backend)
+        icp_est = _estimate_trimmed_shift_mm(view1.pts_fg, view2.pts_fg, use_cpp=cpp_backend)
 
     has_fg = int(fg_stats.get("n_overlap", 0)) >= 80
     if not has_fg:
@@ -1267,7 +1267,7 @@ def _alignment(a: CapturedView, b: Optional[CapturedView], cfg: Scene3DConfig) -
         return "UNQUALIFIED"
     if np.linalg.norm(a.T_cam2base_raw[:3, 3] - b.T_cam2base_raw[:3, 3]) < 0.040:
         return "INSUFFICIENT_BASELINE"
-    report = evaluate_two_view_overlap(a, b, rust_backend=bool(getattr(cfg, "rust_backend", False)))
+    report = evaluate_two_view_overlap(a, b, cpp_backend=bool(getattr(cfg, "cpp_backend", False)))
     if report["verdict_code"] == "PASS":
         plane = report["plane_consistency"]
         if plane["table_z_max_diff_mm"] is None or plane["normal_angle_deg"] is None:
@@ -1287,7 +1287,7 @@ def _first_grid(view: CapturedView, cfg: Scene3DConfig) -> PlanningTriStateGrid:
         workspace_x_m=cfg.workspace_x_m, workspace_y_m=cfg.workspace_y_m,
         workspace_z_m=cfg.workspace_z_m, voxel_size_m=cfg.voxel_size_m,
         min_depth_m=cfg.min_depth_m, max_depth_m=cfg.max_depth_m,
-        rust_backend=bool(getattr(cfg, "rust_backend", False)),
+        cpp_backend=bool(getattr(cfg, "cpp_backend", False)),
     )
 
 
@@ -1440,14 +1440,14 @@ def _suggest(
     if not len(shadow) or np.linalg.norm(radial) < grid.voxel_size_m:
         return None
     yaw = math.atan2(radial[1], radial[0])
-    if bool(getattr(cfg, "rust_backend", False)):
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if bool(getattr(cfg, "cpp_backend", False)):
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
         poses = [_orbit_pose(aim, yaw, _DISTANCE_M)]
         for sign in (-1, 1):
             poses.append(_orbit_pose(aim, yaw + sign * math.radians(_DELTA_AZIMUTH_DEG), _DISTANCE_M))
         h, w = a.depth_mm.shape
-        counts = require_rust_core().nbv_visibility_gain_batch(
+        counts = require_cpp_geometry_3d().nbv_visibility_gain_batch(
             np.ascontiguousarray(grid.states),
             np.ascontiguousarray(grid.bounds_m),
             float(grid.voxel_size_m),
@@ -1712,10 +1712,10 @@ def refine_second_view(
 
     t_loc = np.zeros(3, dtype=np.float64)
     min_pairs = 30
-    if bool(getattr(cfg, "rust_backend", False)):
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if bool(getattr(cfg, "cpp_backend", False)):
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        out = require_rust_core().trimmed_icp_rigid(
+        out = require_cpp_geometry_3d().trimmed_icp_rigid(
             np.ascontiguousarray(p1), np.ascontiguousarray(p2),
             [float(g) for g in REFINE_GATES_M], max_iters=30,
             bidirectional=True, step_mode="trimmed_mean_75",

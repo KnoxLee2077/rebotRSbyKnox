@@ -343,7 +343,7 @@ class TestPlacePathShadowAudit(unittest.TestCase):
         self.assertFalse(sig.parameters["fail_on_unchecked"].default)
         self.assertFalse(sig.parameters["interpolate"].default)
 
-    def test09_corridor_native_plus_rust_parity(self) -> None:
+    def test09_corridor_native_plus_cpp_parity(self) -> None:
         planner = self.planner
         pts_pass = np.stack([_q_side_short(), _q_high()])
         pts_low = np.stack([_q_low(), _q_low()])
@@ -352,11 +352,11 @@ class TestPlacePathShadowAudit(unittest.TestCase):
         grid_pass = _free_grid()
         rep_py = audit_trajectory_corridor(
             pts_pass, planner, grid_pass, step_deg=2.0,
-            corridor_native_backend=False, rust_backend=False,
+            corridor_native_backend=False, cpp_backend=False,
         )
         rep_native = audit_trajectory_corridor(
             pts_pass, planner, grid_pass, step_deg=2.0,
-            corridor_native_backend=True, rust_backend=True,
+            corridor_native_backend=True, cpp_backend=True,
         )
 
         # BLOCKED grid (interior OBB + swept midpoint)
@@ -366,22 +366,22 @@ class TestPlacePathShadowAudit(unittest.TestCase):
         _mark_occ(grid_blk, center_mid)
         rep_blk_py = audit_trajectory_corridor(
             pts_pass, planner, grid_blk, step_deg=2.0,
-            corridor_native_backend=False, rust_backend=False,
+            corridor_native_backend=False, cpp_backend=False,
         )
         rep_blk_native = audit_trajectory_corridor(
             pts_pass, planner, grid_blk, step_deg=2.0,
-            corridor_native_backend=True, rust_backend=True,
+            corridor_native_backend=True, cpp_backend=True,
         )
 
         # UNKNOWN grid (back-shadow + blind wrist)
         grid_sh = audit_cli._external_grid(depth_value_mm=500)[0]
         rep_unk_py = audit_trajectory_corridor(
             pts_low, planner, grid_sh, step_deg=2.0,
-            corridor_native_backend=False, rust_backend=False,
+            corridor_native_backend=False, cpp_backend=False,
         )
         rep_unk_native = audit_trajectory_corridor(
             pts_low, planner, grid_sh, step_deg=2.0,
-            corridor_native_backend=True, rust_backend=True,
+            corridor_native_backend=True, cpp_backend=True,
         )
 
         for a, b in (

@@ -252,12 +252,9 @@ ALLOWED_LOCAL_MODS = {
         # + 20261129-02: scene_3d 段追加 sdk_depth_filters/mesh_*/edge_filter_mode/
         #   neighbor_*/hide_unconfirmed_tracks/log_* 字段（默认滤波与网格开、
         #   录包关、watershed_split 改 false 防过切；全部 fail-closed 校验）。
-        # + 20261129-03: scene_3d.rust_backend / pick_and_place.closed_loop.
-        #   rust_backend / estop.rust_guard.enabled —— 全部默认 false；Rust
-        #   感知核为离线原型（L1 rust_core/），estop.rust_guard 仅供
-        #   estop_offline_check.py --rust-guard，main.py 遇 true 上电前 exit 2。
-        # + 20261129-03: .gitignore 追加 rust_core/target/ 与 rust_core/bin/
-        #   （Rust 构建产物与守护二进制副本不入库；源码与 Cargo.lock 入库）。
+        # + 20261208-03a: 清退 rust_core 与 estop.rust_guard；scene_3d.rust_backend /
+        #   pick_and_place.closed_loop.rust_backend 改名为 cpp_backend（并新增
+        #   pick_and_place.container.cpp_backend: false），移除 .gitignore 原 Rust 忽略行。
         ".gitignore",
         # + 2026-11-29: Label the legacy Orbbec config key without changing its value.
         # + 2026-11-30: calibration.hand_eye_joint_offset_deg [0,0,0,0,0,0]
@@ -1562,19 +1559,17 @@ ALLOWED_LOCAL_MODS = {
 #   reBot-DevArm-Grasp/utils/global_cam_bridge.py / global_cam_flow.py /
 #   base_frame_grasp.py / live_ui.py — 放置区屏蔽、双屏标注与启动校验。
 #
-#   20261129-03（第一档 Rust 重构离线原型，0 C++ 改动）:
-#   reBot-DevArm-Grasp/rust_core/ — 新增 L1 PyO3 数值扩展
-#   (_rebot_rust_core: scene3d/place_grid 内核) + 惰性门面 + L2 离线守护
-#   二进制 rebot-estop-guard；不入上游锁定清单，target//bin/ 由 .gitignore 排除。
-#   reBot-DevArm-Grasp/utils/live_ui.py — prepare_live_startup 在上电前
-#   fail-closed 拒绝 scene_3d.rust_backend / closed_loop.rust_backend /
-#   estop.rust_guard.enabled 任何 true（离线原型未接生产分发）。
-#   reBot-DevArm-Grasp/scripts/checks/estop_offline_check.py — sc_exit 固定
-#   --legacy --rt-backend python 并加有界等待+事件断言；新增 --rust-guard
-#   [--real-evdev] Stage B 离线场景（回环 UdpTrigger+无硬件 EStop+FIFO 注入）。
+#   20261208-03a（原 Rust L1 3D/几何内核纯等价迁入 cpp_core 与 Rust 双栈清退）:
+#   reBot-DevArm-Grasp/rust_core/ — 物理删除；新增 cpp_core spatial_3d_core/
+#   geometry_3d_core（18 项原导出纯 C++20 收编，0 新增 utils/*.py）。
+#   reBot-DevArm-Grasp/utils/live_ui.py + scripts/main.py — --scene-3d-rust /
+#   --place-rust 改名 --scene-3d-cpp / --place-cpp，保留 --no-estop 互斥与
+#   上电前 fail-closed 拒绝已退役键与缺失导出。
+#   reBot-DevArm-Grasp/scripts/checks/estop_offline_check.py — 移除已废弃
+#   --rust-guard/--real-evdev 原型场景，保留全套 7 项急停离线校验。
 #   reBot-DevArm-Grasp/config/default.yaml + .gitignore — 见 ALLOWED_LOCAL_MODS
-#   内 20261129-03 注释；tests/test_layering.py / docs/ARCHITECTURE.md /
-#   scripts/README.md 同步登记。
+#   内 20261208-03a 注释；tests/test_layering.py / docs/ARCHITECTURE.md /
+#   cpp_core/README.md / scripts/README.md 同步登记。
 #
 #   20261202 Batch 3（Rust 感知加速收口 N2/N7/N8/N9）：
 #   reBot-DevArm-Grasp/config/default.yaml — 新增 scene_3d.persistent_map.enabled: false

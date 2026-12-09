@@ -346,8 +346,8 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
-    if getattr(args, "scene_3d_rust", False) and not getattr(args, "scene_3d", False):
-        _msg = "--scene-3d-rust only applies together with --scene-3d"
+    if getattr(args, "scene_3d_cpp", False) and not getattr(args, "scene_3d", False):
+        _msg = "--scene-3d-cpp only applies together with --scene-3d"
         if parser is not None:
             parser.error(_msg)
         print(_msg, file=sys.stderr)
@@ -358,10 +358,10 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
-    if getattr(args, "place_rust", False) and not (
+    if getattr(args, "place_cpp", False) and not (
         getattr(args, "place", False) or getattr(args, "auto_clear", False)
     ):
-        _msg = "--place-rust only applies together with --place or --auto-clear"
+        _msg = "--place-cpp only applies together with --place or --auto-clear"
         if parser is not None:
             parser.error(_msg)
         print(_msg, file=sys.stderr)
@@ -713,9 +713,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
              "(frames.jsonl + anomaly keyframes + summary.json)",
     )
     parser.add_argument(
-        "--scene-3d-rust",
+        "--scene-3d-cpp",
         action="store_true",
-        help="only with --scene-3d: enable rust_core kernels for 3D scene modeling",
+        help="only with --scene-3d: enable cpp_core 3D kernels for scene modeling",
     )
     parser.add_argument(
         "--scene-3d-live-map",
@@ -723,9 +723,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="only with --scene-3d: enable read-only multi-view Log-Odds PersistentWorldMap (default off)",
     )
     parser.add_argument(
-        "--place-rust",
+        "--place-cpp",
         action="store_true",
-        help="only with --place/--auto-clear: enable rust_core kernels for closed-loop placement",
+        help="only with --place/--auto-clear: enable cpp_core kernels for closed-loop placement",
     )
     parser.add_argument(
         "--place-container",

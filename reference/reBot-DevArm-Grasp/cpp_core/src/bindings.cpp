@@ -19,4 +19,6 @@ PYBIND11_MODULE(_rebot_cpp_core, m) {
   register_rt(m);
   register_traj(m);
   register_vision(m);
+  register_spatial3d(m);
+  register_geometry3d(m);
 }

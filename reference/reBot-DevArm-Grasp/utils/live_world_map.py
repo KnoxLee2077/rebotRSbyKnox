@@ -7,8 +7,8 @@ Task book 20261201-02 (T4/T5) & Batch 3 (N9):
   5 mm tray walls) from depth jitter across views.
 - Gates frame integration by joint velocity ``max_qd_rad_s`` (still / moving /
   skip_fast) and computes lazy 3D EDT / ESDF only when queries/exports arrive.
-- Default disabled everywhere; opt-in ``use_rust=True`` verifies
-  ``PersistentWorldMapCore`` fail-closed via ``rust_core.require_rust_live_map``.
+- Default disabled everywhere; opt-in ``use_cpp=True`` verifies
+  ``PersistentWorldMapCore`` fail-closed via ``cpp_core.require_cpp_spatial_3d``.
 """
 
 from __future__ import annotations
@@ -579,16 +579,16 @@ class PyPersistentWorldMap:
 
 
 class PersistentWorldMap:
-    """Unified multi-view world map facade (Python baseline default; Rust opt-in)."""
+    """Unified multi-view world map facade (Python baseline default; C++ opt-in)."""
 
-    def __init__(self, cfg: LiveWorldMapConfig, *, use_rust: bool = False) -> None:
+    def __init__(self, cfg: LiveWorldMapConfig, *, use_cpp: bool = False) -> None:
         self.cfg = cfg
-        self.use_rust = bool(use_rust)
-        if self.use_rust:
-            from rust_core import require_rust_live_map  # noqa: PLC0415
+        self.use_cpp = bool(use_cpp)
+        if self.use_cpp:
+            from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-            rc = require_rust_live_map()
-            self._impl: Any = rc.PersistentWorldMapCore(
+            cc = require_cpp_spatial_3d()
+            self._impl: Any = cc.PersistentWorldMapCore(
                 (float(cfg.workspace_x_m[0]), float(cfg.workspace_x_m[1])),
                 (float(cfg.workspace_y_m[0]), float(cfg.workspace_y_m[1])),
                 (float(cfg.workspace_z_m[0]), float(cfg.workspace_z_m[1])),
@@ -622,7 +622,7 @@ class PersistentWorldMap:
         self_mask: Optional[np.ndarray] = None,
         max_qd_rad_s: Optional[float] = None,
     ) -> dict[str, Any]:
-        if self.use_rust:
+        if self.use_cpp:
             dm = np.ascontiguousarray(depth_mm, dtype=np.float64)
             bgr = None if color_bgr is None else np.ascontiguousarray(color_bgr, dtype=np.uint8)
             sm = None if self_mask is None else np.ascontiguousarray(self_mask, dtype=bool)
@@ -638,7 +638,7 @@ class PersistentWorldMap:
         )
 
     def carve_obb(self, r_mat: Any, center: Sequence[float], size_m: Sequence[float]) -> None:
-        if self.use_rust:
+        if self.use_cpp:
             self._impl.carve_obb(
                 np.ascontiguousarray(r_mat, dtype=np.float64),
                 tuple(float(v) for v in center),
@@ -650,7 +650,7 @@ class PersistentWorldMap:
     def stamp_obb(
         self, r_mat: Any, center: Sequence[float], size_m: Sequence[float], *, rgb: tuple[int, int, int] = (220, 140, 40)
     ) -> None:
-        if self.use_rust:
+        if self.use_cpp:
             self._impl.stamp_obb(
                 np.ascontiguousarray(r_mat, dtype=np.float64),
                 tuple(float(v) for v in center),
@@ -661,7 +661,7 @@ class PersistentWorldMap:
             self._impl.stamp_obb(r_mat, center, size_m, rgb=rgb)
 
     def mark_stale_box(self, lo_xyz: Sequence[float], hi_xyz: Sequence[float]) -> int:
-        if self.use_rust:
+        if self.use_cpp:
             return int(self._impl.mark_stale_box(tuple(float(v) for v in lo_xyz), tuple(float(v) for v in hi_xyz)))
         return self._impl.mark_stale_box(lo_xyz, hi_xyz)
 
@@ -673,7 +673,7 @@ class PersistentWorldMap:
         *,
         use_inflated: bool = True,
     ) -> np.ndarray:
-        if self.use_rust:
+        if self.use_cpp:
             return np.asarray(
                 self._impl.query_obb_batch(
                     np.ascontiguousarray(r_mats, dtype=np.float64),
@@ -692,7 +692,7 @@ class PersistentWorldMap:
         T_level: Optional[np.ndarray] = None,
         min_height_m: float = 0.009,
     ) -> dict[str, Any]:
-        if self.use_rust:
+        if self.use_cpp:
             tl = None if T_level is None else np.ascontiguousarray(T_level, dtype=np.float64)
             return dict(self._impl.export_display(float(esdf_slice_z_m), tl, float(min_height_m)))
         return self._impl.export_display(esdf_slice_z_m, T_level=T_level, min_height_m=min_height_m)

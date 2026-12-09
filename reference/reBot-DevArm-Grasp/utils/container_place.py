@@ -65,7 +65,7 @@ class ContainerPlaceConfig:
     block_low_percentile: float = 1.0
     cavity_warn_high_frac: float = 0.25
     cavity_warn_below_rim_m: float = 0.030
-    rust_backend: bool = False
+    cpp_backend: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,6 +185,10 @@ def parse_container_place_config(raw: Any) -> ContainerPlaceConfig:
     else:
         raise ValueError(f"{_WHERE} must be a mapping, got {type(raw).__name__}")
 
+    _retired_key = "rust_" + "backend"
+    if _retired_key in raw_d:
+        raise ValueError(f"{_WHERE}.{_retired_key} was retired in 20261208-03a; use {_WHERE}.cpp_backend")
+
     allowed = set(ContainerPlaceConfig.__dataclass_fields__)
     unknown = sorted(set(raw_d) - allowed)
     if unknown:
@@ -214,7 +218,7 @@ def parse_container_place_config(raw: Any) -> ContainerPlaceConfig:
         block_low_percentile=_finite_number(raw_d, "block_low_percentile", ContainerPlaceConfig.block_low_percentile),
         cavity_warn_high_frac=_finite_number(raw_d, "cavity_warn_high_frac", ContainerPlaceConfig.cavity_warn_high_frac),
         cavity_warn_below_rim_m=_finite_number(raw_d, "cavity_warn_below_rim_m", ContainerPlaceConfig.cavity_warn_below_rim_m),
-        rust_backend=_finite_bool(raw_d, "rust_backend", ContainerPlaceConfig.rust_backend),
+        cpp_backend=_finite_bool(raw_d, "cpp_backend", ContainerPlaceConfig.cpp_backend),
     )
 
     def require(cond: bool, key: str, msg: str) -> None:
@@ -399,7 +403,7 @@ def fit_cylinder_rim(
     *,
     prior_radius_m: Optional[float] = None,
     prior_height_m: Optional[float] = None,
-    use_rust: Optional[bool] = None,
+    use_cpp: Optional[bool] = None,
 ) -> CylinderRimEstimate:
     """Stage-0 free 3-DOF rim fit ``(cx, cy, R)`` from base-frame points.
 
@@ -417,12 +421,12 @@ def fit_cylinder_rim(
     if prior_height_m is not None:
         if not math.isfinite(float(prior_height_m)) or float(prior_height_m) <= 0.0:
             raise ValueError("prior_height_m must be positive and finite when provided")
-    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
-    if rust_on:
-        from rust_core import require_rust_container_rim  # noqa: PLC0415
+    cpp_on = bool(getattr(cfg, "cpp_backend", False)) if use_cpp is None else bool(use_cpp)
+    if cpp_on:
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        rc = require_rust_container_rim()
-        res = rc.fit_cylinder_rim_core(
+        cc = require_cpp_geometry_3d()
+        res = cc.fit_cylinder_rim_core(
             np.ascontiguousarray(pts, dtype=np.float64),
             (float(rough[0]), float(rough[1])),
             float(table_z_m),
@@ -495,7 +499,7 @@ def fit_rim_locked_radius(
     z_rim_hint_m: float,
     cfg: ContainerPlaceConfig,
     *,
-    use_rust: Optional[bool] = None,
+    use_cpp: Optional[bool] = None,
 ) -> CylinderRimEstimate:
     """Stage-4 locked-radius Huber/IRLS rim-centre fit.
 
@@ -508,12 +512,12 @@ def fit_rim_locked_radius(
         raise ValueError("fixed_radius_m must be finite and inside [0.015, 0.120] m")
     if not math.isfinite(float(z_rim_hint_m)):
         raise ValueError("z_rim_hint_m must be finite")
-    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
-    if rust_on:
-        from rust_core import require_rust_container_rim  # noqa: PLC0415
+    cpp_on = bool(getattr(cfg, "cpp_backend", False)) if use_cpp is None else bool(use_cpp)
+    if cpp_on:
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        rc = require_rust_container_rim()
-        res = rc.fit_rim_locked_radius_core(
+        cc = require_cpp_geometry_3d()
+        res = cc.fit_rim_locked_radius_core(
             np.ascontiguousarray(pts, dtype=np.float64),
             (float(init[0]), float(init[1])),
             float(fixed_radius_m),
@@ -631,7 +635,7 @@ def inspect_in_hand_object(
     cfg: ContainerPlaceConfig,
     *,
     R_inner_m: Optional[float] = None,
-    use_rust: Optional[bool] = None,
+    use_cpp: Optional[bool] = None,
 ) -> InHandObjectEstimate:
     """Extract the held block in TCP coordinates while subtracting finger boxes.
 
@@ -650,12 +654,12 @@ def inspect_in_hand_object(
     if R_inner_m is not None and (not math.isfinite(float(R_inner_m)) or float(R_inner_m) <= 0.0):
         raise ValueError("R_inner_m must be positive and finite when provided")
 
-    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
-    if rust_on:
-        from rust_core import require_rust_container_rim  # noqa: PLC0415
+    cpp_on = bool(getattr(cfg, "cpp_backend", False)) if use_cpp is None else bool(use_cpp)
+    if cpp_on:
+        from cpp_core import require_cpp_geometry_3d  # noqa: PLC0415
 
-        rc = require_rust_container_rim()
-        res = rc.inspect_in_hand_object_core(
+        cc = require_cpp_geometry_3d()
+        res = cc.inspect_in_hand_object_core(
             np.ascontiguousarray(depth, dtype=np.float32),
             np.ascontiguousarray(K_arr, dtype=np.float64),
             np.ascontiguousarray(T, dtype=np.float64),

@@ -80,6 +80,78 @@ def vision_available() -> bool:
         return False
 
 
+# Task book 20261208-03a: the retired L1 3D kernels live in cpp now.
+# The export lists are the exact 18 PyO3 names — any missing symbol makes the
+# checkers fail-closed so Python callers never run a half-migrated backend.
+_SPATIAL_3D_EXPORTS = (
+    "neighbor_support_filter", "TemporalMedian", "backproject_pixels",
+    "build_voxel_esdf_core", "build_mesh_packed",
+    "build_planning_tristate_grid_core", "obb_grid_counts_batch",
+    "occ_connected_components_stats_core", "PersistentWorldMapCore")
+
+_GEOMETRY_3D_EXPORTS = (
+    "place_grid_build", "place_grid_finish", "place_evaluate_yaws_batch",
+    "inspect_in_hand_object_core", "fit_cylinder_rim_core",
+    "fit_rim_locked_radius_core", "trimmed_icp_rigid",
+    "nbv_visibility_gain_batch", "symmetric_nn_stats_core")
+
+
+def spatial_3d_available() -> bool:
+    """True when the extension exposes all 9 spatial 3D exports."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return all(hasattr(mod, name) for name in _SPATIAL_3D_EXPORTS)
+    except Exception:
+        return False
+
+
+def geometry_3d_available() -> bool:
+    """True when the extension exposes all 9 geometry 3D exports."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return all(hasattr(mod, name) for name in _GEOMETRY_3D_EXPORTS)
+    except Exception:
+        return False
+
+
+def require_cpp_spatial_3d(mod: Optional[Any] = None) -> Any:
+    """Validated ``_rebot_cpp_core`` module with all spatial 3D exports.
+
+    Fail-closed: raises RuntimeError listing the missing symbols when the
+    extension is not compiled or incomplete. Callers mock this hook in tests.
+    """
+    if mod is None:
+        try:
+            mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        except Exception as exc:
+            raise RuntimeError(
+                f"cpp spatial 3D backend unavailable: {exc!r} "
+                "(build cpp_core first; NO silent fallback)"
+            ) from exc
+    missing = [n for n in _SPATIAL_3D_EXPORTS if not hasattr(mod, n)]
+    if missing:
+        raise RuntimeError(
+            f"cpp_core._rebot_cpp_core missing spatial 3D exports: {missing}")
+    return mod
+
+
+def require_cpp_geometry_3d(mod: Optional[Any] = None) -> Any:
+    """Validated ``_rebot_cpp_core`` module with all geometry 3D exports."""
+    if mod is None:
+        try:
+            mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        except Exception as exc:
+            raise RuntimeError(
+                f"cpp geometry 3D backend unavailable: {exc!r} "
+                "(build cpp_core first; NO silent fallback)"
+            ) from exc
+    missing = [n for n in _GEOMETRY_3D_EXPORTS if not hasattr(mod, n)]
+    if missing:
+        raise RuntimeError(
+            f"cpp_core._rebot_cpp_core missing geometry 3D exports: {missing}")
+    return mod
+
+
 def planner_has(attr: str) -> bool:
     """True iff IkPlannerCore in the compiled extension exposes ``attr``."""
     try:

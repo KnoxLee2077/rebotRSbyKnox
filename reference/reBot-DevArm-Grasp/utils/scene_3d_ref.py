@@ -140,7 +140,7 @@ class Scene3DConfig:
     """Validated ``scene_3d`` configuration block (default disabled)."""
 
     enabled: bool = False
-    rust_backend: bool = False
+    cpp_backend: bool = False
     host: str = "127.0.0.1"
     port: int = 8766
     target_hz: float = 8.0
@@ -232,9 +232,12 @@ def parse_scene_3d_config(cfg: Optional[dict[str, Any]]) -> Scene3DConfig:
     if not isinstance(raw, dict):
         raise ValueError("scene_3d must be a mapping")
     w = "scene_3d"
+    _retired_key = "rust_" + "backend"
+    if _retired_key in raw:
+        raise ValueError(f"scene_3d.{_retired_key} was retired in 20261208-03a; use scene_3d.cpp_backend")
     out = Scene3DConfig()
     out.enabled = _cfg_bool(raw, "enabled", out.enabled, w)
-    out.rust_backend = _cfg_bool(raw, "rust_backend", out.rust_backend, w)
+    out.cpp_backend = _cfg_bool(raw, "cpp_backend", out.cpp_backend, w)
     out.host = _cfg_str(raw, "host", out.host, w)
     out.port = _cfg_num(raw, "port", out.port, lo=1024, hi=65535, where=w, integer=True)
     out.target_hz = _cfg_num(raw, "target_hz", out.target_hz, lo=0.0, hi=60.0, where=w, lo_inclusive=False)
@@ -460,7 +463,7 @@ def neighbor_support_filter(
     tol_mm: float = 12.0,
     rel_tol: float = 0.025,
     min_count: int = 3,
-    use_rust: bool = False,
+    use_cpp: bool = False,
 ) -> np.ndarray:
     """8-neighbour depth-support filter (edge-preserving flying-pixel removal).
 
@@ -477,11 +480,11 @@ def neighbor_support_filter(
     valid = np.asarray(valid, dtype=bool)
     if mm.ndim != 2 or not valid.any():
         return np.zeros(mm.shape, dtype=bool)
-    if use_rust:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if use_cpp:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        rc = require_rust_core()
-        out = rc.neighbor_support_filter(
+        cc = require_cpp_spatial_3d()
+        out = cc.neighbor_support_filter(
             np.ascontiguousarray(mm, dtype=np.float32),
             np.ascontiguousarray(valid, dtype=bool),
             float(tol_mm),
@@ -517,14 +520,14 @@ def backproject_pixels(
     K: np.ndarray,
     T_cam2base: np.ndarray,
     *,
-    use_rust: bool = False,
+    use_cpp: bool = False,
 ) -> np.ndarray:
     """Vectorized pixel -> base-frame 3D coordinates (N, 3) metres."""
-    if use_rust:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if use_cpp:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        rc = require_rust_core()
-        out = rc.backproject_pixels(
+        cc = require_cpp_spatial_3d()
+        out = cc.backproject_pixels(
             np.ascontiguousarray(vs, dtype=np.float64),
             np.ascontiguousarray(us, dtype=np.float64),
             np.ascontiguousarray(z_m, dtype=np.float64),
@@ -966,14 +969,14 @@ def build_voxel_esdf(
     eff_min_h: float,
     *,
     carve_rays: bool = True,
-    use_rust: Optional[bool] = None,
+    use_cpp: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Build 3-state 3D occupancy grid (FREE=1, OCC=2, UNKNOWN=3) & exact 3D ESDF."""
-    rust_on = bool(getattr(cfg, "rust_backend", False)) if use_rust is None else bool(use_rust)
-    if rust_on:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    cpp_on = bool(getattr(cfg, "cpp_backend", False)) if use_cpp is None else bool(use_cpp)
+    if cpp_on:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        rc = require_rust_core()
+        cc = require_cpp_spatial_3d()
         nx, ny, nz = cfg.grid_shape()
         pts_in = (
             np.ascontiguousarray(pts_fg_world, dtype=np.float64)
@@ -990,7 +993,7 @@ def build_voxel_esdf(
             if med_mm is not None and med_mm.size > 0
             else np.zeros((0, 0), dtype=np.float32)
         )
-        rs = rc.build_voxel_esdf_core(
+        rs = cc.build_voxel_esdf_core(
             pts_in,
             rgb_in,
             med_in,

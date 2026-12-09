@@ -243,13 +243,13 @@ def fuse_depth_frames(
     *,
     min_depth_m: float,
     max_depth_m: float,
-    use_rust: bool = False,
+    use_cpp: bool = False,
 ) -> tuple[np.ndarray, float, float]:
     """Compute valid-only per-pixel temporal median (matching ``DepthTemporalDenoiser``).
 
     Returns ``(median_mm [float32], valid_frac, depth_std_mm)``. Invalid pixels
     (fewer than ``ceil(T/2)`` finite in-range samples) are zeroed in ``median_mm``.
-    ``use_rust=True`` dispatches the temporal median pass to ``rust_core.TemporalMedian``
+    ``use_cpp=True`` dispatches the temporal median pass to ``cpp_core.TemporalMedian``
     (fail-closed if unavailable).
     """
     if not frames:
@@ -259,11 +259,11 @@ def fuse_depth_frames(
     if float(max_depth_m) <= float(min_depth_m):
         raise ValueError("max_depth_m must exceed min_depth_m")
 
-    rc = None
-    if use_rust:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    cc = None
+    if use_cpp:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        rc = require_rust_core()
+        cc = require_cpp_spatial_3d()
 
     arr_list: list[np.ndarray] = []
     ref_shape: Optional[tuple[int, int]] = None
@@ -291,8 +291,8 @@ def fuse_depth_frames(
     raw = np.stack(arr_list, axis=0)
     raw_valid = np.isfinite(raw) & (raw > lo_mm) & (raw < hi_mm)
     cnt = np.sum(raw_valid, axis=0)
-    if rc is not None:
-        tm = rc.TemporalMedian(t_len, float(min_depth_m), float(max_depth_m))
+    if cc is not None:
+        tm = cc.TemporalMedian(t_len, float(min_depth_m), float(max_depth_m))
         med_flat = valid_flat = None
         for f32 in arr_list:
             med_flat, valid_flat = tm.push(np.ascontiguousarray(f32, dtype=np.float32))

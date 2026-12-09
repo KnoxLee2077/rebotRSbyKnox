@@ -254,7 +254,7 @@ class LiveNbv:
             return True
         self._set("verifying", "校验双帧对齐…")
         raw_report = evaluate_two_view_overlap(
-            self.view1, view2, rust_backend=bool(getattr(self.cfg, "rust_backend", False)))
+            self.view1, view2, cpp_backend=bool(getattr(self.cfg, "cpp_backend", False)))
         view2_used, ref = refine_second_view(
             self.view1, view2, (lo + hi) / 2, self.config, self.cfg, bounds=(lo, hi))
         payload = build_preview_payload(

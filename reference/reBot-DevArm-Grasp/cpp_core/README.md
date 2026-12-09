@@ -18,6 +18,8 @@
 | 电机 sink（`MotorSink`/`AbiMotorSink`/`MockMotorAbi`/`PyCallbackMotorSink`） | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py` | `MockMotorAbi` 离线；硬件 ABI 只在上电前 ABI 探测通过后构造 |
 | 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
 | 视觉点云/旋转清理 | `include/vision_cloud_core.hpp` | `src/vision_cloud_core.cpp` | `src/bindings_vision.cpp` | `utils/base_frame_grasp.py` 动态分发（含 `mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base` 等）；`cpp_core.vision_available()` 能力探测 | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；`--cpp-vision`/`--fast` 显式启用，缺失即 fail-closed |
+| 空间 3D 体素/网格/活体图（9 项） | `include/spatial_3d_core.hpp`, `env_field_view.hpp`, `thread_pool.hpp` | `src/spatial_3d_core.cpp` | `src/bindings_spatial3d.cpp` | `cpp_core.require_cpp_spatial_3d`（`neighbor_support_filter`、`TemporalMedian`、`backproject_pixels`、`build_voxel_esdf_core`、`build_mesh_packed`、`build_planning_tristate_grid_core`、`obb_grid_counts_batch`、`occ_connected_components_stats_core`、`PersistentWorldMapCore`） | `tests/test_cpp_spatial_3d_parity.py`, `tests/test_live_world_map.py` | `scene_3d.cpp_backend: false`（`--scene-3d-cpp`）与 `pick_and_place.closed_loop.cpp_backend: false`（`--place-cpp`），缺失 fail-closed |
+| 3D 几何/放置/口沿/ICP（9 项） | `include/geometry_3d_core.hpp` | `src/geometry_3d_core.cpp` | `src/bindings_geometry3d.cpp` | `cpp_core.require_cpp_geometry_3d`（`place_grid_build/finish`、`place_evaluate_yaws_batch`、`inspect_in_hand_object_core`、`fit_cylinder_rim_core`、`fit_rim_locked_radius_core`、`trimmed_icp_rigid`、`nbv_visibility_gain_batch`、`symmetric_nn_stats_core`） | `tests/test_cpp_geometry_3d_parity.py`, `tests/test_place_scan.py` | `pick_and_place.{closed_loop,container}.cpp_backend: false`、`evaluate_two_view_overlap(cpp_backend=True)`，默认全关闭，缺失 fail-closed |
 
 ## 20261126-01 continuous_retarget 内核扩展
 
@@ -40,8 +42,8 @@
 - `IkPlannerCore::evaluateCandidatesBatch`（绑定 `evaluate_candidates_batch`）：
   单次 GIL 释放内完成整池候选的 pre/grasp/mid 链式 IK、alt-seed 回退、模板预抓退让步进、20 点 SE3 路径校验、关节余量/奇异值 `taskSvMin` 与指尖离桌净空计算；由 `attitude_select.cpp_batch_eval` / `--cpp-batch-eval` 显式开启（默认 `false`，缺失能力上电前 exit 2 fail-closed）。
 - `IkPlannerCore::auditSweptCorridorKinematics`（绑定 `audit_swept_corridor_kinematics`）：
-  单次 GIL 释放内完成 Pinocchio 批量 FK、自适应扫掠顶点位移加密（`<=10` 轮迭代）及全部扫掠部件世界 OBB `(r_mats, centers, sizes)` 输出，可直喂 `rust_core::obb_grid_counts_batch`；由 `pick_and_place.closed_loop.corridor_native_backend` 显式开启（默认 `false`，fail-closed）。
-- 对拍门禁见 `tests/test_cpp_ik_planner_parity.py::T5BatchAndCorridorParityTests` 与 `tests/test_place_path_shadow_audit.py::test09_corridor_native_plus_rust_parity`。
+  单次 GIL 释放内完成 Pinocchio 批量 FK、自适应扫掠顶点位移加密（`<=10` 轮迭代）及全部扫掠部件世界 OBB `(r_mats, centers, sizes)` 输出，可直喂 `cpp_core::obb_grid_counts_batch`；由 `pick_and_place.closed_loop.corridor_native_backend` 显式开启（默认 `false`，fail-closed）。
+- 对拍门禁见 `tests/test_cpp_ik_planner_parity.py::T5BatchAndCorridorParityTests` 与 `tests/test_place_path_shadow_audit.py::test09_corridor_native_plus_cpp_parity`。
 
 ## 2026-12-02 Batch 2 内核扩展（N4 / N6 / N3，均默认关闭）
 
@@ -52,8 +54,8 @@
 ## 绑定拆分规则
 
 - `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及
-  `register_planner` / `register_rt` / `register_traj` / `register_vision`
-  四处注册调用。
+  `register_planner` / `register_rt` / `register_traj` / `register_vision` /
+  `register_spatial3d` / `register_geometry3d` 六处注册调用。
 - 共享转换/辅助函数放在 `src/bindings_common.hpp`（`inline`）。
 - pybind11 不允许同一个 `py::class_` 定义跨翻译单元链式延续；轨迹绑定
   通过 `bindings_common.hpp` 的 `ReopenedClass<IkPlannerCore>` 按 pybind11

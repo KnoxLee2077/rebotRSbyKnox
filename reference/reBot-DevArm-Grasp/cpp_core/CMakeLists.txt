@@ -45,11 +45,15 @@ pybind11_add_module(_rebot_cpp_core
   src/bindings_rt.cpp
   src/bindings_traj.cpp
   src/bindings_vision.cpp
+  src/bindings_spatial3d.cpp
+  src/bindings_geometry3d.cpp
   src/ik_planner_core.cpp
   src/rt_loop_core.cpp
   src/teleop_core.cpp
   src/smooth_traj_core.cpp
   src/vision_cloud_core.cpp
+  src/spatial_3d_core.cpp
+  src/geometry_3d_core.cpp
 )
 target_include_directories(_rebot_cpp_core PRIVATE include)
 target_link_libraries(_rebot_cpp_core PRIVATE

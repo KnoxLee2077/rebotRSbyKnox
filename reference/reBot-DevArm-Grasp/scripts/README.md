@@ -78,7 +78,7 @@
 | 脚本 | 用途 |
 |---|---|
 | `attitude_feasibility_offline_check.py` | attitude_select 可行性 + 得分分布研究（S0）。 |
-| `estop_offline_check.py` | Ctrl+Space 急停全场景离线验证（假臂/假爪/假相机）；`--rust-guard [--real-evdev]` 为 20261129-03 T3 Rust 守护离线原型场景（回环 UDP + 无硬件 EStop + 合成 evdev 注入）。 |
+| `estop_offline_check.py` | Ctrl+Space 急停全场景离线验证（假臂/假爪/假相机）。 |
 | `fault_offline_check.py` | 20261110 22:00 真机故障回归（仅 fakes）。 |
 | `free_j1_offline_check.py` | Ready 位仅放 J1（`--free-j1`）的 mock-motor 验证。 |
 | `friction_ff_offline_check.py` | J1 摩擦前馈离线检查。 |

@@ -851,10 +851,6 @@ graspnet:
 estop:
   enabled: true
   backends: [evdev, gnome, udp]   # evdev needs /dev/input access (input group)
-  # 20261129-03 T3: rust_guard 离线原型开关，默认关闭；main.py 遇 true 一律
-  # 上电前 exit 2，仅 scripts/checks/estop_offline_check.py --rust-guard 使用。
-  rust_guard:
-    enabled: false
   gnome_shortcut: auto            # auto = temporary GNOME <Control>space shortcut only if evdev is unavailable
   udp_port: 47811                 # scripts/estop_hotkey.py --send
   window_key: e                   # in the OpenCV window (only while a loop polls it)
@@ -939,7 +935,7 @@ pick_and_place:
   # 无围墙平面区示例：zones 中自定义 zone 并将 tray_wall_m 设为 0.0，P 键可示教 xy 与 surface_z_m。
   closed_loop:
     enabled: true
-    rust_backend: false              # 20261129-03 T2: Rust 放置栅格核，默认关闭（离线原型，接口稳定期未满）
+    cpp_backend: false               # 20261208-03a: C++ 放置表面栅格/三态走廊核，默认关闭
     corridor_native_backend: false   # 20261130-03 T5: C++ auditSweptCorridorKinematics 扫掠走廊核，默认关闭
     roi_radius_m: 0.11               # 22 cm 直径无围墙观察/决策 ROI
     grid_resolution_m: 0.005
@@ -1005,6 +1001,7 @@ pick_and_place:
     inter_cycle_settle_s: 0.25
   container:                         # 20261201-05 Phase 2：圆筒容器（笔筒）投放（默认关闭；--place-container 开启）
     enabled: false
+    cpp_backend: false               # 20261208-03a: C++ 圆筒口沿拟合与手内物核，默认关闭
     hover_above_rim_m: 0.080         # 使杯口落在近口腕相机 z_cam > 0.24 m 且 x_tcp > 0.065 m，双隔离手内抠点
     min_radial_clearance_m: 0.001    # 放宽长条木块对角半径软余量（仅作诊断与微调参考，软门禁警告放行）
     finger_box_x_range_m: [-0.065, 0.032]  # 2026-12-07 Fin-Ray 指体 TCP-X 剔除范围（X_tcp=[-58.9,+28.6] mm + Mount）
@@ -1039,7 +1036,7 @@ vlm_advisor:
 # 默认关闭，仅显式传入 --scene-3d 时启动只读建模与本地 WebGL2 查看器，零改动既有抓取/控制链。
 scene_3d:
   enabled: false
-  rust_backend: false              # 20261129-03 T1: Rust 建图核，默认关闭（离线原型，20261129-02 网格契约未满两周稳定期）
+  cpp_backend: false               # 20261208-03a: C++ 3D 建图核，默认关闭
   host: "127.0.0.1"
   port: 8766
   target_hz: 8.0                    # 后台建图最大刷新率 (Hz)，避免抢占主预览线程

@@ -41,7 +41,6 @@ MODULE_LAYER = {m: layer for layer, mods in LAYER_MODULES.items() for m in mods}
 EXTERNAL_LAYER = {
     "grasp_driver": 2,       # drivers/robot/grasp_driver.py
     "cpp_core": 1,           # cpp_core/** Python/C++ numerical kernel
-    "rust_core": 1,          # rust_core/** L1 Rust kernels + lazy facade (20261129-03)
     "drivers.camera": 0,     # drivers/camera/**
 }
 
@@ -73,8 +72,6 @@ def _norm_module(module: str | None) -> str | None:
         return "grasp_driver"
     if module == "cpp_core" or module.startswith("cpp_core."):
         return "cpp_core"
-    if module == "rust_core" or module.startswith("rust_core."):
-        return "rust_core"
     if module == "drivers.camera" or module.startswith("drivers.camera."):
         return "drivers.camera"
     parts = module.split(".")
@@ -168,22 +165,49 @@ class LayeringTests(unittest.TestCase):
         unknown = sorted((s, d) for s, d in collect_edges() if _layer(d) == 99)
         self.assertEqual([], unknown)
 
-    def test_rust_core_facade_stays_l1(self) -> None:
-        # 20261129-03: the lazy facade rust_core/__init__.py is L1 — every
-        # import edge it declares must resolve to layer <= 1 (stdlib imports
-        # normalize to None and produce no edge; the native extension is
-        # loaded dynamically via importlib, never via a static import).
-        facade = DEVARM / "rust_core" / "__init__.py"
-        self.assertTrue(facade.is_file(), "rust_core/__init__.py facade missing")
-        edges = _edges_from_file(facade, "rust_core")
+    def test_zero_rust_core_imports_and_dir(self) -> None:
+        # 20261208-03a: rust_core/ is physically removed and all 18 3D/geometry
+        # kernels live under cpp_core (L1). AST-verify zero lingering imports.
+        retired_pkg = "".join(("rust", "_core"))
+        retired_mod = "".join(("_rebot_", "rust", "_core"))
+        self.assertFalse((DEVARM / retired_pkg).exists(), f"{retired_pkg} directory must not exist")
+
+        facade = DEVARM / "cpp_core" / "__init__.py"
+        self.assertTrue(facade.is_file(), "cpp_core/__init__.py facade missing")
+        edges = _edges_from_file(facade, "cpp_core")
         bad = sorted((s, d) for s, d in edges if _layer(d) > 1)
-        self.assertEqual([], bad, "L1 facade must not import L2+ modules")
-        # L3 -> L1 collection and L1 -> L2 rejection rules.
-        self.assertEqual("rust_core", _norm_module("rust_core"))
-        self.assertEqual("rust_core", _norm_module("rust_core._rebot_rust_core"))
-        self.assertEqual(1, _layer("rust_core"))
-        self.assertLess(_layer("rust_core"), _layer("scene_3d"))
-        self.assertLess(_layer("rust_core"), _layer("place_plan"))
+        self.assertEqual([], bad, "L1 cpp_core facade must not import L2+ modules")
+        self.assertEqual("cpp_core", _norm_module("cpp_core"))
+        self.assertEqual("cpp_core", _norm_module("cpp_core._rebot_cpp_core"))
+        self.assertEqual(1, _layer("cpp_core"))
+        self.assertLess(_layer("cpp_core"), _layer("scene_3d"))
+        self.assertLess(_layer("cpp_core"), _layer("place_plan"))
+
+        skip_parts = {"__pycache__", "build", "target"}
+        roots = [DEVARM, REPO / "tools", REPO / "tests", REPO / "scripts"]
+        retired_hits: list[tuple[str, str]] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*.py")):
+                if any(part in skip_parts for part in path.parts):
+                    continue
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                for node in ast.walk(tree):
+                    mods: list[str] = []
+                    if isinstance(node, ast.Import):
+                        mods = [a.name for a in node.names]
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                        mods = [node.module]
+                    for mod in mods:
+                        if (
+                            mod == retired_pkg
+                            or mod.startswith(retired_pkg + ".")
+                            or mod == retired_mod
+                            or mod.startswith(retired_mod + ".")
+                        ):
+                            retired_hits.append((str(path.relative_to(REPO)), mod))
+        self.assertEqual([], sorted(retired_hits), "retired Rust module import still present")
 
     def test_runtime_scripts_never_import_l5(self) -> None:
         # 20261130-03 T2: root runtime scripts (L4) must never import L5

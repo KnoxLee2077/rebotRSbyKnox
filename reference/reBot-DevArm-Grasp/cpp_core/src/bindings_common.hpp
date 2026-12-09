@@ -21,6 +21,8 @@ void register_planner(py::module_& m);
 void register_rt(py::module_& m);
 void register_traj(py::module_& m);
 void register_vision(py::module_& m);
+void register_spatial3d(py::module_& m);
+void register_geometry3d(py::module_& m);
 
 namespace rebot_bindings_detail {
 

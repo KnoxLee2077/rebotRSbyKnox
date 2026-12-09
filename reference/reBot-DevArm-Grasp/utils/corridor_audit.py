@@ -47,7 +47,7 @@ class PlanningTriStateGrid:
     max_depth_m: float
     inflation_m: float
     stats: dict[str, Any] = field(default_factory=dict)
-    rust_backend: bool = False
+    cpp_backend: bool = False
 
     @property
     def states(self) -> np.ndarray:
@@ -84,7 +84,7 @@ def build_planning_tristate_grid(
     min_depth_m: float = 0.14,
     max_depth_m: float = 0.95,
     self_mask: Optional[np.ndarray] = None,
-    rust_backend: bool = False,
+    cpp_backend: bool = False,
 ) -> PlanningTriStateGrid:
     """Build a planning-only tri-state voxel grid from raw camera geometry.
 
@@ -93,9 +93,9 @@ def build_planning_tristate_grid(
     ray space before the first hit is FREE, space behind it is UNKNOWN_SHADOW,
     and measured/inflated surface voxels are OCC.
 
-    ``rust_backend=True`` dispatches the identical computation to the L1 Rust
+    ``cpp_backend=True`` dispatches the identical computation to the L1 C++
     kernel ``build_planning_tristate_grid_core`` (fail-closed via
-    ``require_rust_core()``); the numpy path below stays the <1e-9 parity
+    ``require_cpp_spatial_3d()``); the numpy path below stays the <1e-9 parity
     reference.
     """
     dm = np.asarray(depth_mm)
@@ -129,10 +129,10 @@ def build_planning_tristate_grid(
     else:
         sm = np.zeros(dm.shape, dtype=bool)
 
-    if rust_backend:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    if cpp_backend:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-        out = require_rust_core().build_planning_tristate_grid_core(
+        out = require_cpp_spatial_3d().build_planning_tristate_grid_core(
             np.ascontiguousarray(depth_mm, dtype=np.float64),
             np.ascontiguousarray(K, dtype=np.float64),
             np.ascontiguousarray(T, dtype=np.float64),
@@ -159,7 +159,7 @@ def build_planning_tristate_grid(
             max_depth_m=hi_d,
             inflation_m=inflation,
             stats=stats,
-            rust_backend=True,
+            cpp_backend=True,
         )
 
     nxyz = np.maximum(1, np.ceil((bounds[:, 1] - bounds[:, 0]) / vs).astype(np.int64))
@@ -206,7 +206,7 @@ def build_planning_tristate_grid(
     hit_v, hit_u = np.nonzero(valid_depth_img)
     if len(hit_v):
         zhit = dm[hit_v, hit_u]
-        pts_base = backproject_pixels(hit_v, hit_u, zhit, K, T, use_rust=False)
+        pts_base = backproject_pixels(hit_v, hit_u, zhit, K, T, use_cpp=False)
         hit_idx = np.floor((pts_base - origin[None, :]) / vs).astype(np.int64)
         in_grid_hit = np.all((hit_idx >= 0) & (hit_idx < nxyz[None, :]), axis=1)
         if np.any(in_grid_hit):
@@ -549,7 +549,7 @@ def audit_trajectory_corridor(
     step_deg: float = 2.0,
     max_swept_disp_m: Optional[float] = None,
     table_z_m: float = 0.0,
-    rust_backend: Optional[bool] = None,
+    cpp_backend: Optional[bool] = None,
     corridor_native_backend: bool = False,
 ) -> CorridorAuditReport:
     """Audit a joint path through independent rigid-collision and voxel-corridor channels."""
@@ -639,18 +639,18 @@ def audit_trajectory_corridor(
     first_unknown_sample: Optional[int] = None
     first_occ_sample: Optional[int] = None
 
-    # T4/T5: when the grid was built by the Rust backend (or the caller forces it),
+    # T4/T5: when the grid was built by the C++ backend (or the caller forces it),
     # all swept-part OBBs are evaluated in a single obb_grid_counts_batch call;
     # when corridor_native_backend=True, r_mats/centers/sizes came directly from C++.
-    use_rust_obb = bool(getattr(grid, "rust_backend", False)) if rust_backend is None else bool(rust_backend)
+    use_cpp_obb = bool(getattr(grid, "cpp_backend", False)) if cpp_backend is None else bool(cpp_backend)
     all_boxes: Optional[list[dict[str, Any]]] = None
     obb_lookup: dict[tuple[int, str], dict[str, int]] = {}
     part_labels = [str(p["label"]) for p in parts]
     if native_r_mats is not None and native_centers is not None and native_sizes is not None and len(parts) > 0:
-        if use_rust_obb:
-            from rust_core import require_rust_core  # noqa: PLC0415
+        if use_cpp_obb:
+            from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
-            arr = np.asarray(require_rust_core().obb_grid_counts_batch(
+            arr = np.asarray(require_cpp_spatial_3d().obb_grid_counts_batch(
                 np.ascontiguousarray(grid.grid, dtype=np.uint8),
                 (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
                 float(grid.voxel_size_m),
@@ -676,8 +676,8 @@ def audit_trajectory_corridor(
                     obb_lookup[(si_o, label_o)] = _obb_grid_counts(
                         grid, native_r_mats[idx_f], native_centers[idx_f], native_sizes[idx_f],
                     )
-    elif use_rust_obb:
-        from rust_core import require_rust_core  # noqa: PLC0415
+    elif use_cpp_obb:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
 
         r_mats: list[np.ndarray] = []
         centers_l: list[np.ndarray] = []
@@ -697,7 +697,7 @@ def audit_trajectory_corridor(
                 centers_l.append(np.asarray(center, dtype=np.float64))
                 sizes_l.append(np.asarray(size, dtype=np.float64))
         if order:
-            arr = np.asarray(require_rust_core().obb_grid_counts_batch(
+            arr = np.asarray(require_cpp_spatial_3d().obb_grid_counts_batch(
                 np.ascontiguousarray(grid.grid, dtype=np.uint8),
                 (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
                 float(grid.voxel_size_m),

@@ -121,13 +121,13 @@ class TestFuseDepthFrames(unittest.TestCase):
         self.assertEqual(s1, 0.0)
         self.assertGreater(vf1, 0.9)
 
-    def test_rust_temporal_median_parity(self) -> None:
-        from rust_core import require_rust_core
+    def test_cpp_temporal_median_parity(self) -> None:
+        from cpp_core import require_cpp_spatial_3d
 
         try:
-            require_rust_core()
+            require_cpp_spatial_3d()
         except RuntimeError:
-            self.skipTest("_rebot_rust_core not built")
+            self.skipTest("_rebot_cpp_core spatial_3d not built")
 
         rng = np.random.default_rng(123)
         t_len, h, w = 10, 24, 32
@@ -141,17 +141,17 @@ class TestFuseDepthFrames(unittest.TestCase):
         for k in range(10):
             frames[k][3, 3] = [310.0, 312.0, 315.0, 320.0, 330.0, 0.0, 0.0, 0.0, 0.0, 0.0][k]
 
-        med_py, vf_py, std_py = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_rust=False)
-        med_rs, vf_rs, std_rs = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_rust=True)
-        self.assertLess(float(np.max(np.abs(med_py - med_rs))), 1e-6)
-        self.assertLess(abs(vf_py - vf_rs), 1e-12)
-        self.assertLess(abs(std_py - std_rs), 1e-6)
+        med_py, vf_py, std_py = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_cpp=False)
+        med_cpp, vf_cpp, std_cpp = fuse_depth_frames(frames, min_depth_m=0.22, max_depth_m=0.65, use_cpp=True)
+        self.assertLess(float(np.max(np.abs(med_py - med_cpp))), 1e-6)
+        self.assertLess(abs(vf_py - vf_cpp), 1e-12)
+        self.assertLess(abs(std_py - std_cpp), 1e-6)
 
-        m1_py, vf1_py, s1_py = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_rust=False)
-        m1_rs, vf1_rs, s1_rs = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_rust=True)
-        self.assertLess(float(np.max(np.abs(m1_py - m1_rs))), 1e-6)
-        self.assertLess(abs(vf1_py - vf1_rs), 1e-12)
-        self.assertEqual(s1_py, s1_rs)
+        m1_py, vf1_py, s1_py = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_cpp=False)
+        m1_cpp, vf1_cpp, s1_cpp = fuse_depth_frames([frames[0]], min_depth_m=0.22, max_depth_m=0.65, use_cpp=True)
+        self.assertLess(float(np.max(np.abs(m1_py - m1_cpp))), 1e-6)
+        self.assertLess(abs(vf1_py - vf1_cpp), 1e-12)
+        self.assertEqual(s1_py, s1_cpp)
 
     def test_noise_reduction_on_synthetic_tilted_plane(self) -> None:
         rng = np.random.default_rng(7)
