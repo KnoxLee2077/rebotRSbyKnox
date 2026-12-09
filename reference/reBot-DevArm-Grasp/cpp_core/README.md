@@ -7,20 +7,39 @@
 `--fast`/`--rt-backend cpp` 启用 `cpp`），`cpp_batch_eval` 与 `_USE_CPP_VISION`
 默认仍关闭；显式请求 `cpp` 且能力不满足时必须在上电前抛错，禁止静默回退。
 
-## 模块表
+## 模块表（按七大域目录分层，依赖方向受 `tests/test_cpp_layering.py` 锁定：`common ← planning ← stream ← teleop ← rt`、`common ← perception`、`bindings → 全部域`）
 
 | 模块 | 头文件 | 源文件 | 绑定文件 | Python 门面/接入 | 对拍测试 | 默认开关与状态 |
 |---|---|---|---|---|---|---|
-| IK/选解 `IkPlannerCore` | `include/ik_planner_core.hpp` | `src/ik_planner_core.cpp` | `src/bindings_planner.cpp` | `cpp_core.build_planner`、`utils/cpp_backend.py` | `tests/test_cpp_ik_planner_parity.py` | `robot.motion_smoothing.planner_backend: cpp`（可通过 `--planner-backend python` 切回） |
-| SE3 插值 `se3_interp` | `include/ik_planner_core.hpp` | `src/ik_planner_core.cpp` | `src/bindings_planner.cpp` | 由需要原生几何辅助的绑定/测试使用 | `tests/test_cpp_ik_planner_parity.py` | 无独立开关；纯计算函数 |
-| 平滑轨迹 `plan_phase_sync_ptp` / `plan_blended_lift_return` | `include/smooth_traj_core.hpp`（接口在 `ik_planner_core.hpp` 声明） | `src/smooth_traj_core.cpp` | `src/bindings_traj.cpp` | `utils/grasp_flow.py` 经 `utils/cpp_backend.py` 薄分发 | `tests/test_preview_smooth.py`、相关 smooth/descend 测试 | `direct_outbound_phase_sync: true`、`direct_return_blended_arc: true`（归任务书 20261124-04；YAML 2026-11-26 转正） |
-| RT 共享状态 `RtSharedState` | `include/seqlock_vec.hpp` | 头文件内实现 | `src/bindings_rt.cpp` | `utils/rt_state_proxy.py` | `tests/test_rt_state_proxy.py` | 仅随 `rt_backend=cpp` 使用 |
-| 电机 sink（`MotorSink`/`AbiMotorSink`/`MockMotorAbi`/`PyCallbackMotorSink`） | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py` | `MockMotorAbi` 离线；硬件 ABI 只在上电前 ABI 探测通过后构造 |
-| 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp`（前置声明 `TeleopCore`） | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
-| 遥操作/目标流核 `TeleopCore`、`SafetyGateCore`、`SelfCollisionGuard`、`OnlineC2Tracker` | `include/{teleop_core,safety_gate_core,self_collision_guard,online_c2_tracker}.hpp` | `src/{teleop_core,safety_gate_core,self_collision_guard,online_c2_tracker}.cpp` | `src/bindings_teleop.cpp` | `utils/teleop_native.py`、`cpp_core.require_cpp_teleop` | `tests/test_cpp_teleop_core_parity.py`、`tests/test_cpp_teleop_rt_integration.py` | `--teleop-backend cpp` 显式启用（默认 `python`），缺失 fail-closed；`OnlineC2Tracker` 仅依赖窄 `C2TrackerConfig` |
-| 视觉点云/旋转清理 | `include/vision_cloud_core.hpp` | `src/vision_cloud_core.cpp` | `src/bindings_vision.cpp` | `utils/base_frame_grasp.py` 动态分发（含 `mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base` 等）；`cpp_core.vision_available()` 能力探测 | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；`--cpp-vision`/`--fast` 显式启用，缺失即 fail-closed |
-| 空间 3D 体素/网格/活体图（9 项） | `include/spatial_3d_core.hpp`, `env_field_view.hpp`, `thread_pool.hpp` | `src/spatial_3d_core.cpp` | `src/bindings_spatial3d.cpp` | `cpp_core.require_cpp_spatial_3d`（`neighbor_support_filter`、`TemporalMedian`、`backproject_pixels`、`build_voxel_esdf_core`、`build_mesh_packed`、`build_planning_tristate_grid_core`、`obb_grid_counts_batch`、`occ_connected_components_stats_core`、`PersistentWorldMapCore`） | `tests/test_cpp_spatial_3d_parity.py`, `tests/test_live_world_map.py` | `scene_3d.cpp_backend: false`（`--scene-3d-cpp`）与 `pick_and_place.closed_loop.cpp_backend: false`（`--place-cpp`），缺失 fail-closed |
-| 3D 几何/放置/口沿/ICP（9 项） | `include/geometry_3d_core.hpp` | `src/geometry_3d_core.cpp` | `src/bindings_geometry3d.cpp` | `cpp_core.require_cpp_geometry_3d`（`place_grid_build/finish`、`place_evaluate_yaws_batch`、`inspect_in_hand_object_core`、`fit_cylinder_rim_core`、`fit_rim_locked_radius_core`、`trimmed_icp_rigid`、`nbv_visibility_gain_batch`、`symmetric_nn_stats_core`） | `tests/test_cpp_geometry_3d_parity.py`, `tests/test_place_scan.py` | `pick_and_place.{closed_loop,container}.cpp_backend: false`、`evaluate_two_view_overlap(cpp_backend=True)`，默认全关闭，缺失 fail-closed |
+| 公共无锁原语 & 线程池 | `include/common/{seqlock_vec,thread_pool}.hpp` | 头文件内实现 | `src/bindings/bindings_{rt,spatial3d,geometry3d}.cpp` | `utils/rt_state_proxy.py`、`cpp_core` 内核 | `tests/test_rt_state_proxy.py`、`tests/test_cpp_spatial_3d_parity.py` | 基础原语 |
+| IK/选解 `IkPlannerCore` & SE3 插值 | `include/planning/ik_planner_core.hpp` | `src/planning/ik_planner_core.cpp` | `src/bindings/bindings_planner.cpp` | `cpp_core.build_planner`、`utils/cpp_backend.py` | `tests/test_cpp_ik_planner_parity.py`、`tests/test_cpp_collision_parity.py` | `robot.motion_smoothing.planner_backend: cpp`（可 `--planner-backend python` 切回） |
+| 平滑轨迹 `plan_phase_sync_ptp` / `plan_blended_lift_return` / `plan_c2_retarget` / `plan_multi_waypoint_c2` | `include/planning/smooth_traj_core.hpp`（接口在 `planning/ik_planner_core.hpp`） | `src/planning/smooth_traj_core.cpp` | `src/bindings/bindings_traj.cpp` | `utils/grasp_flow.py`、`utils/place_teach_flow.py`、`utils/cpp_backend.py` | `tests/test_preview_smooth.py`、`tests/test_c2_retarget.py`、`tests/test_cpp_multi_waypoint_c2.py` | `direct_outbound_phase_sync: true`、`direct_return_blended_arc: true` |
+| 电机 sink（`MotorSink` / `AbiMotorSink` / `MockMotorAbi` / `PyCallbackMotorSink`） | `include/rt/rt_motor_sink.hpp`（零 pybind11） | `src/rt/rt_motor_sink.cpp`、`src/bindings/rt_py_motor_sink.hpp` | `src/bindings/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_native_owned.py` | `MockMotorAbi` 离线；硬件 `AbiMotorSink` 探测通过后构造；`PyCallbackMotorSink` 移至 `src/bindings/` |
+| RT 流与录波 `RtStream` / `RtMotionTrace` / `SpscQueue` | `include/rt/rt_stream_trace.hpp`（零 pybind11） | `src/rt/rt_stream_trace.cpp` | `src/bindings/bindings_rt.cpp` | `utils/rt_backend.py`、`utils/motion_trace.py` | `tests/test_rt_loop_core.py`、`tests/test_c2_retarget.py` | 随 `rt_backend=cpp` 使用 |
+| RT 配置与原生 N3 急停/示教引擎 | `include/rt/{rt_native_types,rt_loop_core}.hpp` | `src/rt/{rt_native_estop,rt_native_teach}.cpp` | `src/bindings/bindings_rt.cpp` | `utils/{estop,teach_lock,rt_backend}.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_native_owned.py` | `native_owned_branch: false`（`--native-owned-branch` 显式开启） |
+| 500 Hz 主环 `RtLoopCore`（含 `QHistSlot`） | `include/rt/rt_loop_core.hpp`（前置声明 `TeleopCore`） | `src/rt/rt_loop_core.cpp` | `src/bindings/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`main.py` 默认预设启用 `cpp` |
+| 目标源无关 500 Hz 目标流核 `SafetyGateCore` / `SelfCollisionGuard` / `OnlineC2Tracker` | `include/stream/{safety_gate_core,self_collision_guard,online_c2_tracker}.hpp` | `src/stream/{safety_gate_core,self_collision_guard,online_c2_tracker,teleop_detail}.cpp/.hpp` | `src/bindings/bindings_teleop.cpp` | 被 `TeleopCore` 与目标流消费者复用 | `tests/test_cpp_teleop_core_parity.py`、`tests/test_cpp_teleop_rt_integration.py` | 不绑定具体目标源；`OnlineC2Tracker` 仅依赖窄 `C2TrackerConfig` |
+| 主从遥操作与目标流仲裁 `TeleopCore` | `include/teleop/teleop_core.hpp` | `src/teleop/teleop_core.cpp` | `src/bindings/bindings_teleop.cpp` | `utils/teleop_native.py`、`cpp_core.require_cpp_teleop` | `tests/test_cpp_teleop_core_parity.py`、`tests/test_cpp_teleop_rt_integration.py` | `--teleop-backend cpp` 显式启用（默认 `python`），缺失 fail-closed |
+| 视觉点云/旋转清理 | `include/perception/vision_cloud_core.hpp` | `src/perception/vision_cloud_core.cpp` | `src/bindings/bindings_vision.cpp` | `utils/base_frame_grasp.py`、`utils/vision_cloud_math.py` | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；`--cpp-vision`/`--fast` 显式启用 |
+| 空间 3D 体素/网格/活体图（9 项 + `obb_grid_counts_batch_exempt`） | `include/perception/{spatial_3d_core,env_field_view}.hpp` | `src/perception/spatial_3d_core.cpp` | `src/bindings/bindings_spatial3d.cpp` | `cpp_core.require_cpp_spatial_3d`、`PersistentWorldMapCore` | `tests/test_cpp_spatial_3d_parity.py`、`tests/test_live_world_map.py` | `scene_3d.cpp_backend: false`（`--scene-3d-cpp`）与 `pick_and_place.closed_loop.cpp_backend: false` |
+| 3D 几何/放置/口沿/ICP（9 项） | `include/perception/geometry_3d_core.hpp` | `src/perception/geometry_3d_core.cpp` | `src/bindings/bindings_geometry3d.cpp` | `cpp_core.require_cpp_geometry_3d` | `tests/test_cpp_geometry_3d_parity.py`、`tests/test_place_scan.py` | `pick_and_place.{closed_loop,container}.cpp_backend: false`、`evaluate_two_view_overlap(cpp_backend=True)` |
+
+## 新旧路径对照表（2026-12-09 目录分层与 `rt_loop_core` 拆分）
+
+| 旧扁平路径 | 现所属目录与文件 | 说明 |
+|---|---|---|
+| `include/{seqlock_vec,thread_pool}.hpp` | `include/common/{seqlock_vec,thread_pool}.hpp` | 无锁原语与有界线程池 |
+| `include/{ik_planner_core,smooth_traj_core}.hpp` | `include/planning/{ik_planner_core,smooth_traj_core}.hpp` | 运动学、碰撞与平滑轨迹规划 |
+| `include/{safety_gate_core,self_collision_guard,online_c2_tracker}.hpp` | `include/stream/{safety_gate_core,self_collision_guard,online_c2_tracker}.hpp` | 目标源无关 500 Hz 安全门、低频碰撞守护与 C2 追踪器 |
+| `include/teleop_core.hpp` | `include/teleop/teleop_core.hpp` | 主从遥操作状态机 |
+| `include/rt_loop_core.hpp` | `include/rt/{rt_motor_sink,rt_stream_trace,rt_native_types,rt_loop_core}.hpp` + `src/bindings/rt_py_motor_sink.hpp` | 拆出 3 个零 pybind11 子头，并将 `PyCallbackMotorSink` 迁入绑定层 |
+| `include/{vision_cloud_core,env_field_view,spatial_3d_core,geometry_3d_core}.hpp` | `include/perception/{vision_cloud_core,env_field_view,spatial_3d_core,geometry_3d_core}.hpp` | 视觉点云与 3D 空间/几何算子 |
+| `src/bindings{.cpp,_common.hpp,_se3.hpp,_*.cpp}` | `src/bindings/bindings{.cpp,_common.hpp,_se3.hpp,_*.cpp}` | pybind11 绑定隔离层（`vision/spatial3d/geometry3d` 零 Pinocchio/RT 依赖） |
+| `src/{ik_planner_core,smooth_traj_core}.cpp` | `src/planning/{ik_planner_core,smooth_traj_core}.cpp` | 规划核实现 |
+| `src/{teleop_detail.hpp,{safety_gate_core,self_collision_guard,online_c2_tracker}.cpp}` | `src/stream/{teleop_detail.hpp,{safety_gate_core,self_collision_guard,online_c2_tracker}.cpp}` | 目标流共用内部辅助与实现 |
+| `src/teleop_core.cpp` | `src/teleop/teleop_core.cpp` | 遥操作状态机实现 |
+| `src/rt_loop_core.cpp` | `src/rt/{rt_detail.hpp,{rt_motor_sink,rt_stream_trace,rt_native_estop,rt_native_teach,rt_loop_core}.cpp}` | 拆分为 sink、stream/trace、原生急停、原生示教与 500 Hz 主环 |
+| `src/{vision_cloud_core,spatial_3d_core,geometry_3d_core}.cpp` | `src/perception/{vision_cloud_core,spatial_3d_core,geometry_3d_core}.cpp` | 感知核实现 |
 
 ## 20261126-01 continuous_retarget 内核扩展
 
@@ -76,23 +95,25 @@
 
 ## 绑定拆分规则
 
-- `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及
+- `src/bindings/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及
   `register_planner` / `register_rt` / `register_teleop` / `register_traj` /
   `register_vision` / `register_spatial3d` / `register_geometry3d` 七处注册调用。
-- `src/bindings_common.hpp` 仅保留 `pybind11` 基础头、`register_*` 声明与
+- `src/bindings/bindings_common.hpp` 仅保留 `pybind11` 基础头、`register_*` 声明与
   `ReopenedClass<T>`（支持 `.def` / `.def_static` / `.def_property_readonly`）；
-  SE3 辅助 `to_se3` 下放 `src/bindings_se3.hpp`，其余私有转换各自内聚，不拉入 Pinocchio / `RtLoopCore` / `TeleopCore` 头文件。
+  SE3 辅助 `to_se3` 下放 `src/bindings/bindings_se3.hpp`，`PyCallbackMotorSink`
+  收口在 `src/bindings/rt_py_motor_sink.hpp`，其余私有转换各自内聚，不拉入
+  Pinocchio / `RtLoopCore` / `TeleopCore` 头文件（受 `tests/test_cpp_layering.py` 锁定）。
 - pybind11 不允许同一个 `py::class_` 定义跨翻译单元链式延续；轨迹与遥操作绑定
   分别通过 `bindings_common.hpp` 的 `ReopenedClass<IkPlannerCore>` 与 `ReopenedClass<RtLoopCore>` 按 pybind11
   3.1 的 `cpp_function(name, is_method, sibling)` / `staticmethod` / `PyProperty_Type` 语义重新打开已注册类型，
   行为与原先 `.def` / `.def_static` / `.def_property_readonly` 链一致。
 - **20261125-02/20261125-04 T4** 的视觉绑定位于
-  `src/bindings_vision.cpp`，由 `register_vision(py::module_&)` 在
-  `bindings.cpp` 中注册；视觉内核源文件为 `src/vision_cloud_core.cpp`。
+  `src/bindings/bindings_vision.cpp`，由 `register_vision(py::module_&)` 在
+  `bindings.cpp` 中注册；视觉内核源文件为 `src/perception/vision_cloud_core.cpp`。
   `_ellipse_erode/_ellipse_dilate` 只是对拍诊断入口，生产路径调用融合后的
   ROI 内核。
-- **20261124-04** 的轨迹绑定写入 `src/bindings_traj.cpp`，不要回写到
-  `bindings_planner.cpp` 或模块根文件。
+- **20261124-04** 的轨迹绑定写入 `src/bindings/bindings_traj.cpp`，不要回写到
+  `src/bindings/bindings_planner.cpp` 或模块根文件。
 
 ## 编译
 

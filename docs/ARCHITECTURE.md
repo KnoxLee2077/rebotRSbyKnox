@@ -2,7 +2,7 @@
 
 适用范围：`reference/reBot-DevArm-Grasp/` 主开发线、根 `tests/`、`scripts/`。
 本文件只做**分层登记、依赖方向门禁与索引规则**；不搬移、不重命名任何既有
-`utils/*.py`、`cpp_core/src/*.cpp`、`cpp_core/include/*.hpp` 或 `docs/*` 文件。
+`utils/*.py`、`cpp_core/{include,src}/<domain>/*` 或 `docs/*` 文件（`cpp_core` 按 `common/planning/stream/teleop/rt/perception/bindings` 七域分目录，受 `tests/test_cpp_layering.py` 有向无环图门禁约束）。
 门禁实现：`tests/test_layering.py`（纯 AST，不 import 被测模块）。
 
 ## 1. 六层模型
@@ -43,7 +43,7 @@ flowchart TB
 
 | 新增/修改类型 | 落点规则 | 必须同步登记/测试 |
 |---|---|---|
-| 新 C++ 数值/实时模块 | `cpp_core/include/<name>_core.hpp`、`cpp_core/src/<name>_core.cpp`、`cpp_core/src/bindings_<name>.cpp`；`bindings.cpp` 只加 `register_<name>`；Python 门面在 `cpp_core/__init__.py` | `cpp_core/README.md` 模块表；`tests/test_cpp_<name>_parity.py`；默认关闭/fail-closed |
+| 新 C++ 数值/实时模块 | `cpp_core/include/<domain>/<name>_core.hpp`、`cpp_core/src/<domain>/<name>_core.cpp`、`cpp_core/src/bindings/bindings_<name>.cpp`（`<domain>` 为 `common/planning/stream/teleop/rt/perception` 之一，遵守 `tests/test_cpp_layering.py` 依赖方向）；`bindings.cpp` 只加 `register_<name>`；Python 门面在 `cpp_core/__init__.py` | `cpp_core/README.md` 模块表与对照表；`tests/test_cpp_<name>_parity.py`；默认关闭/fail-closed |
 | 新纯 Python 数值模块 | 先确认能否改在既有 L1 模块内；确需新增时放 `utils/`，在本文和 `tests/test_layering.py` 登记层级 | 对拍/离线测试；不得 import L2+ |
 | 新实时/安全逻辑 | 优先改 `utils/rt_backend.py`、`smooth_motion.py`、`safe_exit.py`、`estop.py` 等既有 L2 模块 | 500 Hz 环内禁阻塞 SDO；断反馈不得合成 0.0；假电机/离线集成测试 |
 | 新规划/感知逻辑 | L3 既有模块优先；新增模块必须登记 | 不得直接 import L4；视觉热点优先考虑 C++ 准入六条 |

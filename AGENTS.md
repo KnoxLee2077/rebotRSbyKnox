@@ -76,7 +76,7 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
 | 官方动力学/模型 | `dynamics/inverse_dynamics.py`（`compute_generalized_gravity`）、`kinematics/robot_model.py` |
 | RS 硬件配置 | `reference/reBotArm_control_py/config/rebotarm.yaml` → `rebotarm_rs.yaml`（与 `config/rebotarm_rs.yaml` 同） |
 | 视觉抓取管线 | `reference/reBot-DevArm-Grasp/`（YOLOE `object_detection.py`、`ordinary_grasp_pipeline.py`、`scripts/main.py`、双相机标定与抓取编排） |
-| C++ 核心双引擎与视觉加速 | `reference/reBot-DevArm-Grasp/cpp_core/include/{ik_planner_core,rt_loop_core,smooth_traj_core,vision_cloud_core}.hpp` + `cpp_core/src/bindings_*.cpp`（`planPhaseSyncPtp`、`planBlendedLiftReturn`、`planC2Retarget`、`RtLoopCore`、`vision_cloud_core`） |
+| C++ 核心双引擎与视觉加速 | `reference/reBot-DevArm-Grasp/cpp_core/include/{common,planning,stream,teleop,rt,perception}/` + `cpp_core/src/bindings/bindings_*.cpp`（`planPhaseSyncPtp`、`planBlendedLiftReturn`、`planC2Retarget`、`RtLoopCore`、`TeleopCore`、`vision_cloud_core`、`spatial_3d_core`、`geometry_3d_core`；目录对照见 `cpp_core/README.md`） |
 | 上游完整性校验 | `scripts/verify_sources.py` + `provenance/upstream-lock.json`（`ALLOWED_LOCAL_MODS` 登记本机适配） |
 | 任务书与交接总台账 | `docs/taskbooks/README.md`（按 `YYYYMMDD-NN_task_<topic>.md` 统一归档所有任务书与交接记录） |
 | 架构分层与目录规范 | `docs/ARCHITECTURE.md`（L0~L5 分层、C++ 准入六条、后端开关矩阵；`tests/test_layering.py` 门禁） |
@@ -117,7 +117,7 @@ monkeypatch 兼容）；离线校验在 `scripts/checks/`、标定在 `scripts/c
 在本仓定稿任何**任务书**（统一简称“任务书”，不用“SWE”字样；新文件命名 `docs/taskbooks/YYYYMMDD-NN_task_<topic>.md`）前，必须逐项核验以下五条本地代码硬约束：
 
 1. **C++ vs Python 边界前置裁决**：
-   - 先实读 `cpp_core/include/` 与 `cpp_core/src/bindings_*.cpp`，盘点能否**零改动直接复用**现有三大 C++ 能力：`IkPlannerCore`（`planPhaseSyncPtp`、`planBlendedLiftReturn` 支持任意 `T_goal`、`planC2Retarget`、批量 IK/间隙）、`RtLoopCore`（500 Hz 环 + `QMeasRing` + 摩擦/惯性/payload）、`vision_cloud_core`（点云/桌面 Z/SVD）；
+   - 先实读 `cpp_core/include/{common,planning,stream,teleop,rt,perception}/` 与 `cpp_core/src/bindings/bindings_*.cpp`（目录拓扑与有向无环依赖见 `cpp_core/README.md` 与 `tests/test_cpp_layering.py`），盘点能否**零改动直接复用**现有三大 C++ 能力：`IkPlannerCore`（`planPhaseSyncPtp`、`planBlendedLiftReturn` 支持任意 `T_goal`、`planC2Retarget`、批量 IK/间隙）、`RtLoopCore`（500 Hz 环 + `QMeasRing` + 摩擦/惯性/payload）、`vision_cloud_core`（点云/桌面 Z/SVD）；
    - 拟新增 C++ 必须逐条满足 `docs/ARCHITECTURE.md` §3「C++ 准入六条」（实测热点 `≥10 ms` 或 `500 Hz` 环内、接口稳定、保留 `<1e-9/1e-12` Python 对拍基准、默认关闭且上电前 fail-closed）；L3/L4 状态机、路由、策略编排与轻量几何一律写 Python。
 2. **L0~L5 架构分层与登记三件套必填**：
    - 明确每个新增/修改模块的所属层级（L0~L5），确保 `layer(dst) <= layer(src)`，**严禁新增 `tests/test_layering.py::FROZEN_EXCEPTIONS`**；
