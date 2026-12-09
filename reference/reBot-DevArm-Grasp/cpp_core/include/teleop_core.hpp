@@ -6,83 +6,21 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
 
 #include "ik_planner_core.hpp"
+#include "online_c2_tracker.hpp"
+#include "safety_gate_core.hpp"
+#include "self_collision_guard.hpp"
 
 namespace rebot {
-
-using Vec6d = Eigen::Matrix<double, 6, 1>;
-using Vec3d = Eigen::Vector3d;
-using Mat4d = Eigen::Matrix4d;
-
-enum TeleopViolationBits : uint32_t {
-  TV_JOINT_LIMIT = 1u << 0,
-  TV_Z_FLOOR = 1u << 1,
-  TV_TILT = 1u << 2,
-  TV_CAMERA_FLOOR = 1u << 3,
-  TV_CAMERA_BOX_FLOOR = 1u << 4,
-  TV_FK_ERROR = 1u << 5,
-  TV_SELF_COLLISION = 1u << 6,
-  TV_CAMERA_FK_ERROR = 1u << 7,
-};
-
-inline constexpr uint32_t TV_HARD_BITS =
-    TV_FK_ERROR | TV_SELF_COLLISION | TV_CAMERA_FK_ERROR | TV_JOINT_LIMIT;
-
-struct SafetyGateConfig {
-  Vec6d joint_lo = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
-  Vec6d joint_hi = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
-  double joint_margin_deg = std::numeric_limits<double>::quiet_NaN();
-  double table_z_m = std::numeric_limits<double>::quiet_NaN();
-  double floor_extra_margin_m = std::numeric_limits<double>::quiet_NaN();
-  double camera_min_z_m = std::numeric_limits<double>::quiet_NaN();
-  double max_tilt_deg = std::numeric_limits<double>::quiet_NaN();
-  double fingertip_beyond_tcp_m = std::numeric_limits<double>::quiet_NaN();
-  double finger_half_thickness_m = std::numeric_limits<double>::quiet_NaN();
-  double palm_half_z_m = std::numeric_limits<double>::quiet_NaN();
-  double palm_back_x_m = std::numeric_limits<double>::quiet_NaN();
-  Mat4d T_hand_eye = Mat4d::Constant(std::numeric_limits<double>::quiet_NaN());
-  Mat4d T_he_comp = Mat4d::Constant(std::numeric_limits<double>::quiet_NaN());
-  Vec3d cam_box_size_m = Vec3d::Constant(std::numeric_limits<double>::quiet_NaN());
-  Vec3d cam_box_offset_m = Vec3d::Constant(std::numeric_limits<double>::quiet_NaN());
-  int wall_slide_mode = -1;
-
-  void validate() const;
-};
-
-class SafetyGateCore {
- public:
-  explicit SafetyGateCore(const SafetyGateConfig& cfg);
-
-  uint32_t checkViolations(const Vec6d& q, IkPlannerCore& planner,
-                           bool self_col_hit,
-                           double* out_min_clearance_z = nullptr,
-                           double* out_tilt_deg = nullptr) const;
-  Vec6d projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
-                        IkPlannerCore& planner, bool self_col_hit) const;
-  bool lowEscapeAllowed(uint32_t violations, double clearance_before,
-                        double clearance_after,
-                        double min_delta = 1e-6) const;
-  bool softEscapeAllowed(uint32_t violations, double clearance_before,
-                         double clearance_after, double tilt_before,
-                         double tilt_after, double min_delta = 1e-6) const;
-  double cameraBoxMinZ(const Mat4d& T_tcp) const;
-  const SafetyGateConfig& cfg() const { return cfg_; }
-
- private:
-  SafetyGateConfig cfg_;
-  Eigen::Matrix<double, 8, 3> cam_corners_local_;
-};
 
 struct JointMapEntry {
   int leader_id = -1;
@@ -140,6 +78,7 @@ struct TeleopCoreConfig {
   Vec3d collision_camera_bracket_xyz_m = Vec3d::Zero();
   Vec3d collision_camera_bracket_rpy = Vec3d::Zero();
 
+  C2TrackerConfig c2TrackerConfig() const;
   void validate() const;
 };
 
@@ -176,31 +115,6 @@ struct JointTargetSample {
   uint64_t epoch = 0;
 };
 
-template <typename T>
-struct AtomicSampleSlot {
-  std::atomic<uint64_t> seq{0};
-  T value{};
-
-  void write(const T& v) {
-    seq.fetch_add(1, std::memory_order_acq_rel);
-    value = v;
-    seq.fetch_add(1, std::memory_order_release);
-  }
-  bool read(T& out) const {
-    for (uint32_t spins = 0;; ++spins) {
-      const uint64_t s0 = seq.load(std::memory_order_acquire);
-      if (s0 == 0) return false;
-      if (s0 & 1) {
-        if (spins > (1u << 16)) return false;
-        continue;
-      }
-      out = value;
-      if (seq.load(std::memory_order_acquire) == s0) return true;
-      if (spins > (1u << 12)) std::this_thread::yield();
-    }
-  }
-};
-
 struct BridgeStepResult {
   int state = 0;
   Vec6d q_cmd = Vec6d::Zero();
@@ -218,75 +132,6 @@ enum TeleopState : int {
   TELEOP_ACTIVE = 2,
   TELEOP_FAULT_HOLD = 3,
   TELEOP_ESTOP_HOLD = 4,
-};
-
-class SelfCollisionGuard {
- public:
-  SelfCollisionGuard(const std::string& urdf_path, const std::string& ee_frame,
-                     int n_ctrl, const std::vector<std::string>& package_dirs,
-                     const Eigen::VectorXd& gripper_q,
-                     const std::optional<CollisionBoxSpec>& camera_bracket,
-                     double check_hz);
-  ~SelfCollisionGuard();
-  void publishProbe(const Vec6d& q);
-  void publishTargetProbe(const Vec6d& q);
-  bool hit() const { return hit_.load(std::memory_order_acquire); }
-  bool targetHit() const { return target_hit_.load(std::memory_order_acquire); }
-  uint64_t checks() const { return checks_.load(std::memory_order_relaxed); }
-  uint64_t targetChecks() const { return target_checks_.load(std::memory_order_relaxed); }
-  uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
-  void stop();
-
- private:
-  void run();
-  std::unique_ptr<IkPlannerCore> planner_;
-  AtomicSampleSlot<Vec6d> probe_;
-  AtomicSampleSlot<Vec6d> target_probe_;
-  std::atomic<bool> hit_{true};
-  std::atomic<bool> target_hit_{false};
-  std::atomic<uint64_t> generation_{0};
-  std::atomic<uint64_t> checks_{0};
-  std::atomic<uint64_t> target_checks_{0};
-  std::atomic<bool> stop_{false};
-  std::mutex cv_mu_;
-  std::condition_variable cv_;
-  std::thread th_;
-  double period_s_ = 0.1;
-  AtomicSampleSlot<Vec6d> last_checked_slot_;
-  AtomicSampleSlot<Vec6d> last_target_checked_slot_;
-  std::atomic<uint64_t> wake_seq_{0};
-};
-
-class OnlineC2Tracker {
- public:
-  explicit OnlineC2Tracker(const TeleopCoreConfig& cfg);
-  void reset(const Vec6d& q, const Vec6d& qd, const Vec6d& qdd);
-  Vec6d step(const Vec6d& q_goal, const Vec6d& qd_goal, double dt,
-             IkPlannerCore& planner, const SafetyGateCore& gate,
-             bool self_col_hit, double max_abs_vel = -1.0,
-             bool brake_mode = false, const Vec6d* q_meas = nullptr);
-  const Vec6d& q() const { return q_; }
-  const Vec6d& qd() const { return qd_; }
-  const Vec6d& qdd() const { return qdd_; }
-  uint32_t lastViolations() const { return last_violations_; }
-  Vec6d predictStopPoint(const Vec6d& q, const Vec6d& qd,
-                         const Vec6d& qdd) const;
-  static double stopDistanceWithJerk(double v, double a, double a_b,
-                                     double j_m);
-  static double safeSpeedEnvelope(double d_rem, double a_b, double j_m);
-  static double safeSpeedEnvelopeWithAccel(double d_rem, double v, double a,
-                                           double a_b, double j_m);
-
- private:
-  Vec6d integrateLimited(const Vec6d& v_des, double dt) const;
-  const TeleopCoreConfig cfg_;
-  Vec6d q_ = Vec6d::Zero();
-  Vec6d qd_ = Vec6d::Zero();
-  Vec6d qdd_ = Vec6d::Zero();
-  Vec6d q_meas_prev_ = Vec6d::Zero();
-  Vec6d qd_meas_est_ = Vec6d::Zero();
-  bool has_q_meas_prev_ = false;
-  uint32_t last_violations_ = 0;
 };
 
 class TeleopCore {

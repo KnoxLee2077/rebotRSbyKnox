@@ -41,9 +41,13 @@
 
 #include "ik_planner_core.hpp"
 #include "seqlock_vec.hpp"
-#include "teleop_core.hpp"
 
 namespace rebot {
+
+using Vec6d = Eigen::Matrix<double, 6, 1>;
+class TeleopCore;
+struct TeleopCoreConfig;
+struct BridgeStepResult;
 
 // ---------------------------------------------------------------------------
 // motor sink abstraction
@@ -590,13 +594,7 @@ class RtLoopCore {
   void set_hold_fade(double f) { fade_.store(f); }
   double hold_fade() const { return fade_.load(); }
   // estop.trigger() hook — clears the fade same-tick (task book T7 / Hotfix).
-  void notify_estop() {
-    fade_.store(1.0);
-    estop_active_.store(true);
-    estop_latched_.store(true);
-    if (cfg_.native_owned_branch) on_native_estop_triggered();
-    if (auto* c = teleop_core_ptr_.load(std::memory_order_acquire)) c->requestEstop();
-  }
+  void notify_estop();
 
   // --- N3 zero-GIL native estop / teach controls -------------------------
   bool native_owned_branch() const { return cfg_.native_owned_branch; }

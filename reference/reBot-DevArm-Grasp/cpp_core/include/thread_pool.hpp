@@ -51,6 +51,7 @@ class BoundedWorkerPool {
     std::exception_ptr first_err;
     std::mutex err_mu;
     std::atomic<int> remaining{0};
+    bool done = false;
     std::mutex done_mu;
     std::condition_variable done_cv;
 
@@ -74,6 +75,7 @@ class BoundedWorkerPool {
       }
       if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> lk(done_mu);
+        done = true;
         done_cv.notify_all();
       }
     };
@@ -89,7 +91,7 @@ class BoundedWorkerPool {
     body();  // calling thread participates
     {
       std::unique_lock<std::mutex> lk(done_mu);
-      done_cv.wait(lk, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+      done_cv.wait(lk, [&] { return done; });
     }
     if (first_err) std::rethrow_exception(first_err);
   }

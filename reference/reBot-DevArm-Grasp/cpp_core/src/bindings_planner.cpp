@@ -1,9 +1,12 @@
 // rebot cpp_core — planner bindings (split from bindings.cpp, task book
 // 20261125-04 T1). Move-only: the binding bodies are the original ones.
 #include "bindings_common.hpp"
+#include "bindings_se3.hpp"
+#include "ik_planner_core.hpp"
 #include <pybind11/numpy.h>
 
 #include <cstring>
+#include <optional>
 
 using rebot::CollisionBoxSpec;
 using rebot::CollisionSceneObj;
@@ -13,11 +16,19 @@ using rebot::IkParams;
 using rebot::IkPlannerCore;
 using rebot::IkSolveResult;
 using rebot::se3_interp;
-using rebot_bindings_detail::none_or_mat;
-using rebot_bindings_detail::none_or_vec;
 using rebot_bindings_detail::to_se3;
 
 namespace {
+
+inline py::object none_or_mat(const std::optional<Eigen::MatrixXd>& m_out) {
+  if (!m_out) return py::none();
+  return py::cast(*m_out);
+}
+
+inline py::object none_or_vec(const std::optional<Eigen::VectorXd>& v) {
+  if (!v) return py::none();
+  return py::cast(*v);
+}
 
 std::vector<CollisionSceneObj> parse_scene_objs(const py::sequence& seq) {
   std::vector<CollisionSceneObj> out;

@@ -3,6 +3,9 @@
 // the original ones; ReopenedClass only re-opens the already registered
 // IkPlannerCore type because pybind11 class_ cannot span translation units.
 #include "bindings_common.hpp"
+#include "bindings_se3.hpp"
+#include "ik_planner_core.hpp"
+#include "smooth_traj_core.hpp"
 
 #include <cmath>
 

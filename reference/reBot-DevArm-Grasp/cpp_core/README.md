@@ -16,7 +16,8 @@
 | 平滑轨迹 `plan_phase_sync_ptp` / `plan_blended_lift_return` | `include/smooth_traj_core.hpp`（接口在 `ik_planner_core.hpp` 声明） | `src/smooth_traj_core.cpp` | `src/bindings_traj.cpp` | `utils/grasp_flow.py` 经 `utils/cpp_backend.py` 薄分发 | `tests/test_preview_smooth.py`、相关 smooth/descend 测试 | `direct_outbound_phase_sync: true`、`direct_return_blended_arc: true`（归任务书 20261124-04；YAML 2026-11-26 转正） |
 | RT 共享状态 `RtSharedState` | `include/seqlock_vec.hpp` | 头文件内实现 | `src/bindings_rt.cpp` | `utils/rt_state_proxy.py` | `tests/test_rt_state_proxy.py` | 仅随 `rt_backend=cpp` 使用 |
 | 电机 sink（`MotorSink`/`AbiMotorSink`/`MockMotorAbi`/`PyCallbackMotorSink`） | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py` | `tests/test_rt_loop_core.py` | `MockMotorAbi` 离线；硬件 ABI 只在上电前 ABI 探测通过后构造 |
-| 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp` | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
+| 500 Hz 环 `RtLoopCore` | `include/rt_loop_core.hpp`（前置声明 `TeleopCore`） | `src/rt_loop_core.cpp` | `src/bindings_rt.cpp` | `utils/rt_backend.py`、`drivers/robot/grasp_driver.py` | `tests/test_rt_loop_core.py`、`tests/test_rt_integration.py` | `robot.motion_smoothing.rt_backend: python`；`cpp` 待 20261125-04 T5 分级实机验证 |
+| 遥操作/目标流核 `TeleopCore`、`SafetyGateCore`、`SelfCollisionGuard`、`OnlineC2Tracker` | `include/{teleop_core,safety_gate_core,self_collision_guard,online_c2_tracker}.hpp` | `src/{teleop_core,safety_gate_core,self_collision_guard,online_c2_tracker}.cpp` | `src/bindings_teleop.cpp` | `utils/teleop_native.py`、`cpp_core.require_cpp_teleop` | `tests/test_cpp_teleop_core_parity.py`、`tests/test_cpp_teleop_rt_integration.py` | `--teleop-backend cpp` 显式启用（默认 `python`），缺失 fail-closed；`OnlineC2Tracker` 仅依赖窄 `C2TrackerConfig` |
 | 视觉点云/旋转清理 | `include/vision_cloud_core.hpp` | `src/vision_cloud_core.cpp` | `src/bindings_vision.cpp` | `utils/base_frame_grasp.py` 动态分发（含 `mask_cloud_base`、`measure_local_table_z`、`fit_table_plane_base` 等）；`cpp_core.vision_available()` 能力探测 | `tests/test_cpp_vision_cloud_parity.py` | `_USE_CPP_VISION=False` 默认关闭；`--cpp-vision`/`--fast` 显式启用，缺失即 fail-closed |
 | 空间 3D 体素/网格/活体图（9 项） | `include/spatial_3d_core.hpp`, `env_field_view.hpp`, `thread_pool.hpp` | `src/spatial_3d_core.cpp` | `src/bindings_spatial3d.cpp` | `cpp_core.require_cpp_spatial_3d`（`neighbor_support_filter`、`TemporalMedian`、`backproject_pixels`、`build_voxel_esdf_core`、`build_mesh_packed`、`build_planning_tristate_grid_core`、`obb_grid_counts_batch`、`occ_connected_components_stats_core`、`PersistentWorldMapCore`） | `tests/test_cpp_spatial_3d_parity.py`, `tests/test_live_world_map.py` | `scene_3d.cpp_backend: false`（`--scene-3d-cpp`）与 `pick_and_place.closed_loop.cpp_backend: false`（`--place-cpp`），缺失 fail-closed |
 | 3D 几何/放置/口沿/ICP（9 项） | `include/geometry_3d_core.hpp` | `src/geometry_3d_core.cpp` | `src/bindings_geometry3d.cpp` | `cpp_core.require_cpp_geometry_3d`（`place_grid_build/finish`、`place_evaluate_yaws_batch`、`inspect_in_hand_object_core`、`fit_cylinder_rim_core`、`fit_rim_locked_radius_core`、`trimmed_icp_rigid`、`nbv_visibility_gain_batch`、`symmetric_nn_stats_core`） | `tests/test_cpp_geometry_3d_parity.py`, `tests/test_place_scan.py` | `pick_and_place.{closed_loop,container}.cpp_backend: false`、`evaluate_two_view_overlap(cpp_backend=True)`，默认全关闭，缺失 fail-closed |
@@ -54,13 +55,15 @@
 ## 绑定拆分规则
 
 - `src/bindings.cpp` 只保留 `PYBIND11_MODULE`、构建信息以及
-  `register_planner` / `register_rt` / `register_traj` / `register_vision` /
-  `register_spatial3d` / `register_geometry3d` 六处注册调用。
-- 共享转换/辅助函数放在 `src/bindings_common.hpp`（`inline`）。
-- pybind11 不允许同一个 `py::class_` 定义跨翻译单元链式延续；轨迹绑定
-  通过 `bindings_common.hpp` 的 `ReopenedClass<IkPlannerCore>` 按 pybind11
-  3.1 的 `cpp_function(name, is_method, sibling)` 语义重新打开已注册类型，
-  行为与原先 `.def` 链一致。
+  `register_planner` / `register_rt` / `register_teleop` / `register_traj` /
+  `register_vision` / `register_spatial3d` / `register_geometry3d` 七处注册调用。
+- `src/bindings_common.hpp` 仅保留 `pybind11` 基础头、`register_*` 声明与
+  `ReopenedClass<T>`（支持 `.def` / `.def_static` / `.def_property_readonly`）；
+  SE3 辅助 `to_se3` 下放 `src/bindings_se3.hpp`，其余私有转换各自内聚，不拉入 Pinocchio / `RtLoopCore` / `TeleopCore` 头文件。
+- pybind11 不允许同一个 `py::class_` 定义跨翻译单元链式延续；轨迹与遥操作绑定
+  分别通过 `bindings_common.hpp` 的 `ReopenedClass<IkPlannerCore>` 与 `ReopenedClass<RtLoopCore>` 按 pybind11
+  3.1 的 `cpp_function(name, is_method, sibling)` / `staticmethod` / `PyProperty_Type` 语义重新打开已注册类型，
+  行为与原先 `.def` / `.def_static` / `.def_property_readonly` 链一致。
 - **20261125-02/20261125-04 T4** 的视觉绑定位于
   `src/bindings_vision.cpp`，由 `register_vision(py::module_&)` 在
   `bindings.cpp` 中注册；视觉内核源文件为 `src/vision_cloud_core.cpp`。

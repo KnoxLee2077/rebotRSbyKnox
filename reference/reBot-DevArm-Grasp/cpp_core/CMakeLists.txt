@@ -43,12 +43,16 @@ pybind11_add_module(_rebot_cpp_core
   src/bindings.cpp
   src/bindings_planner.cpp
   src/bindings_rt.cpp
+  src/bindings_teleop.cpp
   src/bindings_traj.cpp
   src/bindings_vision.cpp
   src/bindings_spatial3d.cpp
   src/bindings_geometry3d.cpp
   src/ik_planner_core.cpp
   src/rt_loop_core.cpp
+  src/safety_gate_core.cpp
+  src/self_collision_guard.cpp
+  src/online_c2_tracker.cpp
   src/teleop_core.cpp
   src/smooth_traj_core.cpp
   src/vision_cloud_core.cpp

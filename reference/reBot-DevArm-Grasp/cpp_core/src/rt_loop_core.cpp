@@ -4,6 +4,7 @@
 // _compute_inertia_extra + _monitor_tick + SetpointStream.tick +
 // deadline_control_loop. See rt_loop_core.hpp for the rules.
 #include "rt_loop_core.hpp"
+#include "teleop_core.hpp"
 
 #include <dlfcn.h>
 #include <sched.h>
@@ -802,6 +803,15 @@ RtLoopCore::~RtLoopCore() {
   py::gil_scoped_acquire g;
   owned_cb_ = py::object();
   gripper_cb_ = py::object();
+}
+
+void RtLoopCore::notify_estop() {
+  fade_.store(1.0);
+  estop_active_.store(true);
+  estop_latched_.store(true);
+  if (cfg_.native_owned_branch) on_native_estop_triggered();
+  if (auto* c = teleop_core_ptr_.load(std::memory_order_acquire))
+    c->requestEstop();
 }
 
 
