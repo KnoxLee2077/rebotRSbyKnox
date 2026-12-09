@@ -424,6 +424,17 @@ grasp_pipeline:
       side_fallback: "top"          # 无可行横向候选时：top=退回竖直(WARN) | reject=本次G不抓
       top_fast_exec: false          # 默认关；融合 auto 模式在内存中开启，使 top 胜者也复用关节 PTP 去程与 C++ 融合弧回位
       cpp_batch_eval: false         # 20261130-03 T5: C++ evaluateCandidatesBatch（默认关；需 planner_backend=cpp）
+      # --- 20261208-03c T2：Antipodal 6-DoF 局部表面抓取候选（Phase 1 纯 Python，
+      # L1 local_surface_3d，0 C++ 改动）。默认关；CLI --grasp-3d 经融合启动内存
+      # 开启并绑定 mode=="scored"——mode: legacy 下置 true 或参数超界均上电前
+      # ValueError/exit 2 fail-closed，绝不静默空操作。
+      grasp_3d_enabled: false
+      grasp_3d_roi_voxel_size_m: 0.002   # LocalRoiSurfaceFuser ROI 体素（80³ 网格）
+      grasp_3d_roi_grid_dim: 80          # ROI 网格边长 [16, 160]
+      grasp_3d_friction_cos_min: 0.88    # Antipodal 双向摩擦锥余弦下限 (0,1]
+      grasp_3d_max_candidates: 48        # 注入 scored 池的 antipodal 候选上限
+      grasp_3d_coal_filter: true         # 存在 Coal 碰撞场景时经 planner.check_collision_traj 复核
+
       # 2026-11-21 --side 任务书 T2-C：开启 60°~80° 参数化横向扫描。
       # steepest 只覆盖 0~40°、模板在 70~71°，41°~69° 完全空白；param 候选
       # prior_q=None -> _branch_gate 直接跳过，不受 45° 枷锁。heading 偏移

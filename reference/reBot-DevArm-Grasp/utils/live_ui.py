@@ -1024,6 +1024,26 @@ def prepare_live_startup(
                 )
                 return None
             print("[cpp] attitude_select.cpp_batch_eval=true (IkPlannerCore.evaluate_candidates_batch)")
+    # 20261208-03c T2: --grasp-3d arms the antipodal pool in memory — same
+    # nested-setdefault idiom as cpp_batch_eval. --grasp-3d --legacy was
+    # already refused in _apply_launch_profile; a yaml-armed flag under a
+    # non-scored effective mode (no side preset to flip it) is refused here
+    # too — never silently no-op.
+    if getattr(args, "grasp_3d", False):
+        cfg.setdefault("grasp_pipeline", {}).setdefault(
+            "grasp", {}).setdefault("attitude_select", {},
+        )["grasp_3d_enabled"] = True
+    if isinstance(_att_sec, dict) and _att_sec.get("grasp_3d_enabled", False):
+        if str(_att_sec.get("mode", "legacy")).strip().lower() != "scored" \
+                and not getattr(args, "side", False):
+            print(
+                "[Error] attitude_select.grasp_3d_enabled=true requires "
+                "attitude_select.mode=='scored' (--side preset arms it; a "
+                "bare legacy-mode run must never silently no-op)"
+            )
+            return None
+        print("[Grasp3D] attitude_select.grasp_3d_enabled=true "
+              "(antipodal 6-DoF candidates join the scored pool)")
     if isinstance(_pp_cl, dict) and "corridor_native_backend" in _pp_cl:
         _cnb = _pp_cl["corridor_native_backend"]
         if not isinstance(_cnb, bool):

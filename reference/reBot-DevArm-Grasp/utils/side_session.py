@@ -354,7 +354,21 @@ def _trace_dump_normal(
 
 def validate_side_startup_gates(args: Any, cfg: dict[str, Any]) -> int:
     """Apply --side preset in memory and enforce §2 startup gates before hardware init."""
+    # 20261208-03c T2: grasp_3d binding check BEFORE the side early return —
+    # a yaml-armed grasp_3d_enabled under a non-scored effective mode
+    # (e.g. --legacy, which skips apply_side_preset entirely) refuses
+    # pre-power instead of silently no-op'ing. The side path's own
+    # apply_side_preset parse covers the armed-and-scored case.
     if not getattr(args, "side", False):
+        _g3_raw = (((cfg.get("grasp_pipeline") or {}).get("grasp") or {})
+                   .get("attitude_select") or {})
+        if isinstance(_g3_raw, dict) and _g3_raw.get("grasp_3d_enabled", False):
+            try:
+                parse_attitude_config(
+                    (cfg.get("grasp_pipeline") or {}).get("grasp"))
+            except ValueError as exc:
+                print(f"[Error] {exc}")
+                return 2
         return 0
     side_bias = 1.0 if args.side_bias is None else float(args.side_bias)
     preset_name = str(getattr(args, "side_preset", None) or "prefer_side")

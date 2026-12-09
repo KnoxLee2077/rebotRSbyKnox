@@ -295,6 +295,9 @@ ALLOWED_LOCAL_MODS = {
         # + 20261208-03b T2: smolvla_hybrid 追加 enable_3d_shield:false 三态体素走廊
         #   护栏键（unknown_policy/voxel_size/max_occ/max_unknown/halo/exempt pad+box），
         #   全部默认关闭，既有生产键逐位不变。
+        # + 20261208-03c T2: attitude_select 追加 grasp_3d_* 六键（enabled/roi voxel/
+        #   grid_dim/friction_cos/max_candidates/coal_filter），全部默认关闭；
+        #   grasp_3d_enabled=true 绑定 mode=="scored"，legacy 下解析即 ValueError。
         # + 20261209-03 T2: robot.motion_smoothing 追加 native_owned_branch:false
         #   （RtLoopCore 零 GIL 急停/示教原生分支；须 rt_backend=cpp + 显式
         #   --native-owned-branch，--legacy 强制 off；既有生产键逐位不变）。
@@ -608,6 +611,8 @@ ALLOWED_LOCAL_MODS = {
         #   与 --stop/--teach/--dry-run/--no-estop 互斥）。
         # + 2026-12-02: 清理 52 项零引用重导出，主事件循环迁至 L4 utils/live_loop.py，_side_session_ops 冻结于 74 项。
         # + 20261202-02: 新增默认关闭 --dataset-stream / --dataset-stream-fps，缺 --dataset-log 上电前 exit 2 fail-closed（<=12 行）。
+        # + 20261208-03c T2: 新增默认关闭 --grasp-3d（L1 local_surface_3d Antipodal
+        #   候选并入 scored 池；与 --legacy 互斥，上电前 exit 2 fail-closed）。
         # + 20261209-03 T2: 新增默认 None 的 --native-owned-branch（不传读 YAML，
         #   --legacy 置 False；与 --legacy/--no-estop/--rt-backend!=cpp 互斥并
         #   上电前 exit 2 fail-closed）；GraspDriver 构造显式传 estop_config=

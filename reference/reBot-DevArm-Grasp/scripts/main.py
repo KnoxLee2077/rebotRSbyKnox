@@ -447,6 +447,17 @@ def _apply_launch_profile(
             parser.error(_msg)
         print(_msg, file=sys.stderr)
         raise SystemExit(2)
+    # 20261208-03c T2: --grasp-3d binds to attitude_select.mode=='scored'
+    # (prepare_live_startup arms it in memory). Under the --legacy escape
+    # hatch mode stays 'legacy' and the flag would silently no-op, so
+    # refuse before any power-on — placed before the --legacy early return
+    # so it fires on every branch.
+    if getattr(args, "grasp_3d", False) and getattr(args, "legacy", False):
+        _msg = "--grasp-3d cannot be combined with --legacy (grasp_3d requires mode=='scored')"
+        if parser is not None:
+            parser.error(_msg)
+        print(_msg, file=sys.stderr)
+        raise SystemExit(2)
     # 20261209-03 T2: --native-owned-branch arms the zero-GIL estop/teach
     # engines inside RtLoopCore — only meaningful on the cpp rt backend
     # with estop wired. Refuse conflicting combos before any power-on,
@@ -647,6 +658,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="20261130-03 T5: run attitude candidate validation batch in C++ "
              "IkPlannerCore (default off; requires --planner-backend cpp)",
+    )
+    parser.add_argument(
+        "--grasp-3d",
+        action="store_true",
+        help="20261208-03c Phase 1: add Antipodal 6-DoF local-surface grasp "
+             "candidates (L1 local_surface_3d, pure Python) into the scored "
+             "attitude pool (default off; requires scored mode — mutually "
+             "exclusive with --legacy)",
     )
     parser.add_argument(
         "--legacy",

@@ -17,7 +17,8 @@ UTILS = DEVARM / "utils"
 LAYER_MODULES = {
     0: {"__init__", "camera_utils", "common_utils", "graspnet_utils",
         "ordinary_grasp", "transforms", "yolo_utils"},
-    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry", "scene_3d_ref", "live_world_map", "vision_cloud_math"},
+    1: {"cpp_backend", "rs_kinematics", "payload", "ik_geometry", "scene_3d_ref", "live_world_map", "vision_cloud_math",
+        "local_surface_3d"},
     2: {"smooth_motion", "rt_backend", "rt_state_proxy", "motion_trace",
         "safe_exit", "estop", "teach_lock", "gripper_contact", "dataset_recorder", "lift_path", "runtime_ctx",
         "teleop_native"},

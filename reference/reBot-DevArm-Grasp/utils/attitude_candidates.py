@@ -52,6 +52,7 @@ try:
         score_total,
     )
     from .smooth_motion import plan_safe_duration, plan_safe_duration_joint
+    from .vision_cloud_math import mask_cloud_base as _mask_cloud_base
 except ImportError:  # pragma: no cover - flat import when run from utils/
     from base_frame_grasp import (
         _ang_diff,
@@ -76,6 +77,7 @@ except ImportError:  # pragma: no cover - flat import when run from utils/
         score_total,
     )
     from smooth_motion import plan_safe_duration, plan_safe_duration_joint
+    from vision_cloud_math import mask_cloud_base as _mask_cloud_base
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +139,15 @@ class AttitudeConfig:
     active_preset: str = "prefer_side"      # preset name apply_side_preset resolved ("auto" = fused multi-IK)
     top_fast_exec: bool = False             # auto preset: top winners reuse joint PTP outbound + blended return
     cpp_batch_eval: bool = False            # 20261130-03 T5: C++ evaluateCandidatesBatch opt-in
+    # --- 20261208-03c T2: Antipodal 6-DoF local-surface grasp candidates
+    # (Phase 1 — pure-Python L1 local_surface_3d; bound to mode=="scored":
+    # a True flag under mode:legacy raises at parse, never a silent no-op) ---
+    grasp_3d_enabled: bool = False
+    grasp_3d_roi_voxel_size_m: float = 0.002
+    grasp_3d_roi_grid_dim: int = 80
+    grasp_3d_friction_cos_min: float = 0.88
+    grasp_3d_max_candidates: int = 48
+    grasp_3d_coal_filter: bool = True
     # --- 20261128-02 VLM soft biases (grasp_vlm_advisor.apply_vlm_advice_to_
     # att_cfg writes these on a per-G copy; all defaults inert -> bit-identical) ---
     target_tilt_deg: Optional[float] = None      # continuous tilt anchor (deg from vertical)
@@ -191,6 +202,19 @@ def parse_attitude_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[Attit
     if mode not in ("legacy", "scored"):
         raise ValueError(f"attitude_select.mode must be legacy|scored, got {mode!r}")
     cfg = AttitudeConfig(mode=mode)
+    # 20261208-03c T2: grasp_3d binding is parsed BEFORE the legacy early
+    # return — grasp_3d_enabled=True under mode:legacy must raise, never
+    # degrade into a silent no-op (--grasp-3d arms mode==scored in memory
+    # via apply_side_preset first).
+    g3 = raw.get("grasp_3d_enabled", False)
+    if not isinstance(g3, bool):
+        raise ValueError(
+            f"attitude_select.grasp_3d_enabled must be true|false, got {g3!r}")
+    if g3 and mode != "scored":
+        raise ValueError(
+            "attitude_select.grasp_3d_enabled=True requires mode=='scored' — "
+            "a legacy-mode block must never silently no-op")
+    cfg.grasp_3d_enabled = bool(g3)
     if mode == "legacy":
         return cfg
 
@@ -347,6 +371,39 @@ def parse_attitude_config(grasp_cfg: Optional[dict[str, Any]]) -> Optional[Attit
     if not isinstance(cbe, bool):
         raise ValueError(f"attitude_select.cpp_batch_eval must be true|false, got {cbe!r}")
     cfg.cpp_batch_eval = bool(cbe)
+
+    # 20261208-03c T2: antipodal pool params — strict bounds like the rest
+    # (parsed whenever the block is scored, even while the flag is off, so
+    # a malformed value can never hide behind the kill switch).
+    gs = raw.get("grasp_3d_roi_voxel_size_m", 0.002)
+    if gs is None or isinstance(gs, bool) or not isinstance(gs, (int, float)) \
+            or not math.isfinite(float(gs)) or not (0.001 <= float(gs) <= 0.01):
+        raise ValueError(
+            "attitude_select.grasp_3d_roi_voxel_size_m must be a finite "
+            "number in [0.001, 0.01]")
+    cfg.grasp_3d_roi_voxel_size_m = float(gs)
+    gd = raw.get("grasp_3d_roi_grid_dim", 80)
+    if isinstance(gd, bool) or not isinstance(gd, int) or not (16 <= int(gd) <= 160):
+        raise ValueError(
+            "attitude_select.grasp_3d_roi_grid_dim must be an int in [16, 160]")
+    cfg.grasp_3d_roi_grid_dim = int(gd)
+    fc = raw.get("grasp_3d_friction_cos_min", 0.88)
+    if fc is None or isinstance(fc, bool) or not isinstance(fc, (int, float)) \
+            or not math.isfinite(float(fc)) or not (0.0 < float(fc) <= 1.0):
+        raise ValueError(
+            "attitude_select.grasp_3d_friction_cos_min must be a finite "
+            "number in (0, 1]")
+    cfg.grasp_3d_friction_cos_min = float(fc)
+    mc = raw.get("grasp_3d_max_candidates", 48)
+    if isinstance(mc, bool) or not isinstance(mc, int) or int(mc) <= 0:
+        raise ValueError(
+            "attitude_select.grasp_3d_max_candidates must be an int > 0")
+    cfg.grasp_3d_max_candidates = int(mc)
+    cf = raw.get("grasp_3d_coal_filter", True)
+    if not isinstance(cf, bool):
+        raise ValueError(
+            f"attitude_select.grasp_3d_coal_filter must be true|false, got {cf!r}")
+    cfg.grasp_3d_coal_filter = bool(cf)
     return cfg
 
 
@@ -466,8 +523,8 @@ def lift_after_grasp(cfg: AttitudeConfig, family: str) -> bool:
 class AttitudeCandidate:
     """One fully-resolved grasp proposal (any source)."""
 
-    source: str                     # "steepest" | "param" | template name
-    source_kind: str                # "steepest" | "param" | "template"
+    source: str                     # "steepest" | "param" | "antipodal_3d" | template name
+    source_kind: str                # "steepest" | "param" | "template" | "antipodal" (20261208-03c)
     variant_key: str
     order: int                      # generation order — stable tie-break
     family: str
@@ -516,6 +573,12 @@ class AttitudeContext:
     # J1 angle (rad) needed to face the target (j1_needed_rad on its xy).
     # Drives the alternative taught seed in _try_ik; None disables it.
     j1_needed_rad: Optional[float] = None
+    # 20261208-03c T2: local surface cloud for the antipodal source — base
+    # frame (N,3) from vision_cloud_math.mask_cloud_base on THIS detection,
+    # assembled in _ctx_from_legacy_info (no grasp_flow/base_frame_grasp
+    # signature changes). None disables iter_antipodal_candidates.
+    local_points_base: Optional[np.ndarray] = None
+    cam_origin_base: Optional[np.ndarray] = None
     log: Callable[..., Any] = print
 
 
@@ -933,13 +996,126 @@ def iter_param_candidates(
                     order += 1
 
 
+def _table_plane_for_ctx(ctx: AttitudeContext) -> Optional[tuple]:
+    """Affine table plane for the antipodal clearance checks
+    (local_surface_3d._plane_nd convention): probe the ctx's table_z_fn
+    through cpp_backend.probe_table_plane first; when the fn is
+    non-affine fall back to a local least-squares fit around the target —
+    same ("plane", n, c) triple probe_table_plane returns."""
+    try:
+        from . import cpp_backend as _cpb
+    except ImportError:  # pragma: no cover
+        import cpp_backend as _cpb
+    pl = _cpb.probe_table_plane(ctx.table_z_fn)
+    if pl is not None:
+        return pl
+    try:
+        t = np.asarray(ctx.target, dtype=np.float64)
+        A, b = [], []
+        for dx in (-0.05, 0.0, 0.05):
+            for dy in (-0.05, 0.0, 0.05):
+                x, y = float(t[0] + dx), float(t[1] + dy)
+                A.append([x, y, 1.0])
+                b.append(float(ctx.table_z_fn(x, y)))
+        sol, *_ = np.linalg.lstsq(
+            np.asarray(A, dtype=np.float64), np.asarray(b, dtype=np.float64),
+            rcond=None)
+        return ("plane",
+                np.array([sol[0], sol[1], -1.0], dtype=np.float64),
+                float(sol[2]))
+    except Exception:
+        return None
+
+
+def iter_antipodal_candidates(
+    ctx: AttitudeContext, cfg: AttitudeConfig,
+) -> Iterator[AttitudeCandidate]:
+    """20261208-03c T2: Antipodal 6-DoF candidates from the local surface
+    cloud (L1 local_surface_3d, pure-Python Phase 1).
+
+    Runs only when cfg.grasp_3d_enabled AND ctx.local_points_base is
+    non-empty; every sampled TCP pose is projected onto the FULL
+    AttitudeCandidate schema (tilt/family/heading/open_axis/dir_label/
+    T_pre) so downstream scoring, side gates and reporting never special-
+    case the source. pose_info["jaw_width_m"] doubles as the exact
+    closing-axis extent (closing_axis_extent_m antipodal branch) — the
+    measured pair distance needs no 2D rect/open_xy projection."""
+    pts = getattr(ctx, "local_points_base", None)
+    if not bool(getattr(cfg, "grasp_3d_enabled", False)) \
+            or pts is None or len(pts) == 0:
+        return
+    try:
+        from . import local_surface_3d as _ls3d
+    except ImportError:  # pragma: no cover
+        import local_surface_3d as _ls3d
+    log = getattr(ctx, "log", None) or print
+    plane = _table_plane_for_ctx(ctx)
+    if plane is None:
+        log("[Grasp3D] table plane unavailable — antipodal source skipped")
+        return
+    # Phase 1 feeds the single-frame masked cloud directly; the
+    # LocalRoiSurfaceFuser multi-view coverage is exercised offline in
+    # scripts/analysis/grasp_3d_antipodal_offline_eval.py (T3).
+    normals, _curv = _ls3d.estimate_surface_normals_pca(
+        pts, radius_m=0.012, max_k=24,
+        view_origin_base=getattr(ctx, "cam_origin_base", None))
+    max_jaw = float(ctx.max_open_m)
+    if not math.isfinite(max_jaw) or max_jaw <= 0.0:
+        max_jaw = 0.085
+    cands = _ls3d.sample_antipodal_grasps_6dof(
+        pts, normals, plane,
+        finger_half_thickness_m=_fht_m(ctx, cfg),
+        finger_len_m=float(ctx.finger.finger_len_m),
+        finger_half_span_m=float(ctx.finger.half_span_m),
+        max_jaw_width_m=max_jaw, min_jaw_width_m=0.008,
+        friction_cos_min=float(cfg.grasp_3d_friction_cos_min),
+        max_candidates=int(cfg.grasp_3d_max_candidates),
+        seed=42, tcp_offset_m=float(ctx.fingertip_beyond_tcp_m))
+    if not cands:
+        log("[Grasp3D] 点云/摩擦锥约束下无 antipodal 候选 — 回退既有候选池")
+        return
+    outward_az = _axis_outward_az(ctx.open_xy, ctx.j1_azimuth)
+    for i, gc in enumerate(cands):
+        T_g = np.asarray(gc["T_tcp"], dtype=np.float64)
+        tx = T_g[:3, 0]
+        tilt_deg = math.degrees(
+            math.acos(min(1.0, max(-1.0, -float(tx[2])))))
+        head = _heading_rel(
+            math.atan2(float(tx[1]), float(tx[0])), outward_az)
+        ty = T_g[:3, 1]
+        nrm_xy = float(math.hypot(ty[0], ty[1]))
+        axis = ""
+        if nrm_xy > 1e-9:
+            axis = ("short" if abs(
+                (ty[0] * float(ctx.open_xy[0]) + ty[1] * float(ctx.open_xy[1]))
+                / nrm_xy) >= 0.7071 else "long")
+        yield _candidate_from_pose(
+            source="antipodal_3d", source_kind="antipodal",
+            variant_key=(f"antipodal|{i:02d}|t{tilt_deg:.1f}"
+                         f"|w{float(gc['jaw_width_m']) * 1000:.0f}"),
+            order=i, cfg=cfg,
+            tilt_deg=tilt_deg, heading_offset_deg=head,
+            open_axis=axis,
+            dir_label=("outward" if abs(head) <= 90.0 else "inward"),
+            R=T_g[:3, :3], T_g=T_g,
+            T_p=_pre_from_grasp(T_g, ctx.pregrasp_offset_m),
+            prior_q=None,
+            pregrasp_offset_m=ctx.pregrasp_offset_m,
+            pre_min_m=ctx.pregrasp_offset_m,
+            pose_info={"antipodal_score": float(gc["score"]),
+                       "jaw_width_m": float(gc["jaw_width_m"]),
+                       "antipodal_cos": float(gc["antipodal_cos"])})
+
+
 def generate_candidates(ctx: AttitudeContext, cfg: AttitudeConfig) -> list[AttitudeCandidate]:
-    """One pool, three sources, deterministic order: steepest (legacy
-    priority for score ties) -> taught templates -> parametric sweep.
-    Exact-duplicate poses keep the first occurrence."""
+    """One pool, four sources, deterministic order: steepest (legacy
+    priority for score ties) -> taught templates -> parametric sweep ->
+    antipodal 6-DoF (20261208-03c, grasp_3d_enabled only — never runs on
+    the legacy path). Exact-duplicate poses keep the first occurrence."""
     pool: list[AttitudeCandidate] = []
     seen: set[tuple] = set()
-    for gen in (iter_steepest_candidates, iter_template_candidates, iter_param_candidates):
+    for gen in (iter_steepest_candidates, iter_template_candidates, iter_param_candidates,
+                iter_antipodal_candidates):
         for cand in gen(ctx, cfg):
             if cand.T_grasp is None:
                 pool.append(cand)      # compose-rejected templates stay visible
@@ -1053,7 +1229,20 @@ def closing_axis_extent_m(cand: Any, ctx: Any) -> tuple[Optional[float], str]:
     term — same measurement, two consumers. Returns ``(extent_m, "")`` or
     ``(None, reason)``. Prefers the measured top-face rect; falls back to the
     detector jaw/object lengths along the candidate's jaw axis, worst-case
-    (long) when the axis is unknown."""
+    (long) when the axis is unknown.
+
+    20261208-03c T2: an antipodal candidate's closing axis is arbitrary in
+    3D — the measured point-pair distance IS the true jaw extent, so the
+    2D top_rect/open_xy projection is skipped entirely."""
+    if getattr(cand, "source_kind", "") == "antipodal":
+        jw = (getattr(cand, "pose_info", None) or {}).get("jaw_width_m")
+        try:
+            jw = float(jw)
+        except (TypeError, ValueError):
+            jw = float("nan")
+        if math.isfinite(jw) and jw > 0.0:
+            return jw, ""
+        return None, "antipodal: jaw_width_m missing"
     T_g = cand.T_grasp
     if T_g is None:
         return None, "no grasp pose"
@@ -1692,10 +1881,17 @@ def _ctx_from_legacy_info(
     steepest_square_ratio: float,
     steepest_max_open_m: float,
     max_joint_vel: float | np.ndarray,
+    grasp_3d_enabled: bool = False,
     log: Callable[..., Any] = print,
 ) -> AttitudeContext:
     """Assemble the generation/validation context from the legacy steepest
-    pass's measurements (same target/open-axis/z-floor the incumbent used)."""
+    pass's measurements (same target/open-axis/z-floor the incumbent used).
+
+    20261208-03c T2: ``grasp_3d_enabled`` adds the zero-intrusion pointcloud
+    lane — mask_cloud_base on THIS detection's mask/depth (same erode_px /
+    min_cloud_points the measurement pass already used) fills
+    ctx.local_points_base for the antipodal source; missing mask or a thin
+    cloud just leaves it None (source skips, rest of the pool unaffected)."""
     target = np.asarray(bf_info["object_top_xyz_m"], dtype=np.float64)
     R_cb = np.asarray(T_cam2base, dtype=np.float64)
     open_xy = _short_axis_xy(grasp, R_cb)
@@ -1718,6 +1914,17 @@ def _ctx_from_legacy_info(
         finger_len_m=float(ik_cfg.get("finger_len_m", 0.042)),
         half_thickness_m=float(ik_cfg.get("finger_half_thickness_m", 0.010)),
     )
+    local_pts = None
+    if grasp_3d_enabled:
+        mask = getattr(grasp, "mask", None)
+        if mask is not None:
+            try:
+                local_pts = _mask_cloud_base(
+                    depth_mm, mask, K, T_cam2base,
+                    erode_px=erode_px, min_points=min_cloud_points)
+            except Exception as exc:
+                log(f"[Grasp3D] 局部点云提取失败（{exc}）— antipodal 候选跳过")
+                local_pts = None
     return AttitudeContext(
         target=target, open_xy=open_xy,
         j1_azimuth=float(bf_info.get("j1_azimuth_rad", math.atan2(target[1], target[0]))),
@@ -1740,6 +1947,9 @@ def _ctx_from_legacy_info(
         max_raise_m=float(ik_cfg.get("max_finger_raise_m", 0.015)),
         pre_top_clear_m=float(ik_cfg.get("pregrasp_top_clearance_m", 0.008)),
         j1_needed_rad=j1_needed_rad((float(target[0]), float(target[1]))),
+        local_points_base=local_pts,
+        cam_origin_base=np.asarray(
+            T_cam2base, dtype=np.float64)[:3, 3].copy(),
         log=log)
 
 
@@ -1797,6 +2007,12 @@ def select_attitude_grasp(
     Returns (grasp6d, pregrasp6d, info) with the same shape as
     build_base_frame_grasp; info["attitude_select"] carries the selection
     record (family/source/tilt/scores/rejections) for logging and info.json."""
+    # 20261208-03c T2 runtime guard: a hand-built AttitudeConfig that skips
+    # parse_attitude_config must still fail closed here, never no-op.
+    if bool(getattr(att_cfg, "grasp_3d_enabled", False)) \
+            and str(att_cfg.mode) != "scored":
+        raise ValueError(
+            "attitude_select.grasp_3d_enabled=True requires att_cfg.mode=='scored'")
     ik_cfg = dict(ik_cfg if ik_cfg is not None else (grasp_cfg.get("ik_candidates") or {}))
 
     # 20261124-01 T2: per-call memo on ik_check — solve_ik is deterministic,
@@ -1853,7 +2069,9 @@ def select_attitude_grasp(
         steepest_step_deg=steepest_step_deg,
         steepest_square_ratio=steepest_square_ratio,
         steepest_max_open_m=steepest_max_open_m,
-        max_joint_vel=max_joint_vel, log=log)
+        max_joint_vel=max_joint_vel,
+        grasp_3d_enabled=bool(getattr(att_cfg, "grasp_3d_enabled", False)),
+        log=log)
     if ctx.block_frame is None:
         log("[Attitude] block frame unavailable — template source skipped")
 
@@ -1912,6 +2130,45 @@ def select_attitude_grasp(
                 r.feasible = False
                 r.dead_stage = str(v.get("dead_stage") or "side_gate")
                 r.dead_reason = str(v.get("dead_reason") or "side gate failed")
+
+        # 20261208-03c T2: antipodal coal recheck — a TOP-family antipodal
+        # pose bypasses check_side_candidate above (non-top only). With
+        # grasp_3d_coal_filter and a live Coal scene, its
+        # pregrasp->grasp joint leg is re-verified through the existing
+        # Python planner.check_collision_traj (CandEvalConfig untouched).
+        # Non-top antipodal members are already covered by the same
+        # _check_leg_collision inside check_side_candidate.
+        if not (bool(getattr(att_cfg, "grasp_3d_enabled", False))
+                and bool(getattr(att_cfg, "grasp_3d_coal_filter", True))):
+            return
+        planner = getattr(side, "planner", None)
+        scene = getattr(side, "scene", None)
+        if (planner is None or scene is None
+                or not getattr(side, "collision_enabled", False)):
+            return
+        from utils.side_gates import _check_leg_collision, geodesic_q_samples
+        for r in res_list:
+            c = r.cand
+            if not r.feasible or c.source_kind != "antipodal" or c.family != "top":
+                continue
+            r.side_gates.setdefault("coal_filter", "checked")
+            if r.q_pre is None or r.T_pre_used is None:
+                r.feasible = False
+                r.dead_stage = "coal_filter"
+                r.dead_reason = "antipodal coal recheck: no IK chain"
+                continue
+            qs = geodesic_q_samples(ik_check, r.q_pre, r.T_pre_used, c.T_grasp)
+            if qs is None:
+                r.feasible = False
+                r.dead_stage = "coal_filter"
+                r.dead_reason = "antipodal coal recheck: geodesic IK failed"
+                continue
+            ok_c, reason_c, _info_c = _check_leg_collision(
+                planner, qs, scene, "pregrasp_to_grasp")
+            if not ok_c:
+                r.feasible = False
+                r.dead_stage = "coal_filter"
+                r.dead_reason = f"antipodal coal recheck: {reason_c}"
 
     # Fast-refine short-list (2026-11-21 --side ready-preplan): only the
     # ready-position preferred variant_keys are validated + gated first.
@@ -2060,6 +2317,8 @@ def select_attitude_grasp(
                is not None else {})}),
         n_candidates=len(pool),
         n_feasible=len(feas),
+        grasp_3d=bool(getattr(att_cfg, "grasp_3d_enabled", False)),
+        n_antipodal=sum(1 for r in results if r.cand.source_kind == "antipodal"),
         failed_keys=list(failed_keys),
         # 20261124-01 T4: which planner backend produced this record —
         # "cpp" when the wrapped check carries _cpp_planner.
