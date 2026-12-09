@@ -3,7 +3,7 @@
 // tristate_voxel.rs). Rust `f64::round_ties_even` == std::nearbyint /
 // std::rint under the default rounding mode; `.floor() as isize` ==
 // (int64_t)std::floor(v).
-#include "spatial_3d_core.hpp"
+#include "perception/spatial_3d_core.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "thread_pool.hpp"
+#include "common/thread_pool.hpp"
 
 namespace rebot {
 

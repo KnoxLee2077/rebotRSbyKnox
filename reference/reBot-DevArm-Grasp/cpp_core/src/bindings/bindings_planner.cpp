@@ -1,8 +1,8 @@
 // rebot cpp_core — planner bindings (split from bindings.cpp, task book
 // 20261125-04 T1). Move-only: the binding bodies are the original ones.
-#include "bindings_common.hpp"
-#include "bindings_se3.hpp"
-#include "ik_planner_core.hpp"
+#include "bindings/bindings_common.hpp"
+#include "bindings/bindings_se3.hpp"
+#include "planning/ik_planner_core.hpp"
 #include <pybind11/numpy.h>
 
 #include <cstring>

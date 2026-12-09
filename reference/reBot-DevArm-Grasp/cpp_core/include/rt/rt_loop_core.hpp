@@ -39,8 +39,8 @@
 #include <Eigen/Dense>
 #include <pybind11/pybind11.h>
 
-#include "ik_planner_core.hpp"
-#include "seqlock_vec.hpp"
+#include "planning/ik_planner_core.hpp"
+#include "common/seqlock_vec.hpp"
 
 namespace rebot {
 

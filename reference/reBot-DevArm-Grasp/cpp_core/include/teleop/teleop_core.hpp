@@ -15,10 +15,10 @@
 
 #include <Eigen/Dense>
 
-#include "ik_planner_core.hpp"
-#include "online_c2_tracker.hpp"
-#include "safety_gate_core.hpp"
-#include "self_collision_guard.hpp"
+#include "planning/ik_planner_core.hpp"
+#include "stream/online_c2_tracker.hpp"
+#include "stream/safety_gate_core.hpp"
+#include "stream/self_collision_guard.hpp"
 
 namespace rebot {
 

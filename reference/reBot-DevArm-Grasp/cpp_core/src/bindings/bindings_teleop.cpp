@@ -1,8 +1,8 @@
 // rebot cpp_core — native target-stream / teleoperation bindings (split from
 // bindings_rt.cpp). Move-only: re-opens RtLoopCore via ReopenedClass.
-#include "bindings_common.hpp"
-#include "rt_loop_core.hpp"
-#include "teleop_core.hpp"
+#include "bindings/bindings_common.hpp"
+#include "rt/rt_loop_core.hpp"
+#include "teleop/teleop_core.hpp"
 
 #include <array>
 #include <string>

@@ -1,7 +1,7 @@
 // rebot cpp_core — IkPlannerCore implementation (task book 20261124-01 T3).
 // Every routine is a line-by-line port of the Python source cited in the
 // header; parity is verified by tests/test_cpp_ik_planner_parity.py.
-#include "ik_planner_core.hpp"
+#include "planning/ik_planner_core.hpp"
 
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/geometry.hpp>

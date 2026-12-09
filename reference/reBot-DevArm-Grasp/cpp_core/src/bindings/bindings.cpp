@@ -1,7 +1,7 @@
 // rebot cpp_core — pybind11 module root (task book 20261124-01 T3/T6,
 // split by modules in 20261125-04 T1).
 // _rebot_cpp_core.__build_info__ records the pinned toolchain.
-#include "bindings_common.hpp"
+#include "bindings/bindings_common.hpp"
 
 PYBIND11_MODULE(_rebot_cpp_core, m) {
   m.doc() = "rebot cpp_core: C++ planner/RT cores (task book 20261124-01)";

@@ -3,7 +3,7 @@
 
 #include <Eigen/Dense>
 
-#include "ik_planner_core.hpp"
+#include "planning/ik_planner_core.hpp"
 
 namespace rebot_bindings_detail {
 

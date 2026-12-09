@@ -1,7 +1,7 @@
 // rebot cpp_core — vision cloud bindings (task book 20261125-02, adjusted to
 // the split-binding layout by 20261125-04 T1/T4).
-#include "bindings_common.hpp"
-#include "vision_cloud_core.hpp"
+#include "bindings/bindings_common.hpp"
+#include "perception/vision_cloud_core.hpp"
 
 namespace rebot::vision {
 namespace {

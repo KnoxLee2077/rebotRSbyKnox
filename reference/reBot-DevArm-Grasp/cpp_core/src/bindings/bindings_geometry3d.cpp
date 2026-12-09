@@ -7,9 +7,9 @@
 #include <tuple>
 #include <vector>
 
-#include "bindings_common.hpp"
-#include "geometry_3d_core.hpp"
-#include "thread_pool.hpp"
+#include "bindings/bindings_common.hpp"
+#include "perception/geometry_3d_core.hpp"
+#include "common/thread_pool.hpp"
 
 namespace rebot_geometry3d {
 namespace {

@@ -3,7 +3,7 @@
 // container_rim.rs / scene3d.rs KdTree3+ICP+NBV). Rust
 // `f64::round_ties_even` == std::nearbyint; `.floor() as isize` ==
 // (int64_t)std::floor(v).
-#include "geometry_3d_core.hpp"
+#include "perception/geometry_3d_core.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "thread_pool.hpp"
+#include "common/thread_pool.hpp"
 
 namespace rebot {
 

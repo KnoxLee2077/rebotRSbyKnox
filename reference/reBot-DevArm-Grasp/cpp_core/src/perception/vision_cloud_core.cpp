@@ -1,7 +1,7 @@
 // Vision cloud and rotation cleanup kernels (task book 20261125-02).
 // Pure C++20 + Eigen; no OpenCV dependency. The morphology and depth-range
 // semantics mirror the Python reference in utils/base_frame_grasp.py.
-#include "vision_cloud_core.hpp"
+#include "perception/vision_cloud_core.hpp"
 
 #include <Eigen/Eigenvalues>
 

@@ -6,10 +6,10 @@
 #include <optional>
 #include <vector>
 
-#include "bindings_common.hpp"
-#include "env_field_view.hpp"
-#include "spatial_3d_core.hpp"
-#include "thread_pool.hpp"
+#include "bindings/bindings_common.hpp"
+#include "perception/env_field_view.hpp"
+#include "perception/spatial_3d_core.hpp"
+#include "common/thread_pool.hpp"
 
 namespace rebot_spatial3d {
 namespace {

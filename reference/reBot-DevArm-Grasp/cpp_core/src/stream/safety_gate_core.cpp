@@ -1,11 +1,11 @@
-#include "safety_gate_core.hpp"
+#include "stream/safety_gate_core.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-#include "teleop_detail.hpp"
+#include "stream/teleop_detail.hpp"
 
 namespace rebot {
 

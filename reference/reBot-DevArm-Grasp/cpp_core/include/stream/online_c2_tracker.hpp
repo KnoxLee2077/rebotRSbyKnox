@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <limits>
 
-#include "ik_planner_core.hpp"
-#include "safety_gate_core.hpp"
+#include "planning/ik_planner_core.hpp"
+#include "stream/safety_gate_core.hpp"
 
 namespace rebot {
 

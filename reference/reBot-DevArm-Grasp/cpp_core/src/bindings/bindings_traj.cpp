@@ -2,10 +2,10 @@
 // bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
 // the original ones; ReopenedClass only re-opens the already registered
 // IkPlannerCore type because pybind11 class_ cannot span translation units.
-#include "bindings_common.hpp"
-#include "bindings_se3.hpp"
-#include "ik_planner_core.hpp"
-#include "smooth_traj_core.hpp"
+#include "bindings/bindings_common.hpp"
+#include "bindings/bindings_se3.hpp"
+#include "planning/ik_planner_core.hpp"
+#include "planning/smooth_traj_core.hpp"
 
 #include <cmath>
 

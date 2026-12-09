@@ -40,26 +40,26 @@ if(NOT pybind11_VERSION VERSION_EQUAL "3.1.0")
 endif()
 
 pybind11_add_module(_rebot_cpp_core
-  src/bindings.cpp
-  src/bindings_planner.cpp
-  src/bindings_rt.cpp
-  src/bindings_teleop.cpp
-  src/bindings_traj.cpp
-  src/bindings_vision.cpp
-  src/bindings_spatial3d.cpp
-  src/bindings_geometry3d.cpp
-  src/ik_planner_core.cpp
-  src/rt_loop_core.cpp
-  src/safety_gate_core.cpp
-  src/self_collision_guard.cpp
-  src/online_c2_tracker.cpp
-  src/teleop_core.cpp
-  src/smooth_traj_core.cpp
-  src/vision_cloud_core.cpp
-  src/spatial_3d_core.cpp
-  src/geometry_3d_core.cpp
+  src/bindings/bindings.cpp
+  src/bindings/bindings_planner.cpp
+  src/bindings/bindings_rt.cpp
+  src/bindings/bindings_teleop.cpp
+  src/bindings/bindings_traj.cpp
+  src/bindings/bindings_vision.cpp
+  src/bindings/bindings_spatial3d.cpp
+  src/bindings/bindings_geometry3d.cpp
+  src/planning/ik_planner_core.cpp
+  src/planning/smooth_traj_core.cpp
+  src/stream/safety_gate_core.cpp
+  src/stream/self_collision_guard.cpp
+  src/stream/online_c2_tracker.cpp
+  src/teleop/teleop_core.cpp
+  src/rt/rt_loop_core.cpp
+  src/perception/vision_cloud_core.cpp
+  src/perception/spatial_3d_core.cpp
+  src/perception/geometry_3d_core.cpp
 )
-target_include_directories(_rebot_cpp_core PRIVATE include)
+target_include_directories(_rebot_cpp_core PRIVATE include src)
 target_link_libraries(_rebot_cpp_core PRIVATE
   pinocchio::pinocchio
   pinocchio::pinocchio_parsers

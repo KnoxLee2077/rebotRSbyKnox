@@ -1,11 +1,11 @@
-#include "self_collision_guard.hpp"
+#include "stream/self_collision_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
 
-#include "teleop_detail.hpp"
+#include "stream/teleop_detail.hpp"
 
 namespace rebot {
 

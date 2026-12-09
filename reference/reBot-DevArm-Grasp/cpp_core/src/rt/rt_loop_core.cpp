@@ -3,8 +3,8 @@
 // grasp_driver._loop_cb_impl + _send_arm_frame + _j1_friction_extra +
 // _compute_inertia_extra + _monitor_tick + SetpointStream.tick +
 // deadline_control_loop. See rt_loop_core.hpp for the rules.
-#include "rt_loop_core.hpp"
-#include "teleop_core.hpp"
+#include "rt/rt_loop_core.hpp"
+#include "teleop/teleop_core.hpp"
 
 #include <dlfcn.h>
 #include <sched.h>

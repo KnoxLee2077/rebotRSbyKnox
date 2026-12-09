@@ -1,11 +1,11 @@
-#include "online_c2_tracker.hpp"
+#include "stream/online_c2_tracker.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
 
-#include "teleop_detail.hpp"
+#include "stream/teleop_detail.hpp"
 
 namespace rebot {
 

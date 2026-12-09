@@ -1,11 +1,11 @@
-#include "teleop_core.hpp"
+#include "teleop/teleop_core.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-#include "teleop_detail.hpp"
+#include "stream/teleop_detail.hpp"
 
 namespace rebot {
 

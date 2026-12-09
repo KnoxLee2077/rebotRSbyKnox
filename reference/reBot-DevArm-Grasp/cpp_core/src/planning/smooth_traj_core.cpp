@@ -1,8 +1,8 @@
 // rebot cpp_core — smooth trajectory planning (task book 20261124-04 T1).
 // See include/smooth_traj_core.hpp for the contract.
-#include "smooth_traj_core.hpp"
+#include "planning/smooth_traj_core.hpp"
 
-#include "ik_planner_core.hpp"
+#include "planning/ik_planner_core.hpp"
 
 #include <algorithm>
 #include <cmath>

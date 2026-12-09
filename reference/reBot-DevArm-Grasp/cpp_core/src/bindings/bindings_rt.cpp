@@ -1,9 +1,9 @@
 // rebot cpp_core — real-time loop/shared-state bindings (split from
 // bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
 // the original ones.
-#include "bindings_common.hpp"
-#include "rt_loop_core.hpp"
-#include "seqlock_vec.hpp"
+#include "bindings/bindings_common.hpp"
+#include "rt/rt_loop_core.hpp"
+#include "common/seqlock_vec.hpp"
 
 namespace {
 
