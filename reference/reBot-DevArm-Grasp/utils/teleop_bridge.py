@@ -7,6 +7,7 @@ zero pose.  It deliberately does not import lerobot.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -129,6 +130,52 @@ class TeleopConfig:
     pinch_trigger_deg_s: float = 15.0
     pinch_release_ramp_s: float = 0.10
     precision_scale: float = 0.40
+    ready_pose_j1_deg: Optional[float] = None
+
+
+def build_teleop_ready_pose(
+    base_ready_pose: Optional[dict[str, Any]],
+    ready_pose_j1_deg: Optional[float],
+) -> dict[str, Any]:
+    """Return a teleop-only copy of robot.ready_pose rotated in XY/yaw to ready_pose_j1_deg."""
+    out = dict(base_ready_pose or {})
+    if ready_pose_j1_deg is None:
+        return out
+    if isinstance(ready_pose_j1_deg, bool) or not math.isfinite(float(ready_pose_j1_deg)):
+        raise ValueError(f"teleop.ready_pose_j1_deg must be finite in [-165, 165], got {ready_pose_j1_deg!r}")
+    j1_deg = float(ready_pose_j1_deg)
+    if not (-165.0 <= j1_deg <= 165.0):
+        raise ValueError(f"teleop.ready_pose_j1_deg must be in [-165, 165], got {ready_pose_j1_deg!r}")
+    x0 = float(out.get("x", 0.271892))
+    y0 = float(out.get("y", -0.126785))
+    radius = math.hypot(x0, y0)
+    if radius < 1e-6:
+        radius = 0.30
+        az0 = 0.0
+    else:
+        az0 = math.atan2(y0, x0)
+    az_new = -math.radians(j1_deg)
+    yaw0 = float(out.get("yaw", az0))
+    rel_yaw = 0.0 if abs(yaw0 - az0) < 1e-4 else (yaw0 - az0)
+    out["x"] = float(round(radius * math.cos(az_new), 6))
+    out["y"] = float(round(radius * math.sin(az_new), 6))
+    out["yaw"] = float(round(az_new + rel_yaw, 10))
+    return out
+
+
+def with_teleop_ready_pose(
+    cfg: dict[str, Any],
+    tc: Optional[TeleopConfig] = None,
+) -> dict[str, Any]:
+    """Apply teleop-only ready_pose_j1_deg on a deep copy without mutating global robot.ready_pose."""
+    if tc is None:
+        tc = parse_teleop_config((cfg.get("teleop") or {}) if isinstance(cfg, dict) else {})
+    if tc.ready_pose_j1_deg is None:
+        return cfg
+    out = copy.deepcopy(cfg)
+    rob = out.setdefault("robot", {})
+    rob["ready_pose"] = build_teleop_ready_pose(rob.get("ready_pose"), tc.ready_pose_j1_deg)
+    return out
 
 
 def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
@@ -182,6 +229,10 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
     g_max: Optional[float] = None
     if g_max_raw is not None:
         g_max = _num(r, "gripper_open_max_rad", 4.75, 0.5, 5.3)
+    rp_j1_raw = r.get("ready_pose_j1_deg", None)
+    rp_j1: Optional[float] = None
+    if rp_j1_raw is not None:
+        rp_j1 = _num(r, "ready_pose_j1_deg", 86.3, -165.0, 165.0)
     return TeleopConfig(
         enabled=enabled, episode_scope=scope, gripper_mode=gm,
         leader_port=port.strip(), leader_baudrate=int(baud),
@@ -227,6 +278,7 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
         pinch_trigger_deg_s=_num(r, "pinch_trigger_deg_s", 15.0, 2.0, 60.0),
         pinch_release_ramp_s=_num(r, "pinch_release_ramp_s", 0.10, 0.0, 0.50),
         precision_scale=_num(r, "precision_scale", 0.40, 0.10, 1.0),
+        ready_pose_j1_deg=rp_j1,
     )
 
 
@@ -719,7 +771,7 @@ class TeleopSafetyBridge:
         c_w_z = float(R[2, :] @ center_tcp + T_tcp[2, 3])
         return self._cam_box_local_corners @ R[2, :] + c_w_z
 
-    def _q_safety_violations(self, q: np.ndarray, now: float = 0.0) -> list[str]:
+    def _eval_safety(self, q: np.ndarray, *, now: float = 0.0) -> tuple[list[str], float, float]:
         out: list[str] = []
         margin = math.radians(float(self.cfg.joint_margin_deg))
         if np.any(q < self.lo + margin) or np.any(q > self.hi - margin):
@@ -727,9 +779,9 @@ class TeleopSafetyBridge:
         try:
             T_tcp = np.asarray(self.fk_tcp_fn(q), dtype=np.float64).reshape(4, 4)
         except Exception:
-            return out + ["fk_error"]
+            return out + ["fk_error"], -1.0, float("nan")
         if not np.all(np.isfinite(T_tcp)):
-            return out + ["fk_error"]
+            return out + ["fk_error"], -1.0, float("nan")
         R = T_tcp[:3, :3]
         p = T_tcp[:3, 3]
         drop = max(
@@ -741,6 +793,7 @@ class TeleopSafetyBridge:
             float(palm_housing_floor_drop_m(R)),
         )
         z_floor = float(self.cfg.table_z_m) + drop + float(self.cfg.floor_extra_margin_m)
+        tip_z = float(p[2]) - z_floor
         if float(p[2]) < z_floor:
             out.append("z_floor")
         tool_x = R[:, 0]
@@ -748,14 +801,17 @@ class TeleopSafetyBridge:
         tilt_deg = math.degrees(math.acos(cos_tilt))
         if tilt_deg > float(self.cfg.max_tilt_deg):
             out.append("tilt")
+        c3 = -1.0
         try:
             T_cam = compose_cam_to_base_transform(T_tcp, self.T_he, self.full_cfg)
+            c3 = float(T_cam[2, 3]) - (float(self.cfg.table_z_m) + float(self.cfg.camera_min_z_m))
             if float(T_cam[2, 3]) < float(self.cfg.table_z_m) + float(self.cfg.camera_min_z_m):
                 out.append("camera_floor")
         except Exception:
             out.append("camera_fk_error")
         cam_box_min_z = float(np.min(self._camera_box_corners_z(T_tcp)))
-        if cam_box_min_z < float(self.cfg.table_z_m) + float(self.cfg.floor_extra_margin_m):
+        floor_lim = float(self.cfg.table_z_m) + float(self.cfg.floor_extra_margin_m)
+        if cam_box_min_z < floor_lim:
             out.append("camera_box_floor")
         # Low-frequency rigid-body self collision gate; endpoint checks are
         # forced by validate_quintic_chunk.  scene=None/block_mode='none' is
@@ -781,7 +837,27 @@ class TeleopSafetyBridge:
                     out.append("self_collision:" + str(hits[0]))
             elif self._collision_cache[1]:
                 out.append("self_collision:" + str(self._collision_cache[1][0]))
-        return out
+        min_clear = min(tip_z, cam_box_min_z - floor_lim, c3)
+        return out, float(min_clear), float(tilt_deg)
+
+    def _q_safety_violations(self, q: np.ndarray, now: float = 0.0) -> list[str]:
+        return self._eval_safety(q, now=now)[0]
+
+    @staticmethod
+    def _soft_escape_allowed(viols: list[str], clear_before: float, clear_after: float,
+                             tilt_before: float, tilt_after: float, min_delta: float = 1e-6) -> bool:
+        soft_floor = ("z_floor", "camera_floor", "camera_box_floor")
+        has_floor = any(v in soft_floor for v in viols)
+        has_tilt = "tilt" in viols
+        if not (has_floor or has_tilt):
+            return False
+        if any(v not in (*soft_floor, "tilt") for v in viols):
+            return False
+        if has_floor and (not math.isfinite(clear_before) or not math.isfinite(clear_after) or clear_after <= clear_before + min_delta):
+            return False
+        if has_tilt and (not math.isfinite(tilt_before) or not math.isfinite(tilt_after) or tilt_after >= tilt_before - 1e-9):
+            return False
+        return True
 
     def validate_quintic_chunk(self, Q: np.ndarray, *, dt: float = 0.01) -> tuple[bool, str]:
         """Validate every row of a quintic chunk, not just its endpoint."""
@@ -864,6 +940,17 @@ class TeleopSafetyBridge:
 
     def _project_safe_step(self, q_base: np.ndarray, q_step: np.ndarray, *, now: float) -> np.ndarray:
         """Project a blocked step onto the nearest safe pose along virtual walls."""
+        step_v0, step_clear, step_tilt = self._eval_safety(q_step, now=now)
+        if not step_v0:
+            return q_step
+        base_v, base_clear, base_tilt = self._eval_safety(q_base, now=now)
+        soft_bits = ("z_floor", "camera_floor", "camera_box_floor", "tilt")
+        if any(v in soft_bits for v in base_v) and self._soft_escape_allowed(
+            step_v0, base_clear, step_clear, base_tilt, step_tilt, 1e-6,
+        ):
+            return q_step
+        if "fk_error" in base_v or "camera_fk_error" in base_v:
+            return q_base
         dq = q_step - q_base
         lo_s, hi_s = 0.0, 1.0
         q_best = q_base.copy()
@@ -880,21 +967,35 @@ class TeleopSafetyBridge:
         dp_want = p_step - p_base
         xy_want = math.hypot(float(dp_want[0]), float(dp_want[1]))
         p_best = np.asarray(self.fk_tcp_fn(q_best), dtype=np.float64)[:3, 3]
+        _, _, best_tilt = self._eval_safety(q_best, now=now)
+        low_active = any(v in soft_bits for v in base_v)
         for j in (0, 5, 4, 3, 2, 1):
             if abs(float(q_step[j] - q_best[j])) < 1e-9:
                 continue
             cand = q_best.copy()
             cand[j] = q_step[j]
-            if self._q_safety_violations(cand, now=now):
+            cand_v, _, cand_tilt = self._eval_safety(cand, now=now)
+            if cand_v:
                 continue
             p_cand = np.asarray(self.fk_tcp_fn(cand), dtype=np.float64)[:3, 3]
             dp_j = p_cand - p_best
-            if float(dp_want[2]) <= 0.0 and float(dp_j[2]) > 0.002:
+            tilt_escape = (
+                ("tilt" in base_v or "tilt" in step_v0)
+                and math.isfinite(cand_tilt)
+                and math.isfinite(best_tilt)
+                and cand_tilt <= best_tilt + 1e-3
+            )
+            if not low_active and not tilt_escape and float(dp_want[2]) <= 0.0 and float(dp_j[2]) > 0.002:
                 continue
-            if xy_want > 1e-4 and float(dp_j[0] * dp_want[0] + dp_j[1] * dp_want[1]) < -1e-6:
+            if (
+                not tilt_escape
+                and xy_want > 1e-4
+                and float(dp_j[0] * dp_want[0] + dp_j[1] * dp_want[1]) < -0.002 * xy_want - 1e-5
+            ):
                 continue
             q_best = cand
             p_best = p_cand
+            best_tilt = cand_tilt
         return q_best
 
     def update(self, leader_positions_deg: Optional[Sequence[float]], q_follower: Sequence[float], *, now: Optional[float] = None) -> BridgeOutput:
@@ -1096,11 +1197,30 @@ class TeleopSafetyBridge:
         else:
             q_step = q_base + np.clip(q_target - q_base, -max_step, max_step)
         if float(self.cfg.max_lead_deg) > 0.0:
-            lead_cap = np.maximum(
-                math.radians(float(self.cfg.max_lead_deg)),
-                vmax_eff * 0.16,
-            )
-            q_step = np.clip(q_step, q_cur - lead_cap, q_cur + lead_cap)
+            q_anchor = q_base.copy()
+            lead_scale = 1.0
+            for j in range(6):
+                cap_j = max(math.radians(float(self.cfg.max_lead_deg)), float(vmax_eff[j]) * 0.16)
+                lo_j = float(q_cur[j]) - cap_j
+                hi_j = float(q_cur[j]) + cap_j
+                if q_anchor[j] < lo_j:
+                    q_anchor[j] = lo_j
+                elif q_anchor[j] > hi_j:
+                    q_anchor[j] = hi_j
+                d_j = float(q_step[j] - q_anchor[j])
+                if d_j > 1e-12 and float(q_step[j]) > hi_j:
+                    if hi_j - float(q_anchor[j]) > 1e-6:
+                        lead_scale = min(lead_scale, (hi_j - float(q_anchor[j])) / d_j)
+                    else:
+                        q_step[j] = hi_j
+                elif d_j < -1e-12 and float(q_step[j]) < lo_j:
+                    if float(q_anchor[j]) - lo_j > 1e-6:
+                        lead_scale = min(lead_scale, (float(q_anchor[j]) - lo_j) / (-d_j))
+                    else:
+                        q_step[j] = lo_j
+            if lead_scale < 1.0:
+                lead_scale = max(0.0, min(1.0, lead_scale))
+                q_step = q_anchor + lead_scale * (q_step - q_anchor)
         # ACTIVE: safety gates either accept the slew-capped pose, slide along
         # virtual walls (wall_slide_mode=True), or freeze/realign (legacy).
         violations = self._q_safety_violations(q_step, now=tnow)

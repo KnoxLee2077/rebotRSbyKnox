@@ -38,9 +38,15 @@ def _make_episode(
     elif split_tag == "val_in_dist":
         note = "格内同分布留出评估；严禁用于 train 导出"
     elif is_recovery_demo:
-        note = f"预备阶段先手动{recovery_note}；按 S 后只录纠正→闭爪段"
+        if episode_scope == "full_pick_place":
+            note = f"预备阶段先手动{recovery_note}；按 Space/S 后只录纠正→抓取→放入容器段，松爪退离后立刻停录"
+        else:
+            note = f"预备阶段先手动{recovery_note}；按 S 后只录纠正→闭爪段"
     else:
-        note = "对齐后按 S，录完整 handoff_grasp 闭爪段"
+        if episode_scope == "full_pick_place":
+            note = "对齐后按 Space/S，录完整抓取→放入容器段，松爪退离后立刻按 Space/Y 停录"
+        else:
+            note = "对齐后按 S，录完整 handoff_grasp 闭爪段"
     return {
         "episode_seq": 0,
         "plan_id": "",
@@ -175,7 +181,10 @@ def generate_plan(
         if ep["is_recovery_demo"]:
             dir_key, dir_note = RECOVERY_DIRS[rec_idx % len(RECOVERY_DIRS)]
             ep["recovery_offset_dir"] = dir_key
-            ep["operator_note"] = f"预备阶段先手动{dir_note}；按 S 后只录纠正→闭爪段"
+            if episode_scope == "full_pick_place":
+                ep["operator_note"] = f"预备阶段先手动{dir_note}；按 Space/S 后只录纠正→抓取→放入容器段，松爪退离后立刻停录"
+            else:
+                ep["operator_note"] = f"预备阶段先手动{dir_note}；按 S 后只录纠正→闭爪段"
             rec_idx += 1
 
     counts: dict[str, int] = {

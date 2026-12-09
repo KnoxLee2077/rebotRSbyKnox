@@ -336,6 +336,126 @@ class CppTeleopIntegrationTests(unittest.TestCase):
             self.assertEqual(("pre_freeze", 2), states_seen[0])
             self.assertEqual(("post_freeze", 1), states_seen[1], "Space in cpp mode failed to freeze ACTIVE -> ALIGNING")
 
+    def test_stale_stream_during_teleop_never_catapults_on_disable(self):
+        cfg_base = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+        q_today = np.radians([82.7, 2.3, 2.3, -2.5, -3.1, -7.2])
+        q_ready = np.radians([25.0, 56.1, 75.9, -60.0, 0.0, 0.0])
+        lo = np.array([-2.9, -0.35, -0.35, -2.9, -1.9, -2.9], dtype=np.float64)
+        hi = np.array([2.9, math.pi, math.pi, 2.9, 1.9, 2.9], dtype=np.float64)
+        urdf, pkg_dir, _ = resolve_urdf(None)
+
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps(_make_map_payload()), encoding="utf-8")
+            cfg = dict(cfg_base)
+            cfg["teleop"] = {
+                **dict(cfg.get("teleop") or {}),
+                "map_path": str(mpath),
+                "poll_hz": 50.0,
+            }
+            tc = teleop_collect.parse_teleop_config(cfg["teleop"])
+            from utils.teleop_bridge import JointMapCalibration
+            from utils.teleop_native import build_flat_teleop_config
+            jmap = JointMapCalibration.load(str(mpath))
+            flat_cfg = build_flat_teleop_config(
+                tc=tc,
+                joint_map_entries=jmap.joints,
+                joint_lo=lo,
+                joint_hi=hi,
+                max_joint_vel=[0.9, 0.9, 0.9, 1.5, 1.5, 1.5],
+                max_joint_acc=[3.0, 3.0, 3.0, 5.0, 5.0, 5.0],
+                max_joint_jerk=[30.0, 30.0, 30.0, 50.0, 50.0, 50.0],
+                T_hand_eye=np.eye(4),
+                T_he_comp=np.eye(4),
+                cam_box_size_m=[0.1, 0.1, 0.1],
+                cam_box_offset_m=[0.0, 0.0, 0.0],
+                fingertip_beyond_tcp_m=0.05,
+                finger_half_thickness_m=0.01,
+                palm_half_z_m=0.03,
+                palm_back_x_m=0.04,
+            )
+
+        rt = C.RtLoopCore(
+            str(urdf), str(get_end_effector_frame()), 6,
+            {"n": 6, "lo": lo, "hi": hi, "mode": "mit"},
+        )
+        mock = C.MockMotorAbi(6)
+        rt.set_sink(mock.make_sink())
+        for i in range(6):
+            mock.set_state(i, float(q_today[i]), 0.0, 0.0, True)
+        mock.set_freeze_plant(True)
+
+        pkg_dirs = list(pkg_dir) if isinstance(pkg_dir, (list, tuple)) else ([str(pkg_dir)] if pkg_dir is not None else [])
+        rt.teleop_configure(flat_cfg, pkg_dirs)
+        rt.teleop_set_enabled(True)
+        rt.teleop_arm(q_today)  # ARM -> enters ALIGNING / ACTIVE
+
+        leader_deg = np.array([math.degrees(float(v)) for v in q_today] + [25.0], dtype=np.float64)
+        t_now = time.monotonic()
+        for k in range(30):
+            t_now += 0.002
+            rt.teleop_push_leader_sample(leader_deg.tolist(), t_now, True, 0)
+            rt.step_once_for_test(t_now)
+
+        # Confirm teleop is owning (ALIGNING=1 or ACTIVE=2)
+        snap0 = rt.teleop_snapshot()
+        self.assertIn(int(snap0["state"]), (1, 2))
+        self.assertLess(float(np.max(np.abs(np.asarray(snap0["q_cmd"]) - q_today))), math.radians(0.5))
+
+        # Inject a stale trajectory to q_ready into RtStream while teleop owns commands
+        Q = np.vstack([q_today, q_ready])
+        V = np.zeros_like(Q)
+        A = np.zeros_like(Q)
+        rt.stream_load(Q, V, A, 0.05, t_now - 1.0)
+        for _ in range(10):
+            t_now += 0.002
+            rt.teleop_push_leader_sample(leader_deg.tolist(), t_now, True, 0)
+            rt.step_once_for_test(t_now)
+        self.assertFalse(rt.stream_active(), "stale stream must be cleared while teleop owns commands")
+
+        # Abruptly disable teleop WITHOUT disarm(): must clear stream and hold q_today with zero step jump
+        rt.teleop_set_enabled(False)
+        self.assertFalse(rt.stream_active())
+        q_hist = []
+        for _ in range(50):
+            t_now += 0.002
+            rt.step_once_for_test(t_now)
+            q_cmd_tick = np.array(
+                [float(mock.sent_frame(j, mock.sent_count(j) - 1)["pos"]) for j in range(6)],
+                dtype=np.float64,
+            )
+            q_hist.append(q_cmd_tick)
+
+        self.assertEqual(50, len(q_hist))
+        for k, q_step in enumerate(q_hist):
+            self.assertLess(
+                float(np.max(np.abs(q_step - q_today))), math.radians(0.1),
+                f"tick {k} jumped away from q_today after abrupt teleop_set_enabled(False)",
+            )
+            if k > 0:
+                self.assertLess(
+                    float(np.max(np.abs(q_step - q_hist[k - 1]))), math.radians(0.05),
+                    f"tick {k} had discontinuous jump dq_cmd",
+                )
+
+        # Verify subsequent fresh stream_load still executes normally after release
+        q_next = q_today.copy()
+        q_next[0] -= 0.05
+        Q2 = np.vstack([q_today, 0.5 * (q_today + q_next), q_next])
+        V2 = np.zeros_like(Q2)
+        A2 = np.zeros_like(Q2)
+        rt.stream_load(Q2, V2, A2, 0.02, t_now)
+        self.assertTrue(rt.stream_active())
+        for _ in range(30):
+            t_now += 0.002
+            rt.step_once_for_test(t_now)
+        self.assertFalse(rt.stream_active())
+        q_end = np.array(
+            [float(mock.sent_frame(j, mock.sent_count(j) - 1)["pos"]) for j in range(6)],
+            dtype=np.float64,
+        )
+        self.assertLess(float(np.max(np.abs(q_end - q_next))), 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

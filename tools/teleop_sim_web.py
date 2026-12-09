@@ -50,6 +50,7 @@ from utils.teleop_bridge import (  # noqa: E402
     LeaderArmReader,
     TeleopSafetyBridge,
     parse_teleop_config,
+    with_teleop_ready_pose,
 )
 from utils.teleop_collect_flow import TeleopCollectSession  # noqa: E402
 from utils.urdf_mesh_assets import UrdfMeshAssets  # noqa: E402
@@ -161,6 +162,7 @@ class TeleopCppSimRuntime:
             else (yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")) or {})
         )
         self.tcfg = parse_teleop_config(dict(self.cfg.get("teleop") or {}))
+        self.cfg = with_teleop_ready_pose(self.cfg, self.tcfg)
         self.hcfg = parse_hand_servo_config(dict(self.cfg.get("hand_servo") or {}))
 
         mp = Path(map_path or self.tcfg.map_path or DEFAULT_MAP_REL)
@@ -407,7 +409,7 @@ class TeleopCppSimRuntime:
             return out.copy()
         if self._mode == "test_table_hit":
             alpha = min(1.0, max(0.0, (now - self._mode_t0) / 0.7))
-            q_low = self.q_ready + np.array([0.0, 0.72, -0.42, -0.30, 0.0, 0.0], dtype=np.float64)
+            q_low = self.q_ready + np.array([0.0, 1.10, -0.12, 0.85, 0.0, 0.0], dtype=np.float64)
             q_cmd = self._table_dip_start_q + alpha * (q_low - self._table_dip_start_q)
             self._leader_deg = leader_deg_for_follower_q(self.joint_map, q_cmd, 0.0)
             return self._leader_deg.copy()

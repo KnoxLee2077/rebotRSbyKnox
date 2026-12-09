@@ -1177,9 +1177,10 @@ teleop:
   cruise_brake_mode: true         # 30ms 连续速度巡航 + 150ms 安全柔刹尾（消除每 20ms 准备停车的滞后，整条含刹停尾过碰撞校验）
   engage_tol_deg: 8.0
   align_vel_rad_s: 0.65
-  disconnect_timeout_s: 0.10
-  table_z_m: 0.0
-  floor_extra_margin_m: 0.010
+  disconnect_timeout_s: 0.20
+  # 遥操作总下限设为 -2mm (table_z_m=-0.006 + floor_extra_margin_m=0.004)，允许 Fin-Ray 软指尖轻触 z=0 桌面，同时给 Python 五次多项式保留 2mm 缓冲不误报 traj_finger_clearance
+  table_z_m: -0.006
+  floor_extra_margin_m: 0.004
   camera_min_z_m: 0.08
   max_tilt_deg: 135.0
   joint_margin_deg: 2.0
@@ -1212,6 +1213,7 @@ teleop:
   leader_filter_alpha: 0.65       # 仅在 leader_one_euro_min_cutoff=0 时生效的固定低通系数
   leader_deadzone_deg: 0.28       # 连续软死区 (度，消除静止编码器跳字与人手微颤，无起步阶跃)
   soft_deadzone_enabled: true      # 软死区默认开启；开启后旁路 J1 硬死区冻结逻辑，避免慢速拖动粘滞跳变
+  ready_pose_j1_deg: 86.3         # 仅遥操作生效：将 teleop 起步 ready 方位 J1 设为 +86.30°（与 rest 折叠位 1.506219 rad 及 leader_102_map 零点对齐；不动 robot.ready_pose=+24.98°）
 
 # 20261204-01 Rev.1: isolated-loopback SmolVLA handoff grasp.  Default is
 # hard-disabled; only tools/smolvla_live.py enables this section in memory.

@@ -50,11 +50,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import select
 import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -78,6 +80,7 @@ DEFAULTS: dict[str, Any] = {
     "backends": ["evdev", "gnome", "udp"],   # gnome only if evdev has no keyboard
     "gnome_shortcut": "auto",                # auto | always | never
     "udp_port": 47811,
+    "allow_sim_udp": False,
     "window_key": "e",
     "debounce_s": 0.4,
     "freeze_decel_rad_s2": 20.0,
@@ -858,15 +861,19 @@ class EvdevChord:
 
 
 class UdpTrigger:
-    def __init__(self, on_trigger: Callable[[str], None], port: int) -> None:
+    def __init__(self, on_trigger: Callable[[str], None], port: int, *,
+                 token: Optional[str] = None, allow_sim_udp: bool = False) -> None:
         self._on = on_trigger
         self.port = int(port)
+        self.token = token
+        self.allow_sim_udp = bool(allow_sim_udp)
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
 
     def start(self) -> bool:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind(("127.0.0.1", self.port))
+        self.port = int(s.getsockname()[1])
         s.settimeout(0.5)
         self._sock = s
         self._th = threading.Thread(target=self._run, name="estop-udp", daemon=True)
@@ -876,14 +883,30 @@ class UdpTrigger:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                data, _ = self._sock.recvfrom(64)
+                data, _ = self._sock.recvfrom(128)
             except socket.timeout:
                 continue
             except OSError:
                 return
-            if data.strip().startswith(UDP_TOKEN):
-                src = data.strip()[len(UDP_TOKEN):].decode("ascii", "ignore").strip(": ") or "udp"
-                self._on(src)
+            raw = data.strip()
+            if not raw.startswith(UDP_TOKEN):
+                continue
+            rest = raw[len(UDP_TOKEN):].decode("ascii", "ignore")
+            pkt_token: Optional[str] = None
+            if rest.startswith("@"):
+                after = rest[1:]
+                if ":" in after:
+                    pkt_token, src = after.split(":", 1)
+                else:
+                    pkt_token, src = after, ""
+            else:
+                src = rest
+            src = src.lstrip(": ").strip() or "udp"
+            if src.lower().startswith("sim") and not self.allow_sim_udp:
+                continue
+            if self.token is not None and pkt_token != self.token:
+                continue
+            self._on(src)
 
     def stop(self) -> None:
         self._stop.set()
@@ -902,9 +925,23 @@ class UdpTrigger:
             self._sock = None
 
 
-def send_udp_trigger(port: int = DEFAULTS["udp_port"], source: str = "udp") -> None:
+def _udp_token_path(port: int) -> Path:
+    return Path(tempfile.gettempdir()) / f"rebot_estop_{int(port)}.token"
+
+
+def read_udp_token(port: int = DEFAULTS["udp_port"]) -> Optional[str]:
+    try:
+        tok = _udp_token_path(int(port)).read_text(encoding="ascii").strip()
+        return tok or None
+    except OSError:
+        return None
+
+
+def send_udp_trigger(port: int = DEFAULTS["udp_port"], source: str = "udp",
+                     token: Optional[str] = None) -> None:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.sendto(UDP_TOKEN + b":" + source.encode(), ("127.0.0.1", int(port)))
+    prefix = UDP_TOKEN + (f"@{token}".encode("ascii") if token else b"")
+    s.sendto(prefix + b":" + source.encode(), ("127.0.0.1", int(port)))
     s.close()
 
 
@@ -929,11 +966,12 @@ def _gn_list() -> list[str]:
     return list(ast.literal_eval(raw)) if raw else []
 
 
-def gnome_shortcut_install(port: int) -> None:
+def gnome_shortcut_install(port: int, token: Optional[str] = None) -> None:
     if shutil.which("gsettings") is None:
         raise RuntimeError("gsettings not found")
     bash = shutil.which("bash") or "/bin/bash"
-    cmd = f"{bash} -c 'printf REBOT_ESTOP:Ctrl+Space\\(gnome\\) > /dev/udp/127.0.0.1/{int(port)}'"
+    tag = f"REBOT_ESTOP@{token}:Ctrl+Space\\(gnome\\)" if token else "REBOT_ESTOP:Ctrl+Space\\(gnome\\)"
+    cmd = f"{bash} -c 'printf {tag} > /dev/udp/127.0.0.1/{int(port)}'"
     _gs("set", _GN_REL, "name", "reBot E-STOP (temporary, removed when main.py exits)")
     _gs("set", _GN_REL, "command", cmd)
     _gs("set", _GN_REL, "binding", "<Control>space")
@@ -965,6 +1003,7 @@ class HotkeyService:
         self.es = estop
         self.evdev: Optional[EvdevChord] = None
         self.udp: Optional[UdpTrigger] = None
+        self._token_file: Optional[Path] = None
         self.gnome = False
         self.status: dict[str, str] = {}
 
@@ -975,11 +1014,26 @@ class HotkeyService:
     def start(self) -> None:
         c = self.es.cfg
         backends = list(c.get("backends") or [])
+        allow_sim = bool(c.get("allow_sim_udp", False))
+        udp_token = c.get("udp_token")
+        if udp_token is None and not allow_sim:
+            udp_token = secrets.token_hex(8)
         if "udp" in backends or "gnome" in backends:
             try:
-                self.udp = UdpTrigger(self.es.trigger, int(c["udp_port"]))
+                self.udp = UdpTrigger(
+                    self.es.trigger,
+                    int(c["udp_port"]),
+                    token=str(udp_token) if udp_token is not None else None,
+                    allow_sim_udp=allow_sim,
+                )
                 self.udp.start()
-                self.status["udp"] = f"ACTIVE 127.0.0.1:{c['udp_port']}"
+                c["udp_port"] = int(self.udp.port)
+                if self.udp.token is not None and not allow_sim:
+                    tf = _udp_token_path(self.udp.port)
+                    tf.write_text(self.udp.token, encoding="ascii")
+                    os.chmod(tf, 0o600)
+                    self._token_file = tf
+                self.status["udp"] = f"ACTIVE 127.0.0.1:{self.udp.port}"
             except OSError as exc:
                 self.udp = None
                 self.status["udp"] = f"FAILED ({exc}) — is another main.py running?"
@@ -1001,7 +1055,7 @@ class HotkeyService:
                 self.status["gnome"] = "UNAVAILABLE: not a GNOME session"
             else:
                 try:
-                    gnome_shortcut_install(int(c["udp_port"]))
+                    gnome_shortcut_install(int(self.udp.port), token=self.udp.token)
                     self.gnome = True
                     self.status["gnome"] = "ACTIVE temporary GNOME shortcut <Control>space (Ctrl+Space will not toggle fcitx5 until exit)"
                 except Exception as exc:
@@ -1012,6 +1066,12 @@ class HotkeyService:
             self.evdev.stop()
         if self.udp is not None:
             self.udp.stop()
+        if self._token_file is not None:
+            try:
+                self._token_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._token_file = None
         if self.gnome:
             try:
                 gnome_shortcut_uninstall()

@@ -162,6 +162,10 @@ class NativeTeleopController:
     def close(self) -> None:
         if self._enabled:
             try:
+                try:
+                    self.disarm()
+                except Exception:
+                    pass
                 self._rt.teleop_set_enabled(False)
             finally:
                 self._enabled = False
@@ -203,11 +207,15 @@ class NativeTeleopController:
         self._rt.teleop_disarm()
         # Native disarm is a jerk-limited braking handoff, not an instantaneous
         # velocity zero. Wait until the core reaches DISARMED and releases
-        # RtStream ownership so H/R/Y/Q recovery trajectories are not swallowed.
+        # ownership (do not return early if CMD_ARM is still queued on an active
+        # 500 Hz loop) so H/R/Y/Q trajectories never race with shutdown.
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
             try:
-                if int(self._snap().get("state", 0)) == 0:
+                st = int(self._snap().get("state", 0))
+                owning = bool(getattr(self._rt, "teleop_owning", False))
+                running = bool(getattr(self._rt, "is_running", False))
+                if st == 0 and (not owning or not running):
                     return
             except Exception:
                 return

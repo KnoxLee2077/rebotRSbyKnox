@@ -1115,6 +1115,19 @@ def _wait_operator_poweroff(
             pass
     n = int(getattr(controller, "_n", 6))
     q_hold = _last_valid_q(controller, None)
+    q_meas_now, _ = _measured_q(grasp_driver)
+    if (
+        q_meas_now is not None
+        and np.all(np.isfinite(q_meas_now[:n]))
+        and (
+            q_hold is None
+            or not np.all(np.isfinite(q_hold[:n]))
+            or span(list(q_meas_now[:n]), list(q_hold[:n])) > math.radians(12.0)
+        )
+    ):
+        # Never chase a corrupted/stale/zeroed _q_target when entering safety hold:
+        # lock onto the real measured arm pose instead (AGENTS §4).
+        q_hold = np.asarray(q_meas_now[:n], dtype=np.float64).copy()
     if q_hold is not None and getattr(controller, "_q_target", None) is not None:
         controller._q_target[:n] = q_hold[:n]
         if getattr(controller, "_qd_target", None) is not None:
@@ -1209,12 +1222,184 @@ def _detach_teach_lock(session: Any, grasp_driver: Any, controller: Any) -> Opti
     return None
 
 
+def _apply_keep_j1(
+    rs: dict[str, Any],
+    q_start: np.ndarray,
+    rest: np.ndarray,
+    points: list,
+    home: np.ndarray,
+) -> tuple[np.ndarray, list, np.ndarray]:
+    """Optionally freeze J1 at ``q_start[0]`` when ``keep_j1_range_deg`` permits."""
+    keep_j1 = bool(rs.get("keep_j1", False))
+    j1_range = rs.get("keep_j1_range_deg")
+    keep_allowed = False
+    if keep_j1:
+        if j1_range is None:
+            print("[Exit] keep_j1_range_deg 未配置(null)——J1 照常回转到示教角度")
+        else:
+            try:
+                lo_d, hi_d = float(j1_range[0]), float(j1_range[1])
+                j1_deg = math.degrees(float(q_start[0]))
+                keep_allowed = lo_d <= j1_deg <= hi_d
+                if not keep_allowed:
+                    print(f"[Exit] J1 {j1_deg:.1f}° 不在 keep_j1_range_deg "
+                          f"[{lo_d:.1f},{hi_d:.1f}]——照常回转")
+            except Exception:
+                print("[Exit] keep_j1_range_deg 无效——照常回转")
+    if not keep_allowed:
+        return rest, points, home
+    j1_now = float(q_start[0])
+    home_out = home.copy()
+    home_out[0] = j1_now
+    pts_out = [[j1_now] + list(p[1:]) for p in points]
+    rest_out = rest.copy()
+    rest_out[0] = j1_now
+    print(f"[Exit] keep_j1：J1 保持 {math.degrees(j1_now):.1f}°——跳过 J1 大角度回转")
+    return rest_out, pts_out, home_out
+
+
+def _plan_verified_scurve_legs(
+    legs: list[tuple[str, np.ndarray, np.ndarray]],
+    planner: Any,
+    max_vel: float,
+    fold_acc: float,
+    scurve_jerk: float,
+    escfg: dict[str, Any],
+    es: Any,
+) -> tuple[Optional[list[tuple[str, np.ndarray, float]]], Optional[str]]:
+    """Verify clearance + dynamics for a 1-leg or 2-leg joint-space return."""
+    from utils.estop import _time_segment, verify_traj
+
+    planned: list[tuple[str, np.ndarray, float]] = []
+    for label, a, b in legs:
+        if span(list(a), list(b)) <= 1e-6:
+            continue
+        if planner is not None:
+            why = _home_leg_clearance(planner, a, b)
+            if why is not None:
+                return None, f"{label} 间隙未过: {why}"
+        try:
+            Q_seg = _time_segment(
+                np.array([a, b], dtype=np.float64),
+                max_vel, fold_acc, profile="scurve", jerk=scurve_jerk,
+            )
+            v_ok, v_why, v_st = verify_traj(
+                np.asarray(Q_seg, dtype=np.float64), a,
+                max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
+                max_vel=max_vel, max_acc=fold_acc,
+                lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
+            )
+        except Exception as exc:
+            return None, f"{label} 规划异常: {exc}"
+        if not v_ok:
+            return None, f"{label} 轨迹校验未过: {v_why}"
+        planned.append((label, np.asarray(Q_seg, dtype=np.float64), float(v_st.get("duration_s", 0.0))))
+    return planned, None
+
+
+def _try_direct_rest_exit(
+    controller: Any,
+    grasp_driver: Any,
+    es: Any,
+    cfg: dict[str, Any],
+    rs: dict[str, Any],
+    max_vel: float,
+    track_err_rad: float,
+    wd: Callable[[], Optional[str]],
+    stop_s: float,
+    mark: Callable[..., None],
+    hold_fn: Callable[[str, Any], str],
+) -> tuple[str, Any, float, Any, bool, int] | str | None:
+    """Attempt nearest joint-space return straight to ``rest`` (skipping ``ready``).
+
+    Tries 1-leg direct ``q_start -> rest`` first; when low-pose clearance fails,
+    inserts a J1-preserving lift ``q_lift = [q_start[0], *home[1:]]`` to clear
+    the table in joint space before rotating J1 to ``rest``. Returns:
+    - ``("ok", rest, window_s, still_deg, confirm, n)`` to jump to Step 5 settle;
+    - ``str`` (already handled via ``hold_fn``) on measured-pose or motion failure;
+    - ``None`` to fall back cleanly to the standard Step 3 + Step 4 homing path.
+    """
+    try:
+        rest, points, home = _load_lift_cfg(cfg)
+    except Exception:
+        return None
+    n = int(getattr(controller, "_n", 6))
+    rest = np.asarray(rest, dtype=np.float64)[:n]
+    home = np.asarray(home, dtype=np.float64)[:n]
+    window_s = float(rs.get("window_s", 0.5))
+    still_deg = rs.get("still_deg")
+    confirm = bool(rs.get("confirm_before_poweroff", True))
+    q_start = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
+    rest, points, home = _apply_keep_j1(rs, q_start, rest, points, home)
+
+    q_meas_pre, why_pre = _measured_q(grasp_driver, es)
+    if q_meas_pre is None:
+        return hold_fn(f"[Exit] 直接回 rest 起步前{why_pre}——无法确认真实位姿", rest)
+    pre_err = span(list(q_meas_pre[:n]), list(q_start))
+    if pre_err > track_err_rad:
+        return hold_fn(
+            f"[Exit] 直接回 rest 起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
+            f"> {math.degrees(track_err_rad):.0f}°——保持构型", rest)
+
+    if span(list(q_start), list(rest)) <= math.radians(1.5) and span(list(q_meas_pre[:n]), list(rest)) <= math.radians(1.5):
+        print("[Exit] 已在 rest 附近（<=1.5°）——跳过移动直接校验落座")
+        mark("rest_path", mode="direct_to_rest", legs=0, dev_deg=0.0)
+        mark("rest_path_done")
+        return ("ok", rest, window_s, still_deg, confirm, n)
+
+    planner = _exit_clearance_planner(controller, cfg)
+    if planner is None:
+        print("[Exit] 无可用模型——无法校验直回 rest 间隙，退回标准抬升/ready 归位流程")
+        return None
+    fold_acc = float(rs.get("fold_acc_rad_s2", 1.0))
+    scurve_jerk = fold_acc / max(
+        float((((cfg or {}).get("robot") or {}).get("motion_smoothing") or {}).get("start_blend_s", 0.3)),
+        1e-3,
+    )
+    escfg = (cfg or {}).get("estop") or {}
+
+    planned, why = _plan_verified_scurve_legs(
+        [("[direct-rest]", q_start, rest)], planner, max_vel, fold_acc, scurve_jerk, escfg, es,
+    )
+    if planned is None and len(home) == n:
+        q_lift = np.asarray(q_start, dtype=np.float64).copy()
+        q_lift[1:n] = home[1:n]
+        if span(list(q_start), list(q_lift)) > math.radians(1.0) and span(list(q_lift), list(rest)) > math.radians(1.0):
+            planned, why2 = _plan_verified_scurve_legs(
+                [("[direct-lift]", q_start, q_lift), ("[direct-rest]", q_lift, rest)],
+                planner, max_vel, fold_acc, scurve_jerk, escfg, es,
+            )
+            if planned is None:
+                why = why2
+
+    if planned is None or not planned:
+        print(f"[Exit] 当前位姿无法安全直回 rest（{why or 'unplanned'}）——退回标准抬升/ready 归位流程")
+        return None
+
+    tot_pts = sum(len(seg[1]) for seg in planned)
+    tot_dur = sum(seg[2] for seg in planned)
+    mode_tag = "direct_to_rest_2leg" if len(planned) > 1 else "direct_to_rest"
+    if len(planned) == 1:
+        print(f"[Exit] 就近关节空间直回 rest（跳过 ready 绕路）：{tot_pts} 点 {tot_dur:.1f}s")
+    else:
+        print(f"[Exit] 先保 J1 抬离再关节空间直回 rest（跳过 ready 绕路）：{len(planned)} 段 共 {tot_pts} 点 {tot_dur:.1f}s")
+    mark("rest_path", mode=mode_tag, legs=len(planned), dev_deg=0.0)
+    for label, Q_seg, _dur in planned:
+        reason = _run_path(controller, grasp_driver, Q_seg, wd, stop_s, label)
+        if reason is not None:
+            return hold_fn(f"[Exit] 直回 rest 失败（{label}）：{reason}", rest)
+    mark("rest_path_done")
+    return ("ok", rest, window_s, still_deg, confirm, n)
+
+
 def safe_exit(
     controller: Any,
     grasp_driver: Any,
     ready_cfg: dict[str, Any],
     estop: Any,
     cfg: dict[str, Any],
+    *,
+    direct_to_rest: bool = False,
 ) -> str:
     """Q-exit: lift (if low) → ready → measured lift-path home → descend
     ``reversed(points) + [rest]`` through SetpointStream → verified folded +
@@ -1239,7 +1424,10 @@ def safe_exit(
         while True:
             res: Optional[str] = None
             try:
-                res = _safe_exit_once(controller, grasp_driver, ready_cfg, es, cfg, tr)
+                res = _safe_exit_once(
+                    controller, grasp_driver, ready_cfg, es, cfg, tr,
+                    direct_to_rest=bool(direct_to_rest),
+                )
             except EStopAbort:
                 retries += 1
                 es2 = es if es is not None else _estop_get()
@@ -1260,6 +1448,16 @@ def safe_exit(
                     res = _wait_operator_poweroff(
                         "[Exit] 急停解除——操作员接管（不再归位）",
                         controller, grasp_driver, es=es2,
+                        allow_unfolded_poweroff=allow_unf)
+                elif str((getattr(es2, "cfg", {}) or {}).get("recovery_mode", "retrace")).lower() == "hold_only":
+                    rest_hint = None
+                    try:
+                        rest_hint = _load_lift_cfg(cfg)[0]
+                    except Exception:
+                        rest_hint = None
+                    res = _wait_operator_poweroff(
+                        "[Exit] hold_only 急停未回溯——不自动重复抬升（确认机械臂与电机安全可输入 r 重试，或在折叠位按 Enter 断电）",
+                        controller, grasp_driver, rest=rest_hint, es=es2,
                         allow_unfolded_poweroff=allow_unf)
                 else:
                     print(f"[Exit] 急停解除——重新执行归位（第 {retries} 次中止）")
@@ -1297,6 +1495,298 @@ already at the ready pose (position within min_lift_m AND rotation within
 this angle)."""
 
 
+def _safe_exit_via_ready(
+    controller: Any,
+    grasp_driver: Any,
+    ready_cfg: dict[str, Any],
+    es: Any,
+    cfg: dict[str, Any],
+    rs: dict[str, Any],
+    max_vel: float,
+    track_err_rad: float,
+    wd: Callable[[], Optional[str]],
+    stop_s: float,
+    mark: Callable[..., None],
+    hold_fn: Callable[[str, Any], str],
+) -> tuple[str, Any, float, Any, bool, int] | str:
+    """Standard Step 3 (lift + ready) + Step 4 (home + fold) homing sequence."""
+    ready_cfg = dict(ready_cfg or {})
+    ready_z = float(ready_cfg.get("z", 0.35))
+    ready_x = float(ready_cfg.get("x", 0.25))
+    ready_y = float(ready_cfg.get("y", 0.0))
+    gcfg = ((cfg or {}).get("grasp_pipeline") or {}).get("grasp") or {}
+    max_lift_m = float(gcfg.get("pregrasp_offset_m", 0.08))
+    min_lift_m = 0.02
+
+    n_ctrl = int(getattr(controller, "_n", 6))
+    q_meas_pre, why_pre = _measured_q(grasp_driver, es)
+    if grasp_driver is not None and getattr(grasp_driver, "_arm_group", None) is not None and q_meas_pre is None:
+        return hold_fn(f"[Exit] 抬升起步前{why_pre}——无法确认真实位姿", None)
+    if q_meas_pre is not None and getattr(controller, "_q_target", None) is not None:
+        q_start_pre = np.asarray(controller._q_target[:n_ctrl], dtype=np.float64).copy()
+        pre_err = span(list(q_meas_pre[:n_ctrl]), list(q_start_pre))
+        rest_eff = None
+        try:
+            rest_raw, points_raw, home_raw = _load_lift_cfg(cfg)
+            rest_eff, _, _ = _apply_keep_j1(
+                rs, q_start_pre,
+                np.asarray(rest_raw, dtype=np.float64)[:n_ctrl],
+                points_raw,
+                np.asarray(home_raw, dtype=np.float64)[:n_ctrl],
+            )
+        except Exception:
+            rest_eff = None
+        if rest_eff is not None and rest_is_folded(q_meas_pre) and landed_supported(q_meas_pre):
+            if pre_err > track_err_rad:
+                return hold_fn(
+                    f"[Exit] 机械臂已在折叠支撑位但实测与指令偏差 {math.degrees(pre_err):.1f}° "
+                    f"> {math.degrees(track_err_rad):.0f}°（可能曾掉电/失能）——跳过抬升",
+                    rest_eff,
+                )
+            if span(list(q_meas_pre[:n_ctrl]), list(rest_eff)) <= math.radians(1.5) and span(list(q_start_pre), list(rest_eff)) <= math.radians(1.5):
+                print("[Exit] 已在折叠 rest 位附近（<=1.5°）——跳过抬升与 ready 移动，直接校验落座")
+                mark("rest_path", mode="already_at_rest", legs=0, dev_deg=0.0)
+                mark("rest_path_done")
+                return (
+                    "ok", rest_eff, float(rs.get("window_s", 0.5)),
+                    rs.get("still_deg"), bool(rs.get("confirm_before_poweroff", True)), n_ctrl,
+                )
+        elif pre_err > track_err_rad:
+            return hold_fn(
+                f"[Exit] 抬升起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
+                f"> {math.degrees(track_err_rad):.0f}°——保持构型（禁止盲目抬升）",
+                rest_eff,
+            )
+
+    pose6d = None
+    if grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose"):
+        from utils.transforms import mat4_to_pose6d
+        try:
+            pose6d = tuple(float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose()))
+        except Exception:
+            pose6d = None
+
+    need_lift = pose6d is not None and pose6d[2] < ready_z
+    if need_lift and pose6d is not None:
+        d_xy = math.hypot(pose6d[0] - ready_x, pose6d[1] - ready_y)
+        if d_xy < min_lift_m and abs(pose6d[2] - ready_z) < min_lift_m:
+            need_lift = False
+    if need_lift:
+        mark("exit_lift")
+        chk = _lift_ik_check(controller)
+        lift6d = None
+        if chk is not None:
+            lift6d = _feasible_lift6d(chk[0], chk[1], pose6d, max_lift_m, allow_pullback=True)
+        if lift6d is None:
+            return hold_fn("[Exit] 抬升不可行（IK 在最小 2 cm 下仍失败）——保持当前构型", None)
+        print(f"[Exit] lift dz=+{(lift6d[2] - pose6d[2]) * 100:.1f} cm")
+        if not controller.move_to_traj(*lift6d, duration=1.5):
+            return hold_fn("[Exit] 抬升规划 IK 失败——保持当前构型", None)
+        reason = _watched_wait_motion(controller, 1.5, wd, getattr(controller, "_smooth_stream", None), stop_s, "[lift]")
+        if reason is not None:
+            return hold_fn(f"[Exit] 抬升失败：{reason}——保持当前构型", None)
+
+    mark("exit_ready")
+    skip_ready = False
+    if pose6d is not None and not need_lift:
+        from utils.transforms import pose6d_to_mat4
+        T_now = pose6d_to_mat4(*pose6d)
+        T_rdy = pose6d_to_mat4(
+            ready_x, ready_y, ready_z,
+            float(ready_cfg.get("roll", 0.0)),
+            float(ready_cfg.get("pitch", 1.2)),
+            float(ready_cfg.get("yaw", 0.0)))
+        d_pos = float(np.linalg.norm(T_now[:3, 3] - T_rdy[:3, 3]))
+        c = (float(np.trace(T_now[:3, :3].T @ T_rdy[:3, :3])) - 1.0) / 2.0
+        d_rot = math.degrees(math.acos(max(-1.0, min(1.0, c))))
+        if d_pos < min_lift_m and d_rot < _READY_SKIP_ROT_DEG:
+            skip_ready = True
+            print(f"[Exit] 已在 ready 附近（Δp={d_pos * 1000.0:.1f} mm, "
+                  f"Δr={d_rot:.1f}°）——跳过 ready 移动")
+    if not skip_ready:
+        reason = _move_ready(controller, ready_cfg, watch=wd, stop_s=stop_s)
+        if reason is not None:
+            return hold_fn(f"[Exit] 回 ready 失败：{reason}——保持当前构型", None)
+
+    # ── 4. measured fold path: descend the taught waypoints backwards ──
+    try:
+        rest, points, home = _load_lift_cfg(cfg)
+    except Exception as exc:
+        return hold_fn(f"[Exit] 无法加载实测归位路径：{exc}", None)
+    n = int(getattr(controller, "_n", 6))
+    rest = np.asarray(rest, dtype=np.float64)[:n]
+    home = np.asarray(home, dtype=np.float64)[:n]
+    window_s = float(rs.get("window_s", 0.5))
+    still_deg = rs.get("still_deg")
+    confirm = bool(rs.get("confirm_before_poweroff", True))
+
+    q_start = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
+    rest, points, home = _apply_keep_j1(rs, q_start, rest, points, home)
+
+    fold_acc = float(rs.get("fold_acc_rad_s2", 1.0))
+    scurve_jerk = fold_acc / max(float((((cfg or {}).get("robot") or {})
+                                        .get("motion_smoothing") or {})
+                                       .get("start_blend_s", 0.3)), 1e-3)
+    escfg = (cfg or {}).get("estop") or {}
+
+    rest_via_direct = False
+    if str(rs.get("mode", "continuous")) == "direct":
+        from utils.estop import _time_segment, verify_traj
+        direct_why: Optional[str] = None
+        planner = _exit_clearance_planner(controller, cfg)
+        if planner is None:
+            print("[Exit] 无可用模型——直接回位间隙校验跳过")
+        else:
+            direct_why = _home_leg_clearance(planner, q_start, rest)
+        if direct_why is None:
+            q_meas_pre, why_pre = _measured_q(grasp_driver, es)
+            if q_meas_pre is None:
+                return hold_fn(f"[Exit] 直接回位起步前{why_pre}——无法确认真实位姿", rest)
+            pre_err = span(list(q_meas_pre[:n]), list(q_start))
+            if pre_err > track_err_rad:
+                return hold_fn(
+                    f"[Exit] 直接回位起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
+                    f"> {math.degrees(track_err_rad):.0f}°——保持构型", rest)
+            Q_direct = None
+            v_ok, v_why, v_st = False, "unplanned", {}
+            try:
+                Q_direct = _time_segment(np.array([q_start, rest], dtype=np.float64),
+                                         max_vel, fold_acc,
+                                         profile="scurve", jerk=scurve_jerk)
+                v_ok, v_why, v_st = verify_traj(
+                    np.asarray(Q_direct, dtype=np.float64), q_start,
+                    max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
+                    max_vel=max_vel, max_acc=fold_acc,
+                    lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
+                )
+            except Exception as exc:
+                v_why = f"规划异常 {exc}"
+            if Q_direct is not None and v_ok:
+                print(f"[Exit] 直接回位已验证：{v_st.get('samples')} 点 "
+                      f"{v_st.get('duration_s', 0.0):.1f}s")
+                mark("rest_path", mode="direct", legs=1, dev_deg=0.0)
+                reason = _run_path(controller, grasp_driver, Q_direct, wd, stop_s, "[direct]")
+                if reason is not None:
+                    return hold_fn(f"[Exit] 直接回位失败：{reason}", rest)
+                mark("rest_path_done")
+                rest_via_direct = True
+            else:
+                direct_why = v_why
+        if not rest_via_direct:
+            print(f"[Exit] 直接回位不可用（{direct_why}）——退回示教走廊")
+
+    if not rest_via_direct:
+        planner = _exit_clearance_planner(controller, cfg)
+        if planner is None:
+            print("[Exit] 无可用模型——ready→home 间隙校验跳过")
+        else:
+            why = _home_leg_clearance(planner, q_start, home)
+            if why is not None:
+                return hold_fn(f"[Exit] ready→home 间隙校验未过：{why}", rest)
+            print("[Exit] ready→home 间隙校验通过")
+
+        q_meas_pre, why_pre = _measured_q(grasp_driver, es)
+        if q_meas_pre is None:
+            return hold_fn(f"[Exit] ready→home 起步前{why_pre}——无法确认真实位姿", rest)
+        pre_err = span(list(q_meas_pre[:n]), list(q_start))
+        if pre_err > track_err_rad:
+            return hold_fn(
+                f"[Exit] ready→home 起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
+                f"> {math.degrees(track_err_rad):.0f}°——保持构型", rest)
+
+        v_ok, v_why, v_st = False, "unplanned", {}
+        Q_home = None
+        try:
+            from utils.estop import _time_segment, verify_traj
+            Q_home = _time_segment(np.array([q_start, home], dtype=np.float64),
+                                   max_vel, fold_acc,
+                                   profile="scurve", jerk=scurve_jerk)
+            v_ok, v_why, v_st = verify_traj(
+                np.asarray(Q_home, dtype=np.float64), q_start,
+                max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
+                max_vel=max_vel, max_acc=fold_acc,
+                lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
+            )
+        except Exception as exc:
+            print(f"[Exit] home 段 S 曲线规划异常：{exc}——退回 min-jerk")
+            Q_home = None
+        if Q_home is not None and v_ok:
+            print(f"[Exit] home 段 S 曲线已验证：{v_st.get('samples')} 点 "
+                  f"{v_st.get('duration_s', 0.0):.1f}s")
+            reason = _run_path(controller, grasp_driver, Q_home, wd, stop_s, "[home]")
+        else:
+            if Q_home is not None:
+                print(f"[Exit] home 段 S 曲线校验未过（{v_why}）——退回 min-jerk")
+            reason = _run_leg(controller, grasp_driver, q_start, home,
+                              segment_duration(q_start, home, max_vel), wd, stop_s, "[home]")
+        if reason is not None:
+            return hold_fn(f"[Exit] 移到 home 失败：{reason}", rest)
+        q_meas, why = _measured_q(grasp_driver, es)
+        if q_meas is None:
+            return hold_fn(f"[Exit] 到达 home 后{why}——无法确认真实位姿", rest)
+        if span(list(q_meas[:n]), list(home)) > math.radians(30.0):
+            return hold_fn("[Exit] 实测姿态距 home 超过 30°——拒绝盲动回落", rest)
+
+        q_cur = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
+        route = [list(q_cur)] + [list(p) for p in reversed(points)] + [list(rest)]
+        route = dedupe_poses(route)
+        Q = None
+        dev_deg = 0.0
+        if str(rs.get("mode", "continuous")) in ("continuous", "direct"):
+            max_dev_deg = rs.get("fold_max_dev_deg")
+            smooth_w = int(rs.get("fold_smooth_w", 1)) if max_dev_deg is not None else 0
+            try:
+                Q, dev_deg = plan_fold_descent(
+                    route, max_vel, fold_acc,
+                    corner_deg=float(rs.get("fold_corner_deg", 20.0)),
+                    smooth_w=smooth_w,
+                    profile="scurve",
+                    jerk=scurve_jerk,
+                )
+            except Exception as exc:
+                print(f"[Exit] 连续回落规划异常：{exc}——退回逐段回放")
+                Q = None
+            if Q is not None:
+                print(f"[Exit] 连续回落路径最大偏差 {dev_deg:.2f}°"
+                      + (f"（上限 {float(max_dev_deg):.1f}°）" if max_dev_deg is not None else ""))
+                if max_dev_deg is not None and dev_deg > float(max_dev_deg):
+                    print("[Exit] 偏差超过 fold_max_dev_deg——退回逐段回放")
+                    Q = None
+            if Q is not None:
+                from utils.estop import verify_traj
+                v_ok, v_why, v_st = verify_traj(
+                    np.asarray(Q, dtype=np.float64), q_cur,
+                    max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
+                    max_vel=max_vel, max_acc=fold_acc,
+                    lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
+                )
+                if not v_ok:
+                    print(f"[Exit] 连续回落校验未过（{v_why}）——退回逐段回放")
+                    Q = None
+                else:
+                    print(f"[Exit] 连续回落已验证：{v_st.get('samples')} 点 "
+                          f"{v_st.get('duration_s', 0.0):.1f}s，"
+                          f"vel≤{v_st.get('max_vel', 0.0):.2f} acc≤{v_st.get('max_acc', 0.0):.2f}")
+        if Q is not None:
+            mark("rest_path", mode="continuous", legs=len(route) - 1, dev_deg=round(dev_deg, 3))
+            reason = _run_path(controller, grasp_driver, Q, wd, stop_s, "[path]")
+            if reason is not None:
+                return hold_fn(f"[Exit] 回落段失败：{reason}", rest)
+        else:
+            mark("rest_path", mode="legs", legs=len(route) - 1)
+            for i in range(len(route) - 1):
+                a, b = np.asarray(route[i], dtype=np.float64), np.asarray(route[i + 1], dtype=np.float64)
+                reason = _run_leg(
+                    controller, grasp_driver, a, b,
+                    segment_duration(a, b, max_vel), wd, stop_s,
+                    f"[path {i + 1}/{len(route) - 1}]",
+                )
+                if reason is not None:
+                    return hold_fn(f"[Exit] 回落段失败：{reason}", rest)
+        mark("rest_path_done")
+    return ("ok", rest, window_s, still_deg, confirm, n)
+
+
 def _safe_exit_once(
     controller: Any,
     grasp_driver: Any,
@@ -1304,6 +1794,8 @@ def _safe_exit_once(
     es: Any,
     cfg: dict[str, Any],
     tr: Any,
+    *,
+    direct_to_rest: bool = False,
 ) -> str:
     """One attempt of the shutdown sequence — safe_exit() retries it after
     an e-stop the operator dismisses with Enter."""
@@ -1353,313 +1845,26 @@ def _safe_exit_once(
         stream = getattr(controller, "_smooth_stream", None)
         wd = _make_watchdog(controller, grasp_driver, es, track_err_rad, track_hold_s, stream)
 
-        # ── 3. lift (if TCP below ready) + cartesian ready, both watched ──
-        ready_cfg = dict(ready_cfg or {})
-        ready_z = float(ready_cfg.get("z", 0.35))
-        ready_x = float(ready_cfg.get("x", 0.25))
-        ready_y = float(ready_cfg.get("y", 0.0))
-        gcfg = ((cfg or {}).get("grasp_pipeline") or {}).get("grasp") or {}
-        max_lift_m = float(gcfg.get("pregrasp_offset_m", 0.08))
-        min_lift_m = 0.02
+        rest_done = False
+        if direct_to_rest:
+            direct_res = _try_direct_rest_exit(
+                controller, grasp_driver, es, cfg, rs, max_vel,
+                track_err_rad, wd, stop_s, mark, _hold,
+            )
+            if isinstance(direct_res, str):
+                return direct_res
+            if isinstance(direct_res, tuple) and direct_res[0] == "ok":
+                _, rest, window_s, still_deg, confirm, n = direct_res
+                rest_done = True
 
-        pose6d = None
-        if grasp_driver is not None and hasattr(grasp_driver, "get_tcp_pose"):
-            from utils.transforms import mat4_to_pose6d
-            try:
-                pose6d = tuple(float(v) for v in mat4_to_pose6d(grasp_driver.get_tcp_pose()))
-            except Exception:
-                pose6d = None
-
-        need_lift = pose6d is not None and pose6d[2] < ready_z
-        if need_lift and pose6d is not None:
-            d_xy = math.hypot(pose6d[0] - ready_x, pose6d[1] - ready_y)
-            if d_xy < min_lift_m and abs(pose6d[2] - ready_z) < min_lift_m:
-                need_lift = False
-        if need_lift:
-            mark("exit_lift")
-            chk = _lift_ik_check(controller)
-            lift6d = None
-            if chk is not None:
-                lift6d = _feasible_lift6d(chk[0], chk[1], pose6d, max_lift_m, allow_pullback=True)
-            if lift6d is None:
-                return _hold("[Exit] 抬升不可行（IK 在最小 2 cm 下仍失败）——保持当前构型")
-            print(f"[Exit] lift dz=+{(lift6d[2] - pose6d[2]) * 100:.1f} cm")
-            if not controller.move_to_traj(*lift6d, duration=1.5):
-                return _hold("[Exit] 抬升规划 IK 失败——保持当前构型")
-            reason = _watched_wait_motion(controller, 1.5, wd, stream, stop_s, "[lift]")
-            if reason is not None:
-                return _hold(f"[Exit] 抬升失败：{reason}——保持当前构型")
-
-        mark("exit_ready")
-        skip_ready = False
-        if pose6d is not None and not need_lift:
-            # TCP already at the ready pose (Free-J1 just rewrote ready_cfg
-            # to the current J1, so the ~3 s Cartesian move would be a no-op
-            # replay of where the arm already is). Only when no lift moved
-            # the arm — a lifted arm still needs the real ready move.
-            from utils.transforms import pose6d_to_mat4
-            T_now = pose6d_to_mat4(*pose6d)
-            T_rdy = pose6d_to_mat4(
-                ready_x, ready_y, ready_z,
-                float(ready_cfg.get("roll", 0.0)),
-                float(ready_cfg.get("pitch", 1.2)),
-                float(ready_cfg.get("yaw", 0.0)))
-            d_pos = float(np.linalg.norm(T_now[:3, 3] - T_rdy[:3, 3]))
-            c = (float(np.trace(T_now[:3, :3].T @ T_rdy[:3, :3])) - 1.0) / 2.0
-            d_rot = math.degrees(math.acos(max(-1.0, min(1.0, c))))
-            if d_pos < min_lift_m and d_rot < _READY_SKIP_ROT_DEG:
-                skip_ready = True
-                print(f"[Exit] 已在 ready 附近（Δp={d_pos * 1000.0:.1f} mm, "
-                      f"Δr={d_rot:.1f}°）——跳过 ready 移动")
-        if not skip_ready:
-            reason = _move_ready(controller, ready_cfg, watch=wd, stop_s=stop_s)
-            if reason is not None:
-                return _hold(f"[Exit] 回 ready 失败：{reason}——保持当前构型")
-
-        # ── 4. measured fold path: descend the taught waypoints backwards ──
-        try:
-            rest, points, home = _load_lift_cfg(cfg)
-        except Exception as exc:
-            return _hold(f"[Exit] 无法加载实测归位路径：{exc}")
-        n = int(getattr(controller, "_n", 6))
-        rest = np.asarray(rest, dtype=np.float64)[:n]
-        home = np.asarray(home, dtype=np.float64)[:n]
-        window_s = float(rs.get("window_s", 0.5))
-        still_deg = rs.get("still_deg")
-        confirm = bool(rs.get("confirm_before_poweroff", True))
-
-        # joint-space to path home — start at the COMMANDED pose (that's
-        # what the motors track), verify MEASURED afterwards.
-        q_start = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
-
-        keep_j1 = bool(rs.get("keep_j1", False))
-        j1_range = rs.get("keep_j1_range_deg")
-        keep_allowed = False
-        if keep_j1:
-            # D2: keep_j1_range_deg is null until real J1 angles are
-            # measured — null means NEVER skip the J1 sweep, even with
-            # keep_j1=true. A configured [lo, hi] (degrees) must contain
-            # the CURRENT J1 for the skip to apply.
-            if j1_range is None:
-                print("[Exit] keep_j1_range_deg 未配置(null)——J1 照常回转到示教角度")
-            else:
-                try:
-                    lo_d, hi_d = float(j1_range[0]), float(j1_range[1])
-                    j1_deg = math.degrees(float(q_start[0]))
-                    keep_allowed = lo_d <= j1_deg <= hi_d
-                    if not keep_allowed:
-                        print(f"[Exit] J1 {j1_deg:.1f}° 不在 keep_j1_range_deg "
-                              f"[{lo_d:.1f},{hi_d:.1f}]——照常回转")
-                except Exception:
-                    print("[Exit] keep_j1_range_deg 无效——照常回转")
-        if keep_allowed:
-            # J1 is the vertical yaw: the J2-J6 fold is invariant under it,
-            # and all 17 taught waypoints keep J1 within ~1 deg of 86 deg.
-            # Only enable once the physical rest support is verified to hold
-            # at other J1 angles — when it does, this skips the otherwise
-            # blind large ready->home J1 sweep entirely.
-            j1_now = float(q_start[0])
-            home = home.copy()
-            home[0] = j1_now
-            points = [[j1_now] + list(p[1:]) for p in points]
-            rest = rest.copy()
-            rest[0] = j1_now
-            print(f"[Exit] keep_j1：J1 保持 {math.degrees(j1_now):.1f}°——跳过 J1 大角度回转")
-
-        # B8/D4 trajectory params — shared by the direct rest move and the
-        # home-leg S-curve in the corridor fallback below.
-        fold_acc = float(rs.get("fold_acc_rad_s2", 1.0))
-        scurve_jerk = fold_acc / max(float((((cfg or {}).get("robot") or {})
-                                            .get("motion_smoothing") or {})
-                                           .get("start_blend_s", 0.3)), 1e-3)
-        escfg = (cfg or {}).get("estop") or {}
-
-        # ── 4a. mode=direct: ONE S-curve straight from the commanded pose to
-        # the folded rest (the startup rest→ready move reversed) — no
-        # corridor stops. Clearance + verify_traj gate it BEFORE anything
-        # moves; a planning failure falls back to the taught corridor, a
-        # motion failure HOLDs (never falls back mid-move).
-        rest_via_direct = False
-        if str(rs.get("mode", "continuous")) == "direct":
-            from utils.estop import _time_segment, verify_traj
-            direct_why: Optional[str] = None
-            planner = _exit_clearance_planner(controller, cfg)
-            if planner is None:
-                print("[Exit] 无可用模型——直接回位间隙校验跳过")
-            else:
-                direct_why = _home_leg_clearance(planner, q_start, rest)
-            if direct_why is None:
-                # same measured-vs-commanded gate as the corridor's B5 — a
-                # HOLD, never a fallback (feedback must match the command
-                # before the single long move starts).
-                q_meas_pre, why_pre = _measured_q(grasp_driver, es)
-                if q_meas_pre is None:
-                    return _hold(f"[Exit] 直接回位起步前{why_pre}——无法确认真实位姿", rest)
-                pre_err = span(list(q_meas_pre[:n]), list(q_start))
-                if pre_err > track_err_rad:
-                    return _hold(
-                        f"[Exit] 直接回位起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
-                        f"> {math.degrees(track_err_rad):.0f}°——保持构型", rest)
-                Q_direct = None
-                v_ok, v_why, v_st = False, "unplanned", {}
-                try:
-                    Q_direct = _time_segment(np.array([q_start, rest], dtype=np.float64),
-                                             max_vel, fold_acc,
-                                             profile="scurve", jerk=scurve_jerk)
-                    v_ok, v_why, v_st = verify_traj(
-                        np.asarray(Q_direct, dtype=np.float64), q_start,
-                        max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
-                        max_vel=max_vel, max_acc=fold_acc,
-                        lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
-                    )
-                except Exception as exc:
-                    v_why = f"规划异常 {exc}"
-                if Q_direct is not None and v_ok:
-                    print(f"[Exit] 直接回位已验证：{v_st.get('samples')} 点 "
-                          f"{v_st.get('duration_s', 0.0):.1f}s")
-                    mark("rest_path", mode="direct", legs=1, dev_deg=0.0)
-                    reason = _run_path(controller, grasp_driver, Q_direct, wd, stop_s, "[direct]")
-                    if reason is not None:
-                        return _hold(f"[Exit] 直接回位失败：{reason}", rest)
-                    mark("rest_path_done")
-                    rest_via_direct = True
-                else:
-                    direct_why = v_why
-            if not rest_via_direct:
-                print(f"[Exit] 直接回位不可用（{direct_why}）——退回示教走廊")
-
-        if not rest_via_direct:
-            # S4: the ~60° J1 swing is a joint-space interpolation — sweep it
-            # through the finger/wrist/link5-6 clearance check BEFORE moving.
-            planner = _exit_clearance_planner(controller, cfg)
-            if planner is None:
-                print("[Exit] 无可用模型——ready→home 间隙校验跳过")
-            else:
-                why = _home_leg_clearance(planner, q_start, home)
-                if why is not None:
-                    return _hold(f"[Exit] ready→home 间隙校验未过：{why}", rest)
-                print("[Exit] ready→home 间隙校验通过")
-
-            # B5: BEFORE the ~60° J1 swing starts, confirm the MEASURED pose
-            # still matches the commanded one — a stale/offset feedback would
-            # otherwise be dragged through the whole corridor blindly. Same
-            # track_err_deg gate the motion watchdog uses.
-            q_meas_pre, why_pre = _measured_q(grasp_driver, es)
-            if q_meas_pre is None:
-                return _hold(f"[Exit] ready→home 起步前{why_pre}——无法确认真实位姿", rest)
-            pre_err = span(list(q_meas_pre[:n]), list(q_start))
-            if pre_err > track_err_rad:
-                return _hold(
-                    f"[Exit] ready→home 起步前实测与指令偏差 {math.degrees(pre_err):.1f}° "
-                    f"> {math.degrees(track_err_rad):.0f}°——保持构型", rest)
-
-            # B8/D4: the home leg uses the same jerk-limited S-curve as the
-            # descent (cruise at the speed cap instead of a symmetric min-jerk
-            # ramp — ~10 s instead of ~18 s for the ~111° J1 swing). Every
-            # trajectory is still verify_traj-checked; on failure fall back to
-            # the proven min-jerk leg.
-            v_ok, v_why, v_st = False, "unplanned", {}
-            Q_home = None
-            try:
-                from utils.estop import _time_segment, verify_traj
-                Q_home = _time_segment(np.array([q_start, home], dtype=np.float64),
-                                       max_vel, fold_acc,
-                                       profile="scurve", jerk=scurve_jerk)
-                v_ok, v_why, v_st = verify_traj(
-                    np.asarray(Q_home, dtype=np.float64), q_start,
-                    max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
-                    max_vel=max_vel, max_acc=fold_acc,
-                    lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
-                )
-            except Exception as exc:
-                print(f"[Exit] home 段 S 曲线规划异常：{exc}——退回 min-jerk")
-                Q_home = None
-            if Q_home is not None and v_ok:
-                print(f"[Exit] home 段 S 曲线已验证：{v_st.get('samples')} 点 "
-                      f"{v_st.get('duration_s', 0.0):.1f}s")
-                reason = _run_path(controller, grasp_driver, Q_home, wd, stop_s, "[home]")
-            else:
-                if Q_home is not None:
-                    print(f"[Exit] home 段 S 曲线校验未过（{v_why}）——退回 min-jerk")
-                reason = _run_leg(controller, grasp_driver, q_start, home,
-                                  segment_duration(q_start, home, max_vel), wd, stop_s, "[home]")
-            if reason is not None:
-                return _hold(f"[Exit] 移到 home 失败：{reason}", rest)
-            q_meas, why = _measured_q(grasp_driver, es)
-            if q_meas is None:
-                return _hold(f"[Exit] 到达 home 后{why}——无法确认真实位姿", rest)
-            # 下降段之前的检查：实测必须确实到达 home 附近，否则拒绝盲动回落。
-            if span(list(q_meas[:n]), list(home)) > math.radians(30.0):
-                return _hold("[Exit] 实测姿态距 home 超过 30°——拒绝盲动回落", rest)
-
-            # descend: dedupe([current cmd] + reversed(points) + [rest]) —
-            # same route cmd_home proved. mode=continuous replays the whole
-            # corridor as a few long pieces (stops only at real corners);
-            # every trajectory is verified by estop.verify_traj BEFORE
-            # streaming — any failure falls back to the proven per-segment
-            # replay (M1+M2). mode=direct reaches here only when its own
-            # planning failed — the fallback IS the continuous corridor.
-            q_cur = np.asarray(controller._q_target[:n], dtype=np.float64).copy()
-            route = [list(q_cur)] + [list(p) for p in reversed(points)] + [list(rest)]
-            route = dedupe_poses(route)
-            Q = None
-            dev_deg = 0.0
-            if str(rs.get("mode", "continuous")) in ("continuous", "direct"):
-                # D3: fold_max_dev_deg null → smoothing OFF entirely (the
-                # taught path must not be altered until a deviation limit is
-                # measured on hardware). A configured cap additionally rejects
-                # any smoothed plan whose deviation exceeds it → legs fallback.
-                max_dev_deg = rs.get("fold_max_dev_deg")
-                smooth_w = int(rs.get("fold_smooth_w", 1)) if max_dev_deg is not None else 0
-                try:
-                    Q, dev_deg = plan_fold_descent(
-                        route, max_vel, fold_acc,
-                        corner_deg=float(rs.get("fold_corner_deg", 20.0)),
-                        smooth_w=smooth_w,
-                        profile="scurve",
-                        jerk=scurve_jerk,
-                    )
-                except Exception as exc:
-                    print(f"[Exit] 连续回落规划异常：{exc}——退回逐段回放")
-                    Q = None
-                if Q is not None:
-                    print(f"[Exit] 连续回落路径最大偏差 {dev_deg:.2f}°"
-                          + (f"（上限 {float(max_dev_deg):.1f}°）" if max_dev_deg is not None else ""))
-                    if max_dev_deg is not None and dev_deg > float(max_dev_deg):
-                        print(f"[Exit] 偏差超过 fold_max_dev_deg——退回逐段回放")
-                        Q = None
-                if Q is not None:
-                    from utils.estop import verify_traj
-                    v_ok, v_why, v_st = verify_traj(
-                        np.asarray(Q, dtype=np.float64), q_cur,
-                        max_step_rad=math.radians(float(escfg.get("max_joint_step_deg", 0.5))),
-                        max_vel=max_vel, max_acc=fold_acc,
-                        lo=getattr(es, "lo", None), hi=getattr(es, "hi", None),
-                    )
-                    if not v_ok:
-                        print(f"[Exit] 连续回落校验未过（{v_why}）——退回逐段回放")
-                        Q = None
-                    else:
-                        print(f"[Exit] 连续回落已验证：{v_st.get('samples')} 点 "
-                              f"{v_st.get('duration_s', 0.0):.1f}s，"
-                              f"vel≤{v_st.get('max_vel', 0.0):.2f} acc≤{v_st.get('max_acc', 0.0):.2f}")
-            if Q is not None:
-                mark("rest_path", mode="continuous", legs=len(route) - 1, dev_deg=round(dev_deg, 3))
-                reason = _run_path(controller, grasp_driver, Q, wd, stop_s, "[path]")
-                if reason is not None:
-                    return _hold(f"[Exit] 回落段失败：{reason}", rest)
-            else:
-                mark("rest_path", mode="legs", legs=len(route) - 1)
-                for i in range(len(route) - 1):
-                    a, b = np.asarray(route[i], dtype=np.float64), np.asarray(route[i + 1], dtype=np.float64)
-                    reason = _run_leg(
-                        controller, grasp_driver, a, b,
-                        segment_duration(a, b, max_vel), wd, stop_s,
-                        f"[path {i + 1}/{len(route) - 1}]",
-                    )
-                    if reason is not None:
-                        return _hold(f"[Exit] 回落段失败：{reason}", rest)
-            mark("rest_path_done")
+        if not rest_done:
+            homing_res = _safe_exit_via_ready(
+                controller, grasp_driver, ready_cfg, es, cfg, rs, max_vel,
+                track_err_rad, wd, stop_s, mark, _hold,
+            )
+            if isinstance(homing_res, str):
+                return homing_res
+            _, rest, window_s, still_deg, confirm, n = homing_res
 
         # ── 5. folded + supported + still for the whole window ──
         ok, report = _verify_rest_settle(grasp_driver, rest, window_s, still_deg, n, estop=es)

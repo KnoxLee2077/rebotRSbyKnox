@@ -825,6 +825,39 @@ void RtLoopCore::teleop_configure(
   teleop_enabled_.store(false, std::memory_order_release);
 }
 
+bool RtLoopCore::teleop_owning() const {
+  if (TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire)) {
+    return c->isOwningCommand();
+  }
+  return false;
+}
+
+void RtLoopCore::teleop_set_enabled(bool enabled) {
+  if (!enabled) {
+    // Clear any stale or queued RtStream trajectory and sync last teleop qCmd
+    // to CH_Q_TARGET BEFORE releasing command ownership ONLY when TeleopCore
+    // has actually initialized a valid command (arm_applied_ && !DISARMED).
+    // If arm() was cancelled before tick500Hz processed CMD_ARM, never publish
+    // TeleopCore's zero-initialized q_cmd_ onto CH_Q_TARGET (AGENTS §4).
+    stream_.clear();
+    if (TeleopCore* c = teleop_core_ptr_.load(std::memory_order_acquire)) {
+      if (c->isOwningCommand()) {
+        if (c->hasValidCmd() && c->state() != TELEOP_DISARMED) {
+          Vec6d qc = c->qCmd();
+          if (qc.allFinite()) {
+            shared_.publish(CH_Q_TARGET, qc.data());
+            double z[6]{};
+            shared_.publish(CH_QD_TARGET, z);
+          }
+        } else if (!c->hasValidCmd()) {
+          c->cancelUnappliedArm();
+        }
+      }
+    }
+  }
+  teleop_enabled_.store(enabled, std::memory_order_release);
+}
+
 void RtLoopCore::teleop_push_leader_sample(
     const std::array<double, 7>& raw_deg, double t_mono, bool ok,
     int err_code) {
@@ -1272,16 +1305,35 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
   if (teleop != nullptr && !teleop->isOwningCommand()) teleop = nullptr;
   if (teleop != nullptr) {
     BridgeStepResult tout = teleop->tick500Hz(now, cfg_.dt, q_meas, meas_ok);
-    for (int i = 0; i < n; ++i) {
-      q_cmd[i] = tout.q_cmd[i];
-      qd_cmd[i] = teleop->qdCmd()[i];
-      a_cmd[i] = teleop->qddCmd()[i];
+    if (teleop->hasValidCmd()) {
+      if (sd.buf >= 0) {
+        stream_.done_gen_.store(int64_t(sd.gen));
+        stream_.clear();
+      }
+      for (int i = 0; i < n; ++i) {
+        q_cmd[i] = tout.q_cmd[i];
+        qd_cmd[i] = teleop->qdCmd()[i];
+        a_cmd[i] = teleop->qddCmd()[i];
+      }
+      shared_.publish(CH_Q_TARGET, q_cmd.data());
+      shared_.publish(CH_QD_TARGET, qd_cmd.data());
+      stream_active = false;
     }
-    shared_.publish(CH_Q_TARGET, q_cmd.data());
-    shared_.publish(CH_QD_TARGET, qd_cmd.data());
     teleop_publish_snapshot(tout, q_meas, meas_ok);
-    stream_active = false;
-  } else if (stream_active) {
+    prev_teleop_owned_ = teleop->isOwningCommand() && teleop->hasValidCmd();
+  } else {
+    if (prev_teleop_owned_) {
+      prev_teleop_owned_ = false;
+      if (sd.buf >= 0) {
+        stream_.done_gen_.store(int64_t(sd.gen));
+        stream_.clear();
+        stream_active = false;
+      }
+      qd_cmd.setZero();
+      a_cmd.setZero();
+      shared_.publish(CH_QD_TARGET, qd_cmd.data());
+    }
+    if (stream_active) {
     Eigen::VectorXd qs(6), qds(6);
     bool finished = false;
     if (stream_.eval(sd, now, qs, qds, finished)) {
@@ -1311,6 +1363,7 @@ void RtLoopCore::tick_normal(double now, double q_meas[6], bool meas_ok) {
           stream_.last_qdd_.write(a_buf, true);
         }
       }
+    }
     }
   }
 

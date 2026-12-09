@@ -66,12 +66,16 @@ class SafetyGateCore {
 
   uint32_t checkViolations(const Vec6d& q, IkPlannerCore& planner,
                            bool self_col_hit,
-                           double* out_min_clearance_z = nullptr) const;
+                           double* out_min_clearance_z = nullptr,
+                           double* out_tilt_deg = nullptr) const;
   Vec6d projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
                         IkPlannerCore& planner, bool self_col_hit) const;
   bool lowEscapeAllowed(uint32_t violations, double clearance_before,
                         double clearance_after,
                         double min_delta = 1e-6) const;
+  bool softEscapeAllowed(uint32_t violations, double clearance_before,
+                         double clearance_after, double tilt_before,
+                         double tilt_after, double min_delta = 1e-6) const;
   double cameraBoxMinZ(const Mat4d& T_tcp) const;
   const SafetyGateConfig& cfg() const { return cfg_; }
 
@@ -221,8 +225,11 @@ class SelfCollisionGuard {
                      double check_hz);
   ~SelfCollisionGuard();
   void publishProbe(const Vec6d& q);
+  void publishTargetProbe(const Vec6d& q);
   bool hit() const { return hit_.load(std::memory_order_acquire); }
+  bool targetHit() const { return target_hit_.load(std::memory_order_acquire); }
   uint64_t checks() const { return checks_.load(std::memory_order_relaxed); }
+  uint64_t targetChecks() const { return target_checks_.load(std::memory_order_relaxed); }
   uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
   void stop();
 
@@ -230,15 +237,19 @@ class SelfCollisionGuard {
   void run();
   std::unique_ptr<IkPlannerCore> planner_;
   AtomicSampleSlot<Vec6d> probe_;
+  AtomicSampleSlot<Vec6d> target_probe_;
   std::atomic<bool> hit_{true};
+  std::atomic<bool> target_hit_{false};
   std::atomic<uint64_t> generation_{0};
   std::atomic<uint64_t> checks_{0};
+  std::atomic<uint64_t> target_checks_{0};
   std::atomic<bool> stop_{false};
   std::mutex cv_mu_;
   std::condition_variable cv_;
   std::thread th_;
   double period_s_ = 0.1;
   AtomicSampleSlot<Vec6d> last_checked_slot_;
+  AtomicSampleSlot<Vec6d> last_target_checked_slot_;
   std::atomic<uint64_t> wake_seq_{0};
 };
 
@@ -249,7 +260,7 @@ class OnlineC2Tracker {
   Vec6d step(const Vec6d& q_goal, const Vec6d& qd_goal, double dt,
              IkPlannerCore& planner, const SafetyGateCore& gate,
              bool self_col_hit, double max_abs_vel = -1.0,
-             bool brake_mode = false);
+             bool brake_mode = false, const Vec6d* q_meas = nullptr);
   const Vec6d& q() const { return q_; }
   const Vec6d& qd() const { return qd_; }
   const Vec6d& qdd() const { return qdd_; }
@@ -268,6 +279,9 @@ class OnlineC2Tracker {
   Vec6d q_ = Vec6d::Zero();
   Vec6d qd_ = Vec6d::Zero();
   Vec6d qdd_ = Vec6d::Zero();
+  Vec6d q_meas_prev_ = Vec6d::Zero();
+  Vec6d qd_meas_est_ = Vec6d::Zero();
+  bool has_q_meas_prev_ = false;
   uint32_t last_violations_ = 0;
 };
 
@@ -312,6 +326,8 @@ class TeleopCore {
   uint32_t violations() const { return violations_.load(std::memory_order_relaxed); }
   bool alignActive() const { return align_active_.load(std::memory_order_acquire); }
   bool isOwningCommand() const { return ownership_wanted_.load(std::memory_order_acquire); }
+  bool hasValidCmd() const { return arm_applied_.load(std::memory_order_acquire); }
+  void cancelUnappliedArm();
   double alignErrDeg() const { return align_err_deg_.load(std::memory_order_relaxed); }
   double leaderTmono() const { return leader_t_mono_.load(std::memory_order_relaxed); }
   uint64_t collisionChecks() const;
@@ -360,6 +376,7 @@ class TeleopCore {
   std::atomic<int> commands_{0};
   std::atomic<bool> precision_req_{false};
   std::atomic<bool> ownership_wanted_{false};
+  std::atomic<bool> arm_applied_{false};
   std::atomic<int> state_{TELEOP_DISARMED};
   std::atomic<bool> align_active_{false};
   std::atomic<bool> precision_mode_{false};
@@ -403,6 +420,7 @@ class TeleopCore {
   bool has_prev_q_target_ = false;
   Vec6d last_qd_target_ = Vec6d::Zero();
   double last_leader_ok_t_ = -1.0;
+  bool last_leader_sample_ok_ = true;
   double last_active_t_ = -1.0;
   double grip_safe_ = 0.0;
   double last_leader_t_mono_processed_ = -1.0;

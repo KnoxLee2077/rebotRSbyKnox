@@ -58,7 +58,7 @@ def run_main(q0, script, inputs):
 
     def lc(p):
         c = lc0(p)
-        c["estop"] = {**(c.get("estop") or {}), "gnome_shortcut": "never", "backends": ["udp"]}
+        c["estop"] = {**(c.get("estop") or {}), "gnome_shortcut": "never", "backends": ["udp"], "udp_port": 0, "allow_sim_udp": True}
         # New shutdown contract: give the settle check a measured still_deg
         # and skip operator confirmation — these scenarios assert 'clean exit,
         # no Enter prompt', i.e. the verified-fold auto-poweroff path.

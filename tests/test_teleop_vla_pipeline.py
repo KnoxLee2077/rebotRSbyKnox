@@ -499,7 +499,8 @@ class StartupGateTests(unittest.TestCase):
                 def connect_and_ready(self): pass
                 def _read_cached_q(self): return np.zeros(6)
                 def _wait_stream_cut(self, *a, **k): pass
-                def close(self):
+                def close(self, *, direct_to_rest=False):
+                    seen["direct_to_rest"] = bool(direct_to_rest)
                     if self.camera is not None:
                         self.camera.close()
 
@@ -853,7 +854,8 @@ class LeaderArmReaderTests(unittest.TestCase):
                 def connect_and_ready(self): pass
                 def _read_cached_q(self): return np.zeros(6)
                 def _wait_stream_cut(self, *a, **k): pass
-                def close(self):
+                def close(self, *, direct_to_rest=False):
+                    seen["direct_to_rest"] = bool(direct_to_rest)
                     if self.camera is not None:
                         self.camera.close()
 
@@ -970,7 +972,7 @@ class LeaderArmReaderTests(unittest.TestCase):
             mpath.write_text(json.dumps(_map_payload()), encoding="utf-8")
             cfg = dict(yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")))
             cfg["teleop"] = {**dict(cfg.get("teleop") or {}), "map_path": str(mpath), "poll_hz": 50.0}
-            seen = {"ended_ok": None, "joint_ret": False}
+            seen = {"ended_ok": None, "joint_ret": False, "direct_to_rest": None}
 
             class _FakeLeader:
                 def __init__(self, *a, **k):
@@ -1019,7 +1021,8 @@ class LeaderArmReaderTests(unittest.TestCase):
                 def connect_and_ready(self): pass
                 def _read_cached_q(self): return np.zeros(6)
                 def _wait_stream_cut(self, *a, **k): pass
-                def close(self):
+                def close(self, *, direct_to_rest=False):
+                    seen["direct_to_rest"] = bool(direct_to_rest)
                     if self.camera is not None:
                         self.camera.close()
 
@@ -1072,7 +1075,8 @@ class LeaderArmReaderTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             out_s = buf.getvalue()
             self.assertIn("[teleop][FREEZE]", out_s)
-            self.assertTrue(seen["joint_ret"])
+            self.assertFalse(seen["joint_ret"], "Q exit must skip ready and return direct_to_rest")
+            self.assertTrue(seen["direct_to_rest"])
             self.assertTrue(seen["ended_ok"])
 
     def test_continuous_unwrap_no_360_flip_on_j3_past_180(self):
@@ -1395,7 +1399,8 @@ class TeleopSimWebTests(unittest.TestCase):
                 st = rt.step_once()
                 if st.get("caught_violation"):
                     caught = st["caught_violation"]
-                    break
+                    if "z_floor" in caught:
+                        break
                 time.sleep(0.02)
             self.assertIn("z_floor", caught)
 
@@ -1712,6 +1717,595 @@ class TeleopSafetyRegressions20261208Tests(unittest.TestCase):
             self.assertGreaterEqual(xy_dot, -1e-6)
             if abs(float(pw[0])) + abs(float(pw[1])) > 1e-4:
                 self.assertGreater(xy_dot, 1e-9)
+
+
+class DirectToRestExitAndOrderTests(unittest.TestCase):
+    """2026-12-09 Q-exit catapult fix + direct_to_rest regression suite."""
+
+    def _make_fake_arm(self, q_init, cfg):
+        from types import SimpleNamespace
+        from drivers.robot.grasp_driver import ensure_rebot_sdk_in_syspath
+        ensure_rebot_sdk_in_syspath((cfg.get("robot") or {}).get("repo_root"))
+        from reBotArm_control_py.kinematics import load_robot_model
+        q_cur = np.asarray(q_init, dtype=np.float64).copy()
+
+        class _Ctrl:
+            def __init__(self):
+                self._q_target = q_cur.copy()
+                self._smooth_stream = None
+                self._running = True
+                self._model = load_robot_model()
+                self.rebotarm = SimpleNamespace(disconnect=lambda: None)
+
+        ctrl = _Ctrl()
+
+        class _Motor:
+            def __init__(self, idx):
+                self._idx = idx
+            def get_state(self):
+                return SimpleNamespace(pos=float(ctrl._q_target[self._idx]), status_code=0)
+
+        mm = {f"j{i+1}": _Motor(i) for i in range(6)}
+        group = SimpleNamespace(
+            _jcfgs=[SimpleNamespace(name=f"j{i+1}") for i in range(6)],
+            _mm=mm,
+            _mit_kp=np.ones(6, dtype=np.float64),
+            _mit_kd=np.ones(6, dtype=np.float64),
+            send_mit=lambda *a, **k: None,
+        )
+        gd = SimpleNamespace(_arm_group=group, _rt_core=None, _trace=None)
+        return ctrl, gd
+
+    def _base_cfg(self):
+        import copy, yaml
+        cfg = copy.deepcopy(yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8")))
+        cfg["robot"]["rest_settle"] = {
+            **dict(cfg["robot"].get("rest_settle") or {}),
+            "still_deg": 2.0,
+            "confirm_before_poweroff": False,
+            "window_s": 0.04,
+            "max_vel_rad_s": 0.70,
+            "mode": "scurve",
+            "keep_j1": False,
+        }
+        return cfg
+
+    def test_scenario_a_safe_exit_direct_to_rest_1leg_from_near_rest(self):
+        import utils.safe_exit as SE
+        from unittest.mock import patch
+
+        cfg = self._base_cfg()
+        q_today = np.radians([82.7, 2.3, 2.3, -2.5, -3.1, -7.2])
+        ready_cfg = dict(cfg["robot"]["ready_pose"])
+
+        # 1. Opt-in direct_to_rest=True completes in 1 leg with zero _move_ready / _feasible_lift6d calls
+        ctrl, gd = self._make_fake_arm(q_today, cfg)
+        ready_calls = []
+        lift_calls = []
+        legs_seen = []
+        orig_run_path = SE._run_path
+
+        def _spy_run_path(c, g, Q, *a, **k):
+            legs_seen.append(np.asarray(Q, dtype=np.float64).copy())
+            return orig_run_path(c, g, Q, *a, **k)
+
+        with patch.object(SE, "_move_ready", side_effect=lambda *a, **k: ready_calls.append(1) or None), \
+             patch.object(SE, "_feasible_lift6d", side_effect=lambda *a, **k: lift_calls.append(1) or None), \
+             patch.object(SE, "_run_path", side_effect=_spy_run_path):
+            res = SE.safe_exit(ctrl, gd, ready_cfg, None, cfg, direct_to_rest=True)
+
+        self.assertEqual("ended", res)
+        self.assertEqual([], ready_calls, "direct_to_rest near rest must NOT call _move_ready")
+        self.assertEqual([], lift_calls, "direct_to_rest near rest must NOT call _feasible_lift6d")
+        self.assertEqual(1, len(legs_seen), "near rest must take a single 1-leg S-curve directly to rest")
+        rest_target, _pts_a, _home_a = SE._load_lift_cfg(cfg)
+        self.assertLess(float(np.max(np.abs(ctrl._q_target - rest_target))), math.radians(0.2))
+
+        # 2. Default direct_to_rest=False preserves legacy _move_ready path bitwise
+        ctrl2, gd2 = self._make_fake_arm(q_today, cfg)
+        ready_calls2 = []
+        with patch.object(SE, "_move_ready", side_effect=lambda *a, **k: ready_calls2.append(1) or None):
+            res2 = SE.safe_exit(ctrl2, gd2, ready_cfg, None, cfg)
+        self.assertEqual("ended", res2)
+        self.assertEqual([1], ready_calls2, "default safe_exit(direct_to_rest=False) must preserve _move_ready")
+
+    def test_scenario_b_safe_exit_direct_to_rest_2leg_lift_and_fallback(self):
+        import utils.safe_exit as SE
+        from unittest.mock import patch
+
+        cfg = self._base_cfg()
+        q_low = np.radians([-20.0, 70.0, 95.0, -45.0, 10.0, 5.0])
+        ready_cfg = dict(cfg["robot"]["ready_pose"])
+        rest_rad, _pts, home_rad = SE._load_lift_cfg(cfg)
+        orig_clear = SE._home_leg_clearance
+
+        # B1: 1-leg (q_low -> rest) fails clearance, 2-leg (q_low -> q_lift[j1=-20°] -> rest) passes
+        def _clear_reject_1leg(planner, q_a, q_b, *a, **k):
+            if np.allclose(q_a, q_low, atol=1e-4) and np.allclose(q_b, rest_rad, atol=1e-4):
+                return "模拟1段贴桌间隙不足"
+            return orig_clear(planner, q_a, q_b, *a, **k)
+
+        ctrl, gd = self._make_fake_arm(q_low, cfg)
+        ready_calls = []
+        legs_seen = []
+        orig_run_path = SE._run_path
+
+        def _spy_run_path(c, g, Q, *a, **k):
+            legs_seen.append(np.asarray(Q, dtype=np.float64).copy())
+            return orig_run_path(c, g, Q, *a, **k)
+
+        with patch.object(SE, "_home_leg_clearance", side_effect=_clear_reject_1leg), \
+             patch.object(SE, "_move_ready", side_effect=lambda *a, **k: ready_calls.append(1) or None), \
+             patch.object(SE, "_run_path", side_effect=_spy_run_path):
+            res = SE.safe_exit(ctrl, gd, ready_cfg, None, cfg, direct_to_rest=True)
+
+        self.assertEqual("ended", res)
+        self.assertEqual([], ready_calls, "2-leg direct_to_rest must NOT fall back to _move_ready")
+        self.assertEqual(2, len(legs_seen), "expected lift leg + fold leg")
+        # End of leg 1 must preserve J1 == q_low[0] while matching home[1:]
+        q_lift_expected = np.concatenate([[q_low[0]], np.asarray(home_rad, dtype=np.float64)[1:]])
+        self.assertLess(float(np.max(np.abs(legs_seen[0][-1] - q_lift_expected))), 1e-3)
+        self.assertLess(float(np.max(np.abs(ctrl._q_target - rest_rad))), math.radians(0.2))
+
+        # B2: Both 1-leg and 2-leg rejected -> cleanly falls back to _move_ready -> home -> rest
+        ctrl_fb, gd_fb = self._make_fake_arm(q_low, cfg)
+        ready_calls_fb = []
+
+        def _fake_move_ready(c, *_a, **_k):
+            ready_calls_fb.append(1)
+            c._q_target[:len(home_rad)] = home_rad
+            return None
+
+        with patch.object(SE, "_plan_verified_scurve_legs", return_value=(None, "所有直接路径均碰桌")):
+            with patch.object(SE, "_move_ready", side_effect=_fake_move_ready):
+                res_fb = SE.safe_exit(ctrl_fb, gd_fb, ready_cfg, None, cfg, direct_to_rest=True)
+        self.assertEqual("ended", res_fb)
+        self.assertEqual([1], ready_calls_fb, "un-clearable direct_to_rest must fall back to _move_ready")
+
+    def test_scenario_c_teleop_collect_q_vs_y_exit_order(self):
+        import contextlib, io, json, tempfile, time, yaml
+        from unittest.mock import patch
+        cfg_base = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps({
+                "schema_version": 1,
+                "joints": [
+                    {
+                        "name": f"j{i+1}", "follower_idx": i, "leader_id": i,
+                        "direction": 1.0, "scale": 1.0,
+                        "leader_zero_deg": 0.0, "follower_zero_rad": 0.0,
+                        "leader_range_deg": [-150.0, 150.0],
+                        "follower_limit_rad": [-2.9, 2.9],
+                    } for i in range(6)
+                ] + [{
+                    "name": "gripper", "follower_idx": 6, "leader_id": 6,
+                    "direction": 1.0, "scale": 1.0,
+                    "leader_zero_deg": 5.0, "follower_zero_rad": 0.0,
+                    "leader_range_deg": [-10.0, 70.0], "follower_limit_rad": [0.0, 5.3],
+                    "leader_closed_deg": 5.0, "leader_open_deg": 50.0,
+                }],
+            }), encoding="utf-8")
+            cfg = dict(cfg_base)
+            cfg["teleop"] = {**dict(cfg.get("teleop") or {}), "map_path": str(mpath), "poll_hz": 50.0}
+
+            call_log = []
+
+            class _OrderBridge(teleop_collect.TeleopSafetyBridge):
+                def disarm(self, *a, **k):
+                    call_log.append("bridge.disarm")
+                    return super().disarm(*a, **k)
+                def close(self, *a, **k):
+                    call_log.append("bridge.close")
+
+            class _FakeTapCam:
+                def __init__(self): self.tap = None
+                def get_frame(self):
+                    time.sleep(0.005)
+                    return np.zeros((480, 848, 3), np.uint8), np.full((480, 848), 400, np.uint16)
+                def warm_up(self, _n): pass
+                def set_tap(self, fn): self.tap = fn
+                def close(self): call_log.append("cam.close")
+
+            class _FakeRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera
+                    self.ik = type("IK", (), {
+                        "lo": np.array([-2.9] * 6),
+                        "hi": np.array([2.9] * 6),
+                        "fk_tcp": staticmethod(lambda q: np.eye(4)),
+                        "finger_pts": None,
+                        "housing_pts": None,
+                    })()
+                    self.T_he = np.eye(4)
+                    self.robot = None
+                    self._max_jvel = [0.9] * 6
+                    self._ready_cfg = {}
+                    self.estop = type("E", (), {"latched": False})()
+                    gd = teleop_collect._FakeGripper()
+                    gd._trace = teleop_collect._FakeTrace()
+                    self.grasp_driver = gd
+                    self.controller = type("C", (), {"_smooth_stream": teleop_collect._FakeStream()})()
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self, *, direct_to_rest=False):
+                    call_log.append(("runtime.close", bool(direct_to_rest)))
+                    if self.camera is not None:
+                        self.camera.close()
+
+            class _FakeLeader:
+                def __init__(self, *a, **k): pass
+                def connect(self): pass
+                def read(self): return type("S", (), {"ok": True, "positions_deg": np.zeros(7), "error": ""})()
+                def close(self): pass
+
+            class _FakeRec:
+                def __init__(self, *a, **k): self.enabled = True; self.disabled_reason = ""
+                def begin_episode(self, **k): return "ep_order_test"
+                def push_demo_frame(self, *a, **k): return True
+                def end_episode(self, *a, **k): pass
+                def discard_episode(self, *a, **k): pass
+                def close(self, **k): pass
+
+            class _FakeArmPl:
+                def _ensure_collision_model(self): return True
+                def _collision_check_q(self, *a, **k): return []
+
+            def _read_key(loop_i):
+                if loop_i == 1:
+                    return "s"  # start an episode so Y has an active episode to save + lift
+                if loop_i == 2:
+                    return "y"  # Y must still call joint_return_ready
+                if loop_i == 3:
+                    return "q"  # Q must disarm -> close bridge -> runtime.close(direct_to_rest=True)
+                return None
+
+            with patch.object(teleop_collect, "TeleopSafetyBridge", _OrderBridge), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = teleop_collect.run_live(
+                    teleop_collect.build_parser().parse_args(["--live"]),
+                    cfg, max_loops=6,
+                    hw_factories={
+                        "check_can": lambda iface="can0": None,
+                        "resolve_backend": lambda *a: "python",
+                        "open_wrist_camera": lambda *a, **k: _FakeTapCam(),
+                        "load_hand_eye": lambda: np.eye(4),
+                        "LiveHandServoRunner": _FakeRunner,
+                        "ArmPlanner": _FakeArmPl,
+                        "DatasetRecorder": _FakeRec,
+                        "LeaderArmReader": _FakeLeader,
+                        "joint_return_ready": lambda: (call_log.append("joint_return_ready") or True),
+                        "read_key": _read_key,
+                    },
+                )
+            self.assertEqual(0, rc)
+            self.assertEqual(1, call_log.count("joint_return_ready"), "Y key must still call joint_return_ready once")
+            # Q exit must disarm & close bridge BEFORE runtime.close(direct_to_rest=True)
+            rt_idx = call_log.index(("runtime.close", True))
+            q_disarm_idxs = [i for i, e in enumerate(call_log) if e == "bridge.disarm"]
+            close_idx = call_log.index("bridge.close")
+            self.assertTrue(any(i < close_idx < rt_idx for i in q_disarm_idxs), f"bad Q order: {call_log}")
+            # Y key's joint_return_ready must happen BEFORE Q's bridge.close -> runtime.close(True)
+            self.assertLess(call_log.index("joint_return_ready"), close_idx, f"joint_return_ready ran during Q: {call_log}")
+
+
+class TeleopFreezeHardening20261209Tests(unittest.TestCase):
+    def test_udp_estop_token_and_sim_isolation(self):
+        import tempfile, time
+        from types import SimpleNamespace
+        from utils import estop as ES
+
+        old_active = ES._ACTIVE
+        try:
+            ctrl = SimpleNamespace(_n=6, _stop_send=SimpleNamespace(set=lambda: None),
+                                   _q_target=np.zeros(6), _qd_target=np.zeros(6),
+                                   move_to_traj=lambda *a, **k: True, move_to_ik=lambda *a, **k: True)
+            gd = SimpleNamespace(_model=None, attach_estop=lambda _es: None)
+            with tempfile.TemporaryDirectory() as td:
+                cfg = {**ES.DEFAULTS, "backends": ["udp"], "gnome_shortcut": "never",
+                       "udp_port": 0, "allow_sim_udp": False, "recovery_mode": "hold_only"}
+                es, hk = ES.install(cfg, ctrl, gd, Path(td))
+                try:
+                    self.assertIsNotNone(hk.udp)
+                    port = int(hk.udp.port)
+                    self.assertGreater(port, 0)
+                    tok = ES.read_udp_token(port)
+                    self.assertTrue(bool(tok))
+                    # Rogue sim-udp without token MUST be ignored on live listener
+                    ES.send_udp_trigger(port, "sim-udp")
+                    time.sleep(0.05)
+                    self.assertFalse(es.latched)
+                    # Wrong token MUST be ignored
+                    ES.send_udp_trigger(port, "hotkey", token="deadbeef00")
+                    time.sleep(0.05)
+                    self.assertFalse(es.latched)
+                    # Matching runtime token triggers cleanly
+                    ES.send_udp_trigger(port, "hotkey", token=tok)
+                    t0 = time.monotonic()
+                    while not es.latched and time.monotonic() - t0 < 1.0:
+                        time.sleep(0.01)
+                    self.assertTrue(es.latched)
+                finally:
+                    hk.stop()
+                self.assertIsNone(ES.read_udp_token(port))
+        finally:
+            ES._ACTIVE = old_active
+
+    def test_safe_exit_folded_drop_skips_lift_and_hold_only_no_4x_loop(self):
+        import builtins
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from utils import safe_exit as SE
+
+        cfg = DirectToRestExitAndOrderTests()._base_cfg()
+        ready_cfg = dict(cfg["robot"]["ready_pose"])
+        q_folded = np.array([1.03, 0.01, -0.02, -0.05, 0.0, 0.0], dtype=np.float64)
+        q_cmd_air = np.array([1.03, 0.80, 1.97, -0.38, 0.0, 0.0], dtype=np.float64)
+
+        class _Ctrl:
+            def __init__(self, qt):
+                self._n = 6
+                self._running = True
+                self._q_target = np.asarray(qt, dtype=np.float64).copy()
+                self._qd_target = np.zeros(6, dtype=np.float64)
+                self._model = None
+                self._smooth_stream = None
+                self.move_calls = 0
+            def move_to_traj(self, *a, **k):
+                self.move_calls += 1
+                return True
+
+        class _Mot:
+            def __init__(self, p): self._p = float(p)
+            def get_state(self): return SimpleNamespace(pos=self._p, status_code=0)
+
+        ctrl = _Ctrl(q_cmd_air)
+        grp = SimpleNamespace(_jcfgs=[SimpleNamespace(name=f"j{i+1}") for i in range(6)],
+                              _mm={f"j{i+1}": _Mot(q_folded[i]) for i in range(6)})
+        gd = SimpleNamespace(_arm_group=grp, _trace=None,
+                             get_tcp_pose=lambda: np.eye(4))
+        lift_calls, mr_calls = [], []
+        old_in = builtins.input
+        builtins.input = lambda *_a: (_ for _ in ()).throw(EOFError())
+        try:
+            with patch.object(SE, "_feasible_lift6d", side_effect=lambda *a, **k: lift_calls.append(1) or None), \
+                 patch.object(SE, "_move_ready", side_effect=lambda *a, **k: mr_calls.append(1) or None):
+                res = SE.safe_exit(ctrl, gd, ready_cfg, None, cfg, direct_to_rest=False)
+        finally:
+            builtins.input = old_in
+        self.assertEqual("held", res)
+        self.assertEqual([], lift_calls, "collapsed folded arm must NOT attempt exit_lift")
+        self.assertEqual([], mr_calls, "collapsed folded arm must NOT attempt _move_ready")
+        self.assertEqual(0, ctrl.move_calls)
+
+        # hold_only EStopAbort during shutdown must NOT auto-retry 4 times
+        attempts = [0]
+        ctrl2 = _Ctrl(q_cmd_air)
+        es_hold = SimpleNamespace(latched=True, owns_arm=False, cfg={"recovery_mode": "hold_only"})
+
+        def _abort_once(*_a, **_k):
+            attempts[0] += 1
+            raise SE.EStopAbort("track err")
+
+        old_in = builtins.input
+        builtins.input = lambda *_a: (_ for _ in ()).throw(EOFError())
+        try:
+            with patch.object(SE, "_safe_exit_once", side_effect=_abort_once), \
+                 patch.object(SE, "_estop_exit_hold", return_value=True):
+                res2 = SE.safe_exit(ctrl2, gd, ready_cfg, es_hold, cfg, direct_to_rest=True)
+        finally:
+            builtins.input = old_in
+        self.assertEqual("held", res2)
+        self.assertEqual(1, attempts[0], f"hold_only shutdown E-STOP retried {attempts[0]} times")
+
+    def test_teleop_collect_a_key_hold_only_estop_recovery(self):
+        import contextlib, io, json, tempfile, time, yaml
+        from types import SimpleNamespace
+        from pathlib import Path
+
+        cfg_base = yaml.safe_load((DEVARM / "config" / "default.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "map.json"
+            mpath.write_text(json.dumps(_map_payload()), encoding="utf-8")
+            cfg = dict(cfg_base)
+            cfg["teleop"] = {**dict(cfg.get("teleop") or {}), "map_path": str(mpath), "poll_hz": 50.0}
+
+            state = {"status_code": 0x20, "releases": 0}
+
+            class _ES:
+                def __init__(self):
+                    self.latched = True
+                    self.finished = True
+                    self.cfg = {"recovery_mode": "hold_only"}
+                def release(self, _ctrl):
+                    state["releases"] += 1
+                    self.latched = False
+                    return {"released": True}
+
+            es = _ES()
+
+            class _FakeRunner:
+                def __init__(self, *a, camera=None, **k):
+                    self.camera = camera
+                    self.ik = type("IK", (), {
+                        "lo": np.array([-2.9] * 6), "hi": np.array([2.9] * 6),
+                        "fk_tcp": staticmethod(lambda q: np.eye(4)),
+                        "finger_pts": None, "housing_pts": None,
+                    })()
+                    self.T_he = np.eye(4)
+                    self.robot = None
+                    self._max_jvel = [0.9] * 6
+                    self._ready_cfg = {}
+                    self.estop = es
+                    grp = SimpleNamespace(
+                        _jcfgs=[SimpleNamespace(name=f"j{i+1}") for i in range(6)],
+                        _mm={f"j{i+1}": SimpleNamespace(get_state=lambda: SimpleNamespace(pos=0.0, status_code=state["status_code"]))
+                             for i in range(6)},
+                    )
+                    gd = teleop_collect._FakeGripper()
+                    gd._trace = teleop_collect._FakeTrace()
+                    gd._arm_group = grp
+                    self.grasp_driver = gd
+                    self.controller = SimpleNamespace(
+                        _smooth_stream=teleop_collect._FakeStream(),
+                        _q_target=np.zeros(6),
+                        _qd_target=np.zeros(6),
+                    )
+                def connect_and_ready(self): pass
+                def _read_cached_q(self): return np.zeros(6)
+                def _wait_stream_cut(self, *a, **k): pass
+                def close(self, *, direct_to_rest=False): pass
+
+            class _FakeCam:
+                def get_frame(self):
+                    time.sleep(0.005)
+                    return np.zeros((480, 848, 3), np.uint8), np.full((480, 848), 400, np.uint16)
+                def warm_up(self, _n): pass
+                def set_tap(self, fn): pass
+                def close(self): pass
+
+            class _FakeLeader:
+                def __init__(self, *a, **k): pass
+                def connect(self): pass
+                def read(self): return SimpleNamespace(ok=True, positions_deg=np.zeros(7), error="")
+                def close(self): pass
+
+            class _FakeRec:
+                def __init__(self, *a, **k): self.enabled = True; self.disabled_reason = ""
+                def begin_episode(self, **k): return "ep_a_key_test"
+                def push_demo_frame(self, *a, **k): return True
+                def end_episode(self, *a, **k): pass
+                def discard_episode(self, *a, **k): pass
+                def close(self, **k): pass
+
+            class _FakeArmPl:
+                def _ensure_collision_model(self): return True
+                def _collision_check_q(self, *a, **k): return []
+
+            def _read_key(loop_i):
+                if loop_i == 1:
+                    return "a"  # must refuse while status_code=0x20
+                if loop_i == 2:
+                    assert es.latched and state["releases"] == 0
+                    state["status_code"] = 0
+                    return "a"  # now healthy -> release & recover to ALIGNING
+                if loop_i == 4:
+                    return "q"
+                return None
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = teleop_collect.run_live(
+                    teleop_collect.build_parser().parse_args(["--live"]),
+                    cfg, max_loops=6,
+                    hw_factories={
+                        "check_can": lambda iface="can0": None,
+                        "resolve_backend": lambda *a: "python",
+                        "open_wrist_camera": lambda *a, **k: _FakeCam(),
+                        "load_hand_eye": lambda: np.eye(4),
+                        "LiveHandServoRunner": _FakeRunner,
+                        "ArmPlanner": _FakeArmPl,
+                        "DatasetRecorder": _FakeRec,
+                        "LeaderArmReader": _FakeLeader,
+                        "move_ready": lambda *a, **k: None,
+                        "read_key": _read_key,
+                    },
+                )
+            self.assertEqual(0, rc, buf.getvalue())
+            self.assertEqual(1, state["releases"])
+            self.assertFalse(es.latched)
+            self.assertIn("已确认安全并原地解除急停", buf.getvalue())
+
+
+class TeleopFullPickPlacePlanAlignmentTests(unittest.TestCase):
+    def test_generate_plan_full_pick_place_notes_and_counts(self):
+        from scripts.analysis.generate_placement_plan import generate_plan
+
+        plan = generate_plan(
+            task_text="pick up the pen and place it into the pen holder",
+            episode_scope="full_pick_place",
+            in_dist_per_train_cell=1,
+            schedule_order="two_round",
+        )
+        self.assertEqual(plan["counts"], {"train": 63, "val_holdout": 10, "total": 80, "recovery": 10, "val_in_dist": 7})
+        self.assertEqual(plan["episode_scope"], "full_pick_place")
+        train_norm = [e for e in plan["episodes"] if e["split_tag"] == "train" and not e["is_recovery_demo"]]
+        train_rec = [e for e in plan["episodes"] if e["split_tag"] == "train" and e["is_recovery_demo"]]
+        self.assertTrue(train_norm and "放入容器段" in train_norm[0]["operator_note"])
+        self.assertTrue(train_rec and "放入容器段" in train_rec[0]["operator_note"])
+
+    def test_teleop_collect_plan_syncs_scope_and_missing_plan_fails_closed(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            plan_path = Path(td) / "plan_pp.json"
+            plan_path.write_text(json.dumps({
+                "episode_scope": "full_pick_place",
+                "task_text": "pick up the pen and place it into the pen holder",
+                "episodes": [],
+            }), encoding="utf-8")
+            with mock.patch.object(teleop_collect, "validate_teleop_startup", return_value=[]) as vmock:
+                rc = teleop_collect.main(["--sim-only", "--plan", str(plan_path)])
+            self.assertEqual(0, rc)
+            self.assertEqual(vmock.call_args.args[0]["teleop"]["episode_scope"], "full_pick_place")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                rc_bad = teleop_collect.main(["--sim-only", "--plan", str(Path(td) / "missing.json")])
+            self.assertEqual(2, rc_bad)
+            self.assertIn("--plan file does not exist", buf.getvalue())
+
+    def test_dataset_gate_float32_trace_and_full_pick_place_hysteresis(self):
+        import json
+        import tempfile
+        from scripts.checks.teleop_dataset_gate_offline_check import check_episode
+
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "ep_pp"
+            ep.mkdir(parents=True, exist_ok=True)
+            n = 91
+            t = 100.0 + np.arange(n) / 30.0
+            q = np.zeros((n, 6), dtype=np.float64)
+            q[:, 0] = np.linspace(0.0, 0.2, n)
+            # Noisy trigger wobble around 2.65 should not be double-counted; real close -> open yields (1, 1)
+            gt = np.full(n, 4.5)
+            gt[30:60] = 0.2
+            gt[40] = 2.68  # within hysteresis band [2.0, 3.2] -> must NOT count as open
+            tcp = np.repeat(np.eye(4)[None], n, axis=0)
+            np.savez_compressed(
+                str(ep / "demo_trajectory.npz"),
+                t_mono=t, t_cam_mono=t, q_meas=q, q_cmd=q, qd_meas=np.zeros((n, 6)),
+                tcp_mat4=tcp, T_cam2base=tcp, grip_pos=gt, grip_target=gt,
+                leader_raw=np.zeros((n, 7)), phase=np.asarray(["teleop_active"] * n),
+                wrist_files=np.asarray([""] * n), global_files=np.asarray([""] * n),
+                dt_cam_q_ms=np.zeros(n),
+            )
+            tt = np.arange(t[0], t[-1] + 0.001, 0.002)
+            cols = ["gen", "cb_ms", *[f"q_cmd_{i}" for i in range(6)], "grip_pos", "grip_target"]
+            data_f32 = np.zeros((len(tt), len(cols)), dtype=np.float32)
+            data_f32[:, cols.index("q_cmd_0")] = np.linspace(0.0, 0.2, len(tt), dtype=np.float32)
+            np.savez_compressed(
+                str(ep / "trace.npz"),
+                t=tt, data=data_f32, cols=np.asarray(cols), marks=np.asarray(["[]"]), rate_hz=np.asarray([500.0]),
+            )
+            (ep / "manifest.json").write_text(json.dumps({
+                "episode_id": ep.name,
+                "ok": True,
+                "demo_frame_count": n,
+                "extra_meta": {
+                    "task_text": "pick up the pen and place it into the pen holder",
+                    "episode_scope": "full_pick_place",
+                },
+            }), encoding="utf-8")
+            rep = check_episode(ep)
+            self.assertTrue(rep["passed"], rep)
+            self.assertEqual(rep["metrics"]["grasp_close_events"], 1)
+            self.assertEqual(rep["metrics"]["grasp_open_events"], 1)
 
 
 if __name__ == "__main__":

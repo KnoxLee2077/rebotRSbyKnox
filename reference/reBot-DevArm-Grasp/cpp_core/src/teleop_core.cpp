@@ -81,7 +81,7 @@ double SafetyGateCore::cameraBoxMinZ(const Mat4d& T_tcp) const {
 
 uint32_t SafetyGateCore::checkViolations(
     const Vec6d& q, IkPlannerCore& planner, bool self_col_hit,
-    double* out_min_clearance_z) const {
+    double* out_min_clearance_z, double* out_tilt_deg) const {
   uint32_t bits = 0;
   const double margin = cfg_.joint_margin_deg * kPi / 180.0;
   for (int i = 0; i < 6; ++i) {
@@ -89,7 +89,7 @@ uint32_t SafetyGateCore::checkViolations(
         q[i] > cfg_.joint_hi[i] - margin) bits |= TV_JOINT_LIMIT;
   }
   const double floor_lim = cfg_.table_z_m + cfg_.floor_extra_margin_m;
-  double tip_z = kNan, cam_z = kNan, c3 = -1.0;
+  double tip_z = kNan, cam_z = kNan, c3 = -1.0, tilt_deg = kNan;
   Mat4d T_tcp = Mat4d::Identity();
   try {
     T_tcp = planner.fk(q);
@@ -109,7 +109,8 @@ uint32_t SafetyGateCore::checkViolations(
     if (p.z() < z_floor) bits |= TV_Z_FLOOR;
     const double cos_tilt = clampd(-tool_x_z, -1.0, 1.0);
     const double tilt_rad = std::acos(cos_tilt);
-    if (tilt_rad * 180.0 / kPi > cfg_.max_tilt_deg) bits |= TV_TILT;
+    tilt_deg = tilt_rad * 180.0 / kPi;
+    if (tilt_deg > cfg_.max_tilt_deg) bits |= TV_TILT;
     const Mat4d T_cam = cfg_.T_he_comp * T_tcp * cfg_.T_hand_eye;
     c3 = T_cam(2, 3) - (cfg_.table_z_m + cfg_.camera_min_z_m);
     if (T_cam(2, 3) < cfg_.table_z_m + cfg_.camera_min_z_m)
@@ -123,6 +124,7 @@ uint32_t SafetyGateCore::checkViolations(
   const double c1 = finite(tip_z) ? tip_z : -1.0;
   const double c2 = finite(cam_z) ? cam_z - floor_lim : -1.0;
   if (out_min_clearance_z) *out_min_clearance_z = std::min(c1, std::min(c2, c3));
+  if (out_tilt_deg) *out_tilt_deg = tilt_deg;
   return bits;
 }
 
@@ -137,6 +139,31 @@ bool SafetyGateCore::lowEscapeAllowed(uint32_t violations,
          clearance_after > clearance_before + min_delta;
 }
 
+bool SafetyGateCore::softEscapeAllowed(uint32_t violations,
+                                       double clearance_before,
+                                       double clearance_after,
+                                       double tilt_before,
+                                       double tilt_after,
+                                       double min_delta) const {
+  constexpr uint32_t kSoftBits =
+      TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR | TV_TILT;
+  if ((violations & kSoftBits) == 0) return false;
+  if ((violations & TV_HARD_BITS) != 0) return false;
+  if ((violations & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR)) != 0) {
+    if (!finite(clearance_before) || !finite(clearance_after) ||
+        clearance_after <= clearance_before + min_delta) {
+      return false;
+    }
+  }
+  if ((violations & TV_TILT) != 0) {
+    if (!finite(tilt_before) || !finite(tilt_after) ||
+        tilt_after >= tilt_before - 1e-9) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
                                       IkPlannerCore& planner,
                                       bool self_col_hit) const {
@@ -145,13 +172,12 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
   if (!cfg_.wall_slide_mode) return q_base;
 
   double base_clear = -1.0, step_clear = -1.0;
-  const uint32_t base_v = checkViolations(q_base, planner, self_col_hit, &base_clear);
-  checkViolations(q_step, planner, self_col_hit, &step_clear);
-  // Low-pose escape: a motion that strictly increases the minimum vertical
-  // clearance is legal even though the base itself is already below the soft
-  // floor. Hard violations (FK/self/joint) never use this escape.
-  if ((base_v & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR)) != 0 &&
-      lowEscapeAllowed(step_v0, base_clear, step_clear, 1e-6)) {
+  double base_tilt = kNan, step_tilt = kNan;
+  const uint32_t base_v = checkViolations(q_base, planner, self_col_hit, &base_clear, &base_tilt);
+  checkViolations(q_step, planner, self_col_hit, &step_clear, &step_tilt);
+  // Soft-wall escape: monotonic clearance recovery or tilt reduction toward safe pose.
+  if ((base_v & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR | TV_TILT)) != 0 &&
+      softEscapeAllowed(step_v0, base_clear, step_clear, base_tilt, step_tilt, 1e-6)) {
     return q_step;
   }
   if ((base_v & (TV_FK_ERROR | TV_CAMERA_FK_ERROR)) != 0) return q_base;
@@ -171,8 +197,8 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
   }
 
   // Axis-wise wall slide in the same deterministic priority as the Python
-  // reference: J1, J6, J5, J4, J3, J2. Cartesian guards reject upward
-  // re-entry when the requested motion is downward and reject XY reversal.
+  // reference: J1, J6, J5, J4, J3, J2. Cartesian guards relax when escaping
+  // an active floor/tilt boundary or reducing tilt, preventing TILT chord lock.
   Mat4d T_base, T_step;
   try {
     T_base = planner.fk(q_base);
@@ -190,11 +216,16 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
   } catch (...) {
     return best;
   }
+  double best_tilt = kNan;
+  checkViolations(best, planner, self_col_hit, nullptr, &best_tilt);
+  const bool low_active =
+      (base_v & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR | TV_TILT)) != 0;
   for (int j : {0, 5, 4, 3, 2, 1}) {
     if (std::abs(q_step[j] - best[j]) < 1e-9) continue;
     Vec6d cand = best;
     cand[j] = q_step[j];
-    if (checkViolations(cand, planner, self_col_hit)) continue;
+    double cand_tilt = kNan;
+    if (checkViolations(cand, planner, self_col_hit, nullptr, &cand_tilt)) continue;
     Eigen::Vector3d p_cand;
     try {
       p_cand = planner.fk(cand).block<3, 1>(0, 3);
@@ -202,11 +233,16 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
       continue;
     }
     const Eigen::Vector3d dp_j = p_cand - p_best;
-    if (dp_want.z() <= 0.0 && dp_j.z() > 0.002) continue;
-    if (xy_want > 1e-4 && dp_j.x() * dp_want.x() + dp_j.y() * dp_want.y() < -1e-6)
+    const bool tilt_escape = ((base_v | step_v0) & TV_TILT) != 0 &&
+        finite(cand_tilt) && finite(best_tilt) && cand_tilt <= best_tilt + 1e-3;
+    if (!low_active && !tilt_escape && dp_want.z() <= 0.0 && dp_j.z() > 0.002)
+      continue;
+    if (!tilt_escape && xy_want > 1e-4 &&
+        dp_j.x() * dp_want.x() + dp_j.y() * dp_want.y() < -0.002 * xy_want - 1e-5)
       continue;
     best = cand;
     p_best = p_cand;
+    best_tilt = cand_tilt;
   }
   return best;
 }
@@ -345,6 +381,24 @@ void SelfCollisionGuard::publishProbe(const Vec6d& q) {
   }
 }
 
+void SelfCollisionGuard::publishTargetProbe(const Vec6d& q) {
+  target_probe_.write(q);
+  if (target_checks_.load(std::memory_order_acquire) == 0) {
+    wake_seq_.fetch_add(1, std::memory_order_acq_rel);
+    cv_.notify_one();
+    return;
+  }
+  Vec6d checked;
+  if (last_target_checked_slot_.read(checked)) {
+    double mx = 0.0;
+    for (int i = 0; i < 6; ++i) mx = std::max(mx, std::abs(q[i] - checked[i]));
+    if (mx > 0.5 * kPi / 180.0) {
+      wake_seq_.fetch_add(1, std::memory_order_acq_rel);
+      cv_.notify_one();
+    }
+  }
+}
+
 void SelfCollisionGuard::run() {
   uint64_t seen_wake = wake_seq_.load(std::memory_order_acquire);
   while (!stop_.load(std::memory_order_acquire)) {
@@ -361,6 +415,18 @@ void SelfCollisionGuard::run() {
       generation_.fetch_add(1, std::memory_order_acq_rel);
       checks_.fetch_add(1, std::memory_order_relaxed);
     }
+    Vec6d qt;
+    if (target_probe_.read(qt)) {
+      bool ht = true;
+      try {
+        ht = !planner_->checkCollisionQ(qt, {}, "none").empty();
+      } catch (...) {
+        ht = true;
+      }
+      target_hit_.store(ht, std::memory_order_release);
+      last_target_checked_slot_.write(qt);
+      target_checks_.fetch_add(1, std::memory_order_relaxed);
+    }
     seen_wake = wake_seq_.load(std::memory_order_acquire);
     std::unique_lock<std::mutex> lk(cv_mu_);
     cv_.wait_for(lk, std::chrono::duration<double>(period_s_), [this, seen_wake] {
@@ -376,6 +442,9 @@ void OnlineC2Tracker::reset(const Vec6d& q, const Vec6d& qd, const Vec6d& qdd) {
   q_ = q;
   qd_ = qd;
   qdd_ = qdd;
+  q_meas_prev_ = q;
+  qd_meas_est_.setZero();
+  has_q_meas_prev_ = false;
   last_violations_ = 0;
 }
 
@@ -497,11 +566,35 @@ Vec6d OnlineC2Tracker::integrateLimited(const Vec6d& v_des, double dt) const {
 Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
                             double dt, IkPlannerCore& planner,
                             const SafetyGateCore& gate, bool self_col_hit,
-                            double max_abs_vel, bool brake_mode) {
+                            double max_abs_vel, bool brake_mode,
+                            const Vec6d* q_meas) {
   dt = std::max(dt, 1e-6);
   const Vec6d err = q_goal - q_;
   const double margin = cfg_.safety.joint_margin_deg * kPi / 180.0;
   const double tau = std::max(0.06, 4.0 * dt);
+  constexpr double kStallEngageLagRad = 5.5 * kPi / 180.0;
+  constexpr double kStallHardCapRad = 10.5 * kPi / 180.0;
+  const double stall_cap =
+      (cfg_.max_lead_deg > 0.0)
+          ? std::min(cfg_.max_lead_deg * kPi / 180.0, kStallHardCapRad)
+          : kStallHardCapRad;
+  if (q_meas != nullptr && q_meas->allFinite()) {
+    if (!has_q_meas_prev_) {
+      q_meas_prev_ = *q_meas;
+      qd_meas_est_.setZero();
+      has_q_meas_prev_ = true;
+    } else {
+      const double alpha_m = clampd(dt / 0.025, 0.01, 1.0);
+      for (int j = 0; j < 6; ++j) {
+        const double v_inst = ((*q_meas)[j] - q_meas_prev_[j]) / dt;
+        qd_meas_est_[j] = (1.0 - alpha_m) * qd_meas_est_[j] + alpha_m * v_inst;
+      }
+      q_meas_prev_ = *q_meas;
+    }
+  } else {
+    has_q_meas_prev_ = false;
+    qd_meas_est_.setZero();
+  }
 
   std::array<double, 6> cap_pos{};
   std::array<double, 6> cap_neg{};
@@ -532,6 +625,27 @@ Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
             std::max(0.0, d_lo - 2.0 * std::max(0.0, -qd_[j]) * dt -
                               std::max(0.0, -qdd_[j]) * dt * dt),
             -qd_[j], std::max(0.0, -qdd_[j]), ab, jm));
+    if (q_meas != nullptr && finite((*q_meas)[j])) {
+      const double lag = q_[j] - (*q_meas)[j];
+      if (lag > kStallEngageLagRad) {
+        const double d_sh = std::max(0.0, (*q_meas)[j] + stall_cap - q_[j] - 2e-4);
+        c_pos = std::min(
+            c_pos,
+            safeSpeedEnvelopeWithAccel(
+                std::max(0.0, d_sh - 2.0 * std::max(0.0, qd_[j]) * dt -
+                                  std::max(0.0, qdd_[j]) * dt * dt),
+                qd_[j], std::max(0.0, qdd_[j]), ab, jm));
+      }
+      if (lag < -kStallEngageLagRad) {
+        const double d_sl = std::max(0.0, q_[j] - ((*q_meas)[j] - stall_cap) - 2e-4);
+        c_neg = std::max(
+            c_neg,
+            -safeSpeedEnvelopeWithAccel(
+                std::max(0.0, d_sl - 2.0 * std::max(0.0, -qd_[j]) * dt -
+                                  std::max(0.0, -qdd_[j]) * dt * dt),
+                -qd_[j], std::max(0.0, -qdd_[j]), ab, jm));
+      }
+    }
 
     if (!brake_mode) {
       double ff = 0.0;
@@ -623,7 +737,16 @@ Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
             (err[j] < 0.0 && vn < 0.0 && qs_j < q_goal[j]);
         const bool over_lim =
             (vn > 0.0 && qs_j > hi_lim[j]) || (vn < 0.0 && qs_j < lo_lim[j]);
-        if (over_goal || over_lim) step_j = integrate_axis(j, 0.0);
+        bool over_stall = false;
+        if (q_meas != nullptr && finite((*q_meas)[j])) {
+          const double meas_follow_pos = std::max(0.0, qd_meas_est_[j]) * 0.30;
+          const double meas_follow_neg = std::max(0.0, -qd_meas_est_[j]) * 0.30;
+          if ((vn > 0.0 && qs_j > (*q_meas)[j] + stall_cap + meas_follow_pos) ||
+              (vn < 0.0 && qs_j < (*q_meas)[j] - stall_cap - meas_follow_neg)) {
+            over_stall = true;
+          }
+        }
+        if (over_goal || over_lim || over_stall) step_j = integrate_axis(j, 0.0);
       }
       out[0][j] = step_j[0];
       out[1][j] = step_j[1];
@@ -635,16 +758,22 @@ Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
   auto validate_candidate = [&](const std::array<Vec6d, 3>& cand,
                                 uint32_t* viol_out) {
     double clear_next = -1.0, clear_stop = -1.0;
-    const uint32_t vn = gate.checkViolations(cand[0], planner, self_col_hit, &clear_next);
+    double tilt_next = kNan, tilt_stop = kNan;
+    const uint32_t vn = gate.checkViolations(cand[0], planner, self_col_hit, &clear_next, &tilt_next);
     const Vec6d qs = predictStopPoint(cand[0], cand[1], cand[2]) + 0.5 * dt * cand[1];
-    const uint32_t vs = gate.checkViolations(qs, planner, self_col_hit, &clear_stop);
+    const uint32_t vs = gate.checkViolations(qs, planner, self_col_hit, &clear_stop, &tilt_stop);
     *viol_out = vn | vs;
     if (!vn && !vs) return true;
-    double clear_before = -1.0;
-    (void)gate.checkViolations(q_, planner, self_col_hit, &clear_before);
-    const bool next_ok = !vn || gate.lowEscapeAllowed(vn, clear_before, clear_next, 1e-11);
-    const bool stop_ok = !vs || (gate.lowEscapeAllowed(vs, clear_before, clear_stop, 1e-11) &&
-                                 clear_stop >= clear_next - 1e-9);
+    double clear_before = -1.0, tilt_before = kNan;
+    (void)gate.checkViolations(q_, planner, self_col_hit, &clear_before, &tilt_before);
+    const bool next_ok =
+        !vn || gate.softEscapeAllowed(vn, clear_before, clear_next, tilt_before, tilt_next, 1e-11);
+    const bool stop_ok = !vs || (
+        gate.softEscapeAllowed(vs, clear_before, clear_stop, tilt_before, tilt_stop, 1e-11) &&
+        ((vs & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR)) == 0 ||
+         clear_stop >= clear_next - 1e-9) &&
+        ((vs & TV_TILT) == 0 || !finite(tilt_next) ||
+         (finite(tilt_stop) && tilt_stop <= tilt_next + 1e-6)));
     return next_ok && stop_ok;
   };
 
@@ -652,14 +781,53 @@ Vec6d OnlineC2Tracker::step(const Vec6d& q_goal, const Vec6d& qd_goal,
   auto cand = commit_candidate(v_des, !brake_mode);
   if (!validate_candidate(cand, &viol)) {
     if (!brake_mode) {
-      cand = commit_candidate(Vec6d::Zero(), false);
-      uint32_t viol_stop = 0;
-      if (!validate_candidate(cand, &viol_stop)) {
-        // Already inside a doomed state or braking past soft floor: keep pure
-        // jerk-limited braking and surface the violation bits.
-        viol |= viol_stop;
-      } else {
-        viol = viol_stop;
+      bool rescued = false;
+      if ((viol & TV_HARD_BITS) == 0) {
+        for (double alpha : {0.5, 0.25}) {
+          auto scaled = commit_candidate(v_des * alpha, true);
+          uint32_t v_sc = 0;
+          if (validate_candidate(scaled, &v_sc)) {
+            cand = scaled;
+            viol = v_sc;
+            rescued = true;
+            break;
+          }
+        }
+        if (!rescued) {
+          Vec6d vd_safe = Vec6d::Zero();
+          std::array<Vec6d, 3> accepted_c = cand;
+          uint32_t v_accepted = viol;
+          bool any_added = false;
+          for (int j : {2, 3, 4, 5, 0, 1}) {
+            if (std::abs(v_des[j]) <= 1e-12) continue;
+            Vec6d vd_try = vd_safe;
+            vd_try[j] = v_des[j];
+            auto c_try = commit_candidate(vd_try, true);
+            uint32_t v_try = 0;
+            if (validate_candidate(c_try, &v_try)) {
+              vd_safe = vd_try;
+              accepted_c = c_try;
+              v_accepted = v_try;
+              any_added = true;
+            }
+          }
+          if (any_added) {
+            cand = accepted_c;
+            viol = v_accepted;
+            rescued = true;
+          }
+        }
+      }
+      if (!rescued) {
+        cand = commit_candidate(Vec6d::Zero(), false);
+        uint32_t viol_stop = 0;
+        if (!validate_candidate(cand, &viol_stop)) {
+          // Already inside a doomed state or braking past soft floor: keep pure
+          // jerk-limited braking and surface the violation bits.
+          viol |= viol_stop;
+        } else {
+          viol = viol_stop;
+        }
       }
     }
   }
@@ -765,6 +933,15 @@ void TeleopCore::requestEstop() {
 void TeleopCore::requestPrecision(bool enabled) {
   precision_req_.store(enabled, std::memory_order_release);
   commands_.fetch_or(CMD_PRECISION, std::memory_order_acq_rel);
+}
+
+void TeleopCore::cancelUnappliedArm() {
+  if (!arm_applied_.load(std::memory_order_acquire)) {
+    commands_.fetch_and(~(CMD_ARM | CMD_START_ALIGN | CMD_DISARM),
+                        std::memory_order_acq_rel);
+    has_arm_seed_req_.store(false, std::memory_order_release);
+    ownership_wanted_.store(false, std::memory_order_release);
+  }
 }
 
 double TeleopCore::unwrapDeg(double angle_deg, double lo_deg, double hi_deg) {
@@ -894,14 +1071,24 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
       }
     }
     if (state() == TELEOP_DISARMED || state() == TELEOP_FAULT_HOLD) {
+      if (!meas_ok && !have_seed && !has_q_safe_) {
+        // Never fall back to Vec6d::Zero() if follower feedback is missing and
+        // no arm seed / prior safe pose exists (AGENTS §4).
+        ownership_wanted_.store(false, std::memory_order_release);
+        arm_applied_.store(false, std::memory_order_release);
+        state_.store(TELEOP_FAULT_HOLD, std::memory_order_release);
+        reason_code_ = 1;
+        return;
+      }
       ownership_wanted_.store(true, std::memory_order_release);
-      q_safe_ = meas_ok ? qm : (have_seed ? seed_q : (has_q_safe_ ? q_safe_ : q_cmd_));
+      q_safe_ = meas_ok ? qm : (have_seed ? seed_q : q_safe_);
       q_cmd_ = q_safe_;
       qd_cmd_.setZero();
       qdd_cmd_.setZero();
       q_target_ = q_safe_;
       qd_target_.setZero();
       has_q_safe_ = true;
+      arm_applied_.store(true, std::memory_order_release);
       tracker_.reset(q_safe_, Vec6d::Zero(), Vec6d::Zero());
       resetFilters();
       has_prev_unwrapped_ = false;
@@ -922,8 +1109,13 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
     freeze_hold_ = false;
     resetFilters();
     has_prev_unwrapped_ = false;
+    active_target_source_ = 0;
+    last_leader_ok_t_ = -1.0;
+    last_joint_ok_t_ = -1.0;
+    last_leader_sample_ok_ = true;
     last_recording_allowed_ = false;
     last_bridge_violations_ = 0;
+    reason_code_ = 0;
     if (!braking_to_hold_ && meas_ok) {
       q_safe_ = qm;
       q_cmd_ = qm;
@@ -953,6 +1145,17 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
     if (state() != TELEOP_DISARMED) begin_brake(-1, true);
   }
   if (bits & CMD_ESTOP) {
+    if (!arm_applied_.load(std::memory_order_acquire) && meas_ok) {
+      q_safe_ = qm;
+      q_cmd_ = qm;
+      qd_cmd_.setZero();
+      qdd_cmd_.setZero();
+      q_target_ = qm;
+      qd_target_.setZero();
+      has_q_safe_ = true;
+      arm_applied_.store(true, std::memory_order_release);
+      tracker_.reset(qm, Vec6d::Zero(), Vec6d::Zero());
+    }
     ownership_wanted_.store(true, std::memory_order_release);
     begin_brake(TELEOP_ESTOP_HOLD, false);
     reason_code_ = 5;
@@ -1203,10 +1406,29 @@ BridgeStepResult TeleopCore::processLeaderSample(
   // is the real target rather than a single 20 ms microstep (cruise semantics).
   Vec6d q_step = q_target;
   if (cfg_.max_lead_deg > 0.0) {
+    Vec6d q_anchor = q_base;
+    double lead_scale = 1.0;
     for (int j = 0; j < 6; ++j) {
       const double cap = std::max(cfg_.max_lead_deg * kPi / 180.0, vmax_eff[j] * 0.16);
-      q_step[j] = clampd(q_step[j], q_cur[j] - cap, q_cur[j] + cap);
+      const double lo_j = q_cur[j] - cap;
+      const double hi_j = q_cur[j] + cap;
+      q_anchor[j] = clampd(q_anchor[j], lo_j, hi_j);
+      const double d = q_step[j] - q_anchor[j];
+      if (d > 1e-12 && q_step[j] > hi_j) {
+        if (hi_j - q_anchor[j] > 1e-6) {
+          lead_scale = std::min(lead_scale, (hi_j - q_anchor[j]) / d);
+        } else {
+          q_step[j] = hi_j;
+        }
+      } else if (d < -1e-12 && q_step[j] < lo_j) {
+        if (q_anchor[j] - lo_j > 1e-6) {
+          lead_scale = std::min(lead_scale, (q_anchor[j] - lo_j) / (-d));
+        } else {
+          q_step[j] = lo_j;
+        }
+      }
     }
+    if (lead_scale < 1.0) q_step = q_anchor + clampd(lead_scale, 0.0, 1.0) * (q_step - q_anchor);
   }
 
   const bool col_hit = collision_guard_->checks() > 0 && collision_guard_->hit();
@@ -1308,10 +1530,10 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   const bool have_leader_slot = leader_slot_.read(ls);
   if (have_leader_slot) {
     if (!ls.ok) {
-      if (active_target_source_ == 1 && state() != TELEOP_DISARMED && !braking_to_hold_)
-        enterFault(2);
+      last_leader_sample_ok_ = false;
     } else if (ls.epoch != last_leader_epoch_processed_ ||
                ls.t_mono != last_leader_t_mono_processed_) {
+      last_leader_sample_ok_ = true;
       leader = ls.raw_deg;
       fresh_leader = true;
     }
@@ -1362,7 +1584,7 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
       !braking_to_hold_) {
     if (active_target_source_ == 1 && last_leader_ok_t_ > 0.0 &&
         now - last_leader_ok_t_ > cfg_.disconnect_timeout_s) {
-      enterFault(3);
+      enterFault(last_leader_sample_ok_ ? 3 : 2);
     } else if (active_target_source_ == 2 && last_joint_ok_t_ > 0.0 &&
                now - last_joint_ok_t_ > cfg_.disconnect_timeout_s) {
       enterFault(3);
@@ -1373,6 +1595,7 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
       state() == TELEOP_ACTIVE ||
       (state() == TELEOP_ALIGNING && align_active_.load(std::memory_order_acquire));
   if (braking_to_hold_ || (active_tracking && meas_ok)) {
+    if (!braking_to_hold_) collision_guard_->publishTargetProbe(q_target_);
     if (!braking_to_hold_ && collision_guard_->checks() == 0) {
       // Collision bootstrap is fail-closed: hold the current command without
       // synthesizing feedback or pretending the first check has completed.
@@ -1384,20 +1607,29 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
     } else {
       const bool brake_mode = braking_to_hold_;
       const bool col_hit = collision_guard_->hit();
+      const bool target_col_ready = collision_guard_->targetChecks() > 0;
+      const bool target_col_hit = target_col_ready && collision_guard_->targetHit();
+      const bool target_safe_escape = target_col_ready && !target_col_hit;
+      const bool approach_col_wall = !brake_mode && !col_hit && target_col_hit;
+      const bool gate_col_hit = col_hit && !target_safe_escape;
       Vec6d gated = brake_mode
           ? q_cmd_
-          : gate_.projectSafeStep(q_cmd_, q_target_, planner_, col_hit);
+          : (approach_col_wall
+                 ? gate_.projectSafeStep(q_cmd_, q_cmd_, planner_, false)
+                 : gate_.projectSafeStep(q_cmd_, q_target_, planner_, gate_col_hit));
       const double vel_cap = (!brake_mode && state() == TELEOP_ALIGNING &&
                               align_active_.load(std::memory_order_acquire))
           ? cfg_.align_vel_rad_s : -1.0;
       const Vec6d q_next = tracker_.step(
-          gated, brake_mode ? Vec6d::Zero() : qd_target_, dt, planner_, gate_,
-          col_hit, vel_cap, brake_mode);
+          gated, (brake_mode || approach_col_wall) ? Vec6d::Zero() : qd_target_,
+          dt, planner_, gate_, gate_col_hit, vel_cap, brake_mode,
+          meas_ok ? &qm : nullptr);
       q_cmd_ = q_next;
       qd_cmd_ = tracker_.qd();
       qdd_cmd_ = tracker_.qdd();
       const uint32_t tviol = tracker_.lastViolations();
-      out.violations |= tviol;
+      out.violations |= tviol | (approach_col_wall ? TV_SELF_COLLISION : 0u);
+      if (approach_col_wall) out.recording_allowed = false;
       if (!brake_mode) {
         bool hard_limit_breach = false;
         if (tviol & TV_JOINT_LIMIT) {
@@ -1407,18 +1639,29 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
           }
         }
         const bool fatal =
-            (tviol & (TV_FK_ERROR | TV_CAMERA_FK_ERROR | TV_SELF_COLLISION)) != 0 ||
+            (tviol & (TV_FK_ERROR | TV_CAMERA_FK_ERROR)) != 0 ||
+            ((tviol & TV_SELF_COLLISION) != 0 && col_hit && !target_safe_escape) ||
             (!cfg_.safety.wall_slide_mode && (tviol & TV_JOINT_LIMIT) != 0) ||
             hard_limit_breach;
         if (fatal) enterFault(4);
       }
     }
   } else if (!braking_to_hold_) {
-    if (!has_q_safe_) q_safe_ = meas_ok ? qm : q_cmd_;
-    q_cmd_ = q_safe_;
+    if (!has_q_safe_) {
+      if (meas_ok) {
+        q_safe_ = qm;
+        has_q_safe_ = true;
+      } else if (arm_applied_.load(std::memory_order_acquire)) {
+        q_safe_ = q_cmd_;
+        has_q_safe_ = true;
+      }
+    }
+    if (has_q_safe_) {
+      q_cmd_ = q_safe_;
+      tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
+    }
     qd_cmd_.setZero();
     qdd_cmd_.setZero();
-    tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
   }
 
   if (braking_to_hold_) {
@@ -1439,6 +1682,7 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
         freeze_hold_ = false;
         state_.store(TELEOP_DISARMED, std::memory_order_release);
         ownership_wanted_.store(false, std::memory_order_release);
+        arm_applied_.store(false, std::memory_order_release);
         active_target_source_ = 0;
         last_recording_allowed_ = false;
         last_align_err_deg_ = 0.0;

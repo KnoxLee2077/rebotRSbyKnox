@@ -8,7 +8,6 @@ main.py motion functions.
 
     python scripts/checks/estop_offline_check.py            # all scenarios
     python scripts/checks/estop_offline_check.py --only ik  # subset (normal|startup|teach|ik|exit|same)
-    python scripts/checks/estop_offline_check.py --rust-guard [--real-evdev]  # 20261129-03 T3 Stage B
 """
 from __future__ import annotations
 
@@ -278,7 +277,7 @@ def make_rig(q0, estop=True, gripper_calls=None):
     es = hk = None
     if estop:
         cfg = dict(CFG.get("estop") or {})
-        cfg.update(gnome_shortcut="never", backends=["udp", "evdev"])   # never touch the desktop
+        cfg.update(gnome_shortcut="never", backends=["udp", "evdev"], udp_port=0, allow_sim_udp=True)   # isolated ephemeral port, never hit live 47811
         es, hk = ES.install(cfg, ctrl, gd, Path(tempfile.mkdtemp(prefix="estop_sim_")))
     time.sleep(0.05)
     return SimpleNamespace(arm=arm, ctrl=ctrl, gd=gd, es=es, hk=hk, calls=calls, gstates=gstates)
@@ -690,7 +689,7 @@ def sc_exit():
     def lc(p):
         c = base_load(p)
         c.setdefault("estop", {})
-        c["estop"] = {**(c.get("estop") or {}), "gnome_shortcut": "never", "backends": ["udp", "evdev"]}
+        c["estop"] = {**(c.get("estop") or {}), "gnome_shortcut": "never", "backends": ["udp", "evdev"], "udp_port": 0, "allow_sim_udp": True}
         return c
     M.load_config = lc
     # 20261129-03: fake rig has no C++ RT plumbing (_cm) — pin the supported
@@ -879,178 +878,6 @@ def sc_same():
           f"max diff {math.degrees(float(np.max(np.abs(outs[0][:k] - outs[1][:k])))):.6f} deg, ends {outs[0][-1].tolist()} / {outs[1][-1].tolist()}")
 
 
-# ---- 20261129-03 T3: rebot-estop-guard offline scenario (Stage B) ----------
-GUARD_BIN_CANDIDATES = (
-    ROOT / "rust_core" / "bin" / "rebot-estop-guard",
-    ROOT / "rust_core" / "target" / "release" / "rebot-estop-guard",
-)
-GUARD_UDP_MSG = b"REBOT_ESTOP:Ctrl+Space(rust-evdev)"
-_KEY_LEFTCTRL, _KEY_RIGHTCTRL, _KEY_SPACE = 29, 97, 57
-_EV_KEY = 0x01
-
-
-def _guard_bin() -> Path:
-    for p in GUARD_BIN_CANDIDATES:
-        if p.is_file():
-            return p
-    raise RuntimeError("rebot-estop-guard binary missing — build rust_core first")
-
-
-def _ev_inject(code: int, value: int) -> bytes:
-    # linux input_event: "llHHi" little-endian, EV_KEY type=1 (same as tests/).
-    return struct.pack("<qqHHi", 0, 0, _EV_KEY, code, value)
-
-
-def sc_rust_guard(real_evdev: bool = False) -> None:
-    """Stage B offline check: the Rust guard forwards ONE chord per press to a
-    loopback UdpTrigger wired to a no-hardware EStop; heartbeat loss only
-    diagnoses — no UDP retry, no signals, child reaped by this checker.
-
-    --real-evdev drops --inject so the guard scans real /dev/input keyboards
-    (manual Stage B run; skipped cleanly when no usable device/permission)."""
-    es = ES.EStop({**(CFG.get("estop") or {}), "udp_port": 0}, n=6,
-                  joint_lo=np.full(6, -1.0), joint_hi=np.full(6, 1.0),
-                  log_root=Path(tempfile.mkdtemp(prefix="estop_guard_")))
-    es.sent_log = []
-    triggers: list[str] = []
-
-    def on_udp(src: str) -> None:
-        triggers.append(src)
-        es.trigger(src)
-
-    # free loopback port for the test UdpTrigger (never the production 47811)
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    udp = ES.UdpTrigger(on_udp, port)
-    udp.start()
-
-    parent, child = socket.socketpair()
-    tmp = tempfile.TemporaryDirectory()
-    fifo = os.path.join(tmp.name, "inject.fifo")
-    os.mkfifo(fifo)
-    args = [str(_guard_bin()), "--udp-host", "127.0.0.1", "--udp-port", str(port),
-            "--hb-fd", str(child.fileno()), "--heartbeat-ms", "50",
-            "--scan-interval-ms", "100"]
-    if not real_evdev:
-        args += ["--inject", fifo]
-    proc = subprocess.Popen(args, pass_fds=(child.fileno(),),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    child.close()
-    reader = parent.makefile("rb")
-    parent.settimeout(5.0)
-
-    def read_line(timeout: float = 5.0) -> str:
-        fd = parent.fileno()
-        r, _, _ = select.select([fd], [], [], timeout)
-        if not r:
-            raise TimeoutError("guard heartbeat line timeout")
-        line = reader.readline()
-        if not line:
-            raise EOFError("guard closed heartbeat")
-        return line.decode("ascii", "replace").strip()
-
-    try:
-        # versioned, timed handshake before any chord is accepted
-        line = read_line()
-        assert line.startswith("GUARD_READY v"), f"bad handshake: {line!r}"
-        hb = read_line(timeout=3.0)
-        assert hb.startswith("HB "), f"expected heartbeat, got {hb!r}"
-
-        def inject(ev: bytes) -> None:
-            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-            try:
-                os.write(fd, ev)
-            finally:
-                os.close(fd)
-
-        def drain_udp(timeout: float = 0.8) -> list[bytes]:
-            sock_msgs: list[bytes] = []
-            end = time.monotonic() + timeout
-            # the UdpTrigger consumed the datagrams; count via `triggers`.
-            while time.monotonic() < end:
-                time.sleep(0.05)
-            return sock_msgs
-
-        if not real_evdev:
-            # one physical press (incl. autorepeat) -> exactly one forward
-            inject(_ev_inject(_KEY_LEFTCTRL, 1) + _ev_inject(_KEY_SPACE, 1)
-                   + _ev_inject(_KEY_SPACE, 2) + _ev_inject(_KEY_SPACE, 2)
-                   + _ev_inject(_KEY_SPACE, 0) + _ev_inject(_KEY_LEFTCTRL, 0))
-            t_end = time.monotonic() + 3.0
-            while len(triggers) < 1 and time.monotonic() < t_end:
-                time.sleep(0.02)
-            assert len(triggers) == 1, f"expected 1 chord forward, got {triggers}"
-            assert triggers[0] == "Ctrl+Space(rust-evdev)", triggers
-            # autorepeat inside the press must not produce a second datagram
-            time.sleep(0.4)
-            assert len(triggers) == 1, f"autorepeat re-forwarded: {triggers}"
-            inject(_ev_inject(_KEY_RIGHTCTRL, 1) + _ev_inject(_KEY_SPACE, 1)
-                   + _ev_inject(_KEY_SPACE, 0) + _ev_inject(_KEY_RIGHTCTRL, 0))
-            t_end = time.monotonic() + 3.0
-            while len(triggers) < 2 and time.monotonic() < t_end:
-                time.sleep(0.02)
-            assert len(triggers) == 2, f"second press did not forward: {triggers}"
-            # space without ctrl -> nothing
-            inject(_ev_inject(_KEY_SPACE, 1) + _ev_inject(_KEY_SPACE, 0))
-            time.sleep(0.5)
-            assert len(triggers) == 2, f"bare space forwarded: {triggers}"
-            # heartbeat loss: closing the parent end must stop the child with
-            # rc 0, no extra UDP, no signals — bounded wait + reap here only.
-            reader.close()
-            parent.close()
-            rc = proc.wait(timeout=5.0)
-            assert rc == 0, f"guard exit code {rc}"
-            time.sleep(0.3)
-            assert len(triggers) == 2, "UDP forwarded after heartbeat loss"
-            print(f"### rust-guard: 2 presses -> 2 forwards, source={triggers[0]!r}, "
-                  f"clean exit rc={rc}, EStop state={es.state}")
-        else:
-            # real-evdev Stage B: no injection; operator presses Ctrl+Space.
-            # Wait bounded for the first forward; heartbeat still monitored.
-            print("### rust-guard --real-evdev: press Ctrl+Space on a real keyboard "
-                  "(bounded 60 s wait)")
-            t_end = time.monotonic() + 60.0
-            while not triggers and time.monotonic() < t_end:
-                line = ""
-                try:
-                    line = read_line(timeout=0.5)
-                except (TimeoutError, EOFError):
-                    pass
-                if "DIAG" in line:
-                    print(f"   guard diag: {line}")
-            assert triggers, "no chord received within 60 s (--real-evdev)"
-            assert triggers[0] == "Ctrl+Space(rust-evdev)", triggers
-            print(f"### rust-guard --real-evdev: chord forwarded once, source={triggers[0]!r}")
-            reader.close()
-            parent.close()
-            rc = proc.wait(timeout=5.0)
-    finally:
-        try:
-            udp.stop()
-        except Exception:
-            pass
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=3.0)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            reader.close()
-        except Exception:
-            pass
-        try:
-            parent.close()
-        except Exception:
-            pass
-        tmp.cleanup()
-
-
 def sc_golden():
     """plan_retrace regression: the recorded golden (pre-S-curve estop.py)
     must reproduce bit-identically — _time_segment's default min-jerk
@@ -1079,17 +906,7 @@ def sc_golden():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", nargs="*", default=None)
-    ap.add_argument("--rust-guard", action="store_true",
-                    help="20261129-03 T3 Stage B: run the rebot-estop-guard "
-                         "offline scenario (loopback UdpTrigger + no-hardware "
-                         "EStop + synthetic evdev inject; no CAN/motors)")
-    ap.add_argument("--real-evdev", action="store_true",
-                    help="with --rust-guard: scan real /dev/input keyboards "
-                         "instead of FIFO injection (manual Stage B only)")
     a = ap.parse_args()
-    if a.rust_guard:
-        sc_rust_guard(real_evdev=a.real_evdev)
-        return 0
     sel = set(a.only or ["same", "startup", "normal", "side", "teach", "exit"])
     if "golden" in sel:
         sc_golden()

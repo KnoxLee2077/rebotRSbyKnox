@@ -786,6 +786,7 @@ void register_rt(py::module_& m) {
       .def("teleop_set_enabled", &rebot::RtLoopCore::teleop_set_enabled,
            py::arg("enabled"))
       .def_property_readonly("teleop_enabled", &rebot::RtLoopCore::teleop_enabled)
+      .def_property_readonly("teleop_owning", &rebot::RtLoopCore::teleop_owning)
       .def("teleop_push_leader_sample",
            [](rebot::RtLoopCore& self, const std::vector<double>& raw_deg,
               double t_mono, bool ok, int err_code) {

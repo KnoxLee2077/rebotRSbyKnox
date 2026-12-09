@@ -60,12 +60,17 @@ def _trace_acc_metrics(ep: Path, amax: np.ndarray) -> dict[str, Any]:
         if not all(c in cols for c in need):
             return out
         T = np.asarray(tr["t"], dtype=np.float64).ravel()
-        data = np.asarray(tr["data"], dtype=np.float64)
+        data_raw = tr["data"]
+        is_f32 = data_raw.dtype == np.float32
+        data = np.asarray(data_raw, dtype=np.float64)
         q = np.stack([data[:, cols.index(c)] for c in need], axis=1)
+    if is_f32:
+        T = T[::5]
+        q = q[::5]
     if len(T) < 4:
         return out
     dt = np.diff(T)
-    ok = (dt > 0.0015) & (dt < 0.0025)
+    ok = ((dt > 0.008) & (dt < 0.012)) if is_f32 else ((dt > 0.0015) & (dt < 0.0025))
     v = np.diff(q, axis=0) / dt[:, None]
     a = np.abs(np.diff(v, axis=0)) / dt[1:, None]
     keep = ok[1:] & ok[:-1]
@@ -118,6 +123,31 @@ def _wrist_jump_count(t: np.ndarray, q_cmd: np.ndarray, grip_target: np.ndarray)
         if np.any(np.abs(t[grip_idx + 1] - tj) <= 0.3):
             count += 1
     return int(count)
+
+
+def _count_gripper_cycles(
+    gt: np.ndarray,
+    *,
+    close_th: float = 2.0,
+    open_th: float = 3.2,
+) -> tuple[int, int]:
+    """Count close and open transitions using a hysteresis band to ignore trigger jitter."""
+    if len(gt) == 0:
+        return 0, 0
+    is_open = bool(float(gt[0]) >= 2.65)
+    closes = 0
+    opens = 0
+    for v in gt[1:]:
+        fv = float(v)
+        if not math.isfinite(fv):
+            continue
+        if is_open and fv <= close_th:
+            closes += 1
+            is_open = False
+        elif (not is_open) and fv >= open_th:
+            opens += 1
+            is_open = True
+    return int(closes), int(opens)
 
 
 def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -192,6 +222,9 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     if j1f != 0:
         failed.append("j1_zero_freeze")
 
+    em = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
+    episode_scope = str(em.get("episode_scope") or "")
+
     try:
         gt = np.asarray(demo["grip_target"], dtype=np.float64).ravel()
     except Exception:
@@ -201,10 +234,15 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     if wj != 0:
         failed.append("wrist_zero_jump")
 
-    closes = int(((gt[:-1] > 2.65) & (gt[1:] <= 2.65)).sum()) if len(gt) >= 2 else 0
+    closes, opens = _count_gripper_cycles(gt)
     metrics["grasp_close_events"] = int(closes)
-    if closes != 1:
-        failed.append("single_grasp_close")
+    metrics["grasp_open_events"] = int(opens)
+    if episode_scope == "full_pick_place":
+        if not (closes >= 1 and opens >= 1):
+            failed.append("pick_place_gripper_cycle")
+    else:
+        if closes != 1:
+            failed.append("single_grasp_close")
 
     poses_ok = False
     if "tcp_mat4" in demo and "T_cam2base" in demo:
@@ -218,7 +256,6 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     if not poses_ok:
         failed.append("poses_finite")
 
-    em = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
     meta_ok = bool(str(em.get("task_text") or "").strip() and str(em.get("episode_scope") or "").strip())
     metrics["meta_nonempty"] = bool(meta_ok)
     if not meta_ok:

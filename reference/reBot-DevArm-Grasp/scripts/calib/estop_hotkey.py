@@ -32,7 +32,8 @@ def main() -> int:
     a = ap.parse_args()
 
     if a.send:
-        E.send_udp_trigger(a.port, "estop_hotkey.py --send")
+        tok = E.read_udp_token(a.port)
+        E.send_udp_trigger(a.port, "estop_hotkey.py --send", token=tok)
         print(f"sent e-stop trigger to 127.0.0.1:{a.port}")
         return 0
     if a.uninstall:

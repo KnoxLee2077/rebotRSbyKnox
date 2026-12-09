@@ -154,7 +154,7 @@ class _StepJsonlLogger:
                 flush=True,
             )
 
-    def close(self) -> None:
+    def close(self, *, direct_to_rest: bool = False) -> None:
         if self._fp is not None:
             try:
                 self._fp.flush()
@@ -1273,7 +1273,7 @@ class LiveHandServoRunner:
     def exit_requested(self) -> bool:
         return self._exit_requested.is_set()
 
-    def close(self) -> None:
+    def close(self, *, direct_to_rest: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
@@ -1318,7 +1318,25 @@ class LiveHandServoRunner:
             _estop_ctx("hand_servo shutdown (safe fold)")
             for _round in range(4):
                 try:
-                    kind = safe_exit_fn(self.controller, self.grasp_driver, self._ready_cfg, self.estop, self.cfg)
+                    if direct_to_rest:
+                        import inspect  # noqa: PLC0415
+                        try:
+                            sig = inspect.signature(safe_exit_fn)
+                            supports_dtr = "direct_to_rest" in sig.parameters
+                        except Exception:
+                            supports_dtr = False
+                        if supports_dtr:
+                            kind = safe_exit_fn(
+                                self.controller, self.grasp_driver, self._ready_cfg,
+                                self.estop, self.cfg, direct_to_rest=True,
+                            )
+                        else:
+                            kind = safe_exit_fn(
+                                self.controller, self.grasp_driver, self._ready_cfg,
+                                self.estop, self.cfg,
+                            )
+                    else:
+                        kind = safe_exit_fn(self.controller, self.grasp_driver, self._ready_cfg, self.estop, self.cfg)
                     if kind:
                         print(f"[hand-servo][Exit] {kind}", flush=True)
                     break

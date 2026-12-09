@@ -489,7 +489,8 @@ class CppTeleopCoreParityTests(unittest.TestCase):
             if k % 10 == 0:
                 rt.teleop_push_leader_sample(l_mv, t, True, 0)
             rt.step_once_for_test(t)
-        for _ in range(350):
+        disc_ticks = int(math.ceil((float(self.flat["disconnect_timeout_s"]) + 0.70) / 0.002))
+        for _ in range(disc_ticks):
             t += 0.002
             rt.step_once_for_test(t)
         s = rt.teleop_snapshot()
@@ -582,6 +583,105 @@ class CppTeleopCoreParityTests(unittest.TestCase):
         rt4.step_once_for_test(1.0)
         self.assertTrue(np.allclose(ctrl.snapshot()["q_cmd"], q0, atol=1e-6))
         ctrl.close()
+
+    def test_20261209_freeze_and_stall_hardening(self):
+        # 1. TV_TILT + asymmetric jerk escape (exact ep_20261209_115014_004f lock pose -> ready)
+        q_tilt = np.radians([61.0, 44.5, 112.56, -23.0, 2.3, -9.7])
+        q_ready = np.radians([25.0, 56.1, 75.9, -60.0, 0.0, 0.0])
+        rt_t, mock_t = boot_rt_with_mock(self.flat, self.lo, self.hi, q_tilt, freeze_plant=True)
+        l_ready = leader_for_q(self.jm, q_ready)
+        t = 1.04
+        rt_t.teleop_push_leader_sample(leader_for_q(self.jm, q_tilt), t, True, 0)
+        rt_t.step_once_for_test(t)
+        for k in range(400):
+            t += 0.002
+            qc = np.asarray(rt_t.teleop_snapshot()["q_cmd"], dtype=np.float64)
+            for i in range(6):
+                mock_t.set_state(i, float(qc[i]), 0.0, 0.0, True)
+            if k % 10 == 0:
+                rt_t.teleop_push_leader_sample(l_ready, t, True, 0)
+            rt_t.step_once_for_test(t)
+        st_t = rt_t.teleop_snapshot()
+        self.assertEqual(2, int(st_t["state"]))
+        self.assertLess(float(st_t["q_cmd"][2]), float(q_tilt[2]) - math.radians(10.0),
+                        f"TV_TILT + jerk deadlock persisted: {st_t}")
+
+        # 2. Transient !ls.ok (< disconnect_timeout_s) stays ACTIVE; sustained enters FAULT_HOLD(2)
+        q0 = np.array([0.0, 1.4, 1.4, 0.0, 0.0, 0.0], dtype=np.float64)
+        l0 = leader_for_q(self.jm, q0)
+        rt_g, mock_g = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=False)
+        t = 1.04
+        rt_g.teleop_push_leader_sample(l0, t, True, 0)
+        rt_g.step_once_for_test(t)
+        self.assertEqual(2, int(rt_g.teleop_snapshot()["state"]))
+        for _ in range(2):
+            t += 0.02
+            rt_g.teleop_push_leader_sample(l0, t, False, 7)
+            rt_g.step_once_for_test(t)
+            self.assertEqual(2, int(rt_g.teleop_snapshot()["state"]), "single !ls.ok glitch caused FAULT_HOLD")
+        t += 0.02
+        rt_g.teleop_push_leader_sample(l0, t, True, 0)
+        rt_g.step_once_for_test(t)
+        self.assertEqual(2, int(rt_g.teleop_snapshot()["state"]))
+        wait_s = float(self.flat["disconnect_timeout_s"]) + 0.04
+        steps_bad = int(math.ceil(wait_s / 0.002))
+        for _ in range(steps_bad):
+            t += 0.002
+            rt_g.teleop_push_leader_sample(l0, t, False, 7)
+            rt_g.step_once_for_test(t)
+        sf_g = rt_g.teleop_snapshot()
+        self.assertEqual(3, int(sf_g["state"]))
+        self.assertEqual(2, int(sf_g["reason_code"]))
+
+        # 3. Approaching SELF_COLLISION holds cleanly in ACTIVE (non-fatal), pulls back without fault
+        q_safe_near = np.array([0.0, 1.0, 1.0, -1.78, 0.0, 0.0], dtype=np.float64)
+        l_near = leader_for_q(self.jm, q_safe_near)
+        rt_c, mock_c = boot_rt_with_mock(self.flat, self.lo, self.hi, q_safe_near, freeze_plant=True)
+        q_col = np.array([0.0, 1.0, 1.0, -2.0, 0.0, 0.0], dtype=np.float64)
+        l_col = leader_for_q(self.jm, q_col)
+        t = 1.04
+        rt_c.teleop_push_leader_sample(l_near, t, True, 0)
+        rt_c.step_once_for_test(t)
+        saw_wall = False
+        for k in range(30):
+            t += 0.002
+            if k % 10 == 0:
+                rt_c.teleop_push_leader_sample(l_col, t, True, 0)
+            rt_c.step_once_for_test(t)
+            time.sleep(0.002)
+            s_c = rt_c.teleop_snapshot()
+            self.assertEqual(2, int(s_c["state"]), f"approach to self_collision faulted instead of wall-holding: {s_c}")
+            if int(s_c["violations"]) & (1 << 6):
+                saw_wall = True
+        self.assertTrue(saw_wall, "target self_collision guard did not engage before colliding")
+        for k in range(50):
+            t += 0.002
+            if k % 10 == 0:
+                rt_c.teleop_push_leader_sample(l_near, t, True, 0)
+            rt_c.step_once_for_test(t)
+            time.sleep(0.002)
+        self.assertTrue(bool(rt_c.teleop_snapshot()["recording_allowed"]), "pull-back from col wall did not resume ACTIVE")
+
+        # 4. Physical stall lead bound (< 12 deg E-STOP wire) + synchronous teleop_set_enabled(False) sync
+        rt_s, _mock_s = boot_rt_with_mock(self.flat, self.lo, self.hi, q0, freeze_plant=True)
+        l_far = list(l0)
+        l_far[0] += 40.0
+        t = 1.04
+        rt_s.teleop_push_leader_sample(l0, t, True, 0)
+        rt_s.step_once_for_test(t)
+        for k in range(400):
+            t += 0.002
+            if k % 10 == 0:
+                rt_s.teleop_push_leader_sample(l_far, t, True, 0)
+            rt_s.step_once_for_test(t)
+        sn_s = rt_s.teleop_snapshot()
+        q_last = np.asarray(sn_s["q_cmd"], dtype=np.float64)
+        self.assertLessEqual(float(q_last[0] - q0[0]), math.radians(11.4),
+                             "tracker overran 12 deg E-STOP wire during physical stall")
+        rt_s.teleop_set_enabled(False)
+        q_shared, _ep = rt_s.shared.read("q_target")
+        self.assertTrue(np.allclose(q_shared, q_last, atol=1e-9),
+                        "teleop_set_enabled(False) failed to synchronously sync CH_Q_TARGET")
 
 
 if __name__ == "__main__":

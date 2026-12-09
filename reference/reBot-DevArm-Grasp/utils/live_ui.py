@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import re
 import threading
 import time
@@ -1330,3 +1331,670 @@ def inspect_opened_camera(
             f"sync={bool(args.cam_sync)}"
         )
     return K
+
+
+# ---------------------------------------------------------------------------
+# Reused Gemini 305 RGB + Aligned RGB-D Live Preview (restored from
+# backup/pre-purge-20261107:scripts/rs_cam_view.py & rs_three_view.py)
+# ---------------------------------------------------------------------------
+
+_RGBD_PROBE_HALF = 3
+_RGBD_TABLE_TOL_MM = 4.0
+_RGBD_HEIGHT_TOP_MM = 60.0
+_RGBD_PLANE_EVERY = 5
+_RGBD_EDGE_MM = 8.0
+_RGBD_EDGE_REL = 0.02
+_RGBD_EDGE_MIN_PX = 40
+_RGBD_SHADE_BLUR = 15
+_RGBD_SHADE_WEIGHT = 0.35
+_RGBD_TABLE_PICK_HALF = 75
+
+
+def has_desktop_display() -> bool:
+    """True when an X11 or Wayland desktop display is available for HighGUI."""
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _rgbd_k_params(shape: tuple[int, int], K: Optional[np.ndarray]) -> Optional[tuple[float, float, float, float]]:
+    if K is None:
+        return None
+    k_arr = np.asarray(K, dtype=np.float64)
+    if k_arr.shape != (3, 3) or not np.all(np.isfinite(k_arr)):
+        return None
+    fx, fy, cx, cy = float(k_arr[0, 0]), float(k_arr[1, 1]), float(k_arr[0, 2]), float(k_arr[1, 2])
+    if fx <= 1e-6 or fy <= 1e-6:
+        return None
+    # K was calibrated at native camera resolution; infer scale if mm is downsampled
+    # using principal point ~ half-width / half-height only when explicitly tracked by caller,
+    # or caller passes scaled K matching ``shape``.
+    del shape
+    return fx, fy, cx, cy
+
+
+def rgbd_rays(
+    shape: tuple[int, int],
+    K: Optional[np.ndarray],
+    cache: Optional[dict[Any, Any]] = None,
+) -> Optional[tuple[np.ndarray, np.ndarray, float]]:
+    """Per-pixel (x/z, y/z, fx) cached on image shape & intrinsics."""
+    kp = _rgbd_k_params(shape, K)
+    if kp is None:
+        return None
+    fx, fy, cx, cy = kp
+    h, w = int(shape[0]), int(shape[1])
+    key = (h, w, round(fx, 4), round(fy, 4), round(cx, 4), round(cy, 4))
+    if cache is not None and key in cache:
+        return cache[key]
+    u = ((np.arange(w, dtype=np.float32) - np.float32(cx)) / np.float32(fx))
+    v = ((np.arange(h, dtype=np.float32) - np.float32(cy)) / np.float32(fy))[:, None]
+    out = (np.broadcast_to(u, (h, w)), np.broadcast_to(v, (h, w)), fx)
+    if cache is not None:
+        cache.clear()
+        cache[key] = out
+    return out
+
+
+def rgbd_probe_pixel(
+    mm: np.ndarray,
+    u: int,
+    v: int,
+    K: Optional[np.ndarray] = None,
+    *,
+    ray_cache: Optional[dict[Any, Any]] = None,
+) -> tuple[Optional[float], Optional[tuple[float, float, float]]]:
+    """Median depth (mm) and camera-frame XYZ (mm) over a small window around (u, v)."""
+    h, w = mm.shape[:2]
+    if h <= 0 or w <= 0:
+        return None, None
+    uc = max(0, min(w - 1, int(u)))
+    vc = max(0, min(h - 1, int(v)))
+    patch = mm[
+        max(0, vc - _RGBD_PROBE_HALF):min(h, vc + _RGBD_PROBE_HALF + 1),
+        max(0, uc - _RGBD_PROBE_HALF):min(w, uc + _RGBD_PROBE_HALF + 1),
+    ]
+    good = patch[(patch > 0) & np.isfinite(patch)]
+    if good.size == 0:
+        return None, None
+    z = float(np.median(good))
+    rays = rgbd_rays((h, w), K, ray_cache)
+    if rays is None:
+        return z, None
+    rx, ry, _ = rays
+    return z, (float(rx[vc, uc]) * z, float(ry[vc, uc]) * z, z)
+
+
+def _rgbd_smooth(mm: np.ndarray, ksize: int = 5, *, cv2_mod: Any = None) -> tuple[np.ndarray, np.ndarray]:
+    cv = cv2_mod or cv2
+    clean = np.where(np.isfinite(mm) & (mm > 0.0), mm, 0.0).astype(np.float32)
+    valid = (clean > 0.0).astype(np.float32)
+    num = cv.GaussianBlur(clean, (ksize, ksize), 0)
+    den = cv.GaussianBlur(valid, (ksize, ksize), 0)
+    return num / np.maximum(den, 1e-3), den > 0.3
+
+
+def _rgbd_shade(z: np.ndarray, fx: float, *, cv2_mod: Any = None) -> np.ndarray:
+    cv = cv2_mod or cv2
+    px = np.maximum(z, 1.0) / max(1.0, float(fx))
+    nx = -cv.Sobel(z, cv.CV_32F, 1, 0, ksize=3) / (8.0 * px)
+    ny = -cv.Sobel(z, cv.CV_32F, 0, 1, ksize=3) / (8.0 * px)
+    lit = (-0.5 * nx - 0.5 * ny + 0.707) / np.sqrt(nx * nx + ny * ny + 1.0)
+    return np.clip(lit / 0.707, 0.0, 1.0)
+
+
+def _rgbd_edges(z: np.ndarray, valid: np.ndarray, *, cv2_mod: Any = None) -> np.ndarray:
+    cv = cv2_mod or cv2
+    lap = np.abs(cv.Laplacian(z, cv.CV_32F, ksize=3))
+    eroded = cv.erode(valid.astype(np.uint8), None).astype(bool)
+    edge = (lap > np.maximum(_RGBD_EDGE_MM, _RGBD_EDGE_REL * z)) & eroded
+    n, labels, stats, _ = cv.connectedComponentsWithStats(edge.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, dtype=bool)
+    if n > 1:
+        keep[1:] = stats[1:, cv.CC_STAT_AREA] >= _RGBD_EDGE_MIN_PX
+    return keep[labels]
+
+
+def _rgbd_colorize(t: np.ndarray, *, cv2_mod: Any = None) -> np.ndarray:
+    cv = cv2_mod or cv2
+    return cv.applyColorMap((np.clip(t, 0.0, 1.0) * 255.0).astype(np.uint8), cv.COLORMAP_TURBO)
+
+
+def rgbd_fit_table_plane(
+    mm: np.ndarray,
+    K: Optional[np.ndarray],
+    *,
+    far_mm: float = 500.0,
+    roi: Optional[tuple[int, int]] = None,
+    rng: Optional[np.random.Generator] = None,
+    ray_cache: Optional[dict[Any, Any]] = None,
+) -> Optional[tuple[np.ndarray, float]]:
+    """RANSAC dominant plane (table) matching backup rs_cam_view._fit_plane."""
+    rays = rgbd_rays(mm.shape[:2], K, ray_cache)
+    if rays is None:
+        return None
+    sel = (mm > 0) & np.isfinite(mm) & (mm < float(far_mm))
+    if roi is not None:
+        h, w = mm.shape[:2]
+        u, v = max(0, min(w - 1, int(roi[0]))), max(0, min(h - 1, int(roi[1])))
+        win = np.zeros_like(sel)
+        win[
+            max(0, v - _RGBD_TABLE_PICK_HALF):min(h, v + _RGBD_TABLE_PICK_HALF + 1),
+            max(0, u - _RGBD_TABLE_PICK_HALF):min(w, u + _RGBD_TABLE_PICK_HALF + 1),
+        ] = True
+        sel &= win
+    vs, us = np.nonzero(sel)
+    if us.size < 800:
+        return None
+    gen = rng if rng is not None else np.random.default_rng(0)
+    pick = gen.choice(us.size, size=min(2500, us.size), replace=False)
+    rx, ry, _ = rays
+    z = mm[vs[pick], us[pick]]
+    pts = np.stack((rx[vs[pick], us[pick]] * z, ry[vs[pick], us[pick]] * z, z), axis=1)
+    best, best_count = None, 0
+    for _ in range(90):
+        a, b, c = pts[gen.choice(len(pts), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        norm = float(np.linalg.norm(n))
+        if norm < 1e-6:
+            continue
+        n /= norm
+        inliers = np.abs(pts @ n - float(n @ a)) < _RGBD_TABLE_TOL_MM
+        cnt = int(inliers.sum())
+        if cnt > best_count:
+            best, best_count = inliers, cnt
+    if best is None or best_count < 0.25 * len(pts):
+        return None
+    inl = pts[best]
+    centre = inl.mean(axis=0)
+    n = np.linalg.svd(inl - centre, full_matrices=False)[2][-1]
+    d = -float(n @ centre)
+    return (n, d) if d > 0.0 else (-n, -d)
+
+
+def tile_preview_panel(
+    frame: np.ndarray,
+    title: str,
+    width: int,
+    height: int,
+    *,
+    cv2_mod: Any = None,
+) -> tuple[np.ndarray, tuple[int, int, int, int, int, int]]:
+    """Letterbox ``frame`` below a 36px dark header (from backup rs_three_view.tile)."""
+    cv = cv2_mod or cv2
+    pw, ph = max(64, int(width)), max(48, int(height))
+    panel = np.full((ph + 36, pw, 3), 24, dtype=np.uint8)
+    h, w = frame.shape[:2]
+    scale = min(pw / max(1, w), ph / max(1, h))
+    rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
+    x, y = (pw - rw) // 2, 36 + (ph - rh) // 2
+    interp = cv.INTER_AREA if scale < 1.0 else cv.INTER_LINEAR
+    panel[y:y + rh, x:x + rw] = cv.resize(frame, (rw, rh), interpolation=interp)
+    cv.putText(panel, str(title), (10, 24), cv.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1, cv.LINE_AA)
+    return panel, (x, y, rw, rh, w, h)
+
+
+def _scale_K_for_shape(K: Optional[np.ndarray], src_hw: tuple[int, int], dst_hw: tuple[int, int]) -> Optional[np.ndarray]:
+    if K is None:
+        return None
+    k_arr = np.asarray(K, dtype=np.float64).copy()
+    if k_arr.shape != (3, 3):
+        return None
+    sh, sw = src_hw
+    dh, dw = dst_hw
+    if sw <= 0 or sh <= 0 or (sw == dw and sh == dh):
+        return k_arr
+    sx, sy = float(dw) / float(sw), float(dh) / float(sh)
+    k_arr[0, 0] *= sx
+    k_arr[0, 2] *= sx
+    k_arr[1, 1] *= sy
+    k_arr[1, 2] *= sy
+    return k_arr
+
+
+def _draw_rgbd_crosshair(img: np.ndarray, u: int, v: int, text: str, *, cv2_mod: Any = None) -> None:
+    cv = cv2_mod or cv2
+    cv.drawMarker(img, (u, v), (255, 255, 255), cv.MARKER_CROSS, 22, 3)
+    cv.drawMarker(img, (u, v), (0, 0, 255), cv.MARKER_CROSS, 22, 1)
+    org = (min(u + 10, max(10, img.shape[1] - 240)), max(v - 10, 26))
+    cv.putText(img, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv.LINE_AA)
+    cv.putText(img, text, org, cv.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 1, cv.LINE_AA)
+
+
+def _draw_rgbd_legend(img: np.ndarray, mode: str, near_mm: float, far_mm: float, plane_ok: bool, *, cv2_mod: Any = None) -> None:
+    cv = cv2_mod or cv2
+    h, w = img.shape[:2]
+    bw = min(200, max(60, w - 24))
+    bh = 10
+    x0, y0 = 10, max(8, h - 28)
+    bar = _rgbd_colorize(np.linspace(0.0, 1.0, bw)[None, :].repeat(bh, axis=0), cv2_mod=cv)
+    img[y0:y0 + bh, x0:x0 + bw] = bar
+    if mode == "height":
+        lo, hi = ("table" if plane_ok else "no plane"), f"+{_RGBD_HEIGHT_TOP_MM:.0f}mm"
+    else:
+        lo, hi = f"{far_mm:.0f}mm", f"{near_mm:.0f}mm"
+    for text, x in ((lo, x0), (hi, max(x0 + 48, x0 + bw - 54))):
+        cv.putText(img, text, (x, min(h - 4, y0 + bh + 14)), cv.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 2, cv.LINE_AA)
+        cv.putText(img, text, (x, min(h - 4, y0 + bh + 14)), cv.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv.LINE_AA)
+
+
+def render_rgbd_split_panel(
+    color_bgr: np.ndarray,
+    depth_mm: Optional[np.ndarray],
+    *,
+    K: Optional[np.ndarray] = None,
+    near_mm: float = 100.0,
+    far_mm: float = 500.0,
+    mode: str = "depth",
+    plane: Optional[tuple[np.ndarray, float]] = None,
+    show_edges: bool = True,
+    blend: bool = False,
+    probe_uv: Optional[tuple[int, int]] = None,
+    panel_width: int = 560,
+    title_left: str = "Gemini 305 RGB",
+    title_right: Optional[str] = None,
+    global_bgr: Optional[np.ndarray] = None,
+    title_global: str = "Global Cam",
+    hud_text: str = "",
+    footer_text: str = "",
+    ray_cache: Optional[dict[Any, Any]] = None,
+    cv2_mod: Any = None,
+) -> tuple[np.ndarray, list[tuple[int, int, int, int, int, int]], dict[str, Any]]:
+    """Compose Opus-style side-by-side RGB + aligned Depth/RGB-D view (+ optional Global cam + HUD)."""
+    cv = cv2_mod or cv2
+    rgb_full = np.asarray(color_bgr)
+    h, w = rgb_full.shape[:2]
+    pw = max(200, int(panel_width))
+    ph = max(120, round(pw * h / max(1, w)))
+
+    if probe_uv is None:
+        u_full, v_full = w // 2, h // 2
+    else:
+        u_full = max(0, min(w - 1, int(probe_uv[0])))
+        v_full = max(0, min(h - 1, int(probe_uv[1])))
+
+    rgb_small = cv.resize(rgb_full, (pw, ph), interpolation=cv.INTER_AREA if pw < w else cv.INTER_LINEAR)
+    u_s = max(0, min(pw - 1, round(u_full * pw / max(1, w))))
+    v_s = max(0, min(ph - 1, round(v_full * ph / max(1, h))))
+
+    probe_z_mm = None
+    probe_xyz_mm = None
+    height_val_mm = None
+    if depth_mm is not None and np.asarray(depth_mm).size > 0:
+        mm_full = np.asarray(depth_mm, dtype=np.float32)
+        if mm_full.shape[:2] != (h, w):
+            mm_full = cv.resize(mm_full, (w, h), interpolation=cv.INTER_NEAREST)
+        probe_z_mm, probe_xyz_mm = rgbd_probe_pixel(mm_full, u_full, v_full, K, ray_cache=ray_cache)
+        mm_s = cv.resize(mm_full, (pw, ph), interpolation=cv.INTER_NEAREST)
+        k_s = _scale_K_for_shape(K, (h, w), (ph, pw))
+        z_s, valid_s = _rgbd_smooth(mm_s, cv2_mod=cv)
+        rays_s = rgbd_rays((ph, pw), k_s, ray_cache)
+        fx_s = rays_s[2] if rays_s is not None else 400.0 * (float(pw) / max(1.0, float(w)))
+        shade = _rgbd_shade(_rgbd_smooth(mm_s, _RGBD_SHADE_BLUR, cv2_mod=cv)[0], fx_s, cv2_mod=cv)
+        grey = (40.0 + 110.0 * shade).astype(np.uint8)
+        far_mask = valid_s & (z_s > float(far_mm))
+        h_map = None
+        if mode == "height" and plane is not None and rays_s is not None:
+            rx, ry, _ = rays_s
+            n, d = plane
+            h_map = z_s * (float(n[0]) * rx + float(n[1]) * ry + float(n[2])) + float(d)
+            col = _rgbd_colorize(0.15 + 0.85 * h_map / _RGBD_HEIGHT_TOP_MM, cv2_mod=cv)
+            table_mask = h_map < 1.5 * _RGBD_TABLE_TOL_MM
+            col[table_mask] = np.repeat(grey[table_mask, None], 3, axis=1)
+            if valid_s[v_s, u_s]:
+                height_val_mm = float(h_map[v_s, u_s])
+        else:
+            span = max(1.0, float(far_mm) - float(near_mm))
+            col = _rgbd_colorize(1.0 - (z_s - float(near_mm)) / span, cv2_mod=cv)
+        col = (col.astype(np.float32) * ((1.0 - _RGBD_SHADE_WEIGHT) + _RGBD_SHADE_WEIGHT * shade)[..., None]).astype(np.uint8)
+        col[far_mask] = np.repeat((grey[far_mask] * 0.5).astype(np.uint8)[:, None], 3, axis=1)
+        if show_edges:
+            col[_rgbd_edges(z_s, valid_s, cv2_mod=cv) & ~far_mask] = (255, 255, 255)
+        col[~valid_s] = 0
+        vis_s = cv.addWeighted(rgb_small, 0.5, col, 0.5, 0.0) if blend else col
+        label = "no depth" if probe_z_mm is None else f"Z {probe_z_mm:.0f}mm"
+        if height_val_mm is not None:
+            label += f" H{height_val_mm:+.0f}"
+        _draw_rgbd_crosshair(rgb_small, u_s, v_s, label, cv2_mod=cv)
+        _draw_rgbd_crosshair(vis_s, u_s, v_s, label, cv2_mod=cv)
+        _draw_rgbd_legend(vis_s, mode, near_mm, far_mm, plane is not None, cv2_mod=cv)
+        right_title = title_right or f"Aligned {'Height' if mode == 'height' else 'Depth'} | {label}"
+    else:
+        vis_s = np.full_like(rgb_small, 20)
+        cv.putText(vis_s, "Waiting for aligned depth...", (20, ph // 2), cv.FONT_HERSHEY_SIMPLEX, 0.65, (180, 180, 180), 2, cv.LINE_AA)
+        right_title = title_right or "Aligned Depth (pending)"
+
+    p_left, rect_l = tile_preview_panel(rgb_small, title_left, pw, ph, cv2_mod=cv)
+    p_right, rect_r = tile_preview_panel(vis_s, right_title, pw, ph, cv2_mod=cv)
+    top_y_off = 32 if hud_text else 0
+    rects = [
+        (rect_l[0], rect_l[1] + top_y_off, rect_l[2], rect_l[3], w, h),
+        (rect_r[0] + pw, rect_r[1] + top_y_off, rect_r[2], rect_r[3], w, h),
+    ]
+    rows: list[np.ndarray] = []
+    if hud_text:
+        hdr = np.full((32, pw * 2, 3), 18, dtype=np.uint8)
+        txt = hud_text.encode("ascii", "replace").decode("ascii")
+        cv.putText(hdr, txt, (10, 22), cv.FONT_HERSHEY_SIMPLEX, 0.54, (120, 255, 160), 1, cv.LINE_AA)
+        rows.append(hdr)
+    rows.append(np.hstack((p_left, p_right)))
+    if global_bgr is not None and np.asarray(global_bgr).size > 0:
+        gb = np.asarray(global_bgr)
+        gh, gw = gb.shape[:2]
+        gph = max(120, min(ph, round((pw * 2) * gh / max(1, gw))))
+        p_glob, _ = tile_preview_panel(gb, title_global, pw * 2, gph, cv2_mod=cv)
+        rows.append(p_glob)
+    if footer_text:
+        ftr = np.full((28, pw * 2, 3), 24, dtype=np.uint8)
+        ftxt = footer_text.encode("ascii", "replace").decode("ascii")
+        cv.putText(ftr, ftxt, (10, 19), cv.FONT_HERSHEY_SIMPLEX, 0.43, (210, 210, 210), 1, cv.LINE_AA)
+        rows.append(ftr)
+    info = {
+        "probe_uv": (u_full, v_full),
+        "probe_z_mm": probe_z_mm,
+        "probe_xyz_mm": probe_xyz_mm,
+        "height_mm": height_val_mm,
+    }
+    return np.vstack(rows), rects, info
+
+
+class AsyncRgbdPreview:
+    """Single-slot non-blocking RGB + RGB-D OpenCV preview window for 50 Hz loops.
+
+    Renders ``render_rgbd_split_panel`` on one background thread (capacity-1 slot,
+    identical non-queuing pattern as ``_LiveInferWorker``) while executing all
+    OpenCV HighGUI calls exclusively on the owner thread.
+    """
+
+    _TELEOP_FORWARD_KEYS = {
+        32: " ",
+        13: "\n",
+        10: "\n",
+        ord("q"): "q",
+        ord("c"): "c",
+        ord("h"): "h",
+        ord("a"): "a",
+        ord("s"): "s",
+        ord("y"): "y",
+        ord("f"): "f",
+        ord("x"): "x",
+        ord("r"): "r",
+    }
+
+    def __init__(
+        self,
+        *,
+        window_name: str = "Gemini 305 Live | RGB + Aligned RGB-D",
+        panel_width: int = 560,
+        mode: str = "depth",
+        blend: bool = False,
+        near_mm: float = 100.0,
+        far_mm: float = 500.0,
+        max_fps: float = 25.0,
+        cv2_mod: Any = None,
+    ) -> None:
+        self._window_name = str(window_name)
+        self._panel_width = max(200, int(panel_width))
+        self._mode = "height" if str(mode) == "height" else "depth"
+        self._blend = bool(blend or str(mode) == "blend")
+        self._show_edges = True
+        self._near_mm = float(near_mm)
+        self._far_mm = float(far_mm)
+        self._min_interval_s = 1.0 / max(1.0, float(max_fps))
+        self._cv2 = cv2_mod or cv2
+
+        self._cv = threading.Condition()
+        self._pending: Optional[tuple[Any, ...]] = None
+        self._latest_disp: Optional[tuple[np.ndarray, list[tuple[int, int, int, int, int, int]], dict[str, Any]]] = None
+        self._latest_seq = 0
+        self._rendered_seq = 0
+        self._last_submit_t = -float("inf")
+        self._last_cam_seq = -1
+
+        self._plane: Optional[tuple[np.ndarray, float]] = None
+        self._plane_locked = False
+        self._plane_tick = 0
+        self._probe_uv: Optional[tuple[int, int]] = None
+        self._rects: list[tuple[int, int, int, int, int, int]] = []
+        self._ray_cache: dict[Any, Any] = {}
+        self._rng = np.random.default_rng(0)
+        self._last_mm_k: Optional[tuple[np.ndarray, Optional[np.ndarray]]] = None
+        self._fps_count = 0
+        self._fps_t0 = time.perf_counter()
+        self._fps_val = 0.0
+
+        self._opened = False
+        self._sized = False
+        self._closed = False
+        self._th: Optional[threading.Thread] = None
+
+    @property
+    def opened(self) -> bool:
+        return self._opened
+
+    def start(self) -> bool:
+        for k, v in (
+            ("QT_AUTO_SCREEN_SCALE_FACTOR", "0"),
+            ("QT_ENABLE_HIGHDPI_SCALING", "0"),
+            ("QT_SCALE_FACTOR", "1"),
+        ):
+            os.environ.setdefault(k, v)
+        try:
+            self._cv2.namedWindow(self._window_name, self._cv2.WINDOW_NORMAL | self._cv2.WINDOW_KEEPRATIO)
+            self._cv2.setMouseCallback(self._window_name, self._on_mouse)
+        except Exception as exc:
+            print(f"[teleop][WARN] 无法打开桌面预览窗口 ({exc})，保持无窗口运行", flush=True)
+            return False
+        self._opened = True
+        self._th = threading.Thread(target=self._run, name="teleop-rgbd-preview", daemon=True)
+        self._th.start()
+        return True
+
+    def _on_mouse(self, event: int, x: int, y: int, _flags: int, _param: Any) -> None:
+        if event == getattr(self._cv2, "EVENT_RBUTTONDOWN", 2):
+            with self._cv:
+                self._probe_uv = None
+                self._last_submit_t = -float("inf")
+            return
+        if event != getattr(self._cv2, "EVENT_LBUTTONDOWN", 1):
+            return
+        with self._cv:
+            rects = list(self._rects)
+        for ox, oy, rw, rh, iw, ih in rects:
+            if ox <= x < ox + rw and oy <= y < oy + rh:
+                u = max(0, min(iw - 1, int((x - ox) * iw / max(1, rw))))
+                v = max(0, min(ih - 1, int((y - oy) * ih / max(1, rh))))
+                with self._cv:
+                    self._probe_uv = (u, v)
+                    self._last_submit_t = -float("inf")
+                break
+
+    def submit(
+        self,
+        color_bgr: Optional[np.ndarray],
+        depth_mm: Optional[np.ndarray],
+        *,
+        K: Optional[np.ndarray] = None,
+        global_bgr: Optional[np.ndarray] = None,
+        hud_text: str = "",
+        cam_seq: int = 0,
+    ) -> None:
+        if not self._opened or self._closed or color_bgr is None:
+            return
+        now = time.monotonic()
+        with self._cv:
+            if (now - self._last_submit_t) < self._min_interval_s:
+                return
+            self._last_submit_t = now
+            self._last_cam_seq = int(cam_seq)
+            self._pending = (
+                color_bgr,
+                depth_mm,
+                K,
+                global_bgr,
+                str(hud_text),
+            )
+            self._cv.notify()
+
+    def _run(self) -> None:
+        while True:
+            item = None
+            with self._cv:
+                while not self._closed and self._pending is None:
+                    self._cv.wait(timeout=0.1)
+                if self._closed:
+                    return
+                item = self._pending
+                self._pending = None
+                mode = self._mode
+                blend = self._blend
+                edges = self._show_edges
+                probe_uv = self._probe_uv
+                plane_locked = self._plane_locked
+                plane = self._plane
+            color_bgr, depth_mm, K, global_bgr, hud_text = item
+            try:
+                self._fps_count += 1
+                now_p = time.perf_counter()
+                dt_p = now_p - self._fps_t0
+                if dt_p >= 1.0:
+                    self._fps_val = float(self._fps_count) / dt_p
+                    self._fps_count = 0
+                    self._fps_t0 = now_p
+                if mode == "height" and depth_mm is not None and K is not None and not plane_locked:
+                    self._plane_tick += 1
+                    if plane is None or (self._plane_tick % _RGBD_PLANE_EVERY == 0):
+                        fitted = rgbd_fit_table_plane(
+                            np.asarray(depth_mm, dtype=np.float32),
+                            K,
+                            far_mm=self._far_mm,
+                            rng=self._rng,
+                            ray_cache=self._ray_cache,
+                        )
+                        if fitted is not None:
+                            plane = fitted
+                            with self._cv:
+                                self._plane = fitted
+                footer = (
+                    "LClick:probe RClick:center | m:depth/height b:blend t:lock_table v:edges | "
+                    "Space:run/freeze C:prec Q/X:quit E:estop"
+                )
+                img, rects, info = render_rgbd_split_panel(
+                    color_bgr,
+                    depth_mm,
+                    K=K,
+                    near_mm=self._near_mm,
+                    far_mm=self._far_mm,
+                    mode=mode,
+                    plane=plane,
+                    show_edges=edges,
+                    blend=blend,
+                    probe_uv=probe_uv,
+                    panel_width=self._panel_width,
+                    title_left=f"Gemini 305 RGB | {self._fps_val:.1f} fps",
+                    global_bgr=global_bgr,
+                    hud_text=hud_text,
+                    footer_text=footer,
+                    ray_cache=self._ray_cache,
+                    cv2_mod=self._cv2,
+                )
+                with self._cv:
+                    self._last_mm_k = (depth_mm, K) if depth_mm is not None else None
+                    self._latest_disp = (img, rects, info)
+                    self._latest_seq += 1
+            except Exception:
+                pass
+
+    def pump_window(self) -> Optional[str]:
+        """Display latest rendered frame and poll HighGUI keys / window close on owner thread."""
+        if not self._opened or self._closed:
+            return None
+        to_show = None
+        with self._cv:
+            if self._latest_disp is not None and self._latest_seq > self._rendered_seq:
+                self._rendered_seq = self._latest_seq
+                to_show = self._latest_disp
+        if to_show is not None:
+            img, rects, _info = to_show
+            with self._cv:
+                self._rects = rects
+            try:
+                self._cv2.imshow(self._window_name, img)
+                if not self._sized:
+                    self._cv2.resizeWindow(self._window_name, int(img.shape[1]), int(img.shape[0]))
+                    self._sized = True
+            except Exception:
+                pass
+        try:
+            vis = self._cv2.getWindowProperty(self._window_name, self._cv2.WND_PROP_VISIBLE)
+            if self._sized and vis < 1:
+                return "__close__"
+        except Exception:
+            pass
+        try:
+            raw_k = int(self._cv2.waitKey(1))
+        except Exception:
+            return None
+        if raw_k == -1:
+            return None
+        code = raw_k & 0xFF
+        low = ord(chr(code).lower()) if 32 <= code < 127 else code
+        if low == ord("m"):
+            with self._cv:
+                self._mode = "height" if self._mode == "depth" else "depth"
+                self._plane = None
+                self._plane_locked = False
+                self._last_submit_t = -float("inf")
+            return None
+        if low == ord("b"):
+            with self._cv:
+                self._blend = not self._blend
+                self._last_submit_t = -float("inf")
+            return None
+        if low == ord("v"):
+            with self._cv:
+                self._show_edges = not self._show_edges
+                self._last_submit_t = -float("inf")
+            return None
+        if low == ord("t"):
+            with self._cv:
+                if self._plane_locked:
+                    self._plane_locked = False
+                    self._plane = None
+                else:
+                    mk = self._last_mm_k
+                    uv = self._probe_uv
+                    if mk is not None and mk[0] is not None and mk[1] is not None:
+                        fitted = rgbd_fit_table_plane(
+                            np.asarray(mk[0], dtype=np.float32),
+                            mk[1],
+                            far_mm=self._far_mm,
+                            roi=uv,
+                            rng=self._rng,
+                            ray_cache=self._ray_cache,
+                        )
+                        if fitted is not None:
+                            self._plane = fitted
+                            self._plane_locked = True
+                            self._mode = "height"
+                self._last_submit_t = -float("inf")
+            return None
+        return self._TELEOP_FORWARD_KEYS.get(low) or self._TELEOP_FORWARD_KEYS.get(code)
+
+    def stop_worker(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._pending = None
+            self._cv.notify_all()
+        th = self._th
+        self._th = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+
+    def close(self) -> None:
+        self.stop_worker()
+        if self._opened:
+            self._opened = False
+            try:
+                self._cv2.destroyWindow(self._window_name)
+                self._cv2.waitKey(1)
+            except Exception:
+                pass

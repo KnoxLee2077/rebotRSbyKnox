@@ -733,8 +733,9 @@ class RtLoopCore {
   bool teleop_configured() const {
     return teleop_core_ptr_.load(std::memory_order_acquire) != nullptr;
   }
-  void teleop_set_enabled(bool enabled) { teleop_enabled_.store(enabled, std::memory_order_release); }
+  void teleop_set_enabled(bool enabled);
   bool teleop_enabled() const { return teleop_enabled_.load(std::memory_order_acquire); }
+  bool teleop_owning() const;
   void teleop_push_leader_sample(const std::array<double, 7>& raw_deg,
                                  double t_mono, bool ok, int err_code);
   void teleop_push_joint_target(const Eigen::VectorXd& q_goal,
@@ -783,6 +784,7 @@ class RtLoopCore {
   std::unique_ptr<TeleopCore> teleop_core_owner_;
   std::atomic<TeleopCore*> teleop_core_ptr_{nullptr};
   std::atomic<bool> teleop_enabled_{false};
+  bool prev_teleop_owned_{false};
   TeleopSnapshotSlot teleop_snap_;
   RtSharedState shared_;
   RtStream stream_;

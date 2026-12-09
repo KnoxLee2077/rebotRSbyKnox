@@ -29,6 +29,7 @@ from utils.teleop_bridge import (  # noqa: E402
     LeaderArmReader,
     TeleopSafetyBridge,
     parse_teleop_config,
+    with_teleop_ready_pose,
 )
 from utils.teleop_collect_flow import (  # noqa: E402
     StartupGateError,
@@ -238,14 +239,17 @@ def run_live(
     from utils.global_cam_flow import init_global_cam_session
     from utils.hand_servo_core import parse_hand_servo_config, plan_hand_servo_quintic_chunk
     from utils.hand_servo_flow import LiveHandServoRunner, load_hand_eye, resolve_sim_cam_q
+    from utils.live_loop import close_live_ui_servers, start_scene_3d_server
+    from utils.live_ui import AsyncRgbdPreview, has_desktop_display
     from utils.safe_exit import _move_ready
+    from utils.scene_3d_ref import parse_scene_3d_config
     from utils.smolvla_hybrid_flow import (
         _cpp_ptp_cfg_from_runtime,
         _stream_wait_done,
         move_to_standard_handoff,
     )
     from utils.transforms import pose6d_to_mat4
-    from utils.camera_utils import hand_eye_compensation_matrix
+    from utils.camera_utils import compose_cam_to_base_transform, hand_eye_compensation_matrix
     from utils.base_frame_grasp import PALM_HOUSING_BACK_X_M, PALM_HOUSING_HALF_Z_M
 
     hw = dict(hw_factories or {})
@@ -256,6 +260,10 @@ def run_live(
     cam_raw = None
     camera = None
     global_cam = None
+    preview = None
+    scene_3d_worker = None
+    scene_3d_server = None
+    eff_s3d = None
     stdin_fd = None
     orig_term = None
     quit_requested = False
@@ -285,6 +293,15 @@ def run_live(
             _cppb.resolve_backend(cfg, "cpp", "rt")
             _cppb.resolve_backend(cfg, "cpp", "planner")
         tc = parse_teleop_config(cfg.get("teleop") or {})
+        cfg = with_teleop_ready_pose(cfg, tc)
+        if tc.ready_pose_j1_deg is not None:
+            _rrp = (cfg.get("robot") or {}).get("ready_pose") or {}
+            print(
+                f"[teleop] ready_pose (teleop-only): J1={float(tc.ready_pose_j1_deg):+.2f} deg "
+                f"(x={float(_rrp.get('x', 0.0)):.4f}, y={float(_rrp.get('y', 0.0)):.4f}, "
+                f"yaw={math.degrees(float(_rrp.get('yaw', 0.0))):.2f} deg)",
+                flush=True,
+            )
         mp = Path(tc.map_path)
         if not mp.is_absolute():
             mp = DEVARM / mp
@@ -302,6 +319,26 @@ def run_live(
         T_he = hw.get("load_hand_eye", load_hand_eye)()
         if args.global_cam:
             global_cam = hw.get("init_global_cam_session", init_global_cam_session)(cfg, args, camera, DEVARM)
+        s3d_cfg = parse_scene_3d_config(cfg)
+        if bool(getattr(args, "scene_3d", False)) or s3d_cfg.enabled:
+            if bool(getattr(args, "scene_3d_live_map", False)):
+                cfg.setdefault("scene_3d", {}).setdefault("persistent_map", {})["enabled"] = True
+                s3d_cfg = parse_scene_3d_config(cfg)
+            if bool(getattr(args, "scene_3d_cpp", False)):
+                cfg.setdefault("scene_3d", {})["cpp_backend"] = True
+                s3d_cfg = parse_scene_3d_config(cfg)
+            start_s3d_fn = hw.get("start_scene_3d_server", start_scene_3d_server)
+            ok_s3d, scene_3d_worker, scene_3d_server, _nbv, eff_s3d = start_s3d_fn(
+                argparse.Namespace(
+                    scene_3d=bool(getattr(args, "scene_3d", False) or s3d_cfg.enabled),
+                    scene_3d_port=getattr(args, "scene_3d_port", None),
+                    scene_3d_log=False,
+                    dry_run=False,
+                ),
+                cfg, s3d_cfg, camera, T_he, None,
+            )
+            if not ok_s3d:
+                raise StartupGateError("--scene-3d server startup failed before power-on")
         runner_cls = hw.get("LiveHandServoRunner", LiveHandServoRunner)
         runtime = runner_cls(
             cfg, hcfg, T_he, camera=camera, detector=_NullDetector(),
@@ -399,6 +436,39 @@ def run_live(
                 fingertip_beyond_tcp_m=tip_beyond, finger_half_thickness_m=fht_m, max_joint_vel=runtime._max_jvel,
             )
 
+        dcfg = parse_dataset_log_config(
+            cfg.get("dataset_log"), cli_enabled=True, cli_stream=True, cli_stream_fps=tc.record_fps,
+        )
+        recorder = hw.get("DatasetRecorder", DatasetRecorder)(dcfg, project_root=DEVARM, runtime_config=cfg)
+        if not recorder.enabled:
+            raise StartupGateError(f"dataset recorder disabled: {recorder.disabled_reason}")
+
+        # Open and verify the leader arm serial port BEFORE powering on follower
+        # motors (runtime.connect_and_ready), so serial glitches fail cold on rest.
+        eff_leader_port = str(tc.leader_port)
+        leader_cls = hw.get("LeaderArmReader", LeaderArmReader)
+        if (
+            leader_cls is LeaderArmReader
+            and not getattr(args, "leader_port", None)
+            and eff_leader_port == "/dev/ttyUSB0"
+            and not Path(eff_leader_port).exists()
+        ):
+            by_id = Path("/dev/serial/by-id")
+            cands = sorted(by_id.glob("usb-1a86_USB_Serial*")) if by_id.is_dir() else []
+            if len(cands) == 1:
+                eff_leader_port = str(cands[0])
+                print(
+                    f"[teleop][WARN] {tc.leader_port} 不存在，自动改用持久化串口 {eff_leader_port}",
+                    flush=True,
+                )
+        leader = leader_cls(
+            eff_leader_port,
+            tc.leader_baudrate,
+            joint_map.leader_ids(),
+            damping_power_mw=tc.leader_damping_power_mw,
+        )
+        leader.connect()
+
         # GraspDriver (_trace, _rt_core) is constructed inside connect_and_ready().
         runtime.connect_and_ready()
         if getattr(runtime.grasp_driver, "_trace", None) is None:
@@ -418,12 +488,6 @@ def run_live(
         if q0 is None:
             raise StartupGateError("follower feedback unavailable before arming")
         bridge.arm(q0)
-        dcfg = parse_dataset_log_config(
-            cfg.get("dataset_log"), cli_enabled=True, cli_stream=True, cli_stream_fps=tc.record_fps,
-        )
-        recorder = hw.get("DatasetRecorder", DatasetRecorder)(dcfg, project_root=DEVARM, runtime_config=cfg)
-        if not recorder.enabled:
-            raise StartupGateError(f"dataset recorder disabled: {recorder.disabled_reason}")
         stream = getattr(runtime.controller, "_smooth_stream", None)
         if stream is None:
             raise StartupGateError("RtStreamFacade missing")
@@ -431,14 +495,6 @@ def run_live(
             bridge=bridge, recorder=recorder, stream=stream,
             grasp_driver=runtime.grasp_driver, ik=runtime.ik, teleop_cfg=tc,
         )
-        leader_cls = hw.get("LeaderArmReader", LeaderArmReader)
-        leader = leader_cls(
-            tc.leader_port,
-            tc.leader_baudrate,
-            joint_map.leader_ids(),
-            damping_power_mw=tc.leader_damping_power_mw,
-        )
-        leader.connect()
         if (
             any(p > 0 for p in tc.leader_damping_power_mw)
             or tc.leader_one_euro_min_cutoff > 0.0
@@ -459,6 +515,11 @@ def run_live(
                 f"gripper_max_rad={tc.gripper_open_max_rad if tc.gripper_open_max_rad is not None else 'map'}",
                 flush=True,
             )
+        print(
+            f"[teleop] floor_guard: table_z={tc.table_z_m * 1000.0:.1f}mm "
+            f"floor_margin={tc.floor_extra_margin_m * 1000.0:.1f}mm wall_slide={bool(tc.wall_slide_mode)}",
+            flush=True,
+        )
 
         def _on_wrist_tap(color_bgr, depth_mm, meta, t_arrival):
             if not sess.recording:
@@ -510,9 +571,22 @@ def run_live(
 
         plan_episodes = []
         plan_idx = 0
+        plan_top_task_text = ""
         if args.plan:
             plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
             plan_episodes = list(plan.get("episodes") or [])
+            plan_top_task_text = str(plan.get("task_text") or "").strip()
+        cli_task_text = str(getattr(args, "task_text", None) or "").strip()
+
+        def _resolve_task_text(meta: dict) -> str:
+            if cli_task_text:
+                return cli_task_text
+            meta_txt = str((meta or {}).get("task_text") or "").strip()
+            if meta_txt:
+                return meta_txt
+            if plan_top_task_text:
+                return plan_top_task_text
+            return "grasp the wooden block"
         if sys.stdin.isatty() and "read_key" not in hw:
             stdin_fd = sys.stdin.fileno()
             orig_term = termios.tcgetattr(stdin_fd)
@@ -616,10 +690,37 @@ def run_live(
             "Q = 保存并安全回位关机。（进阶键：C精调减速挡0.4x / Y保存下一条 / X丢弃 / H交接位 / A自动对齐 / S录帧 / R回位）",
             flush=True,
         )
+        is_test_stub = ("read_key" in hw) or (max_loops is not None)
+        no_preview = bool(getattr(args, "no_preview", False))
+        want_preview = (not no_preview) and (bool(hw.get("open_preview", False)) or not is_test_stub)
+        if want_preview:
+            if hw.get("cv2_mod") is None and not has_desktop_display():
+                print(
+                    "[teleop][WARN] 未检测到桌面 DISPLAY/WAYLAND，跳过 OpenCV RGB+RGBD 窗口（可加 --scene-3d 开启网页 3D 查看器）",
+                    flush=True,
+                )
+            else:
+                preview = AsyncRgbdPreview(
+                    panel_width=int(getattr(args, "preview_width", 560) or 560),
+                    mode=str(getattr(args, "preview_mode", "depth") or "depth"),
+                    cv2_mod=hw.get("cv2_mod"),
+                )
+                if preview.start():
+                    print(
+                        "[teleop] Gemini 305 实时窗口已打开 (RGB | Depth->RGB)："
+                        "左键点测三维坐标 / 右键回中 | m=深度/高度 b=RGB叠加 t=锁桌面 v=边缘 | Space=跟手/冻结 Q=退出",
+                        flush=True,
+                    )
+                else:
+                    preview = None
+
         last_announced_state: str | None = bridge.state
         last_announced_key: tuple | None = None
         last_warn_t = 0.0
         last_hud_t = 0.0
+        last_tip_z_mm: float | None = None
+        last_j4_margin_deg: float | None = None
+        last_s3d_t = -float("inf")
         auto_record_on_active = False
 
         def _announce_state(out_obj, *, leader_err: str = "") -> None:
@@ -663,7 +764,12 @@ def run_live(
                 )
                 last_warn_t = now_m
             elif st == "ESTOP_HOLD":
-                print("[teleop][ESTOP] 急停保持中——请确认安全后按 Q 走安全退出", flush=True)
+                es_obj = runtime.estop
+                rec_m = str((getattr(es_obj, "cfg", {}) or {}).get("recovery_mode", "")).lower() if es_obj is not None else ""
+                if rec_m == "hold_only":
+                    print("[teleop][ESTOP] 急停保持中（hold_only）——确认机械臂与电机安全后按 A 原地解除急停回到 ALIGNING，或按 Q 安全退出", flush=True)
+                else:
+                    print("[teleop][ESTOP] 急停保持中——请确认安全后按 Q 走安全退出", flush=True)
                 last_warn_t = now_m
             last_announced_state = st
             last_announced_key = key
@@ -713,16 +819,20 @@ def run_live(
                             f"note={meta.get('operator_note', '')}",
                             flush=True,
                         )
+                    task_text = _resolve_task_text(meta)
                     sess.start_episode(
                         placement_slot=str(meta.get("placement_slot", "")),
                         split_tag=str(meta.get("split_tag", "train")),
-                        task_text=str(meta.get("task_text", "grasp the wooden block")),
+                        task_text=task_text,
                         is_recovery_demo=bool(meta.get("is_recovery_demo", False)),
                     )
                 if not sess.recording:
                     sess.begin_recording()
+                    cur_meta = plan_episodes[plan_idx] if plan_idx < len(plan_episodes) else {}
                     print(
-                        f"[teleop][ACTIVE] 已进入跟手控制（正在录制 {sess.episode_id}）——再按 Space 冻结，Q 保存并安全退出",
+                        f"[teleop][ACTIVE] 已进入跟手控制（正在录制 {sess.episode_id}，"
+                        f"scope={tc.episode_scope} task={_resolve_task_text(cur_meta)!r}）"
+                        "——再按 Space 冻结，Q 保存并安全退出",
                         flush=True,
                     )
 
@@ -730,35 +840,86 @@ def run_live(
 
             if (
                 out_loop is not None
-                and max_loops is None
-                and t0 - last_hud_t >= 1.0
-                and bridge.state == "ACTIVE"
                 and q_follower is not None
+                and (t0 - last_hud_t >= 1.0 or last_tip_z_mm is None)
             ):
-                last_hud_t = t0
                 try:
                     T_now = runtime.ik.fk_tcp(q_follower)
-                    tip_z_mm = (float(T_now[2, 3]) + float(T_now[2, 0]) * tip_beyond) * 1000.0
-                    j4_lim_deg = min(
+                    last_tip_z_mm = (float(T_now[2, 3]) + float(T_now[2, 0]) * tip_beyond) * 1000.0
+                    last_j4_margin_deg = min(
                         math.degrees(float(q_follower[3] - runtime.ik.lo[3])),
                         math.degrees(float(runtime.ik.hi[3] - q_follower[3])),
                     )
+                except Exception:
+                    pass
+                if max_loops is None and t0 - last_hud_t >= 1.0 and bridge.state == "ACTIVE" and last_tip_z_mm is not None and last_j4_margin_deg is not None:
+                    last_hud_t = t0
                     wall_s = "+".join(out_loop.violations) if out_loop.violations else "ok"
                     rec_s = f"REC({sess.recorded_frames})" if sess.recording else "LIVE"
                     prec_s = f" [PREC {tc.precision_scale:.2f}x]" if getattr(bridge, "precision_mode", False) else ""
                     print(
                         f"[teleop][HUD] {rec_s}{prec_s} err={out_loop.align_err_deg:4.1f}deg "
-                        f"tip_z={tip_z_mm:5.1f}mm J4_margin={j4_lim_deg:4.1f}deg wall={wall_s}",
+                        f"tip_z={last_tip_z_mm:5.1f}mm J4_margin={last_j4_margin_deg:4.1f}deg wall={wall_s}",
                         flush=True,
                     )
-                except Exception:
-                    pass
+
+            p_color = p_depth = None
+            p_seq = 0
+            K_cam = None
+            if (preview is not None or scene_3d_worker is not None) and callable(getattr(camera, "peek_latest", None)):
+                p_color, p_depth, _p_meta, p_seq = camera.peek_latest()
+                if p_color is not None:
+                    try:
+                        k_raw = getattr(camera, "K", None)
+                        if k_raw is not None:
+                            K_cam = np.asarray(k_raw, dtype=np.float64)
+                    except Exception:
+                        K_cam = None
+
+            preview_key = None
+            if preview is not None:
+                st_str = str(out_loop.state if out_loop is not None else bridge.state)
+                rec_tag = f"REC({sess.recorded_frames})" if sess.recording else st_str
+                err_val = float(out_loop.align_err_deg) if out_loop is not None else 0.0
+                prec_tag = f" PREC({tc.precision_scale:.2f}x)" if getattr(bridge, "precision_mode", False) else ""
+                tip_tag = f" tip_z={last_tip_z_mm:.0f}mm" if last_tip_z_mm is not None else ""
+                hud_line = f"{rec_tag}{prec_tag} | scale={tc.vel_scale:.2f} err={err_val:.1f}deg{tip_tag}"
+                g_prev = read_global_cam_bgr(global_cam) if global_cam is not None else None
+                preview.submit(
+                    p_color, p_depth, K=K_cam, global_bgr=g_prev, hud_text=hud_line, cam_seq=p_seq,
+                )
+                preview_key = preview.pump_window()
+                if preview_key == "__close__":
+                    sess.cancel_auto_align(cut_stream=True)
+                    quit_requested = True
+                    preview_key = None
+                    print("[teleop] 预览窗口已关闭 -> 正在保存并安全退出", flush=True)
+
+            if (
+                scene_3d_worker is not None
+                and p_color is not None
+                and p_depth is not None
+                and K_cam is not None
+                and (t0 - last_s3d_t) >= (1.0 / max(1.0, float(getattr(eff_s3d, "target_hz", 8.0))))
+            ):
+                last_s3d_t = t0
+                s3d_Tcb = None
+                if T_he is not None and q_follower is not None:
+                    try:
+                        s3d_Tcb = compose_cam_to_base_transform(runtime.ik.fk_tcp(q_follower), T_he, cfg)
+                    except Exception:
+                        s3d_Tcb = None
+                scene_3d_worker.submit(
+                    p_color, p_depth, K_cam, s3d_Tcb, q_follower, T_hand_eye=T_he,
+                )
 
             try:
                 ch = None
                 if "read_key" in hw:
                     ch = hw["read_key"](loop_count)
-                elif select.select([sys.stdin], [], [], 0.0)[0]:
+                if ch is None and preview_key is not None:
+                    ch = preview_key
+                elif ch is None and "read_key" not in hw and select.select([sys.stdin], [], [], 0.0)[0]:
                     ch = sys.stdin.read(1)
                 if ch is not None:
                     ch = str(ch).lower()
@@ -814,6 +975,50 @@ def run_live(
                             bridge.arm(q_after)
                             last_announced_state = bridge.state
                             last_announced_key = None
+                    elif ch == "a" and (
+                        bridge.state == "ESTOP_HOLD"
+                        or (runtime.estop is not None and getattr(runtime.estop, "latched", False))
+                    ):
+                        es_obj = runtime.estop
+                        rec_m = str((getattr(es_obj, "cfg", {}) or {}).get("recovery_mode", "retrace")).lower() if es_obj is not None else ""
+                        if es_obj is None or not getattr(es_obj, "latched", False):
+                            bridge.clear_estop()
+                            if q_follower is not None:
+                                bridge.arm(q_follower)
+                            last_announced_state = bridge.state
+                            last_announced_key = None
+                            print("[teleop][ESTOP] 已解除急停状态 -> ALIGNING", flush=True)
+                        elif rec_m != "hold_only":
+                            print(f"[teleop][ESTOP] 当前模式 {rec_m} 不支持原地解除，请按 Q 走安全退出", flush=True)
+                        elif not getattr(es_obj, "finished", False):
+                            print("[teleop][ESTOP] 急停柔刹尚未完成，请稍候再试", flush=True)
+                        elif q_follower is None or not sample.ok or sample.positions_deg is None:
+                            print("[teleop][ESTOP] 反馈不完整，拒绝原地解除急停", flush=True)
+                        else:
+                            from utils.safe_exit import _arm_snaps
+                            snaps, jnames = _arm_snaps(runtime.grasp_driver)
+                            fault_msgs = []
+                            if snaps is not None and jnames is not None:
+                                for st_m, nm in zip(snaps, jnames):
+                                    if st_m is None:
+                                        fault_msgs.append(f"{nm}:无反馈")
+                                    elif int(getattr(st_m, "status_code", 0)) != 0:
+                                        fault_msgs.append(f"{nm}:0x{int(getattr(st_m, 'status_code', 0)):X}")
+                            if fault_msgs:
+                                print(f"[teleop][ESTOP] 电机故障（{', '.join(fault_msgs)}），拒绝解除急停——请先排障或按 Q 退出", flush=True)
+                            else:
+                                es_obj.release(runtime.controller)
+                                try:
+                                    runtime.controller._q_target[:6] = q_follower
+                                    if getattr(runtime.controller, "_qd_target", None) is not None:
+                                        runtime.controller._qd_target[:6] = 0.0
+                                except Exception:
+                                    pass
+                                bridge.clear_estop()
+                                bridge.arm(q_follower)
+                                last_announced_state = bridge.state
+                                last_announced_key = None
+                                print("[teleop][ESTOP] 已确认安全并原地解除急停 -> ALIGNING（可按 Space/A 自动对齐继续采集）", flush=True)
                     elif ch == "a":
                         if sess.auto_align_active:
                             sess.cancel_auto_align(cut_stream=True)
@@ -842,15 +1047,20 @@ def run_live(
                                 f"note={meta.get('operator_note', '')}",
                                 flush=True,
                             )
+                        task_text = _resolve_task_text(meta)
                         sess.start_episode(
                             placement_slot=str(meta.get("placement_slot", "")),
                             split_tag=str(meta.get("split_tag", "train")),
-                            task_text=str(meta.get("task_text", "grasp the wooden block")),
+                            task_text=task_text,
                             is_recovery_demo=bool(meta.get("is_recovery_demo", False)),
                         )
                         if bridge.state == "ACTIVE":
                             sess.begin_recording()
-                            print(f"[teleop] recording {sess.episode_id}", flush=True)
+                            print(
+                                f"[teleop] recording {sess.episode_id} "
+                                f"(scope={tc.episode_scope} task={task_text!r})",
+                                flush=True,
+                            )
                         else:
                             print("[teleop] episode created in ALIGNING; recording starts only after ACTIVE + S", flush=True)
                     elif ch == "s" and sess.episode_id is not None and not sess.recording and bridge.state == "ACTIVE":
@@ -874,6 +1084,11 @@ def run_live(
                             last_announced_state = bridge.state
                             last_announced_key = None
                             print("[teleop] C++ lifted held object to ready (no mid-air release); confirm clear before next episode", flush=True)
+                        elif tc.episode_scope == "full_pick_place":
+                            print(
+                                "[teleop] episode marked ok (已保存并停录；可先放松主臂，按 R 回 ready 或直接再按 Space/S 开录下一条，按 Q 安全退出)",
+                                flush=True,
+                            )
                     elif ch == "f" and sess.episode_id is not None:
                         sess.cancel_auto_align(cut_stream=False)
                         sess.finish_episode(ok=False, failure_code="operator_failed")
@@ -912,11 +1127,17 @@ def run_live(
             else:
                 sess.discard_episode()
                 print("[teleop] 当前样本未录帧，已自动丢弃空目录", flush=True)
-        if runtime is not None and not (runtime.estop is not None and getattr(runtime.estop, "latched", False)):
+        if bridge is not None:
             try:
-                _joint_space_return_to_ready(vel_scale_ret=0.45)
-            except Exception as exc:
-                print(f"[teleop][WARN] joint-space return to ready skipped: {exc}", file=sys.stderr, flush=True)
+                bridge.disarm()
+            except Exception:
+                pass
+            if callable(getattr(bridge, "close", None)):
+                try:
+                    bridge.close()
+                except Exception:
+                    pass
+            bridge = None
         return 0
     except Exception as exc:
         print(f"[teleop][FATAL] live startup/runtime failed: {exc}", file=sys.stderr)
@@ -932,11 +1153,16 @@ def run_live(
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_term)
             except Exception:
                 pass
-        if bridge is not None and callable(getattr(bridge, "close", None)):
+        if bridge is not None:
             try:
-                bridge.close()
+                bridge.disarm()
             except Exception:
                 pass
+            if callable(getattr(bridge, "close", None)):
+                try:
+                    bridge.close()
+                except Exception:
+                    pass
         if leader is not None:
             leader.close()
         if recorder is not None:
@@ -949,18 +1175,42 @@ def run_live(
                 global_cam.close()
             except Exception:
                 pass
+        if preview is not None:
+            try:
+                preview.stop_worker()
+            except Exception:
+                pass
+        if scene_3d_server is not None or scene_3d_worker is not None:
+            try:
+                close_live_ui_servers(scene_3d_server, scene_3d_worker, None, None)
+            except Exception:
+                pass
         if runtime is not None:
             try:
                 if quit_requested and hasattr(signal, "SIGINT"):
                     signal.signal(signal.SIGINT, signal.SIG_IGN)
                 if getattr(runtime, "grasp_driver", None) is not None and runtime.grasp_driver.is_teleop_holding():
                     print("[teleop][Exit] 夹爪处于阻抗持物状态——携物经 safe_exit 落座支撑位后才允许松爪", file=sys.stderr, flush=True)
-                runtime.close()
+                import inspect  # noqa: PLC0415
+                try:
+                    sig_c = inspect.signature(runtime.close)
+                    supports_dtr = "direct_to_rest" in sig_c.parameters
+                except Exception:
+                    supports_dtr = False
+                if supports_dtr:
+                    runtime.close(direct_to_rest=True)
+                else:
+                    runtime.close()
             except Exception as exc:
                 print(f"[teleop][WARN] runtime.close failed: {exc}", file=sys.stderr)
         elif camera is not None and hasattr(camera, "close"):
             try:
                 camera.close()
+            except Exception:
+                pass
+        if preview is not None:
+            try:
+                preview.close()
             except Exception:
                 pass
         for sig, prev in prev_handlers.items():
@@ -1031,6 +1281,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="One-Euro denoiser speed slope beta [0, 20]",
     )
     p.add_argument("--plan", default=None)
+    p.add_argument("--task-text", default=None, help="override episode task_text written to manifest.json")
+    p.add_argument("--map", default=None, help="override teleop map_path JSON")
     p.add_argument("--vel-scale", type=float, default=None)
     p.add_argument("--episode-scope", choices=("handoff_grasp", "full_pick_place"), default=None)
     p.add_argument("--gripper-mode", choices=("impedance", "binary_grasp"), default=None)
@@ -1046,8 +1298,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="hard upper cap on follower gripper open angle in rad [0.5, 5.3] (e.g. 4.75)",
     )
+    p.add_argument(
+        "--table-z-m",
+        type=float,
+        default=None,
+        help="override tabletop Z height in base frame in meters [-0.20, 0.20] (e.g. -0.002)",
+    )
+    p.add_argument(
+        "--floor-margin-mm",
+        type=float,
+        default=None,
+        help="override extra clearance above table floor in mm [0.0, 150.0] (e.g. 0.0)",
+    )
+    p.add_argument(
+        "--ready-j1-deg",
+        type=float,
+        default=None,
+        help="override teleop-only ready pose J1 azimuth in degrees [-165, 165] (e.g. 86.3; robot.ready_pose unchanged)",
+    )
     p.add_argument("--handoff-mode", choices=("auto", "ready"), default="auto", help="H/R key target pose in handoff_grasp")
     p.add_argument("--global-cam", action="store_true")
+    p.add_argument("--no-preview", action="store_true", help="disable live Gemini 305 RGB + RGB-D desktop preview window")
+    p.add_argument("--preview-mode", choices=("depth", "height", "blend"), default="depth", help="initial RGB-D right panel mode")
+    p.add_argument("--preview-width", type=int, default=560, help="per-panel preview width in pixels (>= 200)")
+    p.add_argument("--scene-3d", action="store_true", help="also launch main.py local WebGL2 3D scene viewer")
+    p.add_argument("--scene-3d-cpp", action="store_true", help="enable C++ spatial_3d_core in --scene-3d (requires --scene-3d)")
+    p.add_argument("--scene-3d-live-map", action="store_true", help="enable persistent multi-view map in --scene-3d (requires --scene-3d)")
+    p.add_argument("--scene-3d-port", type=int, default=None, help="override --scene-3d HTTP port (requires --scene-3d)")
     p.add_argument("--workspace-dir", default=None, help="override hot workspace root (writes episodes_hot/ and checks >=8GB free)")
     p.add_argument("--config", default=str(DEVARM / "config" / "default.yaml"))
     p.add_argument("--selftest", action="store_true")
@@ -1060,8 +1337,27 @@ def main(argv=None) -> int:
         return _selftest()
     cfg = load_cfg(Path(args.config))
     terr = dict(cfg.get("teleop") or {})
+    plan_errors: list[str] = []
+    if args.plan:
+        plan_path = Path(args.plan)
+        if not plan_path.is_file():
+            plan_errors.append(f"--plan file does not exist: {plan_path}")
+        else:
+            try:
+                plan_obj = json.loads(plan_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                plan_errors.append(f"--plan invalid JSON ({plan_path}): {exc}")
+                plan_obj = None
+            if plan_obj is not None and not isinstance(plan_obj, dict):
+                plan_errors.append(f"--plan root must be a JSON object: {plan_path}")
+            elif isinstance(plan_obj, dict) and args.episode_scope is None:
+                pscope = plan_obj.get("episode_scope")
+                if pscope in ("handoff_grasp", "full_pick_place"):
+                    terr["episode_scope"] = str(pscope)
     if args.leader_port:
         terr["leader_port"] = args.leader_port
+    if getattr(args, "map", None):
+        terr["map_path"] = str(args.map)
     if args.vel_scale is not None:
         terr["vel_scale"] = float(args.vel_scale)
     if args.episode_scope is not None:
@@ -1083,6 +1379,25 @@ def main(argv=None) -> int:
             terr["gripper_leader_open_ratio"] = float(args.gripper_open_ratio)
         if args.gripper_max_rad is not None:
             terr["gripper_open_max_rad"] = float(args.gripper_max_rad)
+        if args.table_z_m is not None:
+            tz = float(args.table_z_m)
+            if not math.isfinite(tz) or not (-0.20 <= tz <= 0.20):
+                raise StartupGateError(f"--table-z-m must be finite and in [-0.20, 0.20], got {args.table_z_m!r}")
+            terr["table_z_m"] = tz
+        if args.floor_margin_mm is not None:
+            fm = float(args.floor_margin_mm)
+            if not math.isfinite(fm) or not (0.0 <= fm <= 150.0):
+                raise StartupGateError(
+                    f"--floor-margin-mm must be finite and in [0.0, 150.0], got {args.floor_margin_mm!r}"
+                )
+            terr["floor_extra_margin_m"] = fm / 1000.0
+        if args.ready_j1_deg is not None:
+            rj1 = float(args.ready_j1_deg)
+            if not math.isfinite(rj1) or not (-165.0 <= rj1 <= 165.0):
+                raise StartupGateError(
+                    f"--ready-j1-deg must be finite and in [-165.0, 165.0], got {args.ready_j1_deg!r}"
+                )
+            terr["ready_pose_j1_deg"] = rj1
     except StartupGateError as exc:
         _print_gate_errors([str(exc)])
         return 2
@@ -1094,11 +1409,36 @@ def main(argv=None) -> int:
     except StartupGateError as exc:
         _print_gate_errors([str(exc)])
         return 2
-    errors = validate_teleop_startup(
+    errors = list(plan_errors) + validate_teleop_startup(
         cfg, live=bool(args.live), no_estop=bool(args.no_estop), sim_only=bool(args.sim_only),
         project_root=DEVARM, require_trace=False,
         teleop_backend=str(args.teleop_backend),
     )
+    if int(getattr(args, "preview_width", 560) or 0) < 200:
+        errors.append("--preview-width must be >= 200")
+    s3d_sub_used = (
+        bool(getattr(args, "scene_3d_cpp", False))
+        or bool(getattr(args, "scene_3d_live_map", False))
+        or getattr(args, "scene_3d_port", None) is not None
+    )
+    if s3d_sub_used and not bool(getattr(args, "scene_3d", False)):
+        errors.append("--scene-3d-cpp / --scene-3d-live-map / --scene-3d-port require --scene-3d")
+    if bool(getattr(args, "scene_3d", False)) or bool((cfg.get("scene_3d") or {}).get("enabled", False)):
+        try:
+            from utils.scene_3d_ref import parse_scene_3d_config
+            s3d_cfg = parse_scene_3d_config(cfg)
+        except Exception as exc:
+            errors.append(f"scene_3d config invalid: {exc}")
+            s3d_cfg = None
+        if bool(getattr(args, "scene_3d_live_map", False)) or (s3d_cfg is not None and s3d_cfg.persistent_map_enabled):
+            if bool(getattr(args, "no_estop", False)):
+                errors.append("--scene-3d-live-map cannot run with --no-estop")
+        if bool(getattr(args, "scene_3d_cpp", False)) or (s3d_cfg is not None and s3d_cfg.cpp_backend):
+            try:
+                from utils.cpp_backend import require_cpp_spatial_3d
+                require_cpp_spatial_3d()
+            except Exception as exc:
+                errors.append(f"--scene-3d-cpp unavailable before power-on: {exc}")
     if args.teleop_backend == "cpp":
         try:
             from cpp_core import _rebot_cpp_core as _C
