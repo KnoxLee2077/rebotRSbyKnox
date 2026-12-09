@@ -265,8 +265,8 @@ class TrajectoryAndShieldTests(unittest.TestCase):
             [0.0, 0.0, 0.0, 1.0],
         ])
         depth = np.full((90, 120), 550.0, dtype=np.float32)   # table at z=0
-        depth[35:55, 50:70] = 470.0                            # target blob (z=0.08)
-        depth[35:55, 95:112] = 470.0                           # non-target obstacle
+        depth[20:70, 40:80] = 470.0                            # target blob ~38x47 mm (z=0.08)
+        depth[20:70, 100:118] = 470.0                          # non-target obstacle ~5 cm away
         depth_mm = depth.astype(np.uint16)
 
         cam = SimpleNamespace(
