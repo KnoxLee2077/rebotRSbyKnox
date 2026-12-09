@@ -1,3 +1,5 @@
+// [领域: common] 有界确定性线程池（上限 clamp(hw/2, 2, 8) 核，防止感知算子饿死 500 Hz RT 环）。
+// 契约：小粒度任务（< min_grain）直接在调用线程串行执行以消除唤醒抖动；工作线程异常会捕获并重抛回调用线程。
 // rebot cpp_core — deterministic bounded worker pool (task book 20261208-03 T0).
 //
 // Replaces the retired rayon-based Rust pool: a tiny dependency-free C++20

@@ -1,5 +1,6 @@
+// [领域: planning] 闭式五次/C2 平滑轨迹规划器实现（见 include/planning/smooth_traj_core.hpp 契约）。
 // rebot cpp_core — smooth trajectory planning (task book 20261124-04 T1).
-// See include/smooth_traj_core.hpp for the contract.
+// See include/planning/smooth_traj_core.hpp for the contract.
 #include "planning/smooth_traj_core.hpp"
 
 #include "planning/ik_planner_core.hpp"

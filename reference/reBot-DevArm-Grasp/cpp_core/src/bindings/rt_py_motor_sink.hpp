@@ -1,3 +1,4 @@
+// [领域: bindings] 仅离线旧桩用的 Python 回调电机 Sink；每次读取/下发均取 GIL，实机禁用（实机固定走 AbiMotorSink）。
 #pragma once
 
 #include <utility>

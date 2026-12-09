@@ -1,3 +1,4 @@
+// [领域: stream] 闭式 3 段常数加加速度停距计算与 500 Hz 在线 C2 追踪器实现。
 #include "stream/online_c2_tracker.hpp"
 
 #include <algorithm>

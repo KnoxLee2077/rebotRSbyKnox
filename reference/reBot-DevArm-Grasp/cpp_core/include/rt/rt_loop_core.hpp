@@ -1,3 +1,6 @@
+// [领域: rt] 500 Hz 实时控制主环 RtLoopCore（正常轨迹/原生 N3 急停/原生 N3 示教/遥操作仲裁）。
+// 契约：正常路径与 native_owned_branch=true 零 GIL、零阻塞锁；QHistSlot 保留 512 槽 (~1.024s)，valid==false 绝不补零；
+// 为兼容旧版 Python owned_cb_/gripper_cb_ 回调暂保留 <pybind11/pybind11.h>，三个 rt 子头已完全无 pybind11。
 // RtLoopCore — the C++ 500 Hz control loop (task book 20261124-01 T6).
 //
 // One tick is a line-by-line port of
@@ -106,11 +109,11 @@ class RtLoopCore {
   double estop_T_ramp() const { return es_T_ramp_; }
   double estop_progress() const;
 
-  void configure_native_teach(const RtTeachConfig& cfg);
+  void configure_native_teach(const RtTeachConfig& cfg);  // 线程安全 seqlock 写入；RT 仅在 TEACH_OFF 边界整表换入
   // Stages a native estop config update (seqlock; applied on the RT thread).
   // Fixes the latent decel mismatch: without this the engine always used the
   // RtLoopConfig construction-time defaults.
-  void configure_native_estop(const RtLoopConfig::RtEstopConfig& cfg);
+  void configure_native_estop(const RtLoopConfig::RtEstopConfig& cfg);  // 仅 ES_IDLE 状态允许调用，否则抛 logic_error
   // Latest staged estop cfg (python-thread seqlock read; never torn).
   RtLoopConfig::RtEstopConfig native_estop_config() const;
   bool native_teach_begin();

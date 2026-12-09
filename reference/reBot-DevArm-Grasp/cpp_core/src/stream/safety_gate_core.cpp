@@ -1,3 +1,4 @@
+// [领域: stream] 6-DoF 关节与桌面/相机盒几何安全门及单调软墙滑移投影实现（RT 线程无锁无分配）。
 #include "stream/safety_gate_core.hpp"
 
 #include <algorithm>
@@ -169,6 +170,7 @@ Vec6d SafetyGateCore::projectSafeStep(const Vec6d& q_base, const Vec6d& q_step,
   const uint32_t base_v =
       checkViolations(q_base, planner, self_col_hit, &base_clear, &base_tilt);
   checkViolations(q_step, planner, self_col_hit, &step_clear, &step_tilt);
+  // 软墙单调逃逸窗口：当当前已处于低桌面/低相机/超倾角软越界时，允许向净空增大或倾角减小方向退出，防止在边界死锁
   // Soft-wall escape: monotonic clearance recovery or tilt reduction toward safe pose.
   if ((base_v & (TV_Z_FLOOR | TV_CAMERA_FLOOR | TV_CAMERA_BOX_FLOOR | TV_TILT)) != 0 &&
       softEscapeAllowed(step_v0, base_clear, step_clear, base_tilt, step_tilt, 1e-6)) {

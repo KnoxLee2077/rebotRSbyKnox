@@ -1,3 +1,4 @@
+// [领域: rt（内部）] src/rt/*.cpp 共享的单调钟与壁钟内联辅助（CLOCK_MONOTONIC 对齐 Python time.perf_counter）。
 #pragma once
 
 #include <cmath>

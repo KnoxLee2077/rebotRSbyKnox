@@ -1,3 +1,4 @@
+// [领域: stream（内部）] stream 与 teleop 共用的数值校验与 fail-closed 检查辅助；仅在 src/{stream,teleop}/ 内包含。
 // Internal shared math/validation helpers for the split teleop_core modules.
 #pragma once
 

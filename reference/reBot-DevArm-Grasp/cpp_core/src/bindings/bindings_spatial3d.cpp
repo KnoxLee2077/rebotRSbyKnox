@@ -1,3 +1,4 @@
+// [领域: bindings] L1 3D 体素 ESDF/网格/三态栅格/XY-8 连通域与持久世界地图的 pybind11 绑定（无 Pinocchio/RT 依赖）。
 // rebot cpp_core — spatial 3D kernel bindings (task book 20261208-03a T1/T2).
 // Ports the retired rust_core PyO3 exports (scene3d.rs / tristate_voxel.rs)
 // with identical signatures, validation order and error types.

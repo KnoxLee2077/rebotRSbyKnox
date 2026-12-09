@@ -1,3 +1,5 @@
+// [领域: perception] L1 3D 空间体素与活体地图内核（邻域去噪、时序中值、反投影、Exact EDT、M3D1 网格、三态栅格、XY-8 连通域、PersistentWorldMapCore）。
+// 契约：整数/布尔输出与 Python 基准逐位一致；内部仅在需要并行时经 BoundedWorkerPool 有界派发，max_qd_rad_s 以 NaN 表示无速度输入。
 // rebot cpp_core — L1 3D spatial kernels (task book 20261208-03 T1/T2).
 // Ports of the retired rust_core kernels (scene3d.rs / tristate_voxel.rs):
 // integer/bool outputs bit-exact, f64 < 1e-9 vs Python truth, f32 <= 1 ULP.

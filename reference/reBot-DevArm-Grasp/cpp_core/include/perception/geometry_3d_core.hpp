@@ -1,3 +1,5 @@
+// [领域: perception] L1 3D 几何/放置/容器口沿/ICP/NBV 内核（place_grid*、fit_cylinder_rim*、inspect_in_hand_object、KdTree3、trimmed_icp_rigid、hintRaysCount）。
+// 契约：无锁纯计算（KdTree3.query 不命中返回 {INF, -1}，symmetricNnStatsCore 空点云时由调用方置 NaN）；长度单位 m，残差容差逐位对齐。
 // rebot cpp_core — L1 3D geometry kernels (task book 20261208-03a T3).
 // Ports of the retired rust_core kernels (place_grid.rs / container_rim.rs /
 // scene3d.rs KdTree3+ICP+NBV). Integer/bool outputs bit-exact, f64 < 1e-9

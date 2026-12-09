@@ -1,3 +1,6 @@
+// [领域: planning] 闭式五次/C2 平滑轨迹规划配置与结果结构（PTP 相移 / 抬升耦合回归 arc / C2 在线重规划 / 多航点样条）。
+// 契约：所有时间字段单位 s、角度 rad、角速度 rad/s、加加速度 rad/s^3、空间净空 m；
+// 哨兵语义：max_line_dev_m <= 0 与 max_lift_j2/j3_inc_deg <= 0 表示关闭对应门禁，vel_scale >= 0.1。
 // rebot cpp_core — smooth trajectory planning (task book 20261124-04 T1).
 //
 // Two native planners living on IkPlannerCore:

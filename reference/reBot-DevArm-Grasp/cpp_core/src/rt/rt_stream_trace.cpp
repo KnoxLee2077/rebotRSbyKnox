@@ -1,3 +1,4 @@
+// [领域: rt] RtStream 无锁多缓冲热换流与 RtMotionTrace 36 列录波环实现（零 pybind11 依赖）。
 #include "rt/rt_stream_trace.hpp"
 #include "rt/rt_detail.hpp"
 

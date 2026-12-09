@@ -1,3 +1,4 @@
+// [领域: bindings] L1 3D 放置栅格/容器口沿/ICP/NBV 的 pybind11 绑定（无 Pinocchio/RT 依赖）。
 // rebot cpp_core — geometry 3D kernel bindings (task book 20261208-03a T3).
 // Exact ports of the retired rust_core PyO3 contracts (place_grid.rs /
 // container_rim.rs / scene3d.rs ICP/NBV/nn_stats): same parameter names,

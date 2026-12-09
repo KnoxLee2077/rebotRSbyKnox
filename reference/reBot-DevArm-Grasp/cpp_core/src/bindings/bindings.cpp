@@ -1,3 +1,4 @@
+// [领域: bindings] _rebot_cpp_core 模块入口（仅导出 __build_info__ 并按领域顺序注册 7 个子绑定单元）。
 // rebot cpp_core — pybind11 module root (task book 20261124-01 T3/T6,
 // split by modules in 20261125-04 T1).
 // _rebot_cpp_core.__build_info__ records the pinned toolchain.

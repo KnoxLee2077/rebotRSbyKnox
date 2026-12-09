@@ -1,3 +1,6 @@
+// [领域: stream] 目标源无关加加速度受限在线 C2 追踪器（仅依赖窄配置 C2TrackerConfig，无遥操作私有字段）。
+// 契约：C2TrackerConfig 全部参数以 NaN 为哨兵，validate() 检查 joint_lo<joint_hi、0<=margin<30 deg 且速度/加速度/加加速度>0；
+// step() 供 500 Hz RT 环调用（max_abs_vel<0 不额外限速，q_meas==nullptr 仅用内部预测状态）。
 // Target-source-independent jerk-limited online C2 tracker.
 // Split from teleop_core.hpp with narrow C2TrackerConfig (zero dependency on
 // TeleopCoreConfig / leader mapping / clutch / pinch fields).

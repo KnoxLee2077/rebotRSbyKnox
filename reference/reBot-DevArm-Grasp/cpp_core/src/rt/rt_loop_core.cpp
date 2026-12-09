@@ -1,3 +1,4 @@
+// [领域: rt] 500 Hz 实时主环核心调度、前馈/摩擦/惯性计算及限位失控监测实现。
 // RtLoopCore implementation (task book 20261124-01 T6).
 // Every normal-branch tick is a line-by-line port of
 // grasp_driver._loop_cb_impl + _send_arm_frame + _j1_friction_extra +
@@ -496,7 +497,7 @@ void RtLoopCore::monitor_tick(double now, const RtStream::Desc& sd,
     mon_bad_since_ = -1.0;
     return;
   }
-  if (!meas_ok) return;  // missing snapshot = unknown; never compute on 0.0
+  if (!meas_ok) return;  // 缺失反馈保持“未知”，绝不将 0.0 作为实测位姿参与限位/追踪判断（AGENTS §4）
 
   Eigen::VectorXd qm = Eigen::Map<const Eigen::VectorXd>(q_meas, cfg_.n);
   Eigen::VectorXd viol =
@@ -786,6 +787,7 @@ void RtLoopCore::tick(double now) {
       tl_pend_stiffen_.store(true);
       estop_after_teach_.store(true);
     }
+    // 必须先于 estop_active_ 处理示教分支：示教中按急停时先完成 STIFFEN 刚化交接再转 ES_PENDING，防止半空骤切刚度掉臂
     if (native_teach_wants_arm()) {
       const double t0 = mono_s();
       tick_native_teach(now);

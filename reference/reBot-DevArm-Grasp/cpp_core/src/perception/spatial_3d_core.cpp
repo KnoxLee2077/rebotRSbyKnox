@@ -1,3 +1,4 @@
+// [领域: perception] L1 3D 体素 ESDF、M3D1 网格、三态栅格与持久世界地图核心实现（与 Python 基准逐位对齐）。
 // rebot cpp_core — L1 3D spatial kernels (task book 20261208-03 T1/T2).
 // Bit-exact ports of the retired rust_core kernels (scene3d.rs /
 // tristate_voxel.rs). Rust `f64::round_ties_even` == std::nearbyint /

@@ -1,3 +1,4 @@
+// [领域: bindings] IkPlannerCore 主规划器、IK/碰撞检查及 se3_interp 的 pybind11 绑定。
 // rebot cpp_core — planner bindings (split from bindings.cpp, task book
 // 20261125-04 T1). Move-only: the binding bodies are the original ones.
 #include "bindings/bindings_common.hpp"

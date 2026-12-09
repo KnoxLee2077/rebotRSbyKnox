@@ -1,3 +1,5 @@
+// [领域: stream] 无锁采样槽 AtomicSampleSlot 与低频独立异步自碰撞检测线程（period = 1/max(check_hz, 0.1) s）。
+// 契约：RT 线程仅原子读取 hit() / targetHit()，绝不阻塞；hit_ 初始值为 true（未完成首轮碰撞检查前强制 fail-closed）。
 // Lock-free atomic sample slot and async self-collision guard thread.
 // Split from teleop_core.hpp (move-only).
 #pragma once
@@ -67,7 +69,7 @@ class SelfCollisionGuard {
   std::unique_ptr<IkPlannerCore> planner_;
   AtomicSampleSlot<Vec6d> probe_;
   AtomicSampleSlot<Vec6d> target_probe_;
-  std::atomic<bool> hit_{true};
+  std::atomic<bool> hit_{true};  // 初始 true：未完成首轮碰撞检查前强制 fail-closed（AGENTS §8）
   std::atomic<bool> target_hit_{false};
   std::atomic<uint64_t> generation_{0};
   std::atomic<uint64_t> checks_{0};

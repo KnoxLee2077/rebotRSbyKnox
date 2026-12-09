@@ -1,3 +1,4 @@
+// [领域: bindings] 五次相移/耦合抬升/C2 重规划/多航点样条经 ReopenedClass<IkPlannerCore> 的绑定。
 // rebot cpp_core — native smooth-trajectory planner bindings (split from
 // bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
 // the original ones; ReopenedClass only re-opens the already registered

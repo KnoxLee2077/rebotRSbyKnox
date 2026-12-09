@@ -1,3 +1,6 @@
+// [领域: stream] 目标源无关的 6-DoF 几何与关节安全门（leader->follower / hand_servo / SmolVLA 共用，AGENTS §8）。
+// 契约：全部配置字段以 NaN / -1 为缺省哨兵，validate() 上电前 fail-closed（0<=margin<30 deg，wall_slide_mode 显式 0/1）；
+// checkViolations / projectSafeStep 供 500 Hz RT 环只读无锁调用，硬限位绝不放行、软边界仅允许单调逃逸恢复。
 // Target-source-independent geometric/joint safety gate for 500 Hz motion.
 // Split from teleop_core.hpp (move-only).
 #pragma once

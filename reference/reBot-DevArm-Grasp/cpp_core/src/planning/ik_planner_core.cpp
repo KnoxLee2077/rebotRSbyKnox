@@ -1,3 +1,4 @@
+// [领域: planning] Pinocchio+Coal 运动学/逆解、批量候选校验、扫掠走廊审计与碰撞核实现。
 // rebot cpp_core — IkPlannerCore implementation (task book 20261124-01 T3).
 // Every routine is a line-by-line port of the Python source cited in the
 // header; parity is verified by tests/test_cpp_ik_planner_parity.py.

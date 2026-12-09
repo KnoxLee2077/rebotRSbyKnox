@@ -1,3 +1,6 @@
+// [领域: rt] 电机驱动抽象接口（MotorSink / AbiMotorSink / MockMotorAbi，零 pybind11 依赖）。
+// 契约：has_value==0 或非有限位置必须按“反馈缺失”上报（false），严禁伪造 0.0 rad；
+// AbiMotorSink 仅借用实机非持有指针，MockMotorAbi 析构时统一注销 g_mock_reg 全局句柄防悬空 UAF。
 #pragma once
 
 #include <cstdint>

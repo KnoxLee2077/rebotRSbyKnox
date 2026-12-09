@@ -1,3 +1,5 @@
+// [领域: rt] 无锁轨迹流环 RtStream、36 列录波环 RtMotionTrace 与单生产者单消费者事件队列 SpscQueue（零 pybind11 依赖）。
+// 契约：RtStream buf==-1 表示空流、PendingDesc::max_late_s 单位 s（默认 0.015）；RT 线程绝不在 wait_mu_ 等锁，仅做无阻塞唤醒。
 #pragma once
 
 #include <algorithm>

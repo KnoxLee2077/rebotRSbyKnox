@@ -1,3 +1,4 @@
+// [领域: bindings] 遥操作/目标流配置注入（fail-closed 校验）及 ReopenedClass<RtLoopCore> 扩展绑定。
 // rebot cpp_core — native target-stream / teleoperation bindings (split from
 // bindings_rt.cpp). Move-only: re-opens RtLoopCore via ReopenedClass.
 #include "bindings/bindings_common.hpp"

@@ -1,3 +1,4 @@
+// [领域: stream] 低频独立自碰撞后台检测线程与原子探针实现（初始 hit=true fail-closed）。
 #include "stream/self_collision_guard.hpp"
 
 #include <algorithm>
@@ -80,6 +81,7 @@ void SelfCollisionGuard::run() {
       try {
         h = !planner_->checkCollisionQ(q, {}, "none").empty();
       } catch (...) {
+        // 碰撞检查异常按“命中碰撞”处理（fail-closed）
         h = true;
       }
       hit_.store(h, std::memory_order_release);

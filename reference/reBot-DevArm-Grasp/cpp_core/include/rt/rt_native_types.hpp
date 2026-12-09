@@ -1,3 +1,6 @@
+// [领域: rt] 500 Hz 控制环配置（RtLoopConfig / RtTeachConfig）与原生急停/示教状态枚举（零 pybind11 依赖）。
+// 契约：位置 [rad]、速度 [rad/s]、加速度 [rad/s^2]、时间 [s]；overshoot_rad<0 禁用过冲锁存，
+// deep_check_period_ticks<=0 禁用 SDO 核对；hold_only=true 使 ES_FREEZE->ES_HOLD 直转 ES_DONE。
 #pragma once
 
 #include <array>

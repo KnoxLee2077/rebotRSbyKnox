@@ -1,3 +1,4 @@
+// [领域: rt] 实机 ABI 动态加载电机 Sink 与离线 MockMotorAbi 二阶仿真桩实现（零 pybind11 依赖）。
 #include "rt/rt_motor_sink.hpp"
 #include "rt/rt_detail.hpp"
 
@@ -17,6 +18,7 @@ namespace rebot {
 // ===========================================================================
 bool load_abi_fn_table(AbiFnTable& out, const std::string& expect_version,
                        std::string& err, const std::string& so_path) {
+  // Python 侧 motorbridge 通常已将 DSO 载入进程；优先 RTLD_NOLOAD 复用同一句柄，避免重复全局状态初始化
   // The python motorbridge already loaded the DSO into this process —
   // RTLD_NOLOAD reuses that handle (no duplicate initialisation).
   void* so = nullptr;

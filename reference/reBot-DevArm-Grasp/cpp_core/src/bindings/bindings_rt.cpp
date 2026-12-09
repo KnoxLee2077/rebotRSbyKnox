@@ -1,3 +1,4 @@
+// [领域: bindings] RtSharedState、MotorSink/MockMotorAbi/PyCallbackMotorSink 与 RtLoopCore 绑定（含原生 N3 解析）。
 // rebot cpp_core — real-time loop/shared-state bindings (split from
 // bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
 // the original ones.

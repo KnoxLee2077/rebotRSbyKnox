@@ -1,3 +1,5 @@
+// [领域: bindings] pybind11 分拆绑定单元共享头（保持不含 Pinocchio/RtLoopCore/TeleopCore 重头以防编译连坐）。
+// 机制：ReopenedClass<T> 允许跨编译单元向同一 C++ 类追加方法、静态方法与只读属性。
 // Shared helpers for the split _rebot_cpp_core binding translation units.
 // Kept free of heavy core headers (Pinocchio / RtLoopCore / TeleopCore) so
 // unrelated binding TUs (vision, spatial3d, geometry3d) compile independently.

@@ -1,3 +1,4 @@
+// [领域: perception] L1 3D 放置栅格评估、容器口沿拟合、KdTree3+ICP 与 NBV 射线增益核心实现。
 // rebot cpp_core — L1 3D geometry kernels (task book 20261208-03a T3).
 // Bit-exact ports of the retired rust_core kernels (place_grid.rs /
 // container_rim.rs / scene3d.rs KdTree3+ICP+NBV). Rust

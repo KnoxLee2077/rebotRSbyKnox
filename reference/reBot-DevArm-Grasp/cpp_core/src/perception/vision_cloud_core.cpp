@@ -1,3 +1,4 @@
+// [领域: perception] 视觉点云去飞点、局部桌面拟合与 TCP 旋转规范化实现（零 OpenCV 依赖）。
 // Vision cloud and rotation cleanup kernels (task book 20261125-02).
 // Pure C++20 + Eigen; no OpenCV dependency. The morphology and depth-range
 // semantics mirror the Python reference in utils/base_frame_grasp.py.

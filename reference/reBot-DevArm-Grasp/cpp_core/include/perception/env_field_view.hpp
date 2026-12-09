@@ -1,3 +1,5 @@
+// [领域: perception] 只读 3D 环境视场零拷贝借用视图（PlanarFloorSpec + TriState + ESDF + 目标豁免 OBB + 相机支架 TCP 盒）。
+// 契约：BorrowedTriStateView / BorrowedEsdfView 不拥有底层内存，调用方须确保查询期间缓冲有效；坐标单位 m，体素编码见 kVoxel*。
 // rebot cpp_core — unified read-only 3D environment field (task book
 // 20261208-03 T0). Zero-copy borrowed views over caller-owned tri-state /
 // ESDF voxel memory plus the planar floor spec, target-exempt OBB and the

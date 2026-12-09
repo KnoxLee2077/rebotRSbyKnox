@@ -1,3 +1,4 @@
+// [领域: teleop] One-Euro 滤波、多圈解缠、主从离合偏移重锚与 500 Hz 遥操作仲裁状态机实现。
 #include "teleop/teleop_core.hpp"
 
 #include <algorithm>
@@ -522,6 +523,7 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
                state() == TELEOP_ACTIVE) {
       // Released mid-brake: cancel the clutch when the current offset fits the
       // per-axis caps (no pause hole); otherwise continue braking into HOLD.
+      // NOTE: 中途取消刹车时严禁调 tracker_.reset()——此时从臂可能仍在减速，强行清零速度/加速度会注入无界加加速度阶跃破坏 C2 连续性。
       // NOTE: do NOT tracker_.reset() here — the follower may still be
       // decelerating at up to 1.4 rad/s and zeroing the tracker's vel/acc
       // state injects an unbounded jerk step (breaks C2). The tracker

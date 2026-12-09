@@ -1,3 +1,4 @@
+// [领域: rt] 原生零 GIL 柔顺示教锁状态机（TEACH_OFF -> SOFTEN -> ACTIVE -> STIFFEN，含 8 类安全门禁）。
 #include "rt/rt_loop_core.hpp"
 #include "rt/rt_detail.hpp"
 
@@ -140,6 +141,7 @@ void RtLoopCore::tick_native_teach(double now) {
   constexpr double kDeepCheckTolRad = 3.0 * M_PI / 180.0;
   constexpr double kMeasSpeedMaxRadS = 45.0 * M_PI / 180.0;
 
+  // 故障门禁优先级高于控制律（缺反馈/越界/固件状态异常/卡死冻结/大步跳变/超速/SDO失配任一触发即安全撤出）
   int fault_code = 0;
   Eigen::VectorXd q_meas_vec = Eigen::VectorXd::Zero(n);
   if (!all_snaps) {

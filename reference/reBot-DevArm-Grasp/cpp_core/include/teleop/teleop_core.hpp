@@ -1,3 +1,6 @@
+// [领域: teleop] 主从遥操作与目标流仲裁核心（组合 SafetyGateCore + OnlineC2Tracker + SelfCollisionGuard + OneEuro6）。
+// 契约：全部业务配置均由入口层注入（NaN / -1 为缺省哨兵），clutch_max_offset_rad 合法范围 [0.05, pi] rad；
+// tick500Hz() 仅在 RT 线程执行（零堆分配、零互斥、零 GIL），非 RT 线程通过原子命令位与采样槽通信。
 // Target-source-independent native teleoperation/target-stream core.
 // 20261208-02 T1/T2: safety gate + jerk-limited online C2 tracker + async
 // self-collision guard. The RT thread uses fixed-size state and no heap

@@ -1,3 +1,5 @@
+// [领域: perception] L1 视觉点云与旋转规范化纯计算内核（飞点剔除、遮罩反投影点云、局部桌面 Z、RANSAC 桌面平面、TCP 旋转规范化）。
+// 契约：无锁无状态算子，depth_mm 单位 mm（float32），输出坐标与距离单位 m；缺失或不足点数返回 std::nullopt（不编造零）。
 // rebot cpp_core — vision cloud and rotation cleanup kernels
 // (task book 20261125-02 / 20261125-04 T4).
 #pragma once

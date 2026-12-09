@@ -1,3 +1,4 @@
+// [领域: rt] 原生零 GIL 急停状态机（ES_IDLE -> PENDING -> FREEZE -> HOLD -> RETRACE -> DONE/FAILED）。
 #include "rt/rt_loop_core.hpp"
 #include "rt/rt_detail.hpp"
 
@@ -131,6 +132,7 @@ void RtLoopCore::tick_native_estop(double now, double q_meas[6], bool meas_ok) {
     Eigen::VectorXd q0 = Eigen::VectorXd::Zero(n);
     Eigen::VectorXd v0 = Eigen::VectorXd::Zero(n);
     if (from_teach) {
+      // 示教刚化交接而来：清空速度估计环，避免示教拖动历史速度把冻结目标推离当前保持位
       forget_native_velocity();
       for (int i = 0; i < n; ++i) q0[i] = q_fallback[i];
     } else {

@@ -1,3 +1,6 @@
+// [领域: common] 无锁单写者 SeqLock 6 维共享通道（RtChannel / SeqSlot / RtSharedState）。
+// 线程与实时契约：Python/控制配置侧经每通道锁串行写 `cmd`，500 Hz RT 线程每拍调用
+// `consume()`（零互斥、零堆分配）同步并发布 `state`；支持读写无撕裂与写后立即读回。
 // Single-writer SeqLock shared 6-vectors — 20261124-01 T5.
 //
 // Every shared quantity lives in TWO slots:
@@ -23,6 +26,8 @@
 
 namespace rebot {
 
+// RT 共享 6 通道枚举：q_target [rad], qd_target [rad/s], vlim [rad/s](enabled=false 等价 None),
+// mit_kp [Nm/rad], mit_kd [Nm*s/rad], pv_vlim [rad/s]。
 enum RtChannel : int {
   CH_Q_TARGET = 0,
   CH_QD_TARGET,

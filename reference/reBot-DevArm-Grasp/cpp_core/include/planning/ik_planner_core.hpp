@@ -1,3 +1,6 @@
+// [领域: planning] Pinocchio+Coal 运动学/逆解/批量碰撞与候选评估内核（IkPlannerCore + se3_interp）。
+// 契约：内部复用 preallocated scratch 与 Pinocchio::Data，非线程安全——每条调用线程独立持有实例；
+// angle 相关配置采用 rad（marginDeg 等明确带后缀字段为 deg），空间位置单位为 m。
 // rebot cpp_core — IkPlannerCore (task book 20261124-01 T3).
 //
 // Faithful port of the Python planning-side IK chain the --side candidate
