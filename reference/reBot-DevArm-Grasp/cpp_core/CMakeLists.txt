@@ -54,6 +54,10 @@ pybind11_add_module(_rebot_cpp_core
   src/stream/self_collision_guard.cpp
   src/stream/online_c2_tracker.cpp
   src/teleop/teleop_core.cpp
+  src/rt/rt_motor_sink.cpp
+  src/rt/rt_stream_trace.cpp
+  src/rt/rt_native_estop.cpp
+  src/rt/rt_native_teach.cpp
   src/rt/rt_loop_core.cpp
   src/perception/vision_cloud_core.cpp
   src/perception/spatial_3d_core.cpp

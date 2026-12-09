@@ -2,6 +2,7 @@
 // bindings.cpp, task book 20261125-04 T1). Move-only: the binding bodies are
 // the original ones.
 #include "bindings/bindings_common.hpp"
+#include "bindings/rt_py_motor_sink.hpp"
 #include "rt/rt_loop_core.hpp"
 #include "common/seqlock_vec.hpp"
 
