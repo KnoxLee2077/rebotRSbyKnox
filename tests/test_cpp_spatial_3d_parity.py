@@ -14,6 +14,7 @@ import importlib
 import math
 import os
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -500,6 +501,175 @@ class TriStateGridAndObbParity(unittest.TestCase):
         for i, (R, c, s) in enumerate(items):
             py = _obb_grid_counts(g_py, R, c, s)
             self.assertEqual([int(v) for v in res[i]], [py[k] for k in keys], f"obb item {i}")
+
+    def test_obb_counts_batch_exempt_7cols_and_parity(self) -> None:
+        """20261208-03b T4: sibling 7-col exempt binding vs numpy exempt-divert."""
+        from utils.corridor_audit import _obb_grid_counts, build_planning_tristate_grid  # noqa: PLC0415
+        import cpp_core  # noqa: PLC0415
+
+        m = _cpp()
+        self.assertTrue(cpp_core.spatial_3d_has("obb_grid_counts_batch_exempt"),
+                        "extension missing obb_grid_counts_batch_exempt")
+        mm, K, T = _tristate_fixture()
+        g_py = build_planning_tristate_grid(mm, K, T, voxel_size_m=0.012, inflation_m=0.010, cpp_backend=False)
+        keys = ("free", "occ", "shadow", "unseen", "out", "intersecting")
+        ang = 0.4
+        rz = np.array([
+            [np.cos(ang), -np.sin(ang), 0.0],
+            [np.sin(ang), np.cos(ang), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        items = [
+            (np.eye(3), np.array([0.45, 0.0, 0.10]), np.array([0.06, 0.04, 0.05])),
+            (rz, np.array([0.40, -0.05, 0.20]), np.array([0.05, 0.03, 0.08])),
+            (np.eye(3), np.array([0.90, 0.0, 0.60]), np.array([0.05, 0.05, 0.05])),
+        ]
+        exempt = {"R": np.eye(3), "center": np.array([0.45, 0.0, 0.10]),
+                  "size_m": np.array([0.06, 0.05, 0.06]), "pad_m": 0.01}
+        res = np.asarray(
+            m.obb_grid_counts_batch_exempt(
+                np.ascontiguousarray(g_py.grid),
+                tuple(float(v) for v in g_py.origin_m),
+                float(g_py.voxel_size_m),
+                np.ascontiguousarray(np.stack([it[0] for it in items])),
+                np.ascontiguousarray(np.stack([it[1] for it in items])),
+                np.ascontiguousarray(np.stack([it[2] for it in items])),
+                np.ascontiguousarray(exempt["R"]),
+                tuple(float(v) for v in exempt["center"]),
+                tuple(float(v) for v in exempt["size_m"]),
+                float(exempt["pad_m"]),
+            )
+        )
+        self.assertEqual(res.shape, (len(items), 7))
+        self.assertEqual(res.dtype, np.int64)
+        for i, (R, c, s) in enumerate(items):
+            py = _obb_grid_counts(g_py, R, c, s, target_exempt_obb=exempt)
+            self.assertEqual([int(v) for v in res[i][:6]], [py[k] for k in keys], f"obb item {i}")
+            self.assertEqual(int(res[i][6]), int(py["occ_exempted"]), f"obb item {i} exempted")
+        self.assertGreater(int(res[0][6]), 0)
+        self.assertEqual(int(res[2][6]), 0)
+
+    def _exempt_call(self, m, grid, items, exempt):
+        return np.asarray(
+            m.obb_grid_counts_batch_exempt(
+                np.ascontiguousarray(grid.grid),
+                tuple(float(v) for v in grid.origin_m),
+                float(grid.voxel_size_m),
+                np.ascontiguousarray(np.stack([it[0] for it in items])),
+                np.ascontiguousarray(np.stack([it[1] for it in items])),
+                np.ascontiguousarray(np.stack([it[2] for it in items])),
+                np.ascontiguousarray(exempt["R"]),
+                tuple(float(v) for v in exempt["center"]),
+                tuple(float(v) for v in exempt["size_m"]),
+                float(exempt["pad_m"]),
+            )
+        )
+
+    def test_obb_counts_batch_exempt_rotated_r_and_invalid_args(self) -> None:
+        """20261208-03b T4: rotated exempt OBB parity + fail-closed boundaries."""
+        from utils.corridor_audit import _obb_grid_counts, build_planning_tristate_grid  # noqa: PLC0415
+
+        m = _cpp()
+        mm, K, T = _tristate_fixture()
+        g = build_planning_tristate_grid(mm, K, T, voxel_size_m=0.012, inflation_m=0.010, cpp_backend=False)
+        keys = ("free", "occ", "shadow", "unseen", "out", "intersecting")
+        ang = 0.6
+        rex = np.array([
+            [np.cos(ang), -np.sin(ang), 0.0],
+            [np.sin(ang), np.cos(ang), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        items = [
+            (np.eye(3), np.array([0.45, 0.0, 0.10]), np.array([0.08, 0.06, 0.05])),
+            (rex, np.array([0.50, -0.02, 0.12]), np.array([0.05, 0.04, 0.06])),
+        ]
+        exempt = {"R": rex, "center": np.array([0.45, 0.0, 0.10]),
+                  "size_m": np.array([0.07, 0.04, 0.06]), "pad_m": 0.01}
+        res = self._exempt_call(m, g, items, exempt)
+        self.assertEqual(res.shape, (len(items), 7))
+        for i, (R, c, s) in enumerate(items):
+            py = _obb_grid_counts(g, R, c, s, target_exempt_obb=exempt)
+            self.assertEqual([int(v) for v in res[i][:6]], [py[k] for k in keys], f"obb {i}")
+            self.assertEqual(int(res[i][6]), int(py["occ_exempted"]), f"obb {i} exempted")
+
+        for bad in (
+            dict(exempt, size_m=np.array([0.07, 0.0, 0.06])),
+            dict(exempt, size_m=np.array([0.07, -0.04, 0.06])),
+            dict(exempt, R=np.ones((3, 3))),
+            dict(exempt, pad_m=-0.005),
+            dict(exempt, center=np.array([0.45, 0.0, float("nan")])),
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self._exempt_call(m, g, items, bad)
+
+    def test_obb_counts_batch_exempt_gil_release_concurrency(self) -> None:
+        """20261208-03b T4.1: the binding releases the GIL — 4 producer
+        threads must beat the serial wall clock, with identical results."""
+        import threading  # noqa: PLC0415
+
+        m = _cpp()
+        mm, K, T = _tristate_fixture()
+        from utils.corridor_audit import build_planning_tristate_grid  # noqa: PLC0415
+        g = build_planning_tristate_grid(mm, K, T, voxel_size_m=0.010, inflation_m=0.010, cpp_backend=False)
+        rng = np.random.default_rng(7)
+        # Large OBBs (~0.4 m side at 10 mm voxels ≈ 64k voxel queries each) so
+        # a single batch call is tens of ms — big enough for the released GIL
+        # to show real wall-clock concurrency.
+        n_items = 48
+        r_mats = np.repeat(np.eye(3)[None, :, :], n_items, axis=0)
+        centers = np.column_stack([
+            rng.uniform(0.20, 0.70, n_items),
+            rng.uniform(-0.30, 0.30, n_items),
+            rng.uniform(0.05, 0.40, n_items),
+        ])
+        sizes = np.full((n_items, 3), 0.40)
+        items = [(r_mats[i], centers[i], sizes[i]) for i in range(n_items)]
+        exempt = {"R": np.eye(3), "center": np.array([0.45, 0.0, 0.10]),
+                  "size_m": np.array([0.06, 0.05, 0.06]), "pad_m": 0.01}
+        grid_args = (
+            np.ascontiguousarray(g.grid),
+            tuple(float(v) for v in g.origin_m),
+            float(g.voxel_size_m),
+        )
+        call_args = (
+            np.ascontiguousarray(r_mats), np.ascontiguousarray(centers),
+            np.ascontiguousarray(sizes), np.ascontiguousarray(exempt["R"]),
+            tuple(float(v) for v in exempt["center"]),
+            tuple(float(v) for v in exempt["size_m"]), float(exempt["pad_m"]),
+        )
+
+        def _call():
+            return np.asarray(m.obb_grid_counts_batch_exempt(*grid_args, *call_args))
+
+        _call()  # warm-up
+        reps = 6
+        t0 = time.perf_counter()
+        serial_rows = []
+        for _ in range(reps):
+            serial_rows.append(_call())
+        serial_wall = time.perf_counter() - t0
+
+        n_threads = 4
+        results: list = [None] * (n_threads * 2)
+        t0 = time.perf_counter()
+        threads = [
+            threading.Thread(target=lambda i=i: results.__setitem__(i, _call()))
+            for i in range(len(results))
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        threaded_wall = time.perf_counter() - t0
+        per_call_serial = serial_wall / reps
+        per_call_threaded = threaded_wall / len(results)
+        for i, r in enumerate(results):
+            np.testing.assert_array_equal(r, serial_rows[0], err_msg=f"thread call {i}")
+        self.assertLess(
+            per_call_threaded, per_call_serial * 0.9,
+            f"no concurrency benefit: serial {per_call_serial*1e3:.2f} ms/call "
+            f"vs threaded {per_call_threaded*1e3:.2f} ms/call",
+        )
 
 
 class SpatialBoundaryTests(unittest.TestCase):

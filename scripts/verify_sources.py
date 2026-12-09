@@ -290,6 +290,9 @@ ALLOWED_LOCAL_MODS = {
         #   finger_half_span_m 0.043->0.045、fingertip_beyond_tcp_m 0.005->0.029、finger_len_m 0.042->0.088、
         #   param_sweep (pregrasp 0.080 / forward_push 0.0 / min 0.062 / high 0.066)、direct_land_max_m 0.092、
         #   finger_gap_px [[491,425],[847,425]]、place self_occlusion_* 及 container 柔性指剔除包络。
+        # + 20261208-03b T2: smolvla_hybrid 追加 enable_3d_shield:false 三态体素走廊
+        #   护栏键（unknown_policy/voxel_size/max_occ/max_unknown/halo/exempt pad+box），
+        #   全部默认关闭，既有生产键逐位不变。
         "config/default.yaml",
         # sibling reBotArm_control_py path injection for this repo layout
         # + --poses wide: wider pitch/roll/yaw span for rotation-sensitive

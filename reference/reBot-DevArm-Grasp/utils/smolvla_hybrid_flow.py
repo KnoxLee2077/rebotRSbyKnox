@@ -26,7 +26,7 @@ try:
         palm_housing_floor_drop_m, plan_standard_handoff_pose,
     )
     from .camera_utils import compose_cam_to_base_transform
-    from .corridor_audit import audit_trajectory_corridor
+    from .corridor_audit import audit_trajectory_corridor, build_planning_tristate_grid
     from .cpp_backend import planner_has
     from .dataset_recorder import read_global_cam_bgr, read_gripper_telemetry
     from .estop import EStopAbort
@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover
         palm_housing_floor_drop_m, plan_standard_handoff_pose,
     )
     from camera_utils import compose_cam_to_base_transform
-    from corridor_audit import audit_trajectory_corridor
+    from corridor_audit import audit_trajectory_corridor, build_planning_tristate_grid
     from cpp_backend import planner_has
     from dataset_recorder import read_global_cam_bgr, read_gripper_telemetry
     from estop import EStopAbort
@@ -196,6 +196,25 @@ class SmolVlaSafetyShield:
         self.cpp_planner = cpp_planner
         self.arm_planner = arm_planner
         self.corridor_grid = corridor_grid
+        # 20261208-03b T2: runtime-updatable target-exempt OBB + camera_box_tcp
+        # 8-corner floor guard (same spec source as teleop_bridge._eval_safety;
+        # only consulted when cfg.enable_3d_shield is True).
+        self.target_exempt_obb: Optional[dict[str, Any]] = None
+        cbox = (self.camera_cfg.get("scene_3d") or {}).get("camera_box_tcp") or {}
+        raw_size = cbox.get("size_m", (0.045, 0.098, 0.042))
+        raw_off = cbox.get("center_offset_from_cam_m", (-0.008, 0.0, 0.004))
+        size_arr = np.asarray(raw_size, dtype=np.float64).reshape(-1)
+        off_arr = np.asarray(raw_off, dtype=np.float64).reshape(-1)
+        if size_arr.size != 3 or not np.all(np.isfinite(size_arr)) or np.any(size_arr <= 0.0):
+            raise ValueError(f"scene_3d.camera_box_tcp.size_m must be 3 positive finite numbers, got {raw_size!r}")
+        if off_arr.size != 3 or not np.all(np.isfinite(off_arr)):
+            raise ValueError(f"scene_3d.camera_box_tcp.center_offset_from_cam_m must be 3 finite numbers, got {raw_off!r}")
+        self._cam_box_offset = off_arr.copy()
+        hx, hy, hz = 0.5 * size_arr
+        self._cam_box_local_corners = np.array([
+            [-hx, -hy, -hz], [+hx, -hy, -hz], [+hx, +hy, -hz], [-hx, +hy, -hz],
+            [-hx, -hy, +hz], [+hx, -hy, +hz], [+hx, +hy, +hz], [-hx, +hy, +hz],
+        ], dtype=np.float64)
         self.table_z_m = cfg.table_z_m if table_z_m is None else float(table_z_m)
         self.fingertip_beyond_tcp_m = float(fingertip_beyond_tcp_m)
         self.finger_half_thickness_m = float(finger_half_thickness_m)
@@ -210,6 +229,21 @@ class SmolVlaSafetyShield:
 
     def reset_rejects(self) -> None:
         self.consecutive_rejects = 0
+
+    def update_corridor_grid(self, grid: Any, *,
+                             target_exempt_obb: Optional[dict[str, Any]] = None) -> None:
+        """Attach/refresh the runtime tri-state corridor grid and exempt OBB
+        (20261208-03b T2). ``target_exempt_obb`` is a dict with keys
+        ``center``/``size_m`` plus optional ``R``/``pad_m`` (see
+        ``corridor_audit._normalize_target_exempt``)."""
+        self.corridor_grid = grid
+        self.target_exempt_obb = None if target_exempt_obb is None else dict(target_exempt_obb)
+
+    def _camera_box_corners_z(self, T_tcp: np.ndarray) -> np.ndarray:
+        R = T_tcp[:3, :3]
+        center_tcp = self.T_hand_eye[:3, 3] + self._cam_box_offset
+        c_w_z = float(R[2, :] @ center_tcp + T_tcp[2, 3])
+        return self._cam_box_local_corners @ R[2, :] + c_w_z
 
     def _reject(self, reason: str, **details: Any) -> ShieldVerdict:
         self.consecutive_rejects += 1
@@ -274,7 +308,9 @@ class SmolVlaSafetyShield:
         if self.fk_tcp_fn is not None:
             zmin = math.inf
             cam_zmin = math.inf
+            cam_box_zmin = math.inf
             tilt_max = 0.0
+            shield_3d = bool(getattr(self.cfg, "enable_3d_shield", False))
             for q in Qa:
                 try:
                     T = np.asarray(self.fk_tcp_fn(q), dtype=np.float64)
@@ -294,6 +330,8 @@ class SmolVlaSafetyShield:
                 zmin = min(zmin, tcp_z - drop)
                 Tcam = compose_cam_to_base_transform(T, self.T_hand_eye, self.camera_cfg)
                 cam_zmin = min(cam_zmin, float(Tcam[2, 3]))
+                if shield_3d:
+                    cam_box_zmin = min(cam_box_zmin, float(np.min(self._camera_box_corners_z(T))))
                 # Match teleop_bridge.py: tool approach axis on ReBot-Arm RS is R[:, 0].
                 tool_x = R[:, 0]
                 down_cos = float(np.clip(-float(tool_x[2]) / max(1e-12, float(np.linalg.norm(tool_x))), -1.0, 1.0))
@@ -303,12 +341,27 @@ class SmolVlaSafetyShield:
                 return self._reject("floor_clearance", zmin=zmin, floor_min=floor_min)
             if cam_zmin < self.table_z_m + float(self.cfg.camera_min_z_m):
                 return self._reject("camera_height", cam_zmin=cam_zmin)
+            if shield_3d and cam_box_zmin < floor_min:
+                return self._reject("camera_box_floor", min_z=cam_box_zmin, floor_min=floor_min)
             if tilt_max > float(self.cfg.max_tilt_deg):
                 return self._reject("camera_tilt", tilt_deg=tilt_max)
 
         if check_corridor and self.corridor_grid is not None and self.arm_planner is not None:
             try:
-                rep = audit_trajectory_corridor(Qa, self.arm_planner, self.corridor_grid, table_z_m=self.table_z_m)
+                if bool(getattr(self.cfg, "enable_3d_shield", False)):
+                    rep = audit_trajectory_corridor(
+                        Qa, self.arm_planner, self.corridor_grid,
+                        table_z_m=self.table_z_m,
+                        corridor_native_backend=True,
+                        cpp_backend=bool(getattr(self.corridor_grid, "cpp_backend", False)),
+                        target_exempt_obb=self.target_exempt_obb,
+                        unknown_policy=str(getattr(self.cfg, "corridor_unknown_policy", "allow_target_halo_shadow")),
+                        max_occ_voxels=int(getattr(self.cfg, "corridor_max_occ_voxels", 0)),
+                        max_unknown_voxels=int(getattr(self.cfg, "corridor_max_unknown_voxels", 0)),
+                        target_halo_radius_m=float(getattr(self.cfg, "corridor_target_halo_radius_m", 0.06)),
+                    )
+                else:
+                    rep = audit_trajectory_corridor(Qa, self.arm_planner, self.corridor_grid, table_z_m=self.table_z_m)
                 verdict = str(getattr(rep, "overall_verdict", "UNKNOWN"))
                 if verdict != "PASS":
                     return self._reject("corridor_blocked", corridor_verdict=verdict)
@@ -807,6 +860,78 @@ class _AsyncChunkLogger:
                 pass
 
 
+def derive_target_exempt_obb(
+    grid: Any,
+    det_center: Sequence[float],
+    *,
+    pad_m: float = 0.015,
+    fallback_box_m: Sequence[float] = (0.09, 0.09, 0.12),
+    match_radius_m: float = 0.10,
+    min_voxels: int = 6,
+    table_z_m: float = 0.0,
+    table_mask_m: Optional[float] = None,
+    max_extent_scale: float = 2.0,
+) -> dict[str, Any]:
+    """Derive the target-exempt island OBB for the corridor shield
+    (task book 20261208-03b T2 — single source shared by the live Stage 0
+    build and the paired offline replay).
+
+    The tabletop layer (voxel centres at/below ``table_z_m + table_mask_m``)
+    is masked out before connected-component clustering, so the target does
+    NOT fuse with the table surface and nearby non-target obstacles into one
+    giant exempt box (audit 20261209 — without the mask, a component
+    containing the whole table passes the centre-distance test).  A
+    component whose tight-AABB extent on any axis exceeds
+    ``max_extent_scale * fallback_box_m`` is likewise rejected as fused and
+    falls back to the axis-aligned ``fallback_box_m`` on ``det_center``.
+    The returned dict carries ``R``/``center``/``size_m``/``pad_m`` (queried
+    widening) — the ``corridor_audit._normalize_target_exempt`` contract.
+    """
+    det_c = np.asarray(det_center, dtype=np.float64).reshape(3)
+    box = np.asarray(fallback_box_m, dtype=np.float64).reshape(3)
+    occ_raw = np.asarray(getattr(grid, "occ_raw", None))
+    exempt_obb: Optional[dict[str, Any]] = None
+    if occ_raw.shape == tuple(grid.grid.shape) and np.any(occ_raw):
+        vs = float(grid.voxel_size_m)
+        origin = np.asarray(grid.origin_m, dtype=np.float64)
+        mask_m = max(vs, 0.013) if table_mask_m is None else float(table_mask_m)
+        # Mask the tabletop layer (and anything below it) BEFORE clustering.
+        kz_top = int(math.floor((float(table_z_m) + mask_m - origin[2]) / vs))
+        occ_above = np.array(occ_raw, dtype=bool, copy=True)
+        if kz_top > 0:
+            occ_above[:, :, :min(kz_top, occ_above.shape[2])] = False
+        if np.any(occ_above):
+            from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
+
+            cc = require_cpp_spatial_3d().occ_connected_components_stats_core(
+                np.ascontiguousarray(occ_above), int(min_voxels))
+            bounds = np.asarray(cc.get("bounds_ixyz", np.zeros((0, 6))), dtype=np.int64)
+            if bounds.ndim == 2 and len(bounds):
+                best: Optional[tuple[np.ndarray, np.ndarray]] = None
+                best_d = math.inf
+                for b in bounds:
+                    lo_w = origin + b[:3].astype(np.float64) * vs
+                    hi_w = origin + (b[3:6].astype(np.float64) + 1.0) * vs
+                    center_b = 0.5 * (lo_w + hi_w)
+                    extent = np.maximum(hi_w - lo_w, vs)
+                    # Reject fused blobs far larger than a plausible tabletop
+                    # target — they swallowed the scene; fall back instead.
+                    if np.any(extent > float(max_extent_scale) * box):
+                        continue
+                    d = float(np.linalg.norm(center_b - det_c))
+                    if d <= float(match_radius_m) and d < best_d:
+                        best = (center_b, extent)
+                        best_d = d
+                if best is not None:
+                    exempt_obb = {"R": np.eye(3), "center": best[0],
+                                  "size_m": best[1], "pad_m": float(pad_m),
+                                  "source": "occ_component"}
+    if exempt_obb is None:
+        exempt_obb = {"R": np.eye(3), "center": det_c, "size_m": box,
+                      "pad_m": float(pad_m), "source": "target_exempt_box_fallback"}
+    return exempt_obb
+
+
 class SmolVlaLiveOrchestrator:
     """4-stage closed-loop live orchestrator for isolated SmolVLA handoff grasp."""
 
@@ -974,6 +1099,88 @@ class SmolVlaLiveOrchestrator:
             return {"ok": False, "slipped": True, "reason": "slip_at_ready", "used_cpp_lift": used_cpp_lift, "slip_report": slip_final}
         return {"ok": True, "slipped": False, "reason": "completed_at_ready", "used_cpp_lift": used_cpp_lift, "slip_report": slip_final}
 
+    def _stage0_build_corridor_shield(self, hres: dict[str, Any]) -> dict[str, Any]:
+        """Stage 0 3D shield build (task book 20261208-03b T2).
+
+        Builds the local tri-state voxel field from the live wrist depth frame
+        at the standard handoff pose, then derives the target-exempt island OBB
+        from the OCC connected component nearest ``hres["target"]`` (axis-
+        aligned tight bounds, ``pad_m`` widening at query time). Any failure
+        returns ok=False — the caller must fail the episode instead of
+        degrading to a blind grasp.
+        """
+        cam = self.camera if self.camera is not None else getattr(self.runtime, "camera", None)
+        _color, depth, meta, _seq = _read_wrist_frame(cam)
+        if depth is None:
+            return {"ok": False, "reason": "stage0_3d_shield_depth_missing"}
+        depth_a = np.asarray(depth)
+        if depth_a.ndim != 2 or depth_a.size == 0 or not np.any(depth_a > 0):
+            return {"ok": False, "reason": "stage0_3d_shield_depth_all_zero"}
+        K = getattr(cam, "K", None)
+        if K is None and isinstance(meta, dict):
+            K = meta.get("K")
+        if K is None:
+            return {"ok": False, "reason": "stage0_3d_shield_intrinsics_missing"}
+        q_cur = self.runtime._read_cached_q() if callable(getattr(self.runtime, "_read_cached_q", None)) else None
+        if q_cur is None:
+            return {"ok": False, "reason": "stage0_3d_shield_q_missing"}
+        q_cur = np.asarray(q_cur, dtype=np.float64).reshape(6)
+        ik = getattr(self.runtime, "ik", None)
+        if ik is None or not callable(getattr(ik, "fk_tcp", None)):
+            return {"ok": False, "reason": "stage0_3d_shield_fk_missing"}
+        T_tcp = np.asarray(ik.fk_tcp(q_cur), dtype=np.float64)
+        T_he = getattr(self.runtime, "T_he", None)
+        if T_he is None or np.asarray(T_he).shape != (4, 4) or not np.all(np.isfinite(np.asarray(T_he))):
+            return {"ok": False, "reason": "stage0_3d_shield_hand_eye_missing"}
+        T_cam2base = compose_cam_to_base_transform(
+            T_tcp, np.asarray(T_he, dtype=np.float64),
+            getattr(self.shield, "camera_cfg", None) or {})
+        s3d = (getattr(self.shield, "camera_cfg", None) or {}).get("scene_3d") or {}
+
+        def _ws(key: str, default: tuple[float, float]) -> tuple[float, float]:
+            v = s3d.get(key)
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                return (float(v[0]), float(v[1]))
+            return default
+
+        grid = build_planning_tristate_grid(
+            depth_a, np.asarray(K, dtype=np.float64), T_cam2base,
+            workspace_x_m=_ws("workspace_x_m", (0.10, 0.78)),
+            workspace_y_m=_ws("workspace_y_m", (-0.50, 0.40)),
+            workspace_z_m=_ws("workspace_z_m", (-0.02, 0.38)),
+            voxel_size_m=float(getattr(self.scfg, "corridor_voxel_size_m", 0.015)),
+            min_depth_m=float(s3d.get("min_depth_m", 0.14)),
+            max_depth_m=float(s3d.get("max_depth_m", 0.95)),
+            cpp_backend=True,
+        )
+        if bool(grid.stats.get("depth_all_zero")):
+            return {"ok": False, "reason": "stage0_3d_shield_depth_all_zero"}
+
+        det = hres.get("target") or {}
+        try:
+            det_c = np.array([float(det["x"]), float(det["y"]), float(det["z_top"])],
+                             dtype=np.float64)
+        except (KeyError, TypeError, ValueError):
+            det_c = None
+        if det_c is None or not np.all(np.isfinite(det_c)):
+            return {"ok": False, "reason": "stage0_3d_shield_target_missing"}
+        exempt_obb = derive_target_exempt_obb(
+            grid, det_c,
+            pad_m=float(getattr(self.scfg, "target_exempt_pad_m", 0.015)),
+            fallback_box_m=np.asarray(getattr(self.scfg, "target_exempt_box_m", (0.09, 0.09, 0.12)),
+                                      dtype=np.float64),
+            table_z_m=float(getattr(self.scfg, "table_z_m", 0.0)),
+        )
+        self.shield.update_corridor_grid(grid, target_exempt_obb=exempt_obb)
+        self.corridor_grid = grid
+        return {
+            "ok": True,
+            "grid_stats": dict(grid.stats),
+            "exempt_source": str(exempt_obb.get("source")),
+            "exempt_center": [float(v) for v in exempt_obb["center"]],
+            "exempt_size_m": [float(v) for v in exempt_obb["size_m"]],
+        }
+
     def run_episode(self, *, placement_slot: str = "", split_tag: str = "eval") -> dict[str, Any]:
         gd = getattr(self.runtime, "grasp_driver", None)
         ctrl = getattr(self.runtime, "controller", None)
@@ -1011,6 +1218,12 @@ class SmolVlaLiveOrchestrator:
                 )
 
         retries_used = 0
+        # 20261208-03b audit fix: drop the previous episode's tri-state field
+        # up front — a multi-episode run must never audit this episode's
+        # handoff/exempt decisions against the LAST episode's stale voxels.
+        if bool(getattr(self.scfg, "enable_3d_shield", False)):
+            self.corridor_grid = None
+            self.shield.update_corridor_grid(None)
         t4_faults: list[str] = []
         vla_steps_run = 0
         chunks_accepted = 0
@@ -1092,6 +1305,20 @@ class SmolVlaLiveOrchestrator:
                 reason = str(hres.get("reason", "stage0_handoff_failed"))
                 _finalize(False, reason, reason)
                 return {"ok": False, "stage": "stage0_handoff", "reason": reason, "handoff": hres, **_telemetry_summary()}
+
+            # 20261208-03b T2: optional Stage 0 tri-state field + exempt island.
+            # Any build failure stops the episode — never degrade to a blind
+            # grasp while the shield is explicitly enabled.
+            if bool(getattr(self.scfg, "enable_3d_shield", False)):
+                try:
+                    s0 = self._stage0_build_corridor_shield(hres)
+                except Exception as exc:
+                    s0 = {"ok": False, "reason": f"stage0_3d_shield_build_failed:{exc}"}
+                if not s0.get("ok"):
+                    reason = "stage0_3d_shield_build_failed"
+                    _finalize(False, reason, reason)
+                    return {"ok": False, "stage": "stage0_3d_shield",
+                            "reason": reason, "detail": s0, **_telemetry_summary()}
 
             fatal_faults = {"camera_frozen", "border_stale", "thermal_critical", "server_predict_failed", "estop"}
             replan_period = float(self.scfg.replan_steps) / float(self.scfg.control_hz)

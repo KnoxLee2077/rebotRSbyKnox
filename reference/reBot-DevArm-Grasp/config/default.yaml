@@ -1261,3 +1261,15 @@ smolvla_hybrid:
   max_tilt_deg: 75.0
   joint_margin_deg: 5.0
   self_collision_check_hz: 10.0
+  # 20261208-03b T2: tri-state voxel corridor shield (default off — CLI
+  # --enable-3d-shield opts in). Conservative zero-tolerance baseline until
+  # the paired offline replay (T3) and Stage B trials justify relaxing
+  # corridor_max_unknown_voxels.
+  enable_3d_shield: false
+  corridor_unknown_policy: "allow_target_halo_shadow"   # block_all | allow_target_halo_shadow | occ_only
+  corridor_voxel_size_m: 0.015
+  corridor_max_occ_voxels: 0
+  corridor_max_unknown_voxels: 0
+  corridor_target_halo_radius_m: 0.06
+  target_exempt_pad_m: 0.015
+  target_exempt_box_m: [0.09, 0.09, 0.12]

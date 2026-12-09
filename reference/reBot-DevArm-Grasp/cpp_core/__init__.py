@@ -161,6 +161,18 @@ def planner_has(attr: str) -> bool:
         return False
 
 
+def spatial_3d_has(attr: str) -> bool:
+    """True iff the compiled extension exposes module-level ``attr`` on top
+    of the complete 9-export spatial 3D surface (task book 20261208-03b T1 —
+    sibling of ``planner_has`` for opt-in symbols outside
+    ``_SPATIAL_3D_EXPORTS`` such as ``obb_grid_counts_batch_exempt``)."""
+    try:
+        mod = importlib.import_module("cpp_core._rebot_cpp_core")
+        return spatial_3d_available() and hasattr(mod, str(attr))
+    except Exception:
+        return False
+
+
 def probe_table_plane(table_z_fn: Any) -> Optional[tuple]:
     """Probe ``table_z_fn(x, y)`` for constant/planar affinity -> ('plane', n3, d) or None."""
     if table_z_fn is None:

@@ -264,6 +264,8 @@ class CorridorAuditReport:
     max_swept_disp_m: float = 0.0
     max_vertex_step_m: float = 0.0
     refine_iterations: int = 0
+    occ_exempted_hits: int = 0
+    counted_unknown_hits: int = 0
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -288,6 +290,8 @@ class CorridorAuditReport:
             "step_deg": float(self.step_deg),
             "max_swept_disp_m": float(self.max_swept_disp_m),
             "max_vertex_step_m": float(self.max_vertex_step_m),
+            "occ_exempted_hits": int(self.occ_exempted_hits),
+            "counted_unknown_hits": int(self.counted_unknown_hits),
             "diagnostics": dict(self.diagnostics),
         }
 
@@ -470,8 +474,47 @@ def _densify_for_swept_boxes(cm: Any, parts: Sequence[dict[str, Any]], q_traj: n
     return seq, (float(np.max(steps)) if len(steps) else 0.0), iterations
 
 
+_TARGET_EXEMPT_PAD_DEFAULT_M = 0.012
+
+
+def _normalize_target_exempt(target_exempt_obb: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Validate a target-exempt OBB spec -> (R, center, size_m, pad_m).
+
+    Accepted forms: dict with keys ``center``/``size_m`` (required) and
+    optional ``R`` (3x3, defaults to identity for axis-aligned boxes) and
+    ``pad_m`` (defaults to ``_TARGET_EXEMPT_PAD_DEFAULT_M``, matching
+    ``env_field_view.hpp``); or a pre-normalized ``(R, center, size_m, pad)``
+    tuple. Fail-closed ValueError on malformed input.
+    """
+    if isinstance(target_exempt_obb, (tuple, list)) and len(target_exempt_obb) == 4:
+        R, center, size_m, pad = target_exempt_obb
+        R = np.asarray(R, dtype=np.float64)
+        center = np.asarray(center, dtype=np.float64)
+        size_m = np.asarray(size_m, dtype=np.float64)
+        pad = float(pad)
+    elif isinstance(target_exempt_obb, dict):
+        R = np.asarray(target_exempt_obb.get("R", np.eye(3)), dtype=np.float64)
+        center = np.asarray(target_exempt_obb.get("center"), dtype=np.float64)
+        size_m = np.asarray(target_exempt_obb.get("size_m"), dtype=np.float64)
+        pad = float(target_exempt_obb.get("pad_m", _TARGET_EXEMPT_PAD_DEFAULT_M))
+    else:
+        raise ValueError("target_exempt_obb must be a dict or (R, center, size_m, pad) tuple")
+    if R.shape != (3, 3) or not np.all(np.isfinite(R)):
+        raise ValueError("target_exempt_obb['R'] must be a finite 3x3 matrix")
+    if float(np.max(np.abs(R.T @ R - np.eye(3)))) > 1e-6:
+        raise ValueError("target_exempt_obb['R'] must be orthonormal")
+    if center.shape != (3,) or not np.all(np.isfinite(center)):
+        raise ValueError("target_exempt_obb['center'] must be a finite 3-vector")
+    if size_m.shape != (3,) or not np.all(np.isfinite(size_m)) or np.any(size_m <= 0.0):
+        raise ValueError("target_exempt_obb['size_m'] must be a finite 3-vector with all axes > 0")
+    if not math.isfinite(pad) or pad < 0.0:
+        raise ValueError("target_exempt_obb['pad_m'] must be finite and >= 0")
+    return R, center, size_m, pad
+
+
 def _obb_grid_counts(grid: PlanningTriStateGrid, R: np.ndarray, center: np.ndarray,
-                     size_m: np.ndarray) -> dict[str, int]:
+                     size_m: np.ndarray, *,
+                     target_exempt_obb: Any = None) -> dict[str, int]:
     vs = float(grid.voxel_size_m)
     half = np.asarray(size_m, dtype=np.float64) * 0.5
     tol = half + 0.5 * vs
@@ -480,7 +523,8 @@ def _obb_grid_counts(grid: PlanningTriStateGrid, R: np.ndarray, center: np.ndarr
     hi_f = (center + world_half - grid.origin_m) / vs - 0.5
     lo = np.ceil(lo_f - 1e-9).astype(np.int64)
     hi = np.floor(hi_f + 1e-9).astype(np.int64)
-    counts = {"free": 0, "occ": 0, "shadow": 0, "unseen": 0, "out": 0, "intersecting": 0}
+    counts = {"free": 0, "occ": 0, "shadow": 0, "unseen": 0, "out": 0, "intersecting": 0,
+              "occ_exempted": 0}
     if np.any(hi < lo):
         counts["out"] = 1
         return counts
@@ -505,6 +549,15 @@ def _obb_grid_counts(grid: PlanningTriStateGrid, R: np.ndarray, center: np.ndarr
     counts["out"] = int(np.count_nonzero(~in_grid))
     if np.any(in_grid):
         vals = grid.grid[ii_f[in_grid], jj_f[in_grid], kk_f[in_grid]]
+        divert = np.zeros(len(vals), dtype=bool)
+        if target_exempt_obb is not None:
+            ex_R, ex_c, ex_sz, ex_pad = _normalize_target_exempt(target_exempt_obb)
+            vc = centers[inside][in_grid]
+            loc = (vc - ex_c[None, :]) @ ex_R
+            in_exempt = np.all(np.abs(loc) <= 0.5 * ex_sz[None, :] + ex_pad + 1e-12, axis=1)
+            divert = in_exempt & ((vals == TRISTATE_OCC) | (vals == TRISTATE_UNKNOWN_SHADOW))
+            counts["occ_exempted"] = int(np.count_nonzero(divert))
+            vals = vals[~divert]
         counts["free"] = int(np.count_nonzero(vals == TRISTATE_FREE))
         counts["occ"] = int(np.count_nonzero(vals == TRISTATE_OCC))
         counts["shadow"] = int(np.count_nonzero(vals == TRISTATE_UNKNOWN_SHADOW))
@@ -551,6 +604,11 @@ def audit_trajectory_corridor(
     table_z_m: float = 0.0,
     cpp_backend: Optional[bool] = None,
     corridor_native_backend: bool = False,
+    target_exempt_obb: Optional[dict[str, Any]] = None,
+    unknown_policy: str = "block_all",
+    max_occ_voxels: int = 0,
+    max_unknown_voxels: int = 0,
+    target_halo_radius_m: float = 0.06,
 ) -> CorridorAuditReport:
     """Audit a joint path through independent rigid-collision and voxel-corridor channels."""
     pts = np.asarray(q_traj, dtype=np.float64)
@@ -566,6 +624,20 @@ def audit_trajectory_corridor(
     sweep = float(max_swept_disp_m) if max_swept_disp_m is not None else 0.5 * float(grid.voxel_size_m)
     if not math.isfinite(sweep) or sweep <= 0.0:
         raise ValueError("max_swept_disp_m must be positive")
+    if unknown_policy not in ("block_all", "allow_target_halo_shadow", "occ_only"):
+        raise ValueError(
+            f"unknown_policy must be one of "
+            f"('block_all', 'allow_target_halo_shadow', 'occ_only'), got {unknown_policy!r}")
+    max_occ_v = int(max_occ_voxels)
+    max_unk_v = int(max_unknown_voxels)
+    if max_occ_v < 0 or max_unk_v < 0:
+        raise ValueError("max_occ_voxels/max_unknown_voxels must be >= 0")
+    halo_r = float(target_halo_radius_m)
+    if not math.isfinite(halo_r) or halo_r < 0.0:
+        raise ValueError("target_halo_radius_m must be finite and >= 0")
+    exempt: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = None
+    if target_exempt_obb is not None:
+        exempt = _normalize_target_exempt(target_exempt_obb)
 
     cm, _robot, err = _build_audit_collision_model(planner, bracket_cfg, held_box_m, T_obj_in_gripper)
     if cm is None:
@@ -583,6 +655,7 @@ def audit_trajectory_corridor(
     native_r_mats: Optional[np.ndarray] = None
     native_centers: Optional[np.ndarray] = None
     native_sizes: Optional[np.ndarray] = None
+    cpp_core_inst: Any = None
     if corridor_native_backend:
         cpp_core_inst = _corridor_cpp_planner(planner)
         parts_spec = []
@@ -619,67 +692,152 @@ def audit_trajectory_corridor(
     scene = Scene.tabletop(float(table_z_m), thickness=1.0)
     rigid_hits: list[str] = []
     first_rigid_sample: Optional[int] = None
-    for si, q in enumerate(dense):
-        hits = _collision_hits_with_cm(planner, cm, q, scene)
-        if hits:
-            first_rigid_sample = si
-            rigid_hits = [f"{h} @sample{si}" for h in hits[:8]]
-            break
+    # Optional C++ batch rigid check (task book 20261208-03b T1): only on the
+    # native corridor path without a custom held/bracket envelope, AND only
+    # when the planner's own C++ collision core actually carries a measured
+    # camera_bracket (``planner._col_bracket is not None``).  The Python leg
+    # below unconditionally sweeps the PROVISIONAL bracket envelope via the
+    # audit collision model — silently re-using a bracket-less C++ core on a
+    # production planner (default.yaml leaves camera_bracket unset) would
+    # drop that guard entirely (20261209 audit fix).  Stale held_object
+    # geometry on the shared core is cleared to match the audit contract.
+    batch_col: Any = None
+    if (corridor_native_backend and held_box_m is None and bracket_cfg is None
+            and getattr(planner, "_col_bracket", None) is not None):
+        cand = getattr(planner, "_col_cpp_core", None)
+        if cand is not None and bool(getattr(cand, "collision_ready", False)):
+            batch_col = cand
+        elif bool(getattr(planner, "_col_use_cpp", False)):
+            ens = getattr(planner, "_ensure_cpp_collision_model", None)
+            if callable(ens):
+                try:
+                    cand = ens()
+                    if cand is not None and bool(getattr(cand, "collision_ready", False)):
+                        batch_col = cand
+                except Exception:
+                    batch_col = None
+        if batch_col is not None:
+            clr = getattr(batch_col, "clear_held_objects", None)
+            if callable(clr):
+                try:
+                    clr()
+                except Exception:
+                    batch_col = None
+    if batch_col is not None:
+        conv = getattr(planner, "_scene_to_cpp_specs", None)
+        if callable(conv):
+            scene_specs = conv(scene)
+        else:
+            t_spec = np.eye(4)
+            t_spec[2, 3] = float(table_z_m) - 0.5
+            scene_specs = [{"name": "table", "kind": "box",
+                            "size_m": np.array([2.0, 2.0, 1.0], dtype=np.float64),
+                            "T": t_spec}]
+        ok_b, info_b = batch_col.check_collision_traj_batch(
+            np.ascontiguousarray(dense, dtype=np.float64), scene_specs, "none", step, False)
+        if not bool(ok_b):
+            first_rigid_sample = int(info_b.get("first_sample", 0))
+            rigid_hits = [str(h) for h in list(info_b.get("hits", []))[:8]]
+    else:
+        for si, q in enumerate(dense):
+            hits = _collision_hits_with_cm(planner, cm, q, scene)
+            if hits:
+                first_rigid_sample = si
+                rigid_hits = [f"{h} @sample{si}" for h in hits[:8]]
+                break
     rigid_verdict = "BLOCKED" if rigid_hits else "PASS"
 
     per_part: dict[str, dict[str, int]] = {
         str(p["label"]): {
             "occ_hits": 0, "unk_shadow_hits": 0, "unk_unseen_hits": 0,
             "out_of_bounds_hits": 0, "free_hits": 0, "occ_samples": 0,
-            "unknown_samples": 0,
+            "unknown_samples": 0, "occ_exempted_hits": 0,
         }
         for p in parts
     }
-    totals = {"occ": 0, "shadow": 0, "unseen": 0, "out": 0, "free": 0, "origin_blind": 0}
+    totals = {"occ": 0, "shadow": 0, "unseen": 0, "out": 0, "free": 0,
+              "origin_blind": 0, "occ_exempted": 0}
+    counted_unknown = 0
     first_unknown_sample: Optional[int] = None
     first_occ_sample: Optional[int] = None
 
     # T4/T5: when the grid was built by the C++ backend (or the caller forces it),
     # all swept-part OBBs are evaluated in a single obb_grid_counts_batch call;
     # when corridor_native_backend=True, r_mats/centers/sizes came directly from C++.
+    # 20261208-03b T1: with a target-exempt OBB the exempt sibling binding
+    # (N,7) is preferred; a stale extension without it falls back to the
+    # identical numpy reference path.
     use_cpp_obb = bool(getattr(grid, "cpp_backend", False)) if cpp_backend is None else bool(cpp_backend)
-    all_boxes: Optional[list[dict[str, Any]]] = None
-    obb_lookup: dict[tuple[int, str], dict[str, int]] = {}
-    part_labels = [str(p["label"]) for p in parts]
-    if native_r_mats is not None and native_centers is not None and native_sizes is not None and len(parts) > 0:
-        if use_cpp_obb:
-            from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
+    exempt_cpp = False
+    if exempt is not None and use_cpp_obb:
+        try:
+            from cpp_core import spatial_3d_has  # noqa: PLC0415
+            exempt_cpp = bool(spatial_3d_has("obb_grid_counts_batch_exempt"))
+        except Exception:
+            exempt_cpp = False
 
-            arr = np.asarray(require_cpp_spatial_3d().obb_grid_counts_batch(
+    def _row_counts(row: np.ndarray) -> dict[str, int]:
+        return {
+            "free": int(row[0]), "occ": int(row[1]), "shadow": int(row[2]),
+            "unseen": int(row[3]), "out": int(row[4]), "intersecting": int(row[5]),
+            "occ_exempted": int(row[6]) if len(row) > 6 else 0,
+        }
+
+    def _obb_batch_cpp(r_mats_a: np.ndarray, centers_a: np.ndarray,
+                       sizes_a: np.ndarray) -> np.ndarray:
+        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
+
+        mod = require_cpp_spatial_3d()
+        if exempt is not None:
+            ex_R, ex_c, ex_sz, ex_pad = exempt
+            return np.asarray(mod.obb_grid_counts_batch_exempt(
                 np.ascontiguousarray(grid.grid, dtype=np.uint8),
                 (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
                 float(grid.voxel_size_m),
-                np.ascontiguousarray(native_r_mats),
-                np.ascontiguousarray(native_centers),
-                np.ascontiguousarray(native_sizes),
+                np.ascontiguousarray(r_mats_a),
+                np.ascontiguousarray(centers_a),
+                np.ascontiguousarray(sizes_a),
+                np.ascontiguousarray(ex_R),
+                (float(ex_c[0]), float(ex_c[1]), float(ex_c[2])),
+                (float(ex_sz[0]), float(ex_sz[1]), float(ex_sz[2])),
+                float(ex_pad),
             ), dtype=np.int64)
-            n_parts = len(part_labels)
+        return np.asarray(mod.obb_grid_counts_batch(
+            np.ascontiguousarray(grid.grid, dtype=np.uint8),
+            (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
+            float(grid.voxel_size_m),
+            np.ascontiguousarray(r_mats_a),
+            np.ascontiguousarray(centers_a),
+            np.ascontiguousarray(sizes_a),
+        ), dtype=np.int64)
+
+    all_boxes: Optional[list[dict[str, Any]]] = None
+    obb_lookup: dict[tuple[int, str], dict[str, int]] = {}
+    obb_centers: dict[tuple[int, str], np.ndarray] = {}
+    part_labels = [str(p["label"]) for p in parts]
+    batch_ok = use_cpp_obb and (exempt is None or exempt_cpp)
+    if native_r_mats is not None and native_centers is not None and native_sizes is not None and len(parts) > 0:
+        n_parts = len(part_labels)
+        if batch_ok:
+            arr = _obb_batch_cpp(native_r_mats, native_centers, native_sizes)
             for si_o in range(len(dense)):
                 base_i = si_o * n_parts
                 for pi_o, label_o in enumerate(part_labels):
-                    row = arr[base_i + pi_o]
-                    obb_lookup[(si_o, label_o)] = {
-                        "free": int(row[0]), "occ": int(row[1]), "shadow": int(row[2]),
-                        "unseen": int(row[3]), "out": int(row[4]), "intersecting": int(row[5]),
-                    }
+                    idx_f = base_i + pi_o
+                    obb_lookup[(si_o, label_o)] = _row_counts(arr[idx_f])
+                    obb_centers[(si_o, label_o)] = native_centers[idx_f]
         else:
-            n_parts = len(part_labels)
             for si_o in range(len(dense)):
                 base_i = si_o * n_parts
                 for pi_o, label_o in enumerate(part_labels):
                     idx_f = base_i + pi_o
                     obb_lookup[(si_o, label_o)] = _obb_grid_counts(
                         grid, native_r_mats[idx_f], native_centers[idx_f], native_sizes[idx_f],
+                        target_exempt_obb=target_exempt_obb,
                     )
-    elif use_cpp_obb:
-        from cpp_core import require_cpp_spatial_3d  # noqa: PLC0415
-
-        r_mats: list[np.ndarray] = []
+                    obb_centers[(si_o, label_o)] = native_centers[idx_f]
+    elif batch_ok:
+        r_mats_l: list[np.ndarray] = []
         centers_l: list[np.ndarray] = []
         sizes_l: list[np.ndarray] = []
         order: list[tuple[int, str]] = []
@@ -693,24 +851,17 @@ def audit_trajectory_corridor(
                     continue
                 R, center, size, _corners = boxes[label]
                 order.append((si, label))
-                r_mats.append(np.asarray(R, dtype=np.float64))
+                r_mats_l.append(np.asarray(R, dtype=np.float64))
                 centers_l.append(np.asarray(center, dtype=np.float64))
                 sizes_l.append(np.asarray(size, dtype=np.float64))
         if order:
-            arr = np.asarray(require_cpp_spatial_3d().obb_grid_counts_batch(
-                np.ascontiguousarray(grid.grid, dtype=np.uint8),
-                (float(grid.origin_m[0]), float(grid.origin_m[1]), float(grid.origin_m[2])),
-                float(grid.voxel_size_m),
-                np.ascontiguousarray(np.stack(r_mats)),
-                np.ascontiguousarray(np.stack(centers_l)),
-                np.ascontiguousarray(np.stack(sizes_l)),
-            ), dtype=np.int64)
-            for (si_o, label_o), row in zip(order, arr):
-                obb_lookup[(si_o, label_o)] = {
-                    "free": int(row[0]), "occ": int(row[1]), "shadow": int(row[2]),
-                    "unseen": int(row[3]), "out": int(row[4]), "intersecting": int(row[5]),
-                }
+            arr = _obb_batch_cpp(np.stack(r_mats_l), np.stack(centers_l), np.stack(sizes_l))
+            for (si_o, label_o), row, cvec in zip(order, arr, centers_l):
+                obb_lookup[(si_o, label_o)] = _row_counts(row)
+                obb_centers[(si_o, label_o)] = cvec
 
+    ex_c_t = exempt[1] if exempt is not None else None
+    ex_sz_t = exempt[2] if exempt is not None else None
     for si, q in enumerate(dense):
         boxes = None
         if not obb_lookup:
@@ -718,15 +869,18 @@ def audit_trajectory_corridor(
         for part in parts:
             label = str(part["label"])
             c = obb_lookup.get((si, label))
+            center = obb_centers.get((si, label))
             if c is None:
                 if boxes is None:
                     boxes = all_boxes[si] if all_boxes is not None else _world_part_boxes(cm, parts, q)
                 if label not in boxes:
                     continue
                 R, center, size, _corners = boxes[label]
-                c = _obb_grid_counts(grid, R, center, size)
+                c = _obb_grid_counts(grid, R, center, size,
+                                     target_exempt_obb=target_exempt_obb)
             st = per_part[label]
             st["occ_hits"] += c["occ"]
+            st["occ_exempted_hits"] += int(c.get("occ_exempted", 0))
             st["unk_shadow_hits"] += c["shadow"]
             st["unk_unseen_hits"] += c["unseen"] + c["out"]
             st["out_of_bounds_hits"] += c["out"]
@@ -735,11 +889,23 @@ def audit_trajectory_corridor(
                 st["occ_samples"] += 1
                 if first_occ_sample is None:
                     first_occ_sample = si
-            if c["shadow"] or c["unseen"] or c["out"]:
+            if unknown_policy == "occ_only":
+                unk_c = 0
+            elif (unknown_policy == "allow_target_halo_shadow"
+                    and ex_c_t is not None and center is not None):
+                in_halo = float(np.linalg.norm(
+                    np.asarray(center, dtype=np.float64) - ex_c_t)
+                ) <= 0.5 * float(np.max(ex_sz_t)) + halo_r
+                unk_c = c["unseen"] + c["out"] if in_halo else c["shadow"] + c["unseen"] + c["out"]
+            else:
+                unk_c = c["shadow"] + c["unseen"] + c["out"]
+            if unk_c:
                 st["unknown_samples"] += 1
                 if first_unknown_sample is None:
                     first_unknown_sample = si
+            counted_unknown += int(unk_c)
             totals["occ"] += c["occ"]
+            totals["occ_exempted"] += int(c.get("occ_exempted", 0))
             totals["shadow"] += c["shadow"]
             totals["unseen"] += c["unseen"] + c["out"]
             totals["out"] += c["out"]
@@ -747,9 +913,9 @@ def audit_trajectory_corridor(
             if si == 0:
                 totals["origin_blind"] += c["unseen"] + c["out"]
 
-    if totals["occ"] > 0:
+    if totals["occ"] > max_occ_v:
         corridor_verdict = "BLOCKED"
-    elif totals["shadow"] + totals["unseen"] + totals["out"] > 0 or totals["free"] == 0:
+    elif counted_unknown > max_unk_v or totals["free"] == 0:
         corridor_verdict = "UNKNOWN"
     else:
         corridor_verdict = "PASS"
@@ -762,6 +928,12 @@ def audit_trajectory_corridor(
         "refine_iterations": int(refine_iterations),
         "held_box_m": None if held_box_m is None else [float(v) for v in held_box_m],
         "bracket_cfg": dict(bracket_cfg) if bracket_cfg is not None else "PROVISIONAL_CAM_BRACKET_BOX_LINK6",
+        "unknown_policy": str(unknown_policy),
+        "target_exempt_obb": {
+            "center": [float(v) for v in exempt[1]],
+            "size_m": [float(v) for v in exempt[2]],
+            "pad_m": float(exempt[3]),
+        } if exempt is not None else None,
     }
     return CorridorAuditReport(
         rigid_verdict=rigid_verdict,
@@ -781,5 +953,7 @@ def audit_trajectory_corridor(
         max_swept_disp_m=sweep,
         max_vertex_step_m=max_vertex_step,
         refine_iterations=int(refine_iterations),
+        occ_exempted_hits=int(totals["occ_exempted"]),
+        counted_unknown_hits=int(counted_unknown),
         diagnostics=diagnostics,
     )

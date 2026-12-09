@@ -27,5 +27,6 @@ from cpp_core import (  # noqa: E402,F401
     set_planner_backend,
     set_rt_backend,
     spatial_3d_available,
+    spatial_3d_has,
     vision_available,
 )

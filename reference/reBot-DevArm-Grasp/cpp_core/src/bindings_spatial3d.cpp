@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "bindings_common.hpp"
+#include "env_field_view.hpp"
 #include "spatial_3d_core.hpp"
 #include "thread_pool.hpp"
 
@@ -450,6 +451,102 @@ void register_spatial3d(py::module_& m) {
       },
       py::arg("grid"), py::arg("origin_m"), py::arg("voxel_size_m"),
       py::arg("r_mats"), py::arg("centers"), py::arg("sizes"));
+
+  // ---------- obb_grid_counts_batch_exempt ----------
+  // Sibling of obb_grid_counts_batch (task book 20261208-03b T1): identical
+  // per-OBB tri-state counting plus the EnvFieldView target-exempt divert —
+  // OCC/SHADOW voxels whose centres fall inside the exempt OBB (+pad) are
+  // reported in the extra occ_exempted column instead of occ/shadow.
+  m.def(
+      "obb_grid_counts_batch_exempt",
+      [](const ArrU8& grid, std::tuple<double, double, double> origin_m,
+         double voxel_size_m, const ArrF64& r_mats, const ArrF64& centers,
+         const ArrF64& sizes, const ArrF64& exempt_r,
+         std::tuple<double, double, double> exempt_center,
+         std::tuple<double, double, double> exempt_size,
+         double exempt_pad_m) {
+        if (!std::isfinite(voxel_size_m) || voxel_size_m <= 0.0)
+          throw py::value_error("voxel_size_m must be finite and > 0");
+        validateVec3(origin_m, "origin_m");
+        if (grid.ndim() != 3)
+          throw py::value_error("grid must be non-empty");
+        const int64_t nx = grid.shape(0), ny = grid.shape(1),
+                      nz = grid.shape(2);
+        if (nx == 0 || ny == 0 || nz == 0)
+          throw py::value_error("grid must be non-empty");
+        if (r_mats.ndim() != 3 || r_mats.shape(1) != 3 || r_mats.shape(2) != 3)
+          throw py::value_error(
+              "r_mats (N,3,3), centers (N,3), sizes (N,3) shape mismatch");
+        const int64_t n = r_mats.shape(0);
+        if (centers.ndim() != 2 || centers.shape(0) != n ||
+            centers.shape(1) != 3 || sizes.ndim() != 2 ||
+            sizes.shape(0) != n || sizes.shape(1) != 3)
+          throw py::value_error(
+              "r_mats (N,3,3), centers (N,3), sizes (N,3) shape mismatch");
+        if (exempt_r.ndim() != 2 || exempt_r.shape(0) != 3 ||
+            exempt_r.shape(1) != 3)
+          throw py::value_error("exempt_r must have shape (3, 3)");
+        Eigen::Matrix3d er;
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c)
+            er(r, c) = exempt_r.data()[r * 3 + c];
+        if (!er.allFinite())
+          throw py::value_error("exempt_r must be finite");
+        if ((er.transpose() * er - Eigen::Matrix3d::Identity())
+                .cwiseAbs()
+                .maxCoeff() > 1e-6)
+          throw py::value_error("exempt_r must be orthonormal");
+        validateVec3(exempt_center, "exempt_center");
+        validateVec3(exempt_size, "exempt_size");
+        if (std::get<0>(exempt_size) <= 0.0 || std::get<1>(exempt_size) <= 0.0 ||
+            std::get<2>(exempt_size) <= 0.0)
+          throw py::value_error("exempt_size must be > 0 on all axes");
+        if (!std::isfinite(exempt_pad_m) || exempt_pad_m < 0.0)
+          throw py::value_error("exempt_pad_m must be finite and >= 0");
+        rebot::EnvFieldView env;
+        env.tristate.data = grid.data();
+        env.tristate.origin_m = Eigen::Vector3d(std::get<0>(origin_m),
+                                                std::get<1>(origin_m),
+                                                std::get<2>(origin_m));
+        env.tristate.nx = static_cast<int>(nx);
+        env.tristate.ny = static_cast<int>(ny);
+        env.tristate.nz = static_cast<int>(nz);
+        env.tristate.voxel_size_m = voxel_size_m;
+        env.has_target_exempt = true;
+        env.target_exempt_obb.R = er;
+        env.target_exempt_obb.center = Eigen::Vector3d(
+            std::get<0>(exempt_center), std::get<1>(exempt_center),
+            std::get<2>(exempt_center));
+        env.target_exempt_obb.size_m = Eigen::Vector3d(
+            std::get<0>(exempt_size), std::get<1>(exempt_size),
+            std::get<2>(exempt_size));
+        env.target_exempt_pad_m = exempt_pad_m;
+        std::vector<int64_t> rows(static_cast<size_t>(n) * 7);
+        {
+          py::gil_scoped_release release;
+          rebot::parallel_for(n, 1, [&](int64_t i) {
+            Eigen::Matrix3d rm;
+            for (int r = 0; r < 3; ++r)
+              for (int c = 0; c < 3; ++c)
+                rm(r, c) = r_mats.data()[i * 9 + r * 3 + c];
+            const Eigen::Vector3d ctr(centers.data()[i * 3],
+                                      centers.data()[i * 3 + 1],
+                                      centers.data()[i * 3 + 2]);
+            const Eigen::Vector3d sz(sizes.data()[i * 3],
+                                     sizes.data()[i * 3 + 1],
+                                     sizes.data()[i * 3 + 2]);
+            const auto c = env.countObbVoxels(rm, ctr, sz, true);
+            const int64_t vals[7] = {c.free, c.occ, c.shadow, c.unseen,
+                                     c.out, c.intersecting, c.occ_exempted};
+            for (int col = 0; col < 7; ++col) rows[i * 7 + col] = vals[col];
+          });
+        }
+        return flatArray2d(rows, n, 7);
+      },
+      py::arg("grid"), py::arg("origin_m"), py::arg("voxel_size_m"),
+      py::arg("r_mats"), py::arg("centers"), py::arg("sizes"),
+      py::arg("exempt_r"), py::arg("exempt_center"), py::arg("exempt_size"),
+      py::arg("exempt_pad_m") = 0.012);
 
   // ---------- occ_connected_components_stats_core ----------
   m.def(

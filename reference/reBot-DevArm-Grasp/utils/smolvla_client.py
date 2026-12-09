@@ -112,6 +112,14 @@ class SmolVlaHybridConfig:
     max_tilt_deg: float = 75.0
     joint_margin_deg: float = 5.0
     self_collision_check_hz: float = 10.0
+    enable_3d_shield: bool = False
+    corridor_unknown_policy: str = "allow_target_halo_shadow"
+    corridor_voxel_size_m: float = 0.015
+    corridor_max_occ_voxels: int = 0
+    corridor_max_unknown_voxels: int = 0
+    corridor_target_halo_radius_m: float = 0.06
+    target_exempt_pad_m: float = 0.015
+    target_exempt_box_m: tuple[float, float, float] = (0.09, 0.09, 0.12)
 
     @property
     def wrist_preprocess(self) -> dict[str, Any]:
@@ -166,6 +174,31 @@ def parse_smolvla_hybrid_config(raw: Optional[dict[str, Any]]) -> SmolVlaHybridC
     if int(replan) > int(horizon):
         raise ValueError("smolvla_hybrid.replan_steps must be <= horizon_steps")
     vmhz = _num(r, "vision_monitor_hz", 0.0, 0.0, 2.0)
+    e3s = r.get("enable_3d_shield", False)
+    if not isinstance(e3s, bool):
+        raise ValueError(f"smolvla_hybrid.enable_3d_shield must be bool, got {e3s!r}")
+    cup = str(r.get("corridor_unknown_policy", "allow_target_halo_shadow"))
+    if cup not in ("block_all", "allow_target_halo_shadow", "occ_only"):
+        raise ValueError(f"smolvla_hybrid.corridor_unknown_policy invalid: {cup!r}")
+    cvox = r.get("corridor_voxel_size_m", 0.015)
+    if (isinstance(cvox, bool) or not isinstance(cvox, (int, float))
+            or not math.isfinite(float(cvox)) or not (0.002 < float(cvox) <= 0.10)):
+        raise ValueError(
+            f"smolvla_hybrid.corridor_voxel_size_m must be finite in (0.002, 0.10], got {cvox!r}")
+    cmo = r.get("corridor_max_occ_voxels", 0)
+    cmu = r.get("corridor_max_unknown_voxels", 0)
+    for name, val in (("corridor_max_occ_voxels", cmo), ("corridor_max_unknown_voxels", cmu)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"smolvla_hybrid.{name} must be int >= 0, got {val!r}")
+    teb_raw = r.get("target_exempt_box_m", [0.09, 0.09, 0.12])
+    if not isinstance(teb_raw, (list, tuple)) or len(teb_raw) != 3:
+        raise ValueError(f"smolvla_hybrid.target_exempt_box_m must be [sx,sy,sz], got {teb_raw!r}")
+    try:
+        teb = tuple(float(v) for v in teb_raw)
+    except Exception as exc:
+        raise ValueError(f"smolvla_hybrid.target_exempt_box_m must be numeric, got {teb_raw!r}") from exc
+    if not all(math.isfinite(v) and v > 0.0 for v in teb):
+        raise ValueError(f"smolvla_hybrid.target_exempt_box_m must be positive finite, got {teb_raw!r}")
     return SmolVlaHybridConfig(
         enabled=enabled, episode_scope=scope, gripper_mode=gripper_mode, action_mode=action_mode,
         server_url=url.rstrip("/"), timeout_s=_num(r, "timeout_s", 0.60, 0.05, 3.0),
@@ -203,6 +236,14 @@ def parse_smolvla_hybrid_config(raw: Optional[dict[str, Any]]) -> SmolVlaHybridC
         max_tilt_deg=_num(r, "max_tilt_deg", 75.0, 20.0, 89.0),
         joint_margin_deg=_num(r, "joint_margin_deg", 5.0, 0.0, 20.0),
         self_collision_check_hz=_num(r, "self_collision_check_hz", 10.0, 1.0, 60.0),
+        enable_3d_shield=e3s,
+        corridor_unknown_policy=cup,
+        corridor_voxel_size_m=cvox,
+        corridor_max_occ_voxels=int(cmo),
+        corridor_max_unknown_voxels=int(cmu),
+        corridor_target_halo_radius_m=_num(r, "corridor_target_halo_radius_m", 0.06, 0.0, 1.0),
+        target_exempt_pad_m=_num(r, "target_exempt_pad_m", 0.015, 0.0, 0.10),
+        target_exempt_box_m=teb,
     )
 
 

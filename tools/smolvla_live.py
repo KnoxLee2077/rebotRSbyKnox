@@ -62,6 +62,14 @@ def validate_cli_mutual_exclusion(args: argparse.Namespace) -> None:
         raise StartupGateError("--live and --replay-episode are mutually exclusive")
     if args.live and bool(getattr(args, "allow_base_smoke", False)):
         raise StartupGateError("--live --allow-base-smoke is forbidden (7D fine-tuned checkpoint required)")
+    # 20261208-03b T2: the 3D voxel corridor shield only exists in --live
+    # (Stage 0 builds the field from a live wrist frame); --unknown-policy
+    # without --enable-3d-shield is a configuration error, and enabling it for
+    # --selftest/--replay-episode (no live field build) is refused fail-closed.
+    if getattr(args, "unknown_policy", None) is not None and not bool(getattr(args, "enable_3d_shield", False)):
+        raise StartupGateError("--unknown-policy requires --enable-3d-shield")
+    if bool(getattr(args, "enable_3d_shield", False)) and not bool(args.live):
+        raise StartupGateError("--enable-3d-shield requires --live (Stage 0 needs a live wrist depth frame)")
 
 
 def apply_workspace_dir(cfg: dict[str, Any], args: argparse.Namespace) -> Optional[Path]:
@@ -114,6 +122,14 @@ def startup_gates(cfg: dict[str, Any], scfg: Any, args: argparse.Namespace, clie
             health = client.verify_contract(scfg, allow_base_smoke=allow_smoke)
         except Exception as exc:
             raise StartupGateError(f"smolvla server health/7D contract gate failed: {exc}") from exc
+    if args.live and bool(getattr(scfg, "enable_3d_shield", False)):
+        from utils import cpp_backend as _cppb
+        if not _cppb.spatial_3d_available():
+            raise StartupGateError("enable_3d_shield requires the cpp spatial_3d backend (build cpp_core)")
+        if not _cppb.spatial_3d_has("obb_grid_counts_batch_exempt"):
+            raise StartupGateError("enable_3d_shield requires obb_grid_counts_batch_exempt (rebuild cpp_core)")
+        if not _cppb.planner_has("audit_swept_corridor_kinematics"):
+            raise StartupGateError("enable_3d_shield requires IkPlannerCore.audit_swept_corridor_kinematics")
     return health
 
 
@@ -505,6 +521,7 @@ def run_live(
             joint_hi=runtime.ik.hi,
             fk_tcp_fn=runtime.ik.fk_tcp,
             T_hand_eye=T_he,
+            camera_cfg=cfg,
             cpp_planner=getattr(runtime.ik, "_planner", None),
             arm_planner=arm_planner,
             corridor_grid=hw.get("corridor_grid"),
@@ -610,6 +627,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-episodes", type=int, default=1)
     ap.add_argument("--dataset-log", action="store_true")
     ap.add_argument("--output-json", default=None)
+    ap.add_argument("--enable-3d-shield", action="store_true",
+                    help="opt-in tri-state voxel corridor shield + camera_box_tcp floor guard (Stage 0 builds the field)")
+    ap.add_argument("--unknown-policy", default=None,
+                    choices=("block_all", "allow_target_halo_shadow", "occ_only"),
+                    help="corridor unknown-voxel policy override (requires --enable-3d-shield)")
     return ap
 
 
@@ -629,6 +651,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             raw["vel_scale"] = float(args.vel_scale)
         if args.empty_grasp_margin_rad is not None:
             raw["empty_grasp_margin_rad"] = float(args.empty_grasp_margin_rad)
+        if getattr(args, "enable_3d_shield", False):
+            raw["enable_3d_shield"] = True
+        if getattr(args, "unknown_policy", None) is not None:
+            raw["corridor_unknown_policy"] = str(args.unknown_policy)
         scfg = parse_smolvla_hybrid_config(raw)
         apply_workspace_dir(cfg, args)
         client = SmolVlaClient(scfg, use_keepalive=bool(getattr(args, "keepalive", False)))

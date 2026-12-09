@@ -39,7 +39,7 @@
 | `gemini305_hw_probe.py` | **[真机][selftest]** Gemini 305 HW_MODE/SW_MODE D2C、帧延迟与缓存积压探针。 |
 | `teleop_map_calib.py` | **[真机][selftest]** 20261203-01 reBot Arm 102 主臂只读映射标定：`sync_monitor` 采样、全程禁 `set_origin_point`/EEPROM 写入，原子落盘 `leader_102_map.json`。 |
 
-## `analysis/`（21 个，离线分析/导出，不触硬件）
+## `analysis/`（22 个，离线分析/导出，不触硬件）
 
 | 脚本 | 用途 |
 |---|---|
@@ -68,6 +68,7 @@
 | `export_lerobot_dataset.py` | **[selftest]** 20261202-02/20261203-01 离线对齐 `demo_trajectory.npz` + 500 Hz `trace.npz`、30 Hz 等间隔/曝光锚定重采样、分相机无拉伸裁剪，并在 `rebot-vla` 中导出标准 LeRobot v3.0 Parquet+MP4 数据集。 |
 | `smolvla_ablation_report.py` | **[selftest]** SmolVLA G1~G4 成对 CRN 消融：精确 McNemar、Wilson CI、安全一票否决与 underpowered 标注（20261204-01 Rev.1）。 |
 | `generate_placement_plan.py` | **[selftest]** 20261203-01 生成 3×3 摆放格 7×10 train + 2×5 val_holdout 共 80 条采集清单与纠偏样本规则；纯离线。 |
+| `vla_3d_shield_offline_replay.py` | **[selftest]** 20261208-03b VLA 3D 走廊护盾配对回放：`--episodes-dir` 对每条 ep_* 用自身录制深度帧（前 N 帧挑工作区覆盖最优者，`T_cam2base` 同行零错配）+ `demo_trajectory.npz` 重建三态体素走廊，按 `block_all/allow_target_halo_shadow/occ_only` 三档 unknown_policy 分别报告走廊腿/总判定 false-reject-rate 下界与 audit p50/p99 时延；`--selftest` 合成场验证豁免岛/halo/远障碍三分支。 |
 
 ## `checks/`（24 个，纯离线校验）
 

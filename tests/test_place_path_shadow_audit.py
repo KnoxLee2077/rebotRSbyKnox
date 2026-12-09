@@ -403,6 +403,113 @@ class TestPlacePathShadowAudit(unittest.TestCase):
             self.assertEqual(a.diagnostics["first_unknown_sample"], b.diagnostics["first_unknown_sample"])
             self.assertLess(abs(float(a.max_vertex_step_m) - float(b.max_vertex_step_m)), 1e-12)
 
+    def test10_target_exempt_obb_and_unknown_policy_tiers(self) -> None:
+        """20261208-03b T4: exempt OBB diverts target-island OCC/SHADOW;
+        the three unknown_policy tiers gate shadow/unseen/out; native vs
+        numpy exempt-divert parity on the 7-col binding."""
+        planner = self.planner
+        pts = np.stack([_q_side_short(), _q_high()])
+        qm = 0.5 * (pts[0] + pts[1])
+
+        # Exempt island: OCC at gripper_end mid-approach, exempt box on top.
+        grip_mid = audit_cli._audit_part_centers(planner, qm)["gripper_end"]
+        grid_occ = _free_grid()
+        _mark_occ(grid_occ, grip_mid)
+        rep_noex = audit_trajectory_corridor(
+            pts, planner, grid_occ, step_deg=2.0,
+            corridor_native_backend=False, cpp_backend=False,
+        )
+        self.assertEqual("BLOCKED", rep_noex.corridor_verdict)
+        self.assertGreater(rep_noex.occ_hits, 0)
+
+        exempt = {"R": np.eye(3), "center": grip_mid,
+                  "size_m": np.array([0.06, 0.06, 0.06]), "pad_m": 0.01}
+        rep_ex_py = audit_trajectory_corridor(
+            pts, planner, grid_occ, step_deg=2.0,
+            corridor_native_backend=False, cpp_backend=False,
+            target_exempt_obb=exempt, unknown_policy="occ_only",
+        )
+        self.assertEqual(0, rep_ex_py.occ_hits)
+        self.assertGreater(rep_ex_py.occ_exempted_hits, 0)
+        self.assertEqual("PASS", rep_ex_py.corridor_verdict)
+        rep_ex_allow = audit_trajectory_corridor(
+            pts, planner, grid_occ, step_deg=2.0,
+            corridor_native_backend=False, cpp_backend=False,
+            target_exempt_obb=exempt, unknown_policy="allow_target_halo_shadow",
+        )
+        rep_ex_ba = audit_trajectory_corridor(
+            pts, planner, grid_occ, step_deg=2.0,
+            corridor_native_backend=False, cpp_backend=False,
+            target_exempt_obb=exempt, unknown_policy="block_all",
+        )
+        self.assertLessEqual(rep_ex_allow.counted_unknown_hits,
+                             rep_ex_ba.counted_unknown_hits)
+
+        # Non-exempt far obstacle still hard-blocks under all policies.
+        br_mid = audit_cli._audit_part_centers(planner, qm)["camera_bracket"]
+        grid_far = _free_grid()
+        _mark_occ(grid_far, br_mid)
+        for policy in ("block_all", "allow_target_halo_shadow", "occ_only"):
+            rep_far = audit_trajectory_corridor(
+                pts, planner, grid_far, step_deg=2.0,
+                corridor_native_backend=False, cpp_backend=False,
+                target_exempt_obb=exempt, unknown_policy=policy,
+            )
+            self.assertEqual("BLOCKED", rep_far.corridor_verdict, policy)
+
+        # unknown_policy tiering on the shadow/blind-wrist grid.
+        pts_low = np.stack([_q_low(), _q_low()])
+        grid_sh = audit_cli._external_grid(depth_value_mm=500)[0]
+        reps = {}
+        for policy in ("block_all", "allow_target_halo_shadow", "occ_only"):
+            reps[policy] = audit_trajectory_corridor(
+                pts_low, planner, grid_sh, step_deg=2.0,
+                corridor_native_backend=False, cpp_backend=False,
+                target_exempt_obb=exempt, unknown_policy=policy,
+            )
+        self.assertEqual(0, reps["occ_only"].counted_unknown_hits)
+        self.assertGreaterEqual(
+            reps["block_all"].counted_unknown_hits,
+            reps["allow_target_halo_shadow"].counted_unknown_hits,
+        )
+        self.assertEqual("UNKNOWN", reps["block_all"].corridor_verdict)
+        # occ_only: unseen/shadow never count — verdict is PASS or the honest
+        # free==0 origin-blind UNKNOWN, but never BLOCKED without real OCC.
+        self.assertIn(reps["occ_only"].corridor_verdict, ("PASS", "UNKNOWN"))
+        self.assertNotEqual("BLOCKED", reps["occ_only"].corridor_verdict)
+
+        # Malformed inputs fail closed.
+        with self.assertRaises(ValueError):
+            audit_trajectory_corridor(
+                pts, planner, grid_occ, step_deg=2.0,
+                corridor_native_backend=False, cpp_backend=False,
+                unknown_policy="bogus",
+            )
+        with self.assertRaises(ValueError):
+            audit_trajectory_corridor(
+                pts, planner, grid_occ, step_deg=2.0,
+                corridor_native_backend=False, cpp_backend=False,
+                target_exempt_obb={"R": np.eye(2), "center": grip_mid,
+                                   "size_m": np.ones(3) * 0.05},
+            )
+
+        # Native C++ (7-col sibling binding) vs numpy exempt-divert parity.
+        try:
+            import cpp_core  # noqa: PLC0415
+            has_exempt = cpp_core.spatial_3d_has("obb_grid_counts_batch_exempt")
+        except Exception:
+            has_exempt = False
+        if has_exempt:
+            rep_ex_native = audit_trajectory_corridor(
+                pts, planner, grid_occ, step_deg=2.0,
+                corridor_native_backend=True, cpp_backend=True,
+                target_exempt_obb=exempt, unknown_policy="allow_target_halo_shadow",
+            )
+            self.assertEqual(rep_ex_allow.corridor_verdict, rep_ex_native.corridor_verdict)
+            self.assertEqual(rep_ex_allow.occ_hits, rep_ex_native.occ_hits)
+            self.assertEqual(rep_ex_allow.occ_exempted_hits, rep_ex_native.occ_exempted_hits)
+            self.assertEqual(rep_ex_allow.counted_unknown_hits, rep_ex_native.counted_unknown_hits)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ ANALYSIS = {
     "profile_cpp_candidates.py", "reach_tilt_sweep.py",
     "scene_3d_nbv.py", "scene_3d_nbv_live.py", "scene_3d_offline_viewer.py", "teach_bias_analysis.py", "teach_report.py",
     "vlm_grasp_advisor_eval.py", "z_track_stats.py", "smolvla_ablation_report.py",
+    "vla_3d_shield_offline_replay.py",
 }
 CHECKS = {
     "attitude_feasibility_offline_check.py", "estop_offline_check.py",
@@ -150,7 +151,7 @@ class LayoutTest(unittest.TestCase):
                 {p.name for p in sub.glob("*.py")} - {"__init__.py"},
                 names, d)
             self.assertEqual(len(names),
-                             {"calib": 14, "analysis": 21,
+                             {"calib": 14, "analysis": 22,
                               "checks": 24}[d])
 
     def test_all_moved_compile(self):
