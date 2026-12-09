@@ -775,7 +775,8 @@ class EStop:
         and the C++ owned output channels -> python fields (UI/trace)."""
         ns = int(st.get("state", 0))
         with self._lock:
-            self._state = _NATIVE_STATE_MAP.get(ns, self._state)
+            if ns != 6:
+                self._state = _NATIVE_STATE_MAP.get(ns, self._state)
             for key, attr in (("q_out", "_q_out"), ("qd_out", "qd_out"),
                               ("qdd_out", "qdd_out")):
                 arr = st.get(key)

@@ -809,6 +809,29 @@ class RtNativeOwnedTests(unittest.TestCase):
             br2.stop()
             br2.join(timeout=1.0)
 
+    def test_on_native_status_failed_does_not_swallow_event(self) -> None:
+        logs: list[str] = []
+        es = EStop(cfg={"freeze_decel_rad_s2": 6.0,
+                        "freeze_max_ramp_s": 0.15,
+                        "pause_ramp_s": 0.15, "resume_ramp_s": 0.5},
+                   joint_lo=_LO, joint_hi=_HI, log=logs.append)
+        es._state = "HOLD"
+        es._q_hold = _Q0.copy()
+        st_fail = {"state": 6, "q_out": _Q0, "qd_out": np.zeros(6),
+                   "qdd_out": np.zeros(6), "q_end": _Q0, "progress": 1.0}
+        # Bridge polls status; ns=6 calls on_native_failed() once (must not
+        # pre-mark FAILED in on_native_status and swallow the event/log).
+        es.on_native_status(st_fail)
+        self.assertEqual(es.state, "FAILED")
+        ev_names = [e["event"] for e in es.events]
+        self.assertEqual(ev_names.count("retrace_failed"), 1)
+        self.assertEqual(sum("REJECTED" in m for m in logs), 1)
+        # Subsequent polls after FAILED must not duplicate events/logs.
+        es.on_native_status(st_fail)
+        es.on_native_failed()
+        self.assertEqual([e["event"] for e in es.events].count("retrace_failed"), 1)
+        self.assertEqual(sum("REJECTED" in m for m in logs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
