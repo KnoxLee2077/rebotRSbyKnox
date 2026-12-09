@@ -860,7 +860,7 @@ class LeRobotExporterCoreTests(unittest.TestCase):
                 post = float(tv >= p_end)
                 data[k, ci[f"q_meas_{j}"]] = off_j + s_j * prof(tv) + slip_rad * post
                 data[k, ci[f"q_cmd_{j}"]] = off_j + s_j * prof(tv) + 0.002 + slip_rad * post
-        data[:, ci["grip_pos"]] = 5.0 - 3.2 * np.clip((t_tr - p_end) / 0.6, 0.0, 1.0)
+        data[:, ci["grip_pos"]] = 5.0 - 3.2 * np.clip((t_tr - p_end - 0.15) / 0.6, 0.0, 1.0)
         data[:, ci["grip_target"]] = np.where(t_tr >= p_end, 1.8, 5.0)
         np.savez_compressed(
             str(ep_dir / "trace.npz"), t=t_tr, data=data, cols=np.asarray(cols),
@@ -876,7 +876,10 @@ class LeRobotExporterCoreTests(unittest.TestCase):
                 s_j = 1.337 * (j + 1) / 6.0
                 q_meas[i, j] = 0.03 * (j + 1) + s_j * prof(tv) + slip_rad * post
                 q_cmd[i, j] = q_meas[i, j] + 0.002 + 0.0002 * i
-        grip_pos = np.where(t_all >= p_end, 1.8, 5.0).astype(np.float64)
+        # Measured gripper slews (cannot teleport like a commanded target):
+        # still across the seam, closes 0.15 s after resume (same 0.6 s slew
+        # as the 500 Hz trace column above).
+        grip_pos = (5.0 - 3.2 * np.clip((t_all - p_end - 0.15) / 0.6, 0.0, 1.0)).astype(np.float64)
         w_files = []
         for i in range(n):
             rel = f"demo_frames/wrist_{i:04d}.jpg"

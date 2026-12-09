@@ -197,6 +197,16 @@ class TeleopCollectSession:
         self._clutch_events: list[dict] = []
         self._clutch_pause_open: Optional[dict] = None
         self._clutch_brake_since: Optional[float] = None
+        self._relative_engaged_at_start = False
+        # Pending pre-episode at_start events/flag: the ALIGNING relative
+        # takeover happens before start_episode() clears the per-episode
+        # lists, so they are staged here and consumed by the next episode.
+        self._pending_clutch_events: list[dict] = []
+        self._pending_relative_at_start = False
+        # 20261209-01 T3: session-level, set once by the pre-loop handoff
+        # attempt (teleop_collect._move_to_handoff_or_ready). start_episode
+        # must NOT reset it — the fallback marks the start pose of every
+        # episode recorded in this session (audit 20261209 fix).
         self._handoff_fallback_to_ready = False
         self._handoff_fallback_reason = ""
 
@@ -243,11 +253,15 @@ class TeleopCollectSession:
             self._last_record_ref = None
             self._clutch_engaged_last = False
             self._clutch_pauses = []
-            self._clutch_events = []
+            self._clutch_events = list(self._pending_clutch_events)
+            self._pending_clutch_events = []
             self._clutch_pause_open = None
             self._clutch_brake_since = None
-            self._handoff_fallback_to_ready = False
-            self._handoff_fallback_reason = ""
+            self._relative_engaged_at_start = self._pending_relative_at_start
+            self._pending_relative_at_start = False
+            # _handoff_fallback_* intentionally NOT reset: the note is set once
+            # before the episode loop and applies to every episode started in
+            # this session (start poses are no longer the uniform handoff).
             return self.episode_id
 
     def begin_recording(self) -> None:
@@ -268,6 +282,8 @@ class TeleopCollectSession:
         pause_start_t: Optional[float],
         offset_rad: Sequence[float],
         now: Optional[float] = None,
+        *,
+        at_start: bool = False,
     ) -> None:
         """Track clutch HOLD edges once per loop (both backends).
 
@@ -275,17 +291,45 @@ class TeleopCollectSession:
         closes it and latches the per-axis offset that re-anchors the 1:1
         coupling. The record throttle is re-armed on both edges so the first
         post-release frame lands on a fresh grid slot.
+
+        ``at_start`` marks the ALIGNING relative takeover (V before ACTIVE):
+        no record-time hole exists yet, so the engage is captured as a
+        clutch_events entry carrying the 6-axis offset and the
+        ``relative_engaged_at_start`` flag instead.
         """
         tnow = time.monotonic() if now is None else float(now)
         with self._record_lock:
+            if at_start:
+                # ALIGNING relative takeover (V before ACTIVE): the engage does
+                # not enter CLUTCH_HOLD (clutch_engaged stays False), so it is
+                # invisible to the edge logic below. Capture the re-anchor
+                # offset explicitly so the 6-axis leader<->q_cmd mapping stays
+                # reconstructable (audit 20261209: was silently dropped). The
+                # event is staged because start_episode() clears the list.
+                self._pending_relative_at_start = True
+                self._relative_engaged_at_start = True
+                try:
+                    off = np.asarray(offset_rad, dtype=np.float64).reshape(-1)[:6]
+                    ev = {
+                        "engage_mono": tnow,
+                        "offset_rad": [float(v) for v in off],
+                        "at_start": True,
+                    }
+                except Exception:
+                    ev = {"engage_mono": tnow, "offset_rad": [], "at_start": True}
+                self._clutch_events.append(ev)
+                self._pending_clutch_events.append(dict(ev))
             engaged = bool(clutch_engaged)
             if engaged and not self._clutch_engaged_last:
-                t0 = tnow if pause_start_t is None else float(pause_start_t)
-                pa = {"pause_start_mono": t0, "pause_end_mono": None}
-                self._clutch_pauses.append(pa)
-                self._clutch_pause_open = pa
-                self._next_record_due = None
-                self._last_record_ref = None
+                if self.recording:
+                    t0 = tnow if pause_start_t is None else float(pause_start_t)
+                    pa = {"pause_start_mono": t0, "pause_end_mono": None}
+                    self._clutch_pauses.append(pa)
+                    self._clutch_pause_open = pa
+                    self._next_record_due = None
+                    self._last_record_ref = None
+                # else: engage before recording starts — no record-time hole
+                # exists to open (the pause list only spans recorded frames).
             elif not engaged and self._clutch_engaged_last:
                 if self._clutch_pause_open is not None:
                     self._clutch_pause_open["pause_end_mono"] = tnow
@@ -353,6 +397,19 @@ class TeleopCollectSession:
             settled = True
         if not settled:
             return False
+        # 20261209-01 audit fix: the soft-brake glides the follower ~0.18 rad
+        # past the pre-clutch pose. q_safe still holds the stale position, and
+        # the release re-anchor (cand = q_safe - last_q_map) would snap the arm
+        # back that far. Re-latch q_safe to the settled stream position first.
+        try:
+            if callable(eval_fn):
+                ev0 = eval_fn(time.perf_counter())
+                if ev0 is not None and ev0[0] is not None:
+                    qs = np.asarray(ev0[0], dtype=np.float64).reshape(-1)[:6]
+                    if qs.size == 6 and np.all(np.isfinite(qs)):
+                        self.bridge.q_safe = qs.copy()
+        except Exception:
+            pass
         mark_fn = getattr(self.bridge, "clutch_mark_settled", None)
         ok = bool(mark_fn(now=tnow)) if callable(mark_fn) else False
         if ok:
@@ -896,6 +953,8 @@ class TeleopCollectSession:
             notes = {
                 "clutch_pauses": [dict(pa) for pa in self._clutch_pauses],
                 "clutch_events": [dict(ev) for ev in self._clutch_events],
+                "clutch_count": len(self._clutch_pauses),
+                "relative_engaged_at_start": bool(self._relative_engaged_at_start),
                 "handoff_fallback_to_ready": bool(self._handoff_fallback_to_ready),
                 "handoff_fallback_reason": self._handoff_fallback_reason,
             }

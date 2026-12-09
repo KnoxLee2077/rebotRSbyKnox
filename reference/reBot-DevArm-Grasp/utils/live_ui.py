@@ -1875,7 +1875,7 @@ class AsyncRgbdPreview:
                             with self._cv:
                                 self._plane = fitted
                 footer = (
-                    "LClick:probe RClick:center | m:depth/height b:blend t:lock_table e:edges | "
+                    "LClick:probe RClick:center | m:depth/height b:blend t:lock_table g:edges | "
                     "Space:run/freeze C:prec Q/X:quit E:estop"
                 )
                 img, rects, info = render_rgbd_split_panel(
@@ -1950,9 +1950,10 @@ class AsyncRgbdPreview:
                 self._blend = not self._blend
                 self._last_submit_t = -float("inf")
             return None
-        if low == ord("e"):
-            # 20261209-01 T3: edge overlay moved from 'v' to 'e' — 'v' is the
-            # teleop clutch key forwarded via _TELEOP_FORWARD_KEYS.
+        if low == ord("g"):
+            # 20261209-01 T3: edge overlay moved from 'v' to 'g' — 'v' is the
+            # teleop clutch key forwarded via _TELEOP_FORWARD_KEYS, and 'e' is
+            # the estop window key (must not be swallowed here).
             with self._cv:
                 self._show_edges = not self._show_edges
                 self._last_submit_t = -float("inf")

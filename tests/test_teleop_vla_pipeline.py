@@ -2446,6 +2446,46 @@ class TeleopClutchCollectAndNotesTests(unittest.TestCase):
         self.assertTrue(tag_v.startswith("offset_over_cap:"))
         self.assertTrue(br.clutch_engaged)
 
+    def test_handoff_fallback_before_start_episode_survives_notes(self):
+        """Audit 20261209 fix: the handoff note is written BEFORE start_episode
+        in the real loop (teleop_collect.py), so start_episode must not reset
+        it — and at_start relative takeover must land in clutch_events."""
+        sess, br, rec, stream = self._sess()
+        q0 = np.zeros(6)
+        sess.note_handoff_fallback(True, reason="handoff_target_unavailable")
+        # ALIGNING relative takeover: engage_relative goes straight to ACTIVE
+        # (clutch_engaged stays False) — sync must still record the offset
+        # event + relative_engaged_at_start via at_start=True.
+        l_off = [12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0]
+        sess.execute_sample(l_off, q0, now=1.0)
+        ok_v, _ = br.engage_relative()
+        self.assertTrue(ok_v)
+        sess.sync_clutch_state(
+            bool(br.clutch_engaged), getattr(br, "clutch_pause_start_t", None),
+            br.clutch_offset_rad, now=1.002, at_start=True)
+        sess.start_episode()
+        sess.begin_recording()
+        # Engage while... verify recording-gate: a clutch hold while NOT
+        # recording must not open a pause hole (was previously unconditional).
+        sess2, br2, rec2, _ = self._sess()
+        sess2.execute_sample(l_off, q0, now=1.0)
+        br2.arm(q0)
+        sess2.sync_clutch_state(True, 1.0, np.zeros(6), now=1.1)
+        self.assertEqual([], sess2._clutch_pauses)
+        sess.finish_episode(ok=True)
+        eid, kind, kw = rec.ctrl[-1]
+        self.assertEqual("end", kind)
+        notes = kw["notes"]
+        self.assertTrue(notes["handoff_fallback_to_ready"])
+        self.assertEqual("handoff_target_unavailable", notes["handoff_fallback_reason"])
+        self.assertTrue(notes["relative_engaged_at_start"])
+        self.assertEqual(0, notes["clutch_count"])
+        evs = notes["clutch_events"]
+        self.assertEqual(1, len(evs))
+        self.assertTrue(evs[0]["at_start"])
+        off = np.asarray(evs[0]["offset_rad"], dtype=np.float64)
+        self.assertEqual((6,), off.shape)
+
     def test_invalid_clutch_max_offset_deg_fails_closed(self):
         for bad in ([95.0] * 5, [95.0] * 7, [-1.0] * 6, [999.0] * 6,
                     [95.0, 65.0, "x", 95.0, 95.0, 95.0], 12.0):

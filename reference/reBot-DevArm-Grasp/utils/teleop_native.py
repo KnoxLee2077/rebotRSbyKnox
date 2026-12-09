@@ -173,6 +173,7 @@ class NativeTeleopController:
             flat_cfg.get("clutch_max_offset_rad", np.zeros(6)), dtype=np.float64
         ).reshape(6)
         self._last_leader_deg: Optional[np.ndarray] = None
+        self._prev_leader_deg: Optional[np.ndarray] = None
         rt_core.teleop_configure(dict(flat_cfg), [str(p) for p in package_dirs])
         rt_core.teleop_set_enabled(True)
         self._enabled = True
@@ -289,6 +290,7 @@ class NativeTeleopController:
         try:
             q_map, _grip = self.joint_map.map_leader(
                 self._last_leader_deg,
+                prev_leader_deg=self._prev_leader_deg,
                 joint_lo=self._joint_lo,
                 joint_hi=self._joint_hi,
             )
@@ -308,14 +310,24 @@ class NativeTeleopController:
     def set_clutch(self, engaged: bool, *, now: Optional[float] = None) -> tuple[bool, str]:
         self._rt.teleop_set_clutch(bool(engaged))
         want_hold = bool(engaged)
-        deadline = time.monotonic() + 0.8
+        # 20261209-01 audit fix: the C++ side resolves the command within 1–2
+        # rt ticks (2–4 ms). A 0.8 s poll would starve the leader feed long
+        # enough to trip the 0.2 s disconnect watchdog — and then misreport
+        # the resulting FAULT_HOLD as a successful resume. Poll briefly and
+        # verify state==TELEOP_ACTIVE for the release path.
+        deadline = time.monotonic() + 0.05
         while time.monotonic() < deadline:
             s = self._snap()
-            if want_hold and (bool(s.get("clutch_braking", False)) or bool(s.get("clutch_engaged", False))):
-                return True, "clutch_brake"
-            if not want_hold and not bool(s.get("clutch_engaged", False)) and not bool(s.get("clutch_braking", False)):
+            st = int(s.get("state", 0))
+            if want_hold:
+                if st == 2 and (bool(s.get("clutch_braking", False)) or bool(s.get("clutch_engaged", False))):
+                    return True, "clutch_brake"
+            elif st != 2:
+                # Fault/disarm during release — never report it as a resume.
+                return False, f"state_{st}"
+            elif not bool(s.get("clutch_engaged", False)) and not bool(s.get("clutch_braking", False)):
                 return True, "clutch_resume"
-            time.sleep(0.005)
+            time.sleep(0.002)
         cand = self._preview_offset_rad()
         if cand is not None and np.any(np.abs(cand) > self._clutch_cap_rad):
             return False, self._offset_over_cap_msg(cand)
@@ -330,7 +342,7 @@ class NativeTeleopController:
         if int(s0.get("state", 0)) != 1:
             return False, "not_aligning"
         self._rt.teleop_engage_relative()
-        deadline = time.monotonic() + 0.8
+        deadline = time.monotonic() + 0.05
         while time.monotonic() < deadline:
             s = self._snap()
             st = int(s.get("state", 0))
@@ -338,7 +350,7 @@ class NativeTeleopController:
                 return True, "engaged_relative"
             if st != 1:
                 return False, f"state_{st}"
-            time.sleep(0.005)
+            time.sleep(0.002)
         cand = self._preview_offset_rad()
         if cand is not None and np.any(np.abs(cand) > self._clutch_cap_rad):
             return False, self._offset_over_cap_msg(cand)
@@ -347,6 +359,7 @@ class NativeTeleopController:
     def push_leader_sample(self, positions_deg: Sequence[float], *, ok: bool = True,
                            err_code: int = 0, t_mono: Optional[float] = None) -> None:
         arr = np.asarray(positions_deg, dtype=np.float64).reshape(7)
+        self._prev_leader_deg = self._last_leader_deg
         self._last_leader_deg = arr.copy()
         self._rt.teleop_push_leader_sample(
             arr.tolist(), time.monotonic() if t_mono is None else float(t_mono), bool(ok), int(err_code))

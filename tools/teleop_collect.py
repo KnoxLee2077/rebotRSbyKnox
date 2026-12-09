@@ -1013,6 +1013,7 @@ def run_live(
                                     getattr(bridge, "clutch_pause_start_t", None),
                                     getattr(bridge, "clutch_offset_rad", np.zeros(6)),
                                     now=t0,
+                                    at_start=True,
                                 )
                                 last_announced_state = bridge.state
                                 last_announced_key = None

@@ -1012,7 +1012,7 @@ std::pair<Vec6d, double> TeleopCore::mapLeader(
   const double rg = unwrapDeg(rawg, std::min(closed, open), std::max(closed, open));
   const double denom = open - closed;
   if (std::abs(denom) < 25.0)
-    throw std::runtime_error("gripper leader measured travel must be >= 25 deg");
+    throw std::invalid_argument("gripper leader measured travel must be >= 25 deg");
   const double ratio = clampd((rg - closed) / (denom * cfg_.gripper_leader_open_ratio), 0.0, 1.0);
   double glo = std::min(ge.follower_limit_rad[0], ge.follower_limit_rad[1]);
   double ghi = std::max(ge.follower_limit_rad[0], ge.follower_limit_rad[1]);
@@ -1230,9 +1230,14 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
         shutdown_pending_ = false;
         has_q_safe_ = true;
       }
-    } else if (clutch_braking_.load(std::memory_order_acquire)) {
+    } else if (clutch_braking_.load(std::memory_order_acquire) &&
+               state() == TELEOP_ACTIVE) {
       // Released mid-brake: cancel the clutch when the current offset fits the
       // per-axis caps (no pause hole); otherwise continue braking into HOLD.
+      // NOTE: do NOT tracker_.reset() here — the follower may still be
+      // decelerating at up to 1.4 rad/s and zeroing the tracker's vel/acc
+      // state injects an unbounded jerk step (breaks C2). The tracker
+      // continues smoothly from its current state instead.
       const Vec6d cand_off = q_cmd_ - last_q_map_;
       if (meas_ok && has_last_q_map_ && last_leader_sample_ok_ &&
           offsetWithinCap(cand_off)) {
@@ -1248,7 +1253,6 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
         q_safe_ = q_cmd_;
         q_target_ = q_cmd_;
         qd_target_.setZero();
-        tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
         if (one_euro_) one_euro_->reset();
         has_prev_q_target_ = false;
         last_qd_target_.setZero();

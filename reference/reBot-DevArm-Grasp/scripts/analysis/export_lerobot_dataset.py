@@ -580,11 +580,13 @@ def _build_resampled_alignment(
     clutch_slip_rad = 0.0
     if resample_mode == "uniform":
         seg_positions = _segments_by_pauses(trimmed_indices, t_query, pauses)
+        clutch_grip_slip_rad = 0.0
         if pauses and len(seg_positions) > 1:
             # Stillness check across each pause boundary: the clutch freezes the
             # follower while recording is paused, so q_meas must be continuous
-            # across the stitched seam. A >0.03 rad jump means unrecorded motion
-            # (or a bad notes write) — reject fail-closed under every policy.
+            # across the stitched seam. A >0.03 rad joint (or >0.08 rad gripper)
+            # jump means unrecorded motion (or a bad notes write) — reject
+            # fail-closed under every policy.
             prev_seg: Optional[list[int]] = None
             for seg_pos_list in seg_positions:
                 if prev_seg is not None:
@@ -594,20 +596,28 @@ def _build_resampled_alignment(
                         clutch_slip_rad = max(clutch_slip_rad, float(np.max(np.abs(q_b - q_a))))
                     else:
                         clutch_slip_rad = float("inf")
+                    g_a = float(grip_pos_fallback[trimmed_indices[prev_seg[-1]]])
+                    g_b = float(grip_pos_fallback[trimmed_indices[seg_pos_list[0]]])
+                    if math.isfinite(g_a) and math.isfinite(g_b):
+                        clutch_grip_slip_rad = max(clutch_grip_slip_rad, abs(g_b - g_a))
+                    else:
+                        clutch_grip_slip_rad = float("inf")
                 prev_seg = seg_pos_list
         if pauses:
             gap_report["clutch_slip_rad"] = float(clutch_slip_rad)
-        if clutch_slip_rad > 0.03:
+            gap_report["clutch_grip_slip_rad"] = float(clutch_grip_slip_rad)
+        if clutch_slip_rad > 0.03 or clutch_grip_slip_rad > 0.08:
             rows = []
             skip_reason = "clutch_slip"
             gap_report["skipped"] = True
             print(
                 f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
-                f"clutch_slip {clutch_slip_rad:.4f} rad > 0.03 — unrecorded motion "
+                f"clutch_slip {clutch_slip_rad:.4f} rad > 0.03 / grip "
+                f"{clutch_grip_slip_rad:.4f} rad > 0.08 — unrecorded motion "
                 f"during clutch hold, rejecting episode",
                 file=sys.stderr,
             )
-        for seg_i, seg_pos_list in enumerate(seg_positions if clutch_slip_rad <= 0.03 else []):
+        for seg_i, seg_pos_list in enumerate(seg_positions if (clutch_slip_rad <= 0.03 and clutch_grip_slip_rad <= 0.08) else []):
             seg_times = image_times[np.asarray(seg_pos_list, dtype=np.int64)]
             t_start = float(seg_times[0])
             t_end = float(seg_times[-1])

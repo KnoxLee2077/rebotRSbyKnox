@@ -1129,6 +1129,7 @@ class TeleopSafetyBridge:
             self.state = "FAULT_HOLD"
             self._q_filt = None
             self._last_active_t = None
+            self._reset_clutch()
             self.last_reason = "follower_feedback_missing"
             qsafe = self.q_safe.copy() if self.q_safe is not None else np.zeros(6)
             return BridgeOutput(self.state, qsafe, self.grip_safe, self.last_reason)
@@ -1144,6 +1145,7 @@ class TeleopSafetyBridge:
                 self._q_filt = None
                 self._prev_unwrapped_deg = None
                 self._last_active_t = None
+                self._reset_clutch()
                 self.last_reason = "leader_disconnect"
             return BridgeOutput(self.state, self.q_safe.copy(), self.grip_safe, self.last_reason, recording_allowed=False)
         try:
@@ -1153,6 +1155,7 @@ class TeleopSafetyBridge:
             self._q_filt = None
             self._prev_unwrapped_deg = None
             self._last_active_t = None
+            self._reset_clutch()
             self.last_reason = f"leader_map_error:{exc}"
             return BridgeOutput(self.state, self.q_safe.copy(), self.grip_safe, self.last_reason)
         self.last_leader_ok_t = tnow

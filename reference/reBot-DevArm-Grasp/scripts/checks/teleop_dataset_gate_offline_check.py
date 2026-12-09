@@ -86,11 +86,21 @@ def _clutch_pause_bounds(manifest: dict[str, Any]) -> list[tuple[float, float]]:
 
 def _clutch_segments(t: np.ndarray, pauses: Sequence[tuple[float, float]]) -> list[np.ndarray]:
     """Split the frame time vector into per-segment arrays at pause boundaries."""
+    return [t[idx] for idx in _clutch_segment_indices(t, pauses)]
+
+
+def _clutch_segment_indices(t: np.ndarray, pauses: Sequence[tuple[float, float]]) -> list[np.ndarray]:
+    """Frame-index groups per recorded segment (pauses excluded).
+
+    20261209-01 T5: per-segment stats (j1_freeze / wrist_jump) must use these
+    index groups — the leader<->q_cmd mapping legitimately jumps across a
+    pause boundary (stored clutch offset), so a whole-array diff false-flags.
+    """
     if not pauses or len(t) == 0:
-        return [t] if len(t) else []
-    segs: list[list[float]] = [[]]
+        return [np.arange(len(t), dtype=np.int64)] if len(t) else []
+    segs: list[list[int]] = [[]]
     bi = 0
-    for tv in t:
+    for i, tv in enumerate(t):
         tf = float(tv)
         while bi < len(pauses) and math.isfinite(tf) and tf >= pauses[bi][1]:
             bi += 1
@@ -99,8 +109,8 @@ def _clutch_segments(t: np.ndarray, pauses: Sequence[tuple[float, float]]) -> li
         # A frame timestamped inside a pause window should not exist; drop it.
         if bi < len(pauses) and math.isfinite(tf) and pauses[bi][0] < tf < pauses[bi][1]:
             continue
-        segs[-1].append(tf)
-    return [np.asarray(s, dtype=np.float64) for s in segs if s]
+        segs[-1].append(i)
+    return [np.asarray(s, dtype=np.int64) for s in segs if s]
 
 
 def _clutch_boundary_slip_rad(
@@ -128,6 +138,37 @@ def _clutch_boundary_slip_rad(
         q_b = np.asarray(q_cmd[idx_after], dtype=np.float64)
         if np.all(np.isfinite(q_a)) and np.all(np.isfinite(q_b)):
             slip = max(slip, float(np.max(np.abs(q_b - q_a))))
+        else:
+            slip = float("inf")
+    return slip
+
+
+def _clutch_boundary_grip_slip_rad(
+    t: np.ndarray,
+    grip_pos: np.ndarray,
+    pauses: Sequence[tuple[float, float]],
+) -> float:
+    """Max |grip_pos| discontinuity straddling each pause boundary (rad).
+
+    Taskbook 20261209-01 T5: the gripper channel must also be still across the
+    stitched seam (<=0.08 rad) — the 6-axis 0.03 rad check does not cover it.
+    Checked on the *measured* channel (grip_pos): a commanded-target step at
+    resume is legitimately recorded in the post-pause frame, while a measured
+    jump means the gripper moved during the unrecorded hole.
+    """
+    if not pauses or len(t) < 2 or grip_pos is None or len(grip_pos) != len(t):
+        return 0.0
+    gt = np.asarray(grip_pos, dtype=np.float64).ravel()
+    slip = 0.0
+    for a, b in pauses:
+        idx_after = int(np.searchsorted(t, b, side="left"))
+        if idx_after <= 0 or idx_after >= len(t):
+            continue
+        if not (float(t[idx_after - 1]) < b):
+            continue
+        g_a, g_b = float(gt[idx_after - 1]), float(gt[idx_after])
+        if math.isfinite(g_a) and math.isfinite(g_b):
+            slip = max(slip, abs(g_b - g_a))
         else:
             slip = float("inf")
     return slip
@@ -363,7 +404,21 @@ def check_episode(
     except Exception:
         q_cmd = np.zeros((0, 6))
         leader = np.zeros((0, 7))
-    j1f = _j1_freeze_count(q_cmd, leader)
+    try:
+        gt = np.asarray(demo["grip_target"], dtype=np.float64).ravel()[sl]
+    except Exception:
+        gt = np.zeros(0)
+    try:
+        gp = np.asarray(demo["grip_pos"], dtype=np.float64).ravel()[sl]
+    except Exception:
+        gp = np.zeros(0)
+
+    # 20261209-01 T5: segment-level stats — compute strictly inside each
+    # recorded segment and sum (pause-boundary leader re-anchoring is legit).
+    seg_idx = _clutch_segment_indices(t, pauses)
+    j1f = sum(
+        _j1_freeze_count(q_cmd[idx], leader[idx]) for idx in seg_idx if len(idx) >= 2
+    ) if len(q_cmd) >= 2 else (10**9 if len(t) else 0)
     metrics["j1_freeze_count"] = int(j1f)
     if j1f != 0:
         failed.append("j1_zero_freeze")
@@ -373,15 +428,17 @@ def check_episode(
         metrics["clutch_slip_rad"] = float(slip)
         if slip > 0.03:
             failed.append("clutch_still")
+        gslip = _clutch_boundary_grip_slip_rad(t, gp, pauses)
+        metrics["clutch_grip_slip_rad"] = float(gslip)
+        if gslip > 0.08:
+            failed.append("clutch_grip_still")
 
     em = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
     episode_scope = str(em.get("episode_scope") or "")
 
-    try:
-        gt = np.asarray(demo["grip_target"], dtype=np.float64).ravel()[sl]
-    except Exception:
-        gt = np.zeros(0)
-    wj = _wrist_jump_count(t, q_cmd, gt)
+    wj = sum(
+        _wrist_jump_count(t[idx], q_cmd[idx], gt[idx]) for idx in seg_idx if len(idx) >= 2
+    ) if len(q_cmd) >= 2 else (10**9 if len(t) else 0)
     metrics["wrist_jump_near_grip_count"] = int(wj)
     if wj != 0:
         failed.append("wrist_zero_jump")
