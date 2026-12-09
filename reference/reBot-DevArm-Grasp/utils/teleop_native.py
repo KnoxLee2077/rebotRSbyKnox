@@ -6,6 +6,7 @@ perform serial I/O, motor I/O, or high-level episode orchestration.
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
@@ -99,6 +100,10 @@ def build_flat_teleop_config(
         "precision_scale": float(tc.precision_scale),
         "max_lead_deg": float(tc.max_lead_deg),
         "max_tcp_vel_m_s": float(tc.max_tcp_vel_m_s),
+        # 20261209-01 T2: per-axis joint-space clutch offset caps (rad).
+        "clutch_max_offset_rad": np.radians(
+            np.asarray(tc.clutch_max_offset_deg, dtype=np.float64).reshape(6)
+        ),
         "max_joint_vel": np.asarray(max_joint_vel, dtype=np.float64),
         "max_joint_acc": np.asarray(max_joint_acc, dtype=np.float64),
         "max_joint_jerk": np.asarray(max_joint_jerk, dtype=np.float64),
@@ -150,11 +155,24 @@ class NativeTeleopController:
         self.joint_map = joint_map
         self.full_cfg = full_cfg or {}
         self.T_he = T_he
+        # 20261209-01 T2: the native backend must expose the clutch endpoints —
+        # never silently degrade to a backend missing the V-key contract.
+        for name in ("teleop_set_clutch", "teleop_engage_relative"):
+            if not hasattr(rt_core, name):
+                raise RuntimeError(
+                    f"RtLoopCore lacks {name} (rebuild cpp_core for the clutch key)"
+                )
         self.grip_safe = 0.0
         self.q_safe: Optional[np.ndarray] = None
         self.last_qd_target = np.zeros(6, dtype=np.float64)
         self.last_reason = ""
         self.native_backend = True
+        self._joint_lo = np.asarray(flat_cfg.get("joint_lo", np.zeros(6)), dtype=np.float64).reshape(6)
+        self._joint_hi = np.asarray(flat_cfg.get("joint_hi", np.zeros(6)), dtype=np.float64).reshape(6)
+        self._clutch_cap_rad = np.asarray(
+            flat_cfg.get("clutch_max_offset_rad", np.zeros(6)), dtype=np.float64
+        ).reshape(6)
+        self._last_leader_deg: Optional[np.ndarray] = None
         rt_core.teleop_configure(dict(flat_cfg), [str(p) for p in package_dirs])
         rt_core.teleop_set_enabled(True)
         self._enabled = True
@@ -241,9 +259,95 @@ class NativeTeleopController:
     def set_precision_mode(self, enabled: bool) -> None:
         self._rt.teleop_set_precision(bool(enabled))
 
+    @property
+    def clutch_braking(self) -> bool:
+        return bool(self._snap().get("clutch_braking", False))
+
+    @property
+    def clutch_engaged(self) -> bool:
+        return bool(self._snap().get("clutch_engaged", False))
+
+    @property
+    def clutch_offset_active(self) -> bool:
+        return bool(self._snap().get("clutch_offset_active", False))
+
+    @property
+    def clutch_offset_rad(self) -> np.ndarray:
+        return np.asarray(
+            self._snap().get("clutch_offset_rad", np.zeros(6)), dtype=np.float64
+        ).reshape(6)
+
+    @property
+    def clutch_pause_start_t(self) -> Optional[float]:
+        v = float(self._snap().get("clutch_pause_start_t", -1.0))
+        return v if v >= 0.0 else None
+
+    def _preview_offset_rad(self) -> Optional[np.ndarray]:
+        """Best-effort per-axis clutch offset estimate for reject diagnostics."""
+        if self.joint_map is None or self._last_leader_deg is None:
+            return None
+        try:
+            q_map, _grip = self.joint_map.map_leader(
+                self._last_leader_deg,
+                joint_lo=self._joint_lo,
+                joint_hi=self._joint_hi,
+            )
+        except Exception:
+            return None
+        s = self._snap()
+        return np.asarray(s.get("q_cmd", np.zeros(6)), dtype=np.float64).reshape(6) - np.asarray(q_map, dtype=np.float64).reshape(6)
+
+    def _offset_over_cap_msg(self, cand: np.ndarray) -> str:
+        over = ", ".join(
+            f"J{j + 1}={math.degrees(float(cand[j])):+.1f}deg"
+            for j in range(6)
+            if abs(float(cand[j])) > float(self._clutch_cap_rad[j])
+        )
+        return f"offset_over_cap:{over}"
+
+    def set_clutch(self, engaged: bool, *, now: Optional[float] = None) -> tuple[bool, str]:
+        self._rt.teleop_set_clutch(bool(engaged))
+        want_hold = bool(engaged)
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline:
+            s = self._snap()
+            if want_hold and (bool(s.get("clutch_braking", False)) or bool(s.get("clutch_engaged", False))):
+                return True, "clutch_brake"
+            if not want_hold and not bool(s.get("clutch_engaged", False)) and not bool(s.get("clutch_braking", False)):
+                return True, "clutch_resume"
+            time.sleep(0.005)
+        cand = self._preview_offset_rad()
+        if cand is not None and np.any(np.abs(cand) > self._clutch_cap_rad):
+            return False, self._offset_over_cap_msg(cand)
+        return False, "clutch_timeout"
+
+    def toggle_clutch(self, *, now: Optional[float] = None) -> tuple[bool, str]:
+        return self.set_clutch(not (self.clutch_engaged or self.clutch_braking), now=now)
+
+    def engage_relative(self) -> tuple[bool, str]:
+        """Relative takeover from ALIGNING (V while not engaged)."""
+        s0 = self._snap()
+        if int(s0.get("state", 0)) != 1:
+            return False, "not_aligning"
+        self._rt.teleop_engage_relative()
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline:
+            s = self._snap()
+            st = int(s.get("state", 0))
+            if st == 2:
+                return True, "engaged_relative"
+            if st != 1:
+                return False, f"state_{st}"
+            time.sleep(0.005)
+        cand = self._preview_offset_rad()
+        if cand is not None and np.any(np.abs(cand) > self._clutch_cap_rad):
+            return False, self._offset_over_cap_msg(cand)
+        return False, "relative_engage_rejected"
+
     def push_leader_sample(self, positions_deg: Sequence[float], *, ok: bool = True,
                            err_code: int = 0, t_mono: Optional[float] = None) -> None:
         arr = np.asarray(positions_deg, dtype=np.float64).reshape(7)
+        self._last_leader_deg = arr.copy()
         self._rt.teleop_push_leader_sample(
             arr.tolist(), time.monotonic() if t_mono is None else float(t_mono), bool(ok), int(err_code))
 

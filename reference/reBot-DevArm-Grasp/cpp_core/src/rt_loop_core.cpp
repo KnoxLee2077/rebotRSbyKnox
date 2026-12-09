@@ -890,6 +890,8 @@ void RtLoopCore::teleop_disarm() { if (auto* c = teleop_core_ptr_.load()) c->req
 void RtLoopCore::teleop_clear_estop() { if (auto* c = teleop_core_ptr_.load()) c->requestClearEstop(); }
 void RtLoopCore::teleop_estop() { if (auto* c = teleop_core_ptr_.load()) c->requestEstop(); }
 void RtLoopCore::teleop_set_precision(bool enabled) { if (auto* c = teleop_core_ptr_.load()) c->requestPrecision(enabled); }
+void RtLoopCore::teleop_set_clutch(bool engaged) { if (auto* c = teleop_core_ptr_.load()) c->requestClutch(engaged); }
+void RtLoopCore::teleop_engage_relative() { if (auto* c = teleop_core_ptr_.load()) c->requestEngageRelative(); }
 
 BridgeStepResult RtLoopCore::teleop_step_bridge_pure(
     const std::array<double, 7>& leader_deg, const Eigen::VectorXd& q_follower,
@@ -921,6 +923,12 @@ void RtLoopCore::teleop_publish_snapshot(const BridgeStepResult& out,
   tmp.precision = c->precisionMode();
   tmp.align_active = c->alignActive();
   tmp.reason_code = out.reason_code;
+  tmp.clutch_braking = c->clutchBraking();
+  tmp.clutch_engaged = c->clutchEngaged();
+  tmp.clutch_offset_active = c->clutchOffsetActive();
+  const Vec6d coff = c->clutchOffset();
+  for (int i = 0; i < 6; ++i) tmp.clutch_offset_rad[i] = coff[i];
+  tmp.clutch_pause_start_t = c->clutchPauseStartT();
   teleop_snap_.seq.fetch_add(1, std::memory_order_acq_rel);
   teleop_snap_.state = tmp.state;
   teleop_snap_.violations = tmp.violations;
@@ -937,6 +945,11 @@ void RtLoopCore::teleop_publish_snapshot(const BridgeStepResult& out,
   teleop_snap_.precision = tmp.precision;
   teleop_snap_.align_active = tmp.align_active;
   teleop_snap_.reason_code = tmp.reason_code;
+  teleop_snap_.clutch_braking = tmp.clutch_braking;
+  teleop_snap_.clutch_engaged = tmp.clutch_engaged;
+  teleop_snap_.clutch_offset_active = tmp.clutch_offset_active;
+  for (int i = 0; i < 6; ++i) teleop_snap_.clutch_offset_rad[i] = tmp.clutch_offset_rad[i];
+  teleop_snap_.clutch_pause_start_t = tmp.clutch_pause_start_t;
   teleop_snap_.seq.fetch_add(1, std::memory_order_release);
 }
 
@@ -962,6 +975,11 @@ bool RtLoopCore::teleop_snapshot(TeleopSnapshotSlot& out) const {
     out.precision = teleop_snap_.precision;
     out.align_active = teleop_snap_.align_active;
     out.reason_code = teleop_snap_.reason_code;
+    out.clutch_braking = teleop_snap_.clutch_braking;
+    out.clutch_engaged = teleop_snap_.clutch_engaged;
+    out.clutch_offset_active = teleop_snap_.clutch_offset_active;
+    for (int i = 0; i < 6; ++i) out.clutch_offset_rad[i] = teleop_snap_.clutch_offset_rad[i];
+    out.clutch_pause_start_t = teleop_snap_.clutch_pause_start_t;
     if (teleop_snap_.seq.load(std::memory_order_acquire) == s0) return true;
     if (spins > (1u << 12)) std::this_thread::yield();
   }

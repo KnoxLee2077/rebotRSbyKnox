@@ -101,7 +101,13 @@ def discover_episodes(
         except Exception:
             continue
         if only_ok and not bool(manifest.get("ok", False)):
-            continue
+            extra_meta_chk = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
+            segs_chk = extra_meta_chk.get("segments")
+            has_ok_seg = isinstance(segs_chk, list) and any(
+                isinstance(s, dict) and bool(s.get("ok", False)) for s in segs_chk
+            )
+            if not has_ok_seg:
+                continue
         if mode_filter and str(manifest.get("task_mode") or "") not in mode_filter:
             continue
         extra_meta = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
@@ -112,6 +118,55 @@ def discover_episodes(
             continue
         found.append(ep_dir)
     return found
+
+
+def expand_episode_specs(
+    ep_dirs: Sequence[Path | str],
+    *,
+    only_ok: bool = True,
+) -> list[dict[str, Any]]:
+    """Expand episode directories into whole-episode or manifest-segment specs."""
+    specs: list[dict[str, Any]] = []
+    for raw_ep in ep_dirs:
+        ep_dir = Path(raw_ep)
+        manifest = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
+        ep_id = str(manifest.get("episode_id") or ep_dir.name)
+        extra_meta = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
+        segs = extra_meta.get("segments")
+        if isinstance(segs, list) and len(segs) > 0:
+            for idx, seg in enumerate(segs):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"{ep_dir}: extra_meta.segments[{idx}] must be an object")
+                if only_ok and not bool(seg.get("ok", False)):
+                    continue
+                sf = seg.get("start_f")
+                ef = seg.get("end_f")
+                if (
+                    isinstance(sf, bool) or isinstance(ef, bool)
+                    or not isinstance(sf, int) or not isinstance(ef, int)
+                    or not (0 <= sf < ef)
+                ):
+                    raise ValueError(
+                        f"{ep_dir}: invalid segment frame range start_f={sf!r}, end_f={ef!r}"
+                    )
+                seg_id = str(seg.get("segment_id") or f"seg{idx}").strip() or f"seg{idx}"
+                task_ov = str(seg.get("task_text") or "").strip() or None
+                specs.append({
+                    "ep_dir": ep_dir,
+                    "frame_range": (int(sf), int(ef)),
+                    "task_override": task_ov,
+                    "episode_id_override": f"{ep_id}#{seg_id}",
+                })
+        else:
+            if only_ok and not bool(manifest.get("ok", False)):
+                continue
+            specs.append({
+                "ep_dir": ep_dir,
+                "frame_range": None,
+                "task_override": None,
+                "episode_id_override": None,
+            })
+    return specs
 
 
 def _load_trace_columns(ep_dir: Path) -> Optional[dict[str, np.ndarray]]:
@@ -176,6 +231,74 @@ def _match_phase(phase: str, tokens: Sequence[str]) -> bool:
         return True
     low = phase.strip().lower()
     return any(low == tok or low.startswith(tok) for tok in tokens)
+
+
+def _clutch_pause_bounds(manifest: dict[str, Any]) -> list[tuple[float, float]]:
+    """Normalized [(start_mono, end_mono)] clutch pause windows from episode notes."""
+    notes = manifest.get("notes")
+    if not isinstance(notes, dict):
+        return []
+    raw = notes.get("clutch_pauses")
+    if not isinstance(raw, list):
+        return []
+    bounds: list[tuple[float, float]] = []
+    for pa in raw:
+        if not isinstance(pa, dict):
+            continue
+        try:
+            a = float(pa.get("pause_start_mono"))
+            end_raw = pa.get("pause_end_mono")
+            b = a if end_raw is None else float(end_raw)
+        except Exception:
+            continue
+        if math.isfinite(a) and math.isfinite(b) and b >= a:
+            bounds.append((a, b))
+    bounds.sort()
+    merged: list[list[float]] = []
+    for a, b in bounds:
+        if merged and a <= merged[-1][1] + 1e-9:
+            if b > merged[-1][1]:
+                merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+def _segments_by_pauses(
+    trimmed_indices: Sequence[int],
+    t_query: np.ndarray,
+    pauses: Sequence[tuple[float, float]],
+) -> list[list[int]]:
+    """Split positions into ``trimmed_indices`` at clutch pause boundaries."""
+    if not pauses:
+        return [list(range(len(trimmed_indices)))] if trimmed_indices else []
+    segs: list[list[int]] = [[]]
+    bi = 0
+    for pos, fr_i in enumerate(trimmed_indices):
+        tq = float(t_query[fr_i])
+        while bi < len(pauses) and math.isfinite(tq) and tq >= pauses[bi][1]:
+            bi += 1
+            if segs[-1]:
+                segs.append([])
+        # A frame recorded inside a pause window (should never exist) is dropped.
+        if (
+            bi < len(pauses)
+            and math.isfinite(tq)
+            and pauses[bi][0] < tq < pauses[bi][1]
+        ):
+            continue
+        segs[-1].append(pos)
+    return [s for s in segs if s]
+
+
+def _episode_handoff_fallback(ep_dir: Path | str) -> bool:
+    """True when episode notes recorded an auto-handoff -> ready fallback."""
+    try:
+        man = json.loads((Path(ep_dir) / "manifest.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    notes = man.get("notes")
+    return bool(isinstance(notes, dict) and notes.get("handoff_fallback_to_ready"))
 
 
 def _interp_vec_from_columns(
@@ -327,7 +450,9 @@ def _build_resampled_alignment(
     base_skip_counts: dict[str, int],
     gap_policy: str = "longest_run",
     max_gap_drop_ratio: float = 0.02,
+    episode_id_eff: Optional[str] = None,
 ) -> dict[str, Any]:
+    ep_id_str = str(episode_id_eff or manifest.get("episode_id") or ep_path.name)
     if fps_eff <= 0.0 or not math.isfinite(float(fps_eff)):
         raise ValueError(f"target_fps must be positive finite, got {fps_eff!r}")
     if str(gap_policy) not in GAP_POLICIES:
@@ -357,7 +482,7 @@ def _build_resampled_alignment(
     if not trimmed_indices:
         return {
             "episode_dir": ep_path,
-            "episode_id": str(manifest.get("episode_id") or ep_path.name),
+            "episode_id": ep_id_str,
             "task_mode": str(manifest.get("task_mode") or ""),
             "task": task_str,
             "states": np.zeros((0, 7), dtype=np.float32),
@@ -380,7 +505,7 @@ def _build_resampled_alignment(
             "duplicate_image_frames": 0,
             "unique_image_ratio": 0.0,
             "gap_report": {
-                "episode_id": str(manifest.get("episode_id") or ep_path.name),
+                "episode_id": ep_id_str,
                 "runs_count": 0,
                 "dropped_frames": 0,
                 "total_grid_frames": 0,
@@ -408,7 +533,7 @@ def _build_resampled_alignment(
     gt_demo = gt_all[finite_mask]
 
     gap_report: dict[str, Any] = {
-        "episode_id": str(manifest.get("episode_id") or ep_path.name),
+        "episode_id": ep_id_str,
         "runs_count": 0,
         "dropped_frames": 0,
         "total_grid_frames": 0,
@@ -449,41 +574,76 @@ def _build_resampled_alignment(
         img_dt_ms_vals.append(float(dt_img_ms))
 
     cam_dt_stats: dict[str, Optional[float]] = {"cam_dt_p50_ms": None, "cam_dt_p95_ms": None, "cam_dt_max_ms": None}
+    # 20261209-01 T4: clutch pauses segment the episode — each segment gets its
+    # own uniform grid so the record-time hole never eats grid points.
+    pauses = _clutch_pause_bounds(manifest)
+    clutch_slip_rad = 0.0
     if resample_mode == "uniform":
-        t_start = float(image_times[0])
-        t_end = float(image_times[-1])
-        if not (math.isfinite(t_start) and math.isfinite(t_end)) or t_end < t_start:
-            raise ValueError("uniform resampling requires finite monotonic camera exposure times")
-        t_grid = np.arange(t_start, t_end + 1e-9, period_s, dtype=np.float64)
-        if len(t_grid) == 0:
-            t_grid = np.asarray([t_start], dtype=np.float64)
-        for k, t_g in enumerate(t_grid):
-            pos = int(np.searchsorted(image_times, t_g))
-            candidates = []
-            if pos < len(image_times):
-                candidates.append(pos)
-            if pos > 0:
-                candidates.append(pos - 1)
-            if not candidates:
-                skip_counts["image_tolerance"] += 1
-                continue
-            best_pos = min(candidates, key=lambda pp: abs(float(image_times[pp]) - float(t_g)))
-            dt_img_ms = abs(float(image_times[best_pos]) - float(t_g)) * 1000.0
-            if dt_img_ms > max_img_dt_ms + 1e-9:
-                skip_counts["image_tolerance"] += 1
-                continue
-            img_i = trimmed_indices[best_pos]
-            if img_i in used_images:
-                # Never duplicate one exposure on adjacent grid points: reject
-                # the later grid point and count the would-have-been duplicate.
-                skip_counts["duplicate_image_frames"] += 1
-                continue
-            used_images.add(img_i)
-            is_last_grid = k == len(t_grid) - 1
-            before_rows = len(rows)
-            _append_row(float(t_g), img_i, dt_img_ms, float(t_g if is_last_grid else t_g + period_s))
-            if len(rows) > before_rows:
-                rows[-1]["grid_k"] = int(k)
+        seg_positions = _segments_by_pauses(trimmed_indices, t_query, pauses)
+        if pauses and len(seg_positions) > 1:
+            # Stillness check across each pause boundary: the clutch freezes the
+            # follower while recording is paused, so q_meas must be continuous
+            # across the stitched seam. A >0.03 rad jump means unrecorded motion
+            # (or a bad notes write) — reject fail-closed under every policy.
+            prev_seg: Optional[list[int]] = None
+            for seg_pos_list in seg_positions:
+                if prev_seg is not None:
+                    q_a = np.asarray(q_meas_fallback[trimmed_indices[prev_seg[-1]]], dtype=np.float64)
+                    q_b = np.asarray(q_meas_fallback[trimmed_indices[seg_pos_list[0]]], dtype=np.float64)
+                    if np.all(np.isfinite(q_a)) and np.all(np.isfinite(q_b)):
+                        clutch_slip_rad = max(clutch_slip_rad, float(np.max(np.abs(q_b - q_a))))
+                    else:
+                        clutch_slip_rad = float("inf")
+                prev_seg = seg_pos_list
+        if pauses:
+            gap_report["clutch_slip_rad"] = float(clutch_slip_rad)
+        if clutch_slip_rad > 0.03:
+            rows = []
+            skip_reason = "clutch_slip"
+            gap_report["skipped"] = True
+            print(
+                f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
+                f"clutch_slip {clutch_slip_rad:.4f} rad > 0.03 — unrecorded motion "
+                f"during clutch hold, rejecting episode",
+                file=sys.stderr,
+            )
+        for seg_i, seg_pos_list in enumerate(seg_positions if clutch_slip_rad <= 0.03 else []):
+            seg_times = image_times[np.asarray(seg_pos_list, dtype=np.int64)]
+            t_start = float(seg_times[0])
+            t_end = float(seg_times[-1])
+            if not (math.isfinite(t_start) and math.isfinite(t_end)) or t_end < t_start:
+                raise ValueError("uniform resampling requires finite monotonic camera exposure times")
+            t_grid = np.arange(t_start, t_end + 1e-9, period_s, dtype=np.float64)
+            if len(t_grid) == 0:
+                t_grid = np.asarray([t_start], dtype=np.float64)
+            for k, t_g in enumerate(t_grid):
+                pos = int(np.searchsorted(seg_times, t_g))
+                candidates = []
+                if pos < len(seg_times):
+                    candidates.append(pos)
+                if pos > 0:
+                    candidates.append(pos - 1)
+                if not candidates:
+                    skip_counts["image_tolerance"] += 1
+                    continue
+                best_pos = min(candidates, key=lambda pp: abs(float(seg_times[pp]) - float(t_g)))
+                dt_img_ms = abs(float(seg_times[best_pos]) - float(t_g)) * 1000.0
+                if dt_img_ms > max_img_dt_ms + 1e-9:
+                    skip_counts["image_tolerance"] += 1
+                    continue
+                img_i = trimmed_indices[seg_pos_list[best_pos]]
+                if img_i in used_images:
+                    # Never duplicate one exposure on adjacent grid points: reject
+                    # the later grid point and count the would-have-been duplicate.
+                    skip_counts["duplicate_image_frames"] += 1
+                    continue
+                used_images.add(img_i)
+                is_last_grid = k == len(t_grid) - 1
+                before_rows = len(rows)
+                _append_row(float(t_g), img_i, dt_img_ms, float(t_g if is_last_grid else t_g + period_s))
+                if len(rows) > before_rows:
+                    rows[-1]["grid_k"] = int(k)
+                    rows[-1]["seg_id"] = int(seg_i)
     elif resample_mode == "exposure_anchored":
         finite_img_times = image_times[np.isfinite(image_times)]
         if len(finite_img_times) >= 2:
@@ -522,45 +682,100 @@ def _build_resampled_alignment(
         # A rejected/tolerance-missing grid point must never be filled by an
         # older image; instead export only contiguous grid runs.  Choose the
         # longest run so observation timestamps remain exactly 1/fps apart.
-        runs: list[list[dict[str, Any]]] = []
-        cur: list[dict[str, Any]] = []
-        last_k: Optional[int] = None
-        for row in rows:
-            gk = int(row.get("grid_k", -1))
-            if last_k is None or gk == last_k + 1:
-                cur.append(row)
-            else:
-                runs.append(cur)
-                cur = [row]
-            last_k = gk
-        if cur:
-            runs.append(cur)
-        total_rows = sum(len(r) for r in runs)
-        best = max(runs, key=len)
-        dropped = total_rows - len(best)
-        drop_ratio = float(dropped) / float(max(total_rows, 1))
-        gap_report.update({
-            "runs_count": len(runs),
-            "dropped_frames": int(dropped),
-            "total_grid_frames": int(total_rows),
-            "drop_ratio": round(drop_ratio, 6),
-        })
-        if dropped > 0 or len(runs) > 1:
-            skip_counts["grid_gap"] += int(dropped)
-            print(
-                f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
-                f"grid_gap runs={len(runs)} dropped={dropped}/{total_rows} "
-                f"({drop_ratio * 100.0:.2f}%) policy={gap_policy}",
-                file=sys.stderr,
-            )
-            if gap_policy == "skip_episode" and drop_ratio > float(max_gap_drop_ratio):
-                rows = []
-                skip_reason = "grid_gap"
-                gap_report["skipped"] = True
+        def _longest_run(seg_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
+            seg_runs: list[list[dict[str, Any]]] = []
+            cur_run: list[dict[str, Any]] = []
+            last_k: Optional[int] = None
+            for row in seg_rows:
+                gk = int(row.get("grid_k", -1))
+                if last_k is None or gk == last_k + 1:
+                    cur_run.append(row)
+                else:
+                    seg_runs.append(cur_run)
+                    cur_run = [row]
+                last_k = gk
+            if cur_run:
+                seg_runs.append(cur_run)
+            total = sum(len(r) for r in seg_runs)
+            best = max(seg_runs, key=len) if seg_runs else []
+            return best, len(seg_runs), total - len(best)
+
+        if not pauses:
+            best, n_runs, dropped = _longest_run(rows)
+            total_rows = len(rows)
+            drop_ratio = float(dropped) / float(max(total_rows, 1))
+            gap_report.update({
+                "runs_count": n_runs,
+                "dropped_frames": int(dropped),
+                "total_grid_frames": int(total_rows),
+                "drop_ratio": round(drop_ratio, 6),
+            })
+            if dropped > 0 or n_runs > 1:
+                skip_counts["grid_gap"] += int(dropped)
+                print(
+                    f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
+                    f"grid_gap runs={n_runs} dropped={dropped}/{total_rows} "
+                    f"({drop_ratio * 100.0:.2f}%) policy={gap_policy}",
+                    file=sys.stderr,
+                )
+                if gap_policy == "skip_episode" and drop_ratio > float(max_gap_drop_ratio):
+                    rows = []
+                    skip_reason = "grid_gap"
+                    gap_report["skipped"] = True
+                else:
+                    rows = list(best)
             else:
                 rows = list(best)
         else:
-            rows = list(best)
+            # Clutch stitching: per-segment longest contiguous run, then concat
+            # and re-stamp the exported timeline to a continuous k/fps grid.
+            stitched: list[dict[str, Any]] = []
+            dropped = 0
+            n_runs = 0
+            total_rows = len(rows)
+            idx = 0
+            while idx < len(rows):
+                si = int(rows[idx].get("seg_id", 0))
+                seg_rows: list[dict[str, Any]] = []
+                while idx < len(rows) and int(rows[idx].get("seg_id", 0)) == si:
+                    seg_rows.append(rows[idx])
+                    idx += 1
+                best, seg_run_count, seg_dropped = _longest_run(seg_rows)
+                n_runs += seg_run_count
+                dropped += seg_dropped
+                stitched.extend(best)
+            drop_ratio = float(dropped) / float(max(total_rows, 1))
+            gap_report.update({
+                "runs_count": n_runs,
+                "dropped_frames": int(dropped),
+                "total_grid_frames": int(total_rows),
+                "drop_ratio": round(drop_ratio, 6),
+                "clutch_segments_stitched": len({int(r.get("seg_id", 0)) for r in rows}),
+            })
+            if dropped > 0:
+                skip_counts["grid_gap"] += int(dropped)
+                print(
+                    f"[WARN][export_lerobot_dataset] episode={gap_report['episode_id']} "
+                    f"grid_gap runs={n_runs} dropped={dropped}/{total_rows} "
+                    f"({drop_ratio * 100.0:.2f}%) policy={gap_policy} "
+                    f"clutch_segments_stitched={gap_report['clutch_segments_stitched']}",
+                    file=sys.stderr,
+                )
+                if gap_policy == "skip_episode" and drop_ratio > float(max_gap_drop_ratio):
+                    rows = []
+                    skip_reason = "grid_gap"
+                    gap_report["skipped"] = True
+                else:
+                    rows = stitched
+            else:
+                rows = stitched
+            # Re-stamp the stitched rows onto a continuous k/fps timeline: the
+            # exported observation timestamps must be exactly 1/fps apart even
+            # across clutch segment boundaries.
+            if rows:
+                t0_out = float(rows[0]["t"])
+                for k_out, row_out in enumerate(rows):
+                    row_out["t"] = t0_out + float(k_out) * period_s
 
     m_frames = len(rows)
     states = np.zeros((m_frames, 7), dtype=np.float32)
@@ -581,7 +796,7 @@ def _build_resampled_alignment(
     dt_max = float(np.max(img_dt_ms_vals)) if img_dt_ms_vals else None
     out = {
         "episode_dir": ep_path,
-        "episode_id": str(manifest.get("episode_id") or ep_path.name),
+        "episode_id": ep_id_str,
         "task_mode": str(manifest.get("task_mode") or ""),
         "task": task_str,
         "states": states,
@@ -628,6 +843,9 @@ def align_episode_frames(
     max_image_dt_ms: Optional[float] = None,
     gap_policy: str = "longest_run",
     max_gap_drop_ratio: float = 0.02,
+    frame_range: Optional[tuple[int, int]] = None,
+    task_override: Optional[str] = None,
+    episode_id_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """Align demo frames with 500 Hz ``trace.npz``, filter no-op steps, and build 7D state/action."""
     if action_mode not in ACTION_MODES:
@@ -745,8 +963,24 @@ def align_episode_frames(
         "noop_filtered": 0,
     }
 
+    if frame_range is not None:
+        if len(frame_range) != 2:
+            raise ValueError(f"frame_range must be (start_f, end_f), got {frame_range!r}")
+        start_f, end_f = frame_range
+        if (
+            isinstance(start_f, bool) or isinstance(end_f, bool)
+            or not isinstance(start_f, int) or not isinstance(end_f, int)
+            or not (0 <= start_f < end_f <= n_frames)
+        ):
+            raise ValueError(f"invalid frame_range {frame_range!r} for n_frames={n_frames}")
+        idx_iter = range(int(start_f), int(end_f))
+        frames_raw_eff = int(end_f - start_f)
+    else:
+        idx_iter = range(n_frames)
+        frames_raw_eff = int(n_frames)
+
     sliced_indices: list[int] = []
-    for i in range(n_frames):
+    for i in idx_iter:
         if phase_tokens and not _match_phase(phase_arr[i], phase_tokens):
             skip_counts["phase_filtered"] += 1
             continue
@@ -777,7 +1011,10 @@ def align_episode_frames(
     extra_meta = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
     task_text_meta = str(extra_meta.get("task_text") or "").strip()
     target_cls = str(manifest.get("target_class") or "").strip() or "object"
-    task_str = task_text_meta or (task_template.format(target_class=target_cls).strip() or "grasp object")
+    task_ov_str = str(task_override).strip() if task_override is not None else ""
+    task_str = task_ov_str or task_text_meta or (task_template.format(target_class=target_cls).strip() or "grasp object")
+    ep_id_ov = str(episode_id_override).strip() if episode_id_override is not None else ""
+    ep_id_eff = ep_id_ov or str(manifest.get("episode_id") or ep_path.name)
 
     if target_fps is not None and str(resample_mode) != "legacy_noop":
         return _build_resampled_alignment(
@@ -785,7 +1022,7 @@ def align_episode_frames(
             manifest=manifest,
             valid_indices=valid_indices,
             sliced_count=len(sliced_indices),
-            n_frames=n_frames,
+            n_frames=frames_raw_eff,
             t_query=t_query,
             q_meas_fallback=q_meas,
             q_cmd_fallback=q_cmd,
@@ -809,6 +1046,7 @@ def align_episode_frames(
             base_skip_counts=skip_counts,
             gap_policy=str(gap_policy),
             max_gap_drop_ratio=float(max_gap_drop_ratio),
+            episode_id_eff=ep_id_eff,
         )
 
     kept_indices: list[int] = []
@@ -855,7 +1093,7 @@ def align_episode_frames(
 
     return {
         "episode_dir": ep_path,
-        "episode_id": str(manifest.get("episode_id") or ep_path.name),
+        "episode_id": ep_id_eff,
         "task_mode": str(manifest.get("task_mode") or ""),
         "task": task_str,
         "states": states,
@@ -865,7 +1103,7 @@ def align_episode_frames(
         "phases": [phase_arr[i] for i in kept_indices],
         "timestamps_mono": t_query[kept_indices] if m_frames else np.zeros(0, dtype=np.float64),
         "dt_align_ms": dt_vals,
-        "frames_raw": int(n_frames),
+        "frames_raw": frames_raw_eff,
         "frames_after_phase": len(sliced_indices),
         "frames_valid": len(valid_indices),
         "frames_after_noop": m_frames,
@@ -949,6 +1187,7 @@ def export_dataset(
     global_roi: Optional[tuple[float, float, float, float]] = (0.15, 0.20, 0.85, 0.90),
     gap_policy: str = "longest_run",
     max_gap_drop_ratio: float = 0.02,
+    skip_handoff_fallback: bool = False,
 ) -> dict[str, Any]:
     """Export aligned episodes into a standard LeRobot v3.0 dataset on disk."""
     if no_global and require_global:
@@ -979,10 +1218,22 @@ def export_dataset(
     ep_dirs = discover_episodes(input_dir, only_ok=only_ok, task_modes=task_modes, split=split)
     if not ep_dirs:
         raise ValueError(f"no eligible completed episodes found under {input_dir}")
+    episodes_skipped_handoff = 0
+    if skip_handoff_fallback:
+        # 20261209-01 T4: episodes whose auto handoff solve fell back to ready
+        # have non-uniform start poses — optional exclusion for VLA training.
+        before = len(ep_dirs)
+        ep_dirs = [d for d in ep_dirs if not _episode_handoff_fallback(d)]
+        episodes_skipped_handoff = before - len(ep_dirs)
+    if not ep_dirs:
+        raise ValueError(f"no eligible completed episodes found under {input_dir}")
+    specs = expand_episode_specs(ep_dirs, only_ok=only_ok)
+    if not specs:
+        raise ValueError(f"no eligible episodes or segments found under {input_dir}")
 
     pre_aligned = [
         align_episode_frames(
-            ep_dir,
+            spec["ep_dir"],
             phases=phases,
             action_mode=action_mode,
             noop_joint_rad=noop_joint_rad,
@@ -997,8 +1248,11 @@ def export_dataset(
             max_image_dt_ms=max_image_dt_ms,
             gap_policy=str(gap_policy),
             max_gap_drop_ratio=float(max_gap_drop_ratio),
+            frame_range=spec["frame_range"],
+            task_override=spec["task_override"],
+            episode_id_override=spec["episode_id_override"],
         )
-        for ep_dir in ep_dirs
+        for spec in specs
     ]
 
     if no_global:
@@ -1012,7 +1266,7 @@ def export_dataset(
         if include_global:
             pre_aligned = [
                 align_episode_frames(
-                    ep_dir,
+                    spec["ep_dir"],
                     phases=phases,
                     action_mode=action_mode,
                     noop_joint_rad=noop_joint_rad,
@@ -1027,12 +1281,15 @@ def export_dataset(
                     max_image_dt_ms=max_image_dt_ms,
                     gap_policy=str(gap_policy),
                     max_gap_drop_ratio=float(max_gap_drop_ratio),
+                    frame_range=spec["frame_range"],
+                    task_override=spec["task_override"],
+                    episode_id_override=spec["episode_id_override"],
                 )
-                for ep_dir in ep_dirs
+                for spec in specs
             ]
 
     kept_eps = [ep for ep in pre_aligned if ep["frames_after_noop"] >= 1]
-    skipped_eps = len(ep_dirs) - len(kept_eps)
+    skipped_eps = len(specs) - len(kept_eps)
     if not kept_eps:
         raise ValueError("all discovered episodes had 0 frames after alignment/slicing")
 
@@ -1121,7 +1378,9 @@ def export_dataset(
         "use_videos": bool(not no_video),
         "episodes_discovered": len(ep_dirs),
         "episodes_exported": len(kept_eps),
+        "segments_exported": sum(1 for spec in specs if spec["frame_range"] is not None),
         "episodes_skipped": int(skipped_eps),
+        "episodes_skipped_handoff_fallback": int(episodes_skipped_handoff),
         "frames_raw": int(frames_raw),
         "frames_after_noop": int(frames_after_noop),
         "dt_align_p95_ms": dt_p95,
@@ -1157,7 +1416,8 @@ def export_dataset(
         "max_gap_drop_ratio": float(max_gap_drop_ratio),
         "episodes_with_gaps": sum(
             1 for rep in gap_reports
-            if int(rep.get("dropped_frames", 0) or 0) > 0 or int(rep.get("runs_count", 0) or 0) > 1
+            if int(rep.get("dropped_frames", 0) or 0) > 0
+            or int(rep.get("runs_count", 0) or 0) > int(rep.get("clutch_segments_stitched", 1) or 1)
         ),
         "episodes_skipped_grid_gap": int(episodes_skipped_grid_gap),
         "episodes": gap_reports,
@@ -1479,6 +1739,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--global-roi", default="0.15,0.20,0.85,0.90", help="normalized x0,y0,x1,y1 global fisheye ROI")
     p.add_argument("--resample-mode", choices=("uniform", "exposure_anchored", "legacy_noop"), default="uniform")
     p.add_argument("--gap-policy", choices=GAP_POLICIES, default="longest_run", help="uniform grid-gap episode policy")
+    p.add_argument("--skip-handoff-fallback", action="store_true", help="skip episodes whose auto handoff fell back to ready (non-uniform start pose)")
     p.add_argument("--max-gap-drop-ratio", type=float, default=0.02, help="skip_episode drop ratio threshold")
     p.add_argument("--max-image-dt-ms", type=float, default=None, help="grid-to-image tolerance (default 0.5/fps)")
     p.add_argument("--trim-static-ends", action=argparse.BooleanOptionalAction, default=True)
@@ -1527,6 +1788,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         global_roi=parse_roi_norm(args.global_roi),
         gap_policy=str(args.gap_policy),
         max_gap_drop_ratio=float(args.max_gap_drop_ratio),
+        skip_handoff_fallback=bool(args.skip_handoff_fallback),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

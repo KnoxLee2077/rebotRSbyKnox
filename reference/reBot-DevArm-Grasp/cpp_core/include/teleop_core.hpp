@@ -126,6 +126,10 @@ struct TeleopCoreConfig {
   double precision_scale = std::numeric_limits<double>::quiet_NaN();
   double max_lead_deg = std::numeric_limits<double>::quiet_NaN();
   double max_tcp_vel_m_s = std::numeric_limits<double>::quiet_NaN();
+  // 20261209-01 T1: per-axis joint-space clutch offset caps (rad). NaN sentinel:
+  // the entry layer must inject the flattened teleop.clutch_max_offset_deg —
+  // no business default lives inside the core (AGENTS.md §8).
+  Vec6d clutch_max_offset_rad = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
   Vec6d max_joint_vel = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
   Vec6d max_joint_acc = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
   Vec6d max_joint_jerk = Vec6d::Constant(std::numeric_limits<double>::quiet_NaN());
@@ -311,6 +315,10 @@ class TeleopCore {
   void requestClearEstop();
   void requestEstop();
   void requestPrecision(bool enabled);
+  // 20261209-01 T1: joint-space clutch — disengage the 1:1 leader coupling
+  // (brake to hold) or release it back with a re-anchored relative offset.
+  void requestClutch(bool engaged);
+  void requestEngageRelative();
 
   BridgeStepResult tick500Hz(double now, double dt, const double q_meas[6],
                              bool meas_ok);
@@ -318,6 +326,11 @@ class TeleopCore {
                                   const Vec6d& q_follower, double now);
   int state() const { return state_.load(std::memory_order_acquire); }
   bool precisionMode() const { return precision_mode_.load(std::memory_order_acquire); }
+  bool clutchBraking() const { return clutch_braking_.load(std::memory_order_acquire); }
+  bool clutchEngaged() const { return clutch_engaged_.load(std::memory_order_acquire); }
+  bool clutchOffsetActive() const { return clutch_offset_active_.load(std::memory_order_acquire); }
+  double clutchPauseStartT() const { return clutch_pause_start_t_.load(std::memory_order_acquire); }
+  Vec6d clutchOffset() const { return clutch_offset_; }
   Vec6d qSafe() const;
   Vec6d qCmd() const;
   Vec6d qdCmd() const;
@@ -347,6 +360,8 @@ class TeleopCore {
     CMD_CLEAR_ESTOP = 1 << 5,
     CMD_ESTOP = 1 << 6,
     CMD_PRECISION = 1 << 7,
+    CMD_CLUTCH = 1 << 8,
+    CMD_RELATIVE_ENGAGE = 1 << 9,
   };
 
   void applyCommands(const double q_meas[6], bool meas_ok);
@@ -359,6 +374,8 @@ class TeleopCore {
                                        const Vec6d& q_follower, double now,
                                        bool sample_fresh);
   void enterFault(int reason_code);
+  void resetClutch();
+  bool offsetWithinCap(const Vec6d& off) const;
   void publishState(const BridgeStepResult& out);
 
   TeleopCoreConfig cfg_;
@@ -375,6 +392,11 @@ class TeleopCore {
   std::atomic<uint64_t> joint_push_seq_{0};
   std::atomic<int> commands_{0};
   std::atomic<bool> precision_req_{false};
+  std::atomic<bool> clutch_req_engaged_{false};
+  std::atomic<bool> clutch_braking_{false};
+  std::atomic<bool> clutch_engaged_{false};
+  std::atomic<bool> clutch_offset_active_{false};
+  std::atomic<double> clutch_pause_start_t_{-1.0};
   std::atomic<bool> ownership_wanted_{false};
   std::atomic<bool> arm_applied_{false};
   std::atomic<int> state_{TELEOP_DISARMED};
@@ -392,6 +414,7 @@ class TeleopCore {
   Vec6d q_target_ = Vec6d::Zero();
   Vec6d qd_target_ = Vec6d::Zero();
   Vec6d last_q_map_ = Vec6d::Zero();
+  Vec6d clutch_offset_ = Vec6d::Zero();
   bool has_last_q_map_ = false;
   int active_target_source_ = 0;  // 0 none, 1 leader, 2 joint
   bool braking_to_hold_ = false;

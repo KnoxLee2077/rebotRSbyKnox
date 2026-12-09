@@ -1214,6 +1214,10 @@ teleop:
   leader_deadzone_deg: 0.28       # 连续软死区 (度，消除静止编码器跳字与人手微颤，无起步阶跃)
   soft_deadzone_enabled: true      # 软死区默认开启；开启后旁路 J1 硬死区冻结逻辑，避免慢速拖动粘滞跳变
   ready_pose_j1_deg: 86.3         # 仅遥操作生效：将 teleop 起步 ready 方位 J1 设为 +86.30°（与 rest 折叠位 1.506219 rad 及 leader_102_map 零点对齐；不动 robot.ready_pose=+24.98°）
+  # 20261209-01 T2: V 键关节空间离合——松开时按分轴偏置上限重锚 1:1 相对跟随。
+  # J2/J3 收紧到 ±65°（>35° 打印告警），其余轴 ±95°；真实 URDF 低位侧抓需要
+  # ΔJ3≈-61°/ΔJ4≈+83°，过小的统一上限会误拒合理换手。
+  clutch_max_offset_deg: [95.0, 65.0, 65.0, 95.0, 95.0, 95.0]
 
 # 20261204-01 Rev.1: isolated-loopback SmolVLA handoff grasp.  Default is
 # hard-disabled; only tools/smolvla_live.py enables this section in memory.

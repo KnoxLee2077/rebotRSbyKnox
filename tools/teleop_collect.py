@@ -566,6 +566,9 @@ def run_live(
                     f"[teleop][WARN] handoff target unavailable ({hres.get('reason')}); falling back to ready",
                     flush=True,
                 )
+                # 20261209-01 T3: record the fallback so export can skip episodes
+                # whose start pose is not the uniform handoff pose.
+                sess.note_handoff_fallback(True, reason=str(hres.get("reason") or ""))
             _move_ready_fn(runtime.controller, runtime._ready_cfg)
             print("[teleop] moved to ready fallback pose; align leader to engage", flush=True)
 
@@ -708,7 +711,8 @@ def run_live(
                 if preview.start():
                     print(
                         "[teleop] Gemini 305 实时窗口已打开 (RGB | Depth->RGB)："
-                        "左键点测三维坐标 / 右键回中 | m=深度/高度 b=RGB叠加 t=锁桌面 v=边缘 | Space=跟手/冻结 Q=退出",
+                        "左键点测三维坐标 / 右键回中 | m=深度/高度 b=RGB叠加 t=锁桌面 e=边缘 | "
+                        "V=离合/相对接管 Space=跟手/冻结 Q=退出",
                         flush=True,
                     )
                 else:
@@ -808,6 +812,16 @@ def run_live(
                     print(f"[teleop][WARN] 主臂读数抖动: {leader_err}", flush=True)
                     last_warn_t = t0
 
+            # 20261209-01 T3: clutch edges tracked every loop for both backends;
+            # the python backend also needs the stream-settle latch tick.
+            sess.python_clutch_tick(now=t0)
+            sess.sync_clutch_state(
+                bool(getattr(bridge, "clutch_engaged", False)),
+                getattr(bridge, "clutch_pause_start_t", None),
+                getattr(bridge, "clutch_offset_rad", np.zeros(6)),
+                now=t0,
+            )
+
             if auto_record_on_active and out_loop is not None and out_loop.state == "ACTIVE":
                 auto_record_on_active = False
                 if sess.episode_id is None:
@@ -857,9 +871,20 @@ def run_live(
                     wall_s = "+".join(out_loop.violations) if out_loop.violations else "ok"
                     rec_s = f"REC({sess.recorded_frames})" if sess.recording else "LIVE"
                     prec_s = f" [PREC {tc.precision_scale:.2f}x]" if getattr(bridge, "precision_mode", False) else ""
+                    clutch_s = (
+                        " [CLUTCH-BRAKE]" if getattr(bridge, "clutch_braking", False)
+                        else " [CLUTCH-HOLD]" if getattr(bridge, "clutch_engaged", False)
+                        else ""
+                    )
+                    rel_s = ""
+                    try:
+                        if getattr(bridge, "clutch_offset_active", False):
+                            rel_s = f" REL maxΔ={max(abs(math.degrees(float(v))) for v in bridge.clutch_offset_rad):.0f}deg"
+                    except Exception:
+                        pass
                     print(
-                        f"[teleop][HUD] {rec_s}{prec_s} err={out_loop.align_err_deg:4.1f}deg "
-                        f"tip_z={last_tip_z_mm:5.1f}mm J4_margin={last_j4_margin_deg:4.1f}deg wall={wall_s}",
+                        f"[teleop][HUD] {rec_s}{prec_s}{clutch_s} err={out_loop.align_err_deg:4.1f}deg "
+                        f"tip_z={last_tip_z_mm:5.1f}mm J4_margin={last_j4_margin_deg:4.1f}deg wall={wall_s}{rel_s}",
                         flush=True,
                     )
 
@@ -882,8 +907,19 @@ def run_live(
                 rec_tag = f"REC({sess.recorded_frames})" if sess.recording else st_str
                 err_val = float(out_loop.align_err_deg) if out_loop is not None else 0.0
                 prec_tag = f" PREC({tc.precision_scale:.2f}x)" if getattr(bridge, "precision_mode", False) else ""
+                clutch_tag = (
+                    " CLUTCH-BRAKE" if getattr(bridge, "clutch_braking", False)
+                    else " CLUTCH-HOLD" if getattr(bridge, "clutch_engaged", False)
+                    else ""
+                )
+                rel_tag = ""
+                try:
+                    if getattr(bridge, "clutch_offset_active", False):
+                        rel_tag = f" REL={max(abs(math.degrees(float(v))) for v in bridge.clutch_offset_rad):.0f}deg"
+                except Exception:
+                    pass
                 tip_tag = f" tip_z={last_tip_z_mm:.0f}mm" if last_tip_z_mm is not None else ""
-                hud_line = f"{rec_tag}{prec_tag} | scale={tc.vel_scale:.2f} err={err_val:.1f}deg{tip_tag}"
+                hud_line = f"{rec_tag}{prec_tag}{clutch_tag} | scale={tc.vel_scale:.2f} err={err_val:.1f}deg{tip_tag}{rel_tag}"
                 g_prev = read_global_cam_bgr(global_cam) if global_cam is not None else None
                 preview.submit(
                     p_color, p_depth, K=K_cam, global_bgr=g_prev, hud_text=hud_line, cam_seq=p_seq,
@@ -965,6 +1001,63 @@ def run_live(
                             )
                         else:
                             print("[teleop][PRECISION] 精调减速挡 OFF（恢复 1:1 平滑跟随）", flush=True)
+                    elif ch == "v":
+                        # 20261209-01 T3: V = joint-space clutch.  In ALIGNING it
+                        # is the alignment-free relative takeover; in ACTIVE it
+                        # brakes the follower and decouples the 1:1 coupling.
+                        if bridge.state == "ALIGNING":
+                            ok_v, msg_v = bridge.engage_relative()
+                            if ok_v:
+                                sess.sync_clutch_state(
+                                    bool(getattr(bridge, "clutch_engaged", False)),
+                                    getattr(bridge, "clutch_pause_start_t", None),
+                                    getattr(bridge, "clutch_offset_rad", np.zeros(6)),
+                                    now=t0,
+                                )
+                                last_announced_state = bridge.state
+                                last_announced_key = None
+                                print(
+                                    "[teleop][REL-ENGAGE] 相对接管 -> ACTIVE（跳过大偏差绝对对齐，主臂偏移已按分轴上限重锚）",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"[teleop][REL-ENGAGE] 相对接管被拒绝（{msg_v}）——"
+                                    "把主臂对到从臂姿态或用 Space/A 自动对齐",
+                                    flush=True,
+                                )
+                        elif bridge.state == "ACTIVE":
+                            if getattr(bridge, "native_backend", False):
+                                ok_v, msg_v = bridge.toggle_clutch()
+                            elif getattr(bridge, "clutch_braking", False) or getattr(bridge, "clutch_engaged", False):
+                                ok_v, msg_v = bridge.set_clutch(False)
+                            else:
+                                ok_v, msg_v = sess.python_clutch_press(now=t0)
+                            if ok_v:
+                                engaged_now = bool(
+                                    getattr(bridge, "clutch_braking", False) or getattr(bridge, "clutch_engaged", False)
+                                )
+                                if engaged_now:
+                                    print(
+                                        "[teleop][CLUTCH] 离合已踩下——跟随脱开，从臂柔刹保持（刹停段继续录制）；"
+                                        "松开主臂换手后再按 V 恢复",
+                                        flush=True,
+                                    )
+                                else:
+                                    rel_s = ""
+                                    try:
+                                        off_v = [math.degrees(float(vv)) for vv in bridge.clutch_offset_rad]
+                                        rel_s = " offset=[" + ",".join(f"{vv:+.1f}" for vv in off_v) + "]deg"
+                                        if max(abs(vv) for vv in off_v) > 35.0:
+                                            print(f"[teleop][WARN] 离合偏置较大{rel_s}——注意首次跟手方向", flush=True)
+                                    except Exception:
+                                        pass
+                                    print(f"[teleop][CLUTCH] 离合已松开——恢复 1:1 相对跟随{rel_s}", flush=True)
+                            else:
+                                print(
+                                    f"[teleop][CLUTCH] 离合松开被拒绝（{msg_v}）——把主臂移回从臂附近再按 V",
+                                    flush=True,
+                                )
                     elif ch == "h" and not sess.recording:
                         sess.cancel_auto_align(cut_stream=False)
                         bridge.disarm()

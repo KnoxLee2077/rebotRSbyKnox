@@ -49,7 +49,96 @@ def _grid_gap_metrics(t: np.ndarray, fps: float) -> tuple[int, float]:
     return dropped, ratio
 
 
-def _trace_acc_metrics(ep: Path, amax: np.ndarray) -> dict[str, Any]:
+def _clutch_pause_bounds(manifest: dict[str, Any]) -> list[tuple[float, float]]:
+    """Normalized [(start_mono, end_mono)] clutch pause windows from notes.
+
+    Mirrors export_lerobot_dataset._clutch_pause_bounds — kept local so this
+    gate stays self-contained (the exporter import is optional/lazy).
+    """
+    notes = manifest.get("notes")
+    if not isinstance(notes, dict):
+        return []
+    raw = notes.get("clutch_pauses")
+    if not isinstance(raw, list):
+        return []
+    bounds: list[tuple[float, float]] = []
+    for pa in raw:
+        if not isinstance(pa, dict):
+            continue
+        try:
+            a = float(pa.get("pause_start_mono"))
+            end_raw = pa.get("pause_end_mono")
+            b = a if end_raw is None else float(end_raw)
+        except Exception:
+            continue
+        if math.isfinite(a) and math.isfinite(b) and b >= a:
+            bounds.append((a, b))
+    bounds.sort()
+    merged: list[list[float]] = []
+    for a, b in bounds:
+        if merged and a <= merged[-1][1] + 1e-9:
+            if b > merged[-1][1]:
+                merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+def _clutch_segments(t: np.ndarray, pauses: Sequence[tuple[float, float]]) -> list[np.ndarray]:
+    """Split the frame time vector into per-segment arrays at pause boundaries."""
+    if not pauses or len(t) == 0:
+        return [t] if len(t) else []
+    segs: list[list[float]] = [[]]
+    bi = 0
+    for tv in t:
+        tf = float(tv)
+        while bi < len(pauses) and math.isfinite(tf) and tf >= pauses[bi][1]:
+            bi += 1
+            if segs[-1]:
+                segs.append([])
+        # A frame timestamped inside a pause window should not exist; drop it.
+        if bi < len(pauses) and math.isfinite(tf) and pauses[bi][0] < tf < pauses[bi][1]:
+            continue
+        segs[-1].append(tf)
+    return [np.asarray(s, dtype=np.float64) for s in segs if s]
+
+
+def _clutch_boundary_slip_rad(
+    t: np.ndarray,
+    q_cmd: np.ndarray,
+    pauses: Sequence[tuple[float, float]],
+) -> float:
+    """Max |q_cmd| discontinuity straddling each pause boundary (rad).
+
+    The clutch freezes the follower for the whole pause, so the recorded
+    commands must be continuous across the stitched seam. A >0.03 rad jump
+    means unrecorded motion happened while the record gate was closed.
+    """
+    if not pauses or len(t) < 2 or q_cmd is None or q_cmd.ndim != 2 or q_cmd.shape[0] != len(t):
+        return 0.0
+    slip = 0.0
+    for a, b in pauses:
+        idx_after = int(np.searchsorted(t, b, side="left"))
+        if idx_after <= 0 or idx_after >= len(t):
+            continue
+        # The straddling pair: last recorded frame before the resume frame.
+        if not (float(t[idx_after - 1]) < b):
+            continue
+        q_a = np.asarray(q_cmd[idx_after - 1], dtype=np.float64)
+        q_b = np.asarray(q_cmd[idx_after], dtype=np.float64)
+        if np.all(np.isfinite(q_a)) and np.all(np.isfinite(q_b)):
+            slip = max(slip, float(np.max(np.abs(q_b - q_a))))
+        else:
+            slip = float("inf")
+    return slip
+
+
+def _trace_acc_metrics(
+    ep: Path,
+    amax: np.ndarray,
+    *,
+    t_bounds: Optional[tuple[float, float]] = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {"available": False, "p999": [], "passed": False}
     tp = ep / "trace.npz"
     if not tp.is_file():
@@ -64,6 +153,10 @@ def _trace_acc_metrics(ep: Path, amax: np.ndarray) -> dict[str, Any]:
         is_f32 = data_raw.dtype == np.float32
         data = np.asarray(data_raw, dtype=np.float64)
         q = np.stack([data[:, cols.index(c)] for c in need], axis=1)
+    if t_bounds is not None and len(T):
+        mask_t = (T >= float(t_bounds[0]) - 0.05) & (T <= float(t_bounds[1]) + 0.05)
+        T = T[mask_t]
+        q = q[mask_t]
     if is_f32:
         T = T[::5]
         q = q[::5]
@@ -128,29 +221,43 @@ def _wrist_jump_count(t: np.ndarray, q_cmd: np.ndarray, grip_target: np.ndarray)
 def _count_gripper_cycles(
     gt: np.ndarray,
     *,
-    close_th: float = 2.0,
-    open_th: float = 3.2,
+    min_swing_rad: float = 1.0,
+    close_ref_rad: float = 1.2,
 ) -> tuple[int, int]:
-    """Count close and open transitions using a hysteresis band to ignore trigger jitter."""
-    if len(gt) == 0:
+    """Count close and open transitions by relative extremum swing (>= min_swing_rad)."""
+    vals = [float(v) for v in gt if math.isfinite(float(v))]
+    if not vals:
         return 0, 0
-    is_open = bool(float(gt[0]) >= 2.65)
+    is_open = bool(vals[0] >= close_ref_rad)
+    ext = vals[0]
     closes = 0
     opens = 0
-    for v in gt[1:]:
-        fv = float(v)
-        if not math.isfinite(fv):
-            continue
-        if is_open and fv <= close_th:
-            closes += 1
-            is_open = False
-        elif (not is_open) and fv >= open_th:
-            opens += 1
-            is_open = True
+    for v in vals[1:]:
+        if is_open:
+            if v > ext:
+                ext = v
+            elif ext - v >= min_swing_rad:
+                closes += 1
+                is_open = False
+                ext = v
+        else:
+            if v < ext:
+                ext = v
+            elif v - ext >= min_swing_rad:
+                opens += 1
+                is_open = True
+                ext = v
     return int(closes), int(opens)
 
 
-def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def check_episode(
+    ep: Path,
+    *,
+    min_fps: float = 29.5,
+    max_fps: float = 30.5,
+    cfg: Optional[dict[str, Any]] = None,
+    frame_range: Optional[tuple[int, int]] = None,
+) -> dict[str, Any]:
     failed: list[str] = []
     metrics: dict[str, Any] = {}
     try:
@@ -163,21 +270,57 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     except Exception as exc:
         return {"episode_id": ep.name, "passed": False, "failed_checks": ["load_demo"], "metrics": {"error": str(exc)}}
 
-    t = _finite_time_vector(demo)
+    t_full = _finite_time_vector(demo)
+    n_full = len(t_full)
+    if frame_range is not None:
+        if len(frame_range) != 2:
+            raise ValueError(f"frame_range must be (start_f, end_f), got {frame_range!r}")
+        start_f, end_f = frame_range
+        if (
+            isinstance(start_f, bool) or isinstance(end_f, bool)
+            or not isinstance(start_f, int) or not isinstance(end_f, int)
+            or not (0 <= start_f < end_f <= n_full)
+        ):
+            raise ValueError(f"invalid frame_range {frame_range!r} for n_frames={n_full}")
+        metrics["frame_range"] = [int(start_f), int(end_f)]
+        sl = slice(start_f, end_f)
+    else:
+        sl = slice(None)
+
+    t = t_full[sl]
     n = len(t)
-    dur = float(t[-1] - t[0]) if n >= 2 else 0.0
-    fps = float((n - 1) / max(dur, 1e-6)) if n >= 2 else 0.0
+    # 20261209-01 T5: clutch pauses are intentional record holes — compute fps
+    # and grid-gap metrics strictly inside each recorded segment.
+    pauses = _clutch_pause_bounds(manifest)
+    segs = _clutch_segments(t, pauses)
+    if pauses:
+        metrics["clutch_segments"] = len(segs)
+        tot_intervals = sum(max(len(s) - 1, 0) for s in segs)
+        tot_dur = sum(float(s[-1] - s[0]) for s in segs if len(s) >= 2)
+        fps = float(tot_intervals / max(tot_dur, 1e-6)) if tot_dur > 0.0 else 0.0
+    else:
+        dur = float(t[-1] - t[0]) if n >= 2 else 0.0
+        fps = float((n - 1) / max(dur, 1e-6)) if n >= 2 else 0.0
     fps_ok = bool(min_fps <= fps <= max_fps)
     metrics["fps"] = fps
     if not fps_ok:
         failed.append("fps_ok")
 
-    dropped, gap_ratio = _grid_gap_metrics(t, 30.0)
+    if pauses:
+        dropped = 0
+        total_frames = sum(len(s) for s in segs)
+        for s in segs:
+            d_s, _ = _grid_gap_metrics(s, 30.0)
+            dropped += d_s
+        gap_ratio = float(dropped) / float(max(total_frames + dropped, 1))
+    else:
+        dropped, gap_ratio = _grid_gap_metrics(t, 30.0)
     try:
         wf = demo.get("wrist_files")
+        first_wf_idx = frame_range[0] if frame_range is not None else 0
         has_png = bool(
-            wf is not None and len(wf) > 0 and str(wf[0])
-            and (ep / str(wf[0])).is_file()
+            wf is not None and len(wf) > first_wf_idx and str(wf[first_wf_idx])
+            and (ep / str(wf[first_wf_idx])).is_file()
         )
     except Exception:
         has_png = False
@@ -186,6 +329,7 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
             from scripts.analysis.export_lerobot_dataset import align_episode_frames
             al = align_episode_frames(
                 ep, target_fps=30.0, resample_mode="uniform", gap_policy="skip_episode",
+                frame_range=frame_range,
             )
             rep = al.get("gap_report") or {}
             if rep:
@@ -204,16 +348,18 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     aa = float(tc.get("max_joint_acc_arm", 5.5) or 5.5)
     aw = float(tc.get("max_joint_acc_wrist", 7.0) or 7.0)
     amax = np.asarray([aa, aa, aa, aw, aw, aw], dtype=np.float64)
-    acc = _trace_acc_metrics(ep, amax)
+    t_bounds = (float(t[0]), float(t[-1])) if (frame_range is not None and n >= 2) else None
+    acc = _trace_acc_metrics(ep, amax, t_bounds=t_bounds)
     metrics["rt_acc_p999"] = acc.get("p999")
     if not acc.get("passed"):
         failed.append("rt_acc_ok")
 
     try:
-        q_cmd = np.asarray(demo["q_cmd"], dtype=np.float64)[:, :6]
+        q_cmd = np.asarray(demo["q_cmd"], dtype=np.float64)[sl, :6]
         leader = np.asarray(demo["leader_raw"], dtype=np.float64)
         if leader.ndim == 1:
             leader = leader.reshape(-1, 7)
+        leader = leader[sl]
     except Exception:
         q_cmd = np.zeros((0, 6))
         leader = np.zeros((0, 7))
@@ -222,11 +368,17 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     if j1f != 0:
         failed.append("j1_zero_freeze")
 
+    if pauses:
+        slip = _clutch_boundary_slip_rad(t, q_cmd, pauses)
+        metrics["clutch_slip_rad"] = float(slip)
+        if slip > 0.03:
+            failed.append("clutch_still")
+
     em = manifest.get("extra_meta") if isinstance(manifest.get("extra_meta"), dict) else {}
     episode_scope = str(em.get("episode_scope") or "")
 
     try:
-        gt = np.asarray(demo["grip_target"], dtype=np.float64).ravel()
+        gt = np.asarray(demo["grip_target"], dtype=np.float64).ravel()[sl]
     except Exception:
         gt = np.zeros(0)
     wj = _wrist_jump_count(t, q_cmd, gt)
@@ -246,8 +398,8 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
 
     poses_ok = False
     if "tcp_mat4" in demo and "T_cam2base" in demo:
-        tcp = np.asarray(demo["tcp_mat4"], dtype=np.float64)
-        cam = np.asarray(demo["T_cam2base"], dtype=np.float64)
+        tcp = np.asarray(demo["tcp_mat4"], dtype=np.float64)[sl]
+        cam = np.asarray(demo["T_cam2base"], dtype=np.float64)[sl]
         poses_ok = bool(
             tcp.shape == (n, 4, 4) and cam.shape == (n, 4, 4)
             and np.all(np.isfinite(tcp)) and np.all(np.isfinite(cam))
@@ -269,11 +421,24 @@ def check_episode(ep: Path, *, min_fps: float = 29.5, max_fps: float = 30.5, cfg
     }
 
 
-def _write_synthetic_episode(ep: Path, *, good: bool) -> None:
+def _write_synthetic_episode(ep: Path, *, good: bool, clutch: bool = False) -> None:
     ep.mkdir(parents=True, exist_ok=True)
     n = 61 if good else 41
     period = 1.0 / 30.0 if good else 1.0 / 20.0
     t = 100.0 + np.arange(n) * period
+    notes: Optional[dict[str, Any]] = None
+    if clutch and good:
+        # Two clean 30 fps segments separated by a 2.5 s clutch-hold hole.
+        n1 = 31
+        t1 = 100.0 + np.arange(n1) * period
+        p_start = float(t1[-1] + 0.5 * period)
+        p_end = p_start + 2.5
+        t2 = p_end + 0.02 + np.arange(n - n1) * period
+        t = np.concatenate([t1, t2])
+        notes = {
+            "clutch_pauses": [{"pause_start_mono": p_start, "pause_end_mono": p_end, "dur_s": 2.5}],
+            "clutch_events": [{"offset_rad": [0.01, 0.02, 0.0, -0.03, 0.01, 0.0]}],
+        }
     q = np.zeros((n, 6), dtype=np.float64)
     q[:, 0] = np.linspace(0.0, 0.03, n)
     gt = np.full(n, 5.0)
@@ -299,7 +464,10 @@ def _write_synthetic_episode(ep: Path, *, good: bool) -> None:
         data[5:, cols.index("q_cmd_0")] = 2.0
     np.savez_compressed(str(ep / "trace.npz"), t=tt, data=data, cols=np.asarray(cols), marks=np.asarray(["[]"]), rate_hz=np.asarray([500.0]))
     em = {"task_text": "grasp the wooden block", "episode_scope": "handoff_grasp"} if good else {"task_text": "", "episode_scope": ""}
-    (ep / "manifest.json").write_text(json.dumps({"episode_id": ep.name, "ok": True, "demo_frame_count": n, "extra_meta": em}), encoding="utf-8")
+    man: dict[str, Any] = {"episode_id": ep.name, "ok": True, "demo_frame_count": n, "extra_meta": em}
+    if notes is not None:
+        man["notes"] = notes
+    (ep / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
 
 
 def run_selftest() -> int:
@@ -307,11 +475,18 @@ def run_selftest() -> int:
         root = Path(td)
         _write_synthetic_episode(root / "ep_good", good=True)
         _write_synthetic_episode(root / "ep_bad", good=False)
+        _write_synthetic_episode(root / "ep_clutch", good=True, clutch=True)
         res = check_episode(root / "ep_good")
         bad = check_episode(root / "ep_bad")
+        cl = check_episode(root / "ep_clutch")
         assert res["passed"], res
         assert not bad["passed"], bad
         assert "fps_ok" in bad["failed_checks"] or "poses_finite" in bad["failed_checks"], bad
+        # Clutch hole must not trip fps_ok / no_grid_gap: segmented metrics pass.
+        assert cl["passed"], cl
+        assert cl["metrics"].get("clutch_segments") == 2, cl["metrics"]
+        assert abs(float(cl["metrics"]["fps"]) - 30.0) < 0.5, cl["metrics"]
+        assert int(cl["metrics"]["grid_dropped_frames"]) == 0, cl["metrics"]
         print("SELFTEST PASS teleop_dataset_gate_offline_check")
     return 0
 

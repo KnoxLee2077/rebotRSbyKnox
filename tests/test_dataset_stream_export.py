@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -718,6 +719,316 @@ class LeRobotExporterCoreTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertIn("SELFTEST PASS", proc.stdout)
+
+    def test_segments_slicing_non_destructive_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            info = exporter._make_synthetic_episode(root, "ep_seg")
+            ep_dir = info["ep_dir"]
+            npz_path = ep_dir / "demo_trajectory.npz"
+            with np.load(str(npz_path), allow_pickle=True) as z:
+                payload = {k: z[k] for k in z.files}
+            n = len(payload["t_mono"])
+            t = 100.0 + np.arange(n, dtype=np.float64) / 30.0
+            payload["t_mono"] = t
+            payload["t_cam_mono"] = t
+            payload["t_q_mono"] = t
+            payload["q_meas"] = np.zeros((n, 6), dtype=np.float64)
+            payload["q_cmd"] = np.zeros((n, 6), dtype=np.float64)
+            payload["grip_pos"] = np.full(n, 4.0, dtype=np.float64)
+            payload["grip_target"] = np.full(n, 4.0, dtype=np.float64)
+            np.savez_compressed(str(npz_path), **payload)
+
+            m_path = ep_dir / "manifest.json"
+            m = json.loads(m_path.read_text(encoding="utf-8"))
+            m["ok"] = False
+            m["extra_meta"] = {
+                "task_text": "round trip task",
+                "split_tag": "train",
+                "segments": [
+                    {
+                        "segment_id": "seg0",
+                        "start_f": 2,
+                        "end_f": 10,
+                        "task_text": "single way slice",
+                        "ok": True,
+                    },
+                    {
+                        "segment_id": "seg1",
+                        "start_f": 10,
+                        "end_f": 14,
+                        "task_text": "ignored return slice",
+                        "ok": False,
+                    },
+                ],
+            }
+            m_path.write_text(json.dumps(m), encoding="utf-8")
+
+            raw_before = npz_path.read_bytes()
+            ep_dirs = exporter.discover_episodes(root, only_ok=True)
+            self.assertEqual([ep_dir], ep_dirs)
+
+            specs = exporter.expand_episode_specs(ep_dirs, only_ok=True)
+            self.assertEqual(1, len(specs))
+            self.assertEqual((2, 10), specs[0]["frame_range"])
+            self.assertEqual("single way slice", specs[0]["task_override"])
+            self.assertEqual("ep_seg#seg0", specs[0]["episode_id_override"])
+
+            al = exporter.align_episode_frames(
+                specs[0]["ep_dir"],
+                target_fps=30.0,
+                resample_mode="uniform",
+                trim_static_ends=False,
+                frame_range=specs[0]["frame_range"],
+                task_override=specs[0]["task_override"],
+                episode_id_override=specs[0]["episode_id_override"],
+            )
+            self.assertEqual("ep_seg#seg0", al["episode_id"])
+            self.assertEqual("single way slice", al["task"])
+            self.assertEqual(8, int(al["frames_raw"]))
+            self.assertEqual(8, int(al["frames_after_noop"]))
+            self.assertEqual(raw_before, npz_path.read_bytes())
+
+            with self.assertRaises(ValueError):
+                exporter.align_episode_frames(ep_dir, target_fps=30.0, frame_range=(10, 10))
+            with self.assertRaises(ValueError):
+                exporter.align_episode_frames(ep_dir, target_fps=30.0, frame_range=(0, n + 5))
+
+    @staticmethod
+    def _make_clutch_episode(
+        root: Path,
+        name: str,
+        *,
+        slip_rad: float = 0.0,
+        drop_idx: tuple[int, int] = (),
+        with_notes: bool = True,
+        handoff_fallback: bool = False,
+        period_s: float = 1.0 / 30.0,
+    ) -> Path:
+        """Synthetic teleop episode with a 1.8 s record-time clutch-hold hole.
+
+        500 Hz trace profile: segment 1 decelerates ~1.4 rad/s into the frozen
+        hold pose (cosine-blend, acc < 5.5 rad/s^2), stays flat through the
+        pause, then resumes on segment 2. Demo frames exist only outside the
+        pause window, exactly like a real V-key episode.
+        """
+        from scripts.checks.teleop_dataset_gate_offline_check import check_episode  # noqa: F401
+
+        ep_dir = root / "20261209" / name
+        (ep_dir / "demo_frames").mkdir(parents=True, exist_ok=True)
+        base_t = 500.0
+        n1, n2 = 45, 45
+        t1 = base_t + np.arange(n1, dtype=np.float64) * period_s
+        p_start = float(t1[-1] + 0.5 * period_s)
+        p_end = p_start + 1.8
+        t2 = p_end + 0.5 * period_s + np.arange(n2, dtype=np.float64) * period_s
+        drop = set(range(drop_idx[0], drop_idx[1])) if drop_idx else set()
+        keep = [i for i in range(n1 + n2) if i not in drop]
+        t_all = np.concatenate([t1, t2])[keep]
+
+        def prof(tv: float) -> float:
+            if tv <= t1[0]:
+                return 0.0
+            if tv <= p_start:
+                u = min(1.0, (tv - t1[0]) / (p_start - t1[0]))
+                return 0.5 * (1.0 - math.cos(math.pi * u))           # 0 -> 1 (1.4 rad/s peak on J6)
+            if tv <= p_end:
+                return 1.0                                          # CLUTCH_HOLD: frozen
+            if tv <= t2[-1]:
+                u = min(1.0, (tv - p_end) / (t2[-1] - p_end))
+                return 1.0 + 0.4 * 0.5 * (1.0 - math.cos(math.pi * u))
+            return 1.4
+
+        # 500 Hz trace covering the whole episode incl. the hold (RT keeps
+        # running while recording is paused).
+        t_tr = np.arange(base_t - 0.02, t2[-1] + 0.02 + 1e-9, 0.002, dtype=np.float64)
+        cols = [
+            "gen", "cb_ms",
+            *[f"q_cmd_{i}" for i in range(6)],
+            *[f"qd_cmd_{i}" for i in range(6)],
+            *[f"q_meas_{i}" for i in range(6)],
+            *[f"v_meas_{i}" for i in range(6)],
+            *[f"tau_meas_{i}" for i in range(6)],
+            "tau_ff_extra_0", "grip_pos", "grip_target", "grip_state",
+        ]
+        data = np.zeros((len(t_tr), len(cols)), dtype=np.float64)
+        ci = {c: i for i, c in enumerate(cols)}
+        for j in range(6):
+            s_j = 1.337 * (j + 1) / 6.0     # J6 peaks at ~1.4 rad/s
+            off_j = 0.03 * (j + 1)
+            for k, tv in enumerate(t_tr):
+                post = float(tv >= p_end)
+                data[k, ci[f"q_meas_{j}"]] = off_j + s_j * prof(tv) + slip_rad * post
+                data[k, ci[f"q_cmd_{j}"]] = off_j + s_j * prof(tv) + 0.002 + slip_rad * post
+        data[:, ci["grip_pos"]] = 5.0 - 3.2 * np.clip((t_tr - p_end) / 0.6, 0.0, 1.0)
+        data[:, ci["grip_target"]] = np.where(t_tr >= p_end, 1.8, 5.0)
+        np.savez_compressed(
+            str(ep_dir / "trace.npz"), t=t_tr, data=data, cols=np.asarray(cols),
+            marks=np.asarray(["[]"]), rate_hz=np.asarray([500.0]),
+        )
+
+        n = len(t_all)
+        q_meas = np.zeros((n, 6))
+        q_cmd = np.zeros((n, 6))
+        for i, tv in enumerate(t_all):
+            post = float(tv >= p_end)
+            for j in range(6):
+                s_j = 1.337 * (j + 1) / 6.0
+                q_meas[i, j] = 0.03 * (j + 1) + s_j * prof(tv) + slip_rad * post
+                q_cmd[i, j] = q_meas[i, j] + 0.002 + 0.0002 * i
+        grip_pos = np.where(t_all >= p_end, 1.8, 5.0).astype(np.float64)
+        w_files = []
+        for i in range(n):
+            rel = f"demo_frames/wrist_{i:04d}.jpg"
+            cv2.imwrite(str(ep_dir / rel), np.full((64, 64, 3), 30 + i, np.uint8))
+            w_files.append(rel)
+        np.savez_compressed(
+            str(ep_dir / "demo_trajectory.npz"),
+            t_mono=t_all, t_cam_mono=t_all, t_q_mono=t_all,
+            dt_cam_q_ms=np.zeros(n),
+            q_meas=q_meas, q_cmd=q_cmd, qd_meas=np.zeros((n, 6)),
+            tcp_mat4=np.repeat(np.eye(4)[None], n, axis=0),
+            T_cam2base=np.repeat(np.eye(4)[None], n, axis=0),
+            grip_pos=grip_pos, grip_target=grip_pos.copy(),
+            grip_state=np.asarray(["teleop_active"] * n),
+            leader_raw=np.zeros((n, 7)),
+            phase=np.asarray(["teleop_active"] * n),
+            wrist_files=np.asarray(w_files),
+            depth_files=np.asarray([""] * n),
+            global_files=np.asarray([""] * n),
+        )
+        manifest: dict[str, Any] = {
+            "schema_version": "1.0",
+            "episode_id": name,
+            "task_mode": "teleop",
+            "ok": True,
+            "demo_trajectory_file": "demo_trajectory.npz",
+            "demo_frame_count": n,
+            "extra_meta": {
+                "task_text": "pick up the pen and place it into the pen holder",
+                "episode_scope": "handoff_grasp",
+            },
+        }
+        if with_notes:
+            manifest["notes"] = {
+                "clutch_pauses": [{
+                    "pause_start_mono": p_start,
+                    "pause_end_mono": p_end,
+                    "dur_s": 1.8,
+                }],
+                "clutch_events": [{
+                    "resume_mono": p_end,
+                    "offset_rad": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                }],
+                "handoff_fallback_to_ready": bool(handoff_fallback),
+            }
+        (ep_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return ep_dir
+
+    def test_export_and_t10_gate_clutch_stitch_and_continuous_timestamps(self):
+        from scripts.checks.teleop_dataset_gate_offline_check import check_episode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ep = self._make_clutch_episode(root, "ep_clutch")
+
+            al = exporter.align_episode_frames(
+                ep, target_fps=30.0, resample_mode="uniform",
+                gap_policy="skip_episode", max_gap_drop_ratio=0.02,
+            )
+            rep = al["gap_report"]
+            self.assertEqual("", str(al.get("skip_reason") or ""))
+            self.assertFalse(bool(rep["skipped"]))
+            self.assertEqual(0, int(rep["dropped_frames"]))
+            self.assertEqual(2, int(rep["clutch_segments_stitched"]))
+            self.assertGreater(int(al["frames_after_noop"]), 0)
+            dts = np.diff(al["timestamps_mono"])
+            self.assertGreater(len(dts), 0)
+            np.testing.assert_allclose(dts, 1.0 / 30.0, atol=1e-9)
+            self.assertLess(float(rep.get("clutch_slip_rad", 0.0)), 0.03)
+
+            rep10 = check_episode(ep)
+            self.assertTrue(rep10["passed"], rep10["failed_checks"])
+            self.assertEqual(2, int(rep10["metrics"]["clutch_segments"]))
+            self.assertLess(float(rep10["metrics"]["clutch_slip_rad"]), 0.03)
+
+            # Negative A: 0.15 rad unrecorded slip across the hold boundary
+            # must fail-closed on both the exporter (clutch_slip) and the gate.
+            ep_slip = self._make_clutch_episode(root, "ep_clutch_slip", slip_rad=0.15)
+            al_s = exporter.align_episode_frames(
+                ep_slip, target_fps=30.0, resample_mode="uniform",
+                gap_policy="skip_episode", max_gap_drop_ratio=0.02,
+            )
+            self.assertEqual("clutch_slip", str(al_s["skip_reason"]))
+            self.assertTrue(bool(al_s["gap_report"]["skipped"]))
+            rep10_s = check_episode(ep_slip)
+            self.assertFalse(rep10_s["passed"])
+            self.assertIn("clutch_still", rep10_s["failed_checks"])
+
+            # Negative B: 5 real dropped frames inside a segment still skip.
+            ep_gap = self._make_clutch_episode(root, "ep_clutch_gap", drop_idx=(5, 10))
+            al_g = exporter.align_episode_frames(
+                ep_gap, target_fps=30.0, resample_mode="uniform",
+                gap_policy="skip_episode", max_gap_drop_ratio=0.02,
+            )
+            self.assertEqual("grid_gap", str(al_g["skip_reason"]))
+            self.assertEqual(5, int(al_g["gap_report"]["dropped_frames"]))
+            rep10_g = check_episode(ep_gap)
+            self.assertFalse(rep10_g["passed"])
+            self.assertIn("no_grid_gap", rep10_g["failed_checks"])
+
+            # Regression: identical episode without clutch_pauses notes falls
+            # back to the legacy single-grid longest-run semantics.
+            ep_no = self._make_clutch_episode(root, "ep_clutch_nono", with_notes=False)
+            al_n = exporter.align_episode_frames(
+                ep_no, target_fps=30.0, resample_mode="uniform",
+                gap_policy="longest_run", max_gap_drop_ratio=0.02,
+            )
+            rep_n = al_n["gap_report"]
+            self.assertIsNone(rep_n.get("clutch_segments_stitched"))
+            self.assertGreater(int(rep_n["dropped_frames"]), 0)
+            self.assertGreater(int(rep_n["runs_count"]), 1)
+            dts_n = np.diff(al_n["timestamps_mono"])
+            np.testing.assert_allclose(dts_n, 1.0 / 30.0, atol=1e-9)
+            self.assertLess(int(al_n["frames_after_noop"]), int(al["frames_after_noop"]))
+
+            # --skip-handoff-fallback excludes flagged episodes end-to-end.
+            root2 = root / "hfb"
+            ep_flag = self._make_clutch_episode(
+                root2, "ep_clutch_hfb", handoff_fallback=True)
+            self.assertTrue(exporter._episode_handoff_fallback(ep_flag))
+            self.assertFalse(exporter._episode_handoff_fallback(ep))
+            self._make_clutch_episode(root2, "ep_clutch_ok")
+
+            class _FakeDs:
+                created = []
+                frames = 0
+
+                @classmethod
+                def create(cls, **kw):
+                    cls.created.append(kw)
+                    Path(kw["root"]).mkdir(parents=True, exist_ok=True)
+                    return cls()
+
+                def add_frame(self, frame):
+                    _FakeDs.frames += 1
+
+                def save_episode(self, **kw):
+                    pass
+
+                def finalize(self):
+                    pass
+
+            with mock.patch.object(
+                exporter, "_import_lerobot_dataset",
+                return_value=(_FakeDs, "0.0-test"),
+            ):
+                summ = exporter.export_dataset(
+                    root2, root2 / "lerobot_out", fps=30.0, no_video=True,
+                    overwrite=True, skip_handoff_fallback=True,
+                )
+            self.assertEqual(1, int(summ["episodes_skipped_handoff_fallback"]))
+            self.assertEqual(1, int(summ["episodes_exported"]))
 
 
 if __name__ == "__main__":

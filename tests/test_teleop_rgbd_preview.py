@@ -149,7 +149,7 @@ class RgbdPreviewUnitTests(unittest.TestCase):
     def test_async_preview_keys_mouse_probe_and_view_toggles(self):
         from utils.live_ui import AsyncRgbdPreview
 
-        fake_cv = _FakeCv2(keys=[ord("m"), ord("b"), ord("v"), 32, ord("c"), ord("q")])
+        fake_cv = _FakeCv2(keys=[ord("m"), ord("b"), ord("e"), ord("v"), 32, ord("c"), ord("q")])
         prev = AsyncRgbdPreview(panel_width=240, max_fps=100.0, cv2_mod=fake_cv)
         self.assertTrue(prev.start())
         try:
@@ -159,13 +159,15 @@ class RgbdPreviewUnitTests(unittest.TestCase):
             prev.submit(rgb, mm, K=K, hud_text="ALIGNING", cam_seq=1)
             deadline = time.monotonic() + 2.0
             got_keys = []
-            while time.monotonic() < deadline and (not fake_cv.shown or len(got_keys) < 3):
+            while time.monotonic() < deadline and (not fake_cv.shown or len(got_keys) < 4):
                 k = prev.pump_window()
                 if k is not None:
                     got_keys.append(k)
                 time.sleep(0.01)
             self.assertGreater(len(fake_cv.shown), 0)
-            self.assertEqual(got_keys, [" ", "c", "q"])
+            # 20261209-01 T3: 'e' toggles edges (consumed); 'v' is the clutch key
+            # forwarded to the teleop loop alongside space/c/q.
+            self.assertEqual(got_keys, ["v", " ", "c", "q"])
             self.assertEqual(prev._mode, "height")
             self.assertTrue(prev._blend)
             self.assertFalse(prev._show_edges)

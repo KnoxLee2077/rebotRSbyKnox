@@ -189,6 +189,16 @@ class TeleopCollectSession:
         self.auto_align_active = False
         self._last_align_leader_deg: Optional[np.ndarray] = None
         self._last_align_replan_t = 0.0
+        # 20261209-01 T3: clutch pause/event bookkeeping for episode notes.
+        # pauses become record-time holes that the exporter re-stamps; events
+        # store the per-axis offset so leader_raw<->q_cmd can be reconstructed.
+        self._clutch_engaged_last = False
+        self._clutch_pauses: list[dict] = []
+        self._clutch_events: list[dict] = []
+        self._clutch_pause_open: Optional[dict] = None
+        self._clutch_brake_since: Optional[float] = None
+        self._handoff_fallback_to_ready = False
+        self._handoff_fallback_reason = ""
 
     def _cut_stream(self, stop_s: float = 0.25) -> None:
         if self._stream_stopped:
@@ -231,6 +241,13 @@ class TeleopCollectSession:
             self._last_cam_exp_mono = None
             self._next_record_due = None
             self._last_record_ref = None
+            self._clutch_engaged_last = False
+            self._clutch_pauses = []
+            self._clutch_events = []
+            self._clutch_pause_open = None
+            self._clutch_brake_since = None
+            self._handoff_fallback_to_ready = False
+            self._handoff_fallback_reason = ""
             return self.episode_id
 
     def begin_recording(self) -> None:
@@ -244,6 +261,108 @@ class TeleopCollectSession:
     def pause_recording(self) -> None:
         with self._record_lock:
             self.recording = False
+
+    def sync_clutch_state(
+        self,
+        clutch_engaged: bool,
+        pause_start_t: Optional[float],
+        offset_rad: Sequence[float],
+        now: Optional[float] = None,
+    ) -> None:
+        """Track clutch HOLD edges once per loop (both backends).
+
+        HOLD entry opens a record-time pause hole (frames stop); the release
+        closes it and latches the per-axis offset that re-anchors the 1:1
+        coupling. The record throttle is re-armed on both edges so the first
+        post-release frame lands on a fresh grid slot.
+        """
+        tnow = time.monotonic() if now is None else float(now)
+        with self._record_lock:
+            engaged = bool(clutch_engaged)
+            if engaged and not self._clutch_engaged_last:
+                t0 = tnow if pause_start_t is None else float(pause_start_t)
+                pa = {"pause_start_mono": t0, "pause_end_mono": None}
+                self._clutch_pauses.append(pa)
+                self._clutch_pause_open = pa
+                self._next_record_due = None
+                self._last_record_ref = None
+            elif not engaged and self._clutch_engaged_last:
+                if self._clutch_pause_open is not None:
+                    self._clutch_pause_open["pause_end_mono"] = tnow
+                    self._clutch_pause_open = None
+                for pa in reversed(self._clutch_pauses):
+                    if pa.get("pause_end_mono") is None:
+                        pa["pause_end_mono"] = tnow
+                        break
+                try:
+                    off = np.asarray(offset_rad, dtype=np.float64).reshape(-1)[:6]
+                    self._clutch_events.append({
+                        "resume_mono": tnow,
+                        "offset_rad": [float(v) for v in off],
+                    })
+                except Exception:
+                    self._clutch_events.append({"resume_mono": tnow, "offset_rad": []})
+                self._next_record_due = None
+                self._last_record_ref = None
+            self._clutch_engaged_last = engaged
+
+    def note_handoff_fallback(self, used: bool, *, reason: str = "") -> None:
+        """Record that the auto handoff solve failed and the episode start pose
+        fell back to ready (non-uniform start poses; export can skip them)."""
+        with self._record_lock:
+            self._handoff_fallback_to_ready = bool(used)
+            if reason:
+                self._handoff_fallback_reason = str(reason)
+
+    def python_clutch_press(self, *, now: Optional[float] = None) -> tuple[bool, str]:
+        """Python-backend V press: soft-brake the stream, then the session tick
+        latches CLUTCH_HOLD once the stream reports a full stop."""
+        if getattr(self.bridge, "native_backend", False):
+            return False, "native_backend"
+        self._cut_stream(0.18)
+        self._clutch_brake_since = time.monotonic() if now is None else float(now)
+        set_fn = getattr(self.bridge, "set_clutch", None)
+        if not callable(set_fn):
+            return False, "clutch_unsupported"
+        return set_fn(True, now=now)
+
+    def python_clutch_tick(self, *, now: Optional[float] = None) -> bool:
+        """Latch CLUTCH_HOLD for the python backend once the stream is settled.
+
+        Mirrors the C++ settle check (max|qd|<1e-4 && max|qdd|<2e-3) with a
+        1.2 s failsafe so a stalled stream cannot wedge the clutch state.
+        """
+        tnow = time.monotonic() if now is None else float(now)
+        if getattr(self.bridge, "native_backend", False):
+            return False
+        if not getattr(self.bridge, "clutch_braking", False):
+            return False
+        settled = False
+        eval_fn = getattr(self.stream, "eval_state_at", None)
+        if callable(eval_fn):
+            try:
+                ev = eval_fn(time.perf_counter())
+                if ev is not None and len(ev) >= 3 and ev[1] is not None and ev[2] is not None:
+                    qd = np.asarray(ev[1], dtype=np.float64).reshape(-1)[:6]
+                    qdd = np.asarray(ev[2], dtype=np.float64).reshape(-1)[:6]
+                    if qd.size == 6 and qdd.size == 6 and np.all(np.isfinite(qd)) and np.all(np.isfinite(qdd)):
+                        settled = bool(np.all(np.abs(qd) < 1e-4) and np.all(np.abs(qdd) < 2e-3))
+            except Exception:
+                settled = False
+        if not settled and self._clutch_brake_since is not None and tnow - self._clutch_brake_since > 1.2:
+            settled = True
+        if not settled:
+            return False
+        mark_fn = getattr(self.bridge, "clutch_mark_settled", None)
+        ok = bool(mark_fn(now=tnow)) if callable(mark_fn) else False
+        if ok:
+            self.sync_clutch_state(
+                True,
+                getattr(self.bridge, "clutch_pause_start_t", None),
+                getattr(self.bridge, "clutch_offset_rad", np.zeros(6)),
+                tnow,
+            )
+        return ok
 
     def enable_auto_align(self, leader_positions_deg: Optional[Sequence[float]] = None) -> bool:
         if getattr(self.bridge, "state", "") != "ALIGNING":
@@ -414,6 +533,11 @@ class TeleopCollectSession:
         out = self.bridge.update(leader_positions_deg, qf, now=tnow)
         arr = np.asarray(leader_positions_deg, dtype=np.float64).reshape(7)
         self.last_leader_raw = arr.copy()
+        if getattr(self.bridge, "clutch_braking", False) or getattr(self.bridge, "clutch_engaged", False):
+            # 20261209-01 T3: during clutch brake/hold the follower is frozen —
+            # no new quintic chunk is pushed; the stream cut plays the brake out.
+            self.last_output = out
+            return out
         if out.state != "ACTIVE" or not out.recording_allowed:
             if out.state in ("FAULT_HOLD", "ESTOP_HOLD") or out.violations:
                 self._cut_stream(0.25)
@@ -765,6 +889,16 @@ class TeleopCollectSession:
             self._last_cam_exp_mono = None
             self._next_record_due = None
             self._last_record_ref = None
+        with self._record_lock:
+            if self._clutch_pause_open is not None and self._clutch_pause_open.get("pause_end_mono") is None:
+                self._clutch_pause_open["pause_end_mono"] = time.monotonic()
+            self._clutch_pause_open = None
+            notes = {
+                "clutch_pauses": [dict(pa) for pa in self._clutch_pauses],
+                "clutch_events": [dict(ev) for ev in self._clutch_events],
+                "handoff_fallback_to_ready": bool(self._handoff_fallback_to_ready),
+                "handoff_fallback_reason": self._handoff_fallback_reason,
+            }
         trace_dump_fn = None
         tr = getattr(self.grasp_driver, "_trace", None)
         if tr is not None and callable(getattr(tr, "dump", None)):
@@ -776,6 +910,7 @@ class TeleopCollectSession:
                 failure_code=(None if ok else failure_code),
                 abort_reason=("" if ok else (abort_reason or "operator_discard")),
                 trace_dump_fn=trace_dump_fn,
+                notes=notes,
             )
         elif hasattr(self.recorder, "push_control"):
             self.recorder.push_control(eid, "end", {"ok": bool(ok), "abort_reason": abort_reason or ""})

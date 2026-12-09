@@ -2272,10 +2272,11 @@ class TeleopFullPickPlacePlanAlignmentTests(unittest.TestCase):
             t = 100.0 + np.arange(n) / 30.0
             q = np.zeros((n, 6), dtype=np.float64)
             q[:, 0] = np.linspace(0.0, 0.2, n)
-            # Noisy trigger wobble around 2.65 should not be double-counted; real close -> open yields (1, 1)
+            # Micro-wobble (<1.0 rad) must not count as open; partial open to 2.1 rad (<3.2) MUST count.
             gt = np.full(n, 4.5)
             gt[30:60] = 0.2
-            gt[40] = 2.68  # within hysteresis band [2.0, 3.2] -> must NOT count as open
+            gt[40] = 0.8   # +0.6 rad jitter (< 1.0 rad swing) -> must NOT count as open
+            gt[60:] = 2.1  # +1.9 rad partial open for thin pen -> MUST count as open
             tcp = np.repeat(np.eye(4)[None], n, axis=0)
             np.savez_compressed(
                 str(ep / "demo_trajectory.npz"),
@@ -2306,6 +2307,150 @@ class TeleopFullPickPlacePlanAlignmentTests(unittest.TestCase):
             self.assertTrue(rep["passed"], rep)
             self.assertEqual(rep["metrics"]["grasp_close_events"], 1)
             self.assertEqual(rep["metrics"]["grasp_open_events"], 1)
+
+            rep_seg = check_episode(ep, frame_range=(0, 65))
+            self.assertTrue(rep_seg["passed"], rep_seg)
+            self.assertEqual(rep_seg["metrics"]["frame_range"], [0, 65])
+            self.assertEqual(rep_seg["metrics"]["grasp_close_events"], 1)
+            self.assertEqual(rep_seg["metrics"]["grasp_open_events"], 1)
+
+
+class TeleopClutchCollectAndNotesTests(unittest.TestCase):
+    """20261209-01 T6: V-key clutch flow + episode notes traceability."""
+
+    def _sess(self, tc=None):
+        tc = tc or parse_teleop_config({"enabled": True, "record_fps": 30.0})
+        ik = teleop_collect._FakeIK()
+        br = TeleopSafetyBridge(
+            tc, JointMapCalibration(_map_payload()),
+            joint_lo=ik.lo, joint_hi=ik.hi, fk_tcp_fn=ik.fk_tcp)
+        br.arm(np.zeros(6))
+        rec = teleop_collect._FakeRecorder()
+        stream = teleop_collect._FakeStream()
+        sess = TeleopCollectSession(
+            bridge=br, recorder=rec, stream=stream,
+            grasp_driver=teleop_collect._FakeGripper(), ik=ik, teleop_cfg=tc)
+        return sess, br, rec, stream
+
+    def test_clutch_key_sequence_notes_offsets_and_handoff_flag(self):
+        sess, br, rec, stream = self._sess()
+        q0 = np.zeros(6)
+        img = np.zeros((8, 8, 3), np.uint8)
+
+        # 1) V in ALIGNING -> alignment-free relative engage re-anchors offset.
+        l_off = [12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0]
+        o = sess.execute_sample(l_off, q0, now=1.000)
+        self.assertEqual("ALIGNING", o.state)
+        ok_v, tag_v = br.engage_relative()
+        self.assertTrue(ok_v, tag_v)
+        self.assertEqual("ACTIVE", br.state)
+        self.assertTrue(br.clutch_offset_active)
+        sess.sync_clutch_state(False, None, br.clutch_offset_rad, now=1.002)
+
+        # 2) S -> episode + recording; motion frames land on the record grid.
+        sess.start_episode()
+        sess.begin_recording()
+        n_pre = len(rec.frames)
+        t = 1.10
+        for i in range(8):
+            t += 0.04
+            sess.execute_sample([12.0 + i, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0], q0, now=t)
+            sess.handle_camera_frame(img, now=t, t_cam_mono=t)
+        n_moving = len(rec.frames)
+        self.assertGreater(n_moving, n_pre)
+
+        # 3) V -> CLUTCH_BRAKE (keeps recording) -> settle -> CLUTCH_HOLD (cuts).
+        ok_v, tag_v = sess.python_clutch_press(now=t)
+        self.assertEqual((True, "clutch_brake"), (ok_v, tag_v))
+        self.assertTrue(br.clutch_braking)
+        self.assertTrue(stream.cuts, "brake must cut the stream")
+        t += 0.04
+        o = sess.execute_sample([60.0, 30.0, 0.0, 0.0, 0.0, 0.0, 45.0], q0, now=t)
+        self.assertTrue(o.recording_allowed, "brake segment must keep recording")
+        self.assertTrue(sess.handle_camera_frame(img, now=t, t_cam_mono=t))
+        self.assertTrue(sess.python_clutch_tick(now=t + 0.02))
+        self.assertTrue(br.clutch_engaged)
+        pause_start = float(br.clutch_pause_start_t)
+
+        # HOLD: wild leader motion records nothing (recording_allowed False).
+        n_hold = len(rec.frames)
+        for i in range(4):
+            t += 0.04
+            o = sess.execute_sample(
+                [80.0 * math.sin(i), -40.0, 0.0, 0.0, 0.0, 0.0, 50.0], q0, now=t)
+            self.assertEqual("clutch_hold", o.reason)
+            self.assertFalse(o.recording_allowed)
+            self.assertFalse(sess.handle_camera_frame(img, now=t, t_cam_mono=t))
+        self.assertEqual(n_hold, len(rec.frames))
+
+        # 4) V -> release: offset re-anchored 1:1 (leader back near hold pose).
+        t += 0.04
+        sess.execute_sample([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0], q0, now=t)
+        ok_v, tag_v = br.set_clutch(False)
+        self.assertEqual((True, "clutch_resume"), (ok_v, tag_v))
+        sess.sync_clutch_state(False, None, br.clutch_offset_rad, now=t)
+        self.assertFalse(br.clutch_engaged)
+        self.assertTrue(br.clutch_offset_active)
+        t += 0.04
+        o = sess.execute_sample([14.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0], q0, now=t)
+        self.assertTrue(o.recording_allowed)
+        self.assertTrue(sess.handle_camera_frame(img, now=t, t_cam_mono=t))
+
+        # 5) handoff fallback flag + Y -> notes land in recorder.end_episode.
+        sess.note_handoff_fallback(True, reason="handoff_target_unavailable")
+        sess.finish_episode(ok=True)
+        self.assertTrue(rec.ctrl)
+        eid, kind, kw = rec.ctrl[-1]
+        self.assertEqual("end", kind)
+        notes = kw["notes"]
+        pauses = notes["clutch_pauses"]
+        self.assertEqual(1, len(pauses))
+        self.assertAlmostEqual(pause_start, float(pauses[0]["pause_start_mono"]), places=6)
+        self.assertGreater(float(pauses[0]["pause_end_mono"]), float(pauses[0]["pause_start_mono"]))
+        events = notes["clutch_events"]
+        self.assertEqual(1, len(events))
+        off = np.asarray(events[0]["offset_rad"], dtype=np.float64)
+        self.assertEqual((6,), off.shape)
+        np.testing.assert_allclose(off, br.clutch_offset_rad, atol=1e-12)
+        self.assertTrue(notes["handoff_fallback_to_ready"])
+        self.assertEqual("handoff_target_unavailable", notes["handoff_fallback_reason"])
+
+    def test_clutch_tick_failsafe_and_release_reject(self):
+        sess, br, rec, stream = self._sess()
+        q0 = np.zeros(6)
+
+        class _MovingStream(teleop_collect._FakeStream):
+            def eval_state_at(self, t):
+                return (np.zeros(6), np.full(6, 0.5), np.zeros(6), 0)
+
+        sess.stream = _MovingStream()
+        l_off = [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 30.0]
+        sess.execute_sample(l_off, q0, now=1.0)
+        ok_v, _ = br.engage_relative()
+        self.assertTrue(ok_v)
+        sess.start_episode()
+        sess.begin_recording()
+        sess.execute_sample(l_off, q0, now=1.02)
+        ok_v, _ = sess.python_clutch_press(now=1.04)
+        self.assertTrue(ok_v)
+        # Non-settled stream: tick refuses to latch until the 1.2 s failsafe.
+        self.assertFalse(sess.python_clutch_tick(now=1.20))
+        self.assertFalse(br.clutch_engaged)
+        self.assertTrue(sess.python_clutch_tick(now=1.04 + 1.3))
+        self.assertTrue(br.clutch_engaged)
+
+        # Release far beyond the per-axis cap is rejected and stays in HOLD.
+        sess.execute_sample([10.0, 0.0, 0.0, 0.0, 0.0, 200.0, 30.0], q0, now=3.0)
+        ok_v, tag_v = br.set_clutch(False)
+        self.assertFalse(ok_v)
+        self.assertTrue(tag_v.startswith("offset_over_cap:"))
+        self.assertTrue(br.clutch_engaged)
+
+    def test_invalid_clutch_max_offset_deg_fails_closed(self):
+        for bad in ([95.0] * 5, [95.0] * 7, [-1.0] * 6, [999.0] * 6,
+                    [95.0, 65.0, "x", 95.0, 95.0, 95.0], 12.0):
+            with self.assertRaises(ValueError, msg=f"clutch_max_offset_deg={bad!r}"):
+                parse_teleop_config({"clutch_max_offset_deg": bad})
 
 
 if __name__ == "__main__":

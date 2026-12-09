@@ -104,6 +104,7 @@ rebot::TeleopCoreConfig parse_teleop_core_config(const py::dict& d) {
   c.precision_scale = scalar_required(d, "precision_scale");
   c.max_lead_deg = scalar_required(d, "max_lead_deg");
   c.max_tcp_vel_m_s = scalar_required(d, "max_tcp_vel_m_s");
+  c.clutch_max_offset_rad = vec6_required(d, "clutch_max_offset_rad");
   c.max_joint_vel = vec6_required(d, "max_joint_vel");
   c.max_joint_acc = vec6_required(d, "max_joint_acc");
   c.max_joint_jerk = vec6_required(d, "max_joint_jerk");
@@ -823,6 +824,9 @@ void register_rt(py::module_& m) {
       .def("teleop_estop", &rebot::RtLoopCore::teleop_estop)
       .def("teleop_set_precision", &rebot::RtLoopCore::teleop_set_precision,
            py::arg("enabled"))
+      .def("teleop_set_clutch", &rebot::RtLoopCore::teleop_set_clutch,
+           py::arg("engaged"))
+      .def("teleop_engage_relative", &rebot::RtLoopCore::teleop_engage_relative)
       .def("teleop_step_bridge_pure",
            [](rebot::RtLoopCore& self, const std::vector<double>& leader_deg,
               const Eigen::VectorXd& q_follower, double now) {
@@ -856,7 +860,12 @@ void register_rt(py::module_& m) {
                  py::arg("recording_allowed") = s.recording_allowed,
                  py::arg("precision") = s.precision,
                  py::arg("align_active") = s.align_active,
-                 py::arg("reason_code") = s.reason_code));
+                 py::arg("reason_code") = s.reason_code,
+                 py::arg("clutch_braking") = s.clutch_braking,
+                 py::arg("clutch_engaged") = s.clutch_engaged,
+                 py::arg("clutch_offset_active") = s.clutch_offset_active,
+                 py::arg("clutch_offset_rad") = arr6(s.clutch_offset_rad),
+                 py::arg("clutch_pause_start_t") = s.clutch_pause_start_t));
            })
       .def_static("teleop_state_name", &rebot::teleopStateName,
                   py::arg("state"))

@@ -130,6 +130,10 @@ class TeleopConfig:
     pinch_trigger_deg_s: float = 15.0
     pinch_release_ramp_s: float = 0.10
     precision_scale: float = 0.40
+    # 20261209-01 T2: per-axis joint-space clutch offset caps (deg). J2/J3 get
+    # tighter caps than the other axes (real URDF low side-grasp needs
+    # ~-61deg/+83deg, so a flat small cap would false-reject).
+    clutch_max_offset_deg: tuple[float, ...] = (95.0, 65.0, 65.0, 95.0, 95.0, 95.0)
     ready_pose_j1_deg: Optional[float] = None
 
 
@@ -233,6 +237,20 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
     rp_j1: Optional[float] = None
     if rp_j1_raw is not None:
         rp_j1 = _num(r, "ready_pose_j1_deg", 86.3, -165.0, 165.0)
+    cmo_raw = r.get("clutch_max_offset_deg", None)
+    cmo = (95.0, 65.0, 65.0, 95.0, 95.0, 95.0)
+    if cmo_raw is not None:
+        if not isinstance(cmo_raw, (list, tuple)) or len(cmo_raw) != 6:
+            raise ValueError(f"teleop.clutch_max_offset_deg must be a length-6 list, got {cmo_raw!r}")
+        cmo_list: list[float] = []
+        for idx, item in enumerate(cmo_raw):
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                raise ValueError(f"teleop.clutch_max_offset_deg[{idx}] invalid: {item!r}")
+            fv = float(item)
+            if not (5.0 <= fv <= 180.0):
+                raise ValueError(f"teleop.clutch_max_offset_deg[{idx}] must be in [5.0, 180.0], got {item!r}")
+            cmo_list.append(fv)
+        cmo = tuple(cmo_list)
     return TeleopConfig(
         enabled=enabled, episode_scope=scope, gripper_mode=gm,
         leader_port=port.strip(), leader_baudrate=int(baud),
@@ -278,6 +296,7 @@ def parse_teleop_config(raw: Optional[dict[str, Any]]) -> TeleopConfig:
         pinch_trigger_deg_s=_num(r, "pinch_trigger_deg_s", 15.0, 2.0, 60.0),
         pinch_release_ramp_s=_num(r, "pinch_release_ramp_s", 0.10, 0.0, 0.50),
         precision_scale=_num(r, "precision_scale", 0.40, 0.10, 1.0),
+        clutch_max_offset_deg=cmo,
         ready_pose_j1_deg=rp_j1,
     )
 
@@ -672,6 +691,17 @@ class TeleopSafetyBridge:
         self.last_qd_target: np.ndarray = np.zeros(6, dtype=np.float64)
         self._prev_q_target: Optional[np.ndarray] = None
         self.grip_safe = 0.0
+        # 20261209-01 T2: joint-space clutch mirror of the C++ TeleopCore state.
+        # clutch_braking stays False here — the Python backend performs the
+        # soft-brake externally via the stream cut in TeleopCollectSession.
+        self.clutch_braking = False
+        self.clutch_engaged = False
+        self.clutch_offset_active = False
+        self.clutch_offset_rad = np.zeros(6, dtype=np.float64)
+        self.clutch_pause_start_t: Optional[float] = None
+        self._clutch_cap_rad = np.radians(
+            np.asarray(cfg.clutch_max_offset_deg, dtype=np.float64).reshape(6)
+        )
         self.last_leader_ok_t: Optional[float] = None
         self._last_active_t: Optional[float] = None
         self.last_reason = "disarmed"
@@ -713,6 +743,96 @@ class TeleopSafetyBridge:
         self.last_qd_target[:] = 0.0
         self._prev_q_target = None
 
+    def _reset_clutch(self) -> None:
+        self.clutch_braking = False
+        self.clutch_engaged = False
+        self.clutch_offset_active = False
+        self.clutch_offset_rad[:] = 0.0
+        self.clutch_pause_start_t = None
+
+    def offset_within_cap(self, off: Sequence[float]) -> bool:
+        arr = np.asarray(off, dtype=np.float64).reshape(6)
+        return bool(np.all(np.abs(arr) <= self._clutch_cap_rad + 1e-9))
+
+    def set_clutch(self, engaged: bool, *, now: Optional[float] = None) -> tuple[bool, str]:
+        """Clutch key (V): brake-and-freeze follower tracking in ACTIVE, or
+        release back to 1:1 relative following with a re-anchored offset."""
+        if engaged:
+            if self.state == "ACTIVE" and not self.clutch_engaged and not self.clutch_braking:
+                # CLUTCH_BRAKE: keep recording through the brake curve; the
+                # session stream cut decelerates and clutch_mark_settled latches.
+                self.clutch_braking = True
+                return True, "clutch_brake"
+            return False, "not_active"
+        if self.clutch_braking or self.clutch_engaged:
+            if self.q_safe is None or self._last_q_map is None:
+                return False, "leader_map_missing"
+            cand = self.q_safe - self._last_q_map
+            if not self.offset_within_cap(cand):
+                over = ", ".join(
+                    f"J{j + 1}={math.degrees(float(cand[j])):+.1f}deg"
+                    for j in range(6)
+                    if abs(float(cand[j])) > float(self._clutch_cap_rad[j])
+                )
+                return False, f"offset_over_cap:{over}"
+            self.clutch_offset_rad = cand.astype(np.float64, copy=True)
+            self.clutch_offset_active = True
+            self.clutch_pause_start_t = None
+            self.clutch_braking = False
+            self.clutch_engaged = False
+            if self.precision_mode:
+                self._prec_leader_anchor = self.q_safe.copy()
+                self._prec_follower_anchor = self.q_safe.copy()
+            if self._one_euro is not None:
+                self._one_euro.reset()
+            self._prev_q_target = None
+            self.last_qd_target[:] = 0.0
+            self._axis_moving[:] = False
+            self._axis_still_since[:] = 0.0
+            self._last_active_t = None
+            return True, "clutch_resume"
+        return False, "not_engaged"
+
+    def clutch_mark_settled(self, *, now: Optional[float] = None) -> bool:
+        """CLUTCH_BRAKE → CLUTCH_HOLD once the stream reports a full stop."""
+        if self.clutch_braking and self.state == "ACTIVE":
+            self.clutch_braking = False
+            self.clutch_engaged = True
+            self.clutch_pause_start_t = time.monotonic() if now is None else float(now)
+            return True
+        return False
+
+    def toggle_clutch(self, *, now: Optional[float] = None) -> tuple[bool, str]:
+        return self.set_clutch(not (self.clutch_engaged or self.clutch_braking), now=now)
+
+    def engage_relative(self) -> tuple[bool, str]:
+        """Relative takeover from ALIGNING (V while not engaged): skip the
+        absolute >=tol re-align, clamped by per-axis offset caps."""
+        if self.state != "ALIGNING":
+            return False, "not_aligning"
+        if self.q_safe is None or self._last_q_map is None:
+            return False, "leader_map_missing"
+        viols = self._q_safety_violations(self.q_safe, now=time.monotonic())
+        hard = [v for v in viols if v in ("fk_error", "camera_fk_error", "joint_limit") or v.startswith("self_collision")]
+        if hard:
+            return False, f"hard_violation:{hard[0]}"
+        cand = self.q_safe - self._last_q_map
+        if not self.offset_within_cap(cand):
+            over = ", ".join(
+                f"J{j + 1}={math.degrees(float(cand[j])):+.1f}deg"
+                for j in range(6)
+                if abs(float(cand[j])) > float(self._clutch_cap_rad[j])
+            )
+            return False, f"offset_over_cap:{over}"
+        self.clutch_offset_rad = cand.astype(np.float64, copy=True)
+        self.clutch_offset_active = True
+        self.clutch_pause_start_t = None
+        self._reset_filters()
+        self.state = "ACTIVE"
+        self._last_active_t = None
+        self.last_reason = "engaged_relative"
+        return True, "engaged_relative"
+
     def toggle_precision_mode(self, enable: Optional[bool] = None) -> bool:
         """Toggle C-key relative motion scaling (e.g., 0.40x fine positioning)."""
         target = (not self.precision_mode) if enable is None else bool(enable)
@@ -721,7 +841,7 @@ class TeleopSafetyBridge:
                 self.precision_mode = False
                 return False
             self.precision_mode = True
-            self._prec_leader_anchor = self._last_q_map.copy()
+            self._prec_leader_anchor = self._last_q_map.copy() + self.clutch_offset_rad
             self._prec_follower_anchor = self.q_safe.copy()
             self._axis_moving[:] = False
             self._axis_still_since[:] = 0.0
@@ -743,6 +863,7 @@ class TeleopSafetyBridge:
             raise ValueError("cannot arm teleop bridge without finite follower pose")
         self.q_safe = q.copy()
         self._reset_filters()
+        self._reset_clutch()
         self.state = "ALIGNING"
         self._last_active_t = None
         self.last_reason = "align_required"
@@ -750,11 +871,13 @@ class TeleopSafetyBridge:
     def disarm(self) -> None:
         self.state = "DISARMED"
         self._reset_filters()
+        self._reset_clutch()
         self._prev_unwrapped_deg = None
 
     def estop(self) -> None:
         self.state = "ESTOP_HOLD"
         self._reset_filters()
+        self._reset_clutch()
         self._prev_unwrapped_deg = None
         self.last_reason = "estop"
 
@@ -762,6 +885,7 @@ class TeleopSafetyBridge:
         if self.state == "ESTOP_HOLD":
             self.state = "ALIGNING"
             self._reset_filters()
+            self._reset_clutch()
             self._prev_unwrapped_deg = None
             self.last_reason = "align_required"
 
@@ -1033,7 +1157,10 @@ class TeleopSafetyBridge:
             return BridgeOutput(self.state, self.q_safe.copy(), self.grip_safe, self.last_reason)
         self.last_leader_ok_t = tnow
         self._last_q_map = q_map.copy()
-        q_map_scaled = q_map
+        # 20261209-01 T2: stored clutch offset re-anchors the 1:1 coupling
+        # (zero until the first clutch release / relative engage).
+        q_clutched = q_map + self.clutch_offset_rad
+        q_map_scaled = q_clutched
         if (
             self.precision_mode
             and self.state == "ACTIVE"
@@ -1041,7 +1168,7 @@ class TeleopSafetyBridge:
             and self._prec_follower_anchor is not None
         ):
             sc = float(self.cfg.precision_scale)
-            q_map_scaled = self._prec_follower_anchor + sc * (q_map - self._prec_leader_anchor)
+            q_map_scaled = self._prec_follower_anchor + sc * (q_clutched - self._prec_leader_anchor)
         q_map_eff = q_map_scaled
         if bool(self.cfg.wall_slide_mode):
             margin = math.radians(float(self.cfg.joint_margin_deg))
@@ -1052,6 +1179,16 @@ class TeleopSafetyBridge:
             self._reset_filters()
             self._last_active_t = None
             return BridgeOutput(self.state, self.q_safe.copy(), self.grip_safe, self.last_reason, err_deg, False)
+        # CLUTCH_BRAKE/CLUTCH_HOLD: follower frozen; the map above keeps
+        # tracking so a release can re-anchor with zero jump. The brake curve
+        # itself keeps recording (stitchable); HOLD pauses recording. Grip
+        # stays locked at grip_safe (held-object safety while hands are off).
+        if (self.clutch_engaged or self.clutch_braking) and self.state == "ACTIVE":
+            return BridgeOutput(
+                "ACTIVE", self.q_safe.copy(), self.grip_safe,
+                "clutch_hold" if self.clutch_engaged else "clutch_brake",
+                err_deg, bool(self.clutch_braking),
+            )
         just_engaged = False
         if self.state == "ALIGNING":
             if err_deg <= float(self.cfg.engage_tol_deg):

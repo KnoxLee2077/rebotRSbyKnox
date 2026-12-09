@@ -723,6 +723,12 @@ class RtLoopCore {
     bool precision{false};
     bool align_active{false};
     int reason_code{0};
+    // 20261209-01 T1: clutch key state for UI + episode notes.
+    bool clutch_braking{false};
+    bool clutch_engaged{false};
+    bool clutch_offset_active{false};
+    double clutch_offset_rad[6]{};
+    double clutch_pause_start_t{-1.0};
   };
   static void teleop_validate_config(
       const TeleopCoreConfig& cfg, const std::string& urdf_path,
@@ -750,6 +756,8 @@ class RtLoopCore {
   void teleop_clear_estop();
   void teleop_estop();
   void teleop_set_precision(bool enabled);
+  void teleop_set_clutch(bool engaged);
+  void teleop_engage_relative();
   BridgeStepResult teleop_step_bridge_pure(const std::array<double, 7>& leader_deg,
                                            const Eigen::VectorXd& q_follower,
                                            double now);

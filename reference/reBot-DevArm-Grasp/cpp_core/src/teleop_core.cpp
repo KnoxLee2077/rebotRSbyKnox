@@ -295,6 +295,12 @@ void TeleopCoreConfig::validate() const {
   requirePositive(precision_scale, "teleop.precision_scale");
   requirePositive(max_lead_deg, "teleop.max_lead_deg");
   requirePositive(max_tcp_vel_m_s, "teleop.max_tcp_vel_m_s");
+  // 20261209-01 T1: per-axis clutch offset caps — finite and in [0.05, pi].
+  for (int j = 0; j < 6; ++j) {
+    const double c = clutch_max_offset_rad[j];
+    if (!finite(c) || c < 0.05 || c > kPi)
+      throw std::runtime_error("teleop.clutch_max_offset_rad out of range");
+  }
   requirePositiveVec(max_joint_vel, "teleop.max_joint_vel");
   requirePositiveVec(max_joint_acc, "teleop.max_joint_acc");
   requirePositiveVec(max_joint_jerk, "teleop.max_joint_jerk");
@@ -934,6 +940,13 @@ void TeleopCore::requestPrecision(bool enabled) {
   precision_req_.store(enabled, std::memory_order_release);
   commands_.fetch_or(CMD_PRECISION, std::memory_order_acq_rel);
 }
+void TeleopCore::requestClutch(bool engaged) {
+  clutch_req_engaged_.store(engaged, std::memory_order_release);
+  commands_.fetch_or(CMD_CLUTCH, std::memory_order_acq_rel);
+}
+void TeleopCore::requestEngageRelative() {
+  commands_.fetch_or(CMD_RELATIVE_ENGAGE, std::memory_order_acq_rel);
+}
 
 void TeleopCore::cancelUnappliedArm() {
   if (!arm_applied_.load(std::memory_order_acquire)) {
@@ -1028,8 +1041,23 @@ void TeleopCore::resetFilters() {
 }
 
 
+void TeleopCore::resetClutch() {
+  clutch_braking_.store(false, std::memory_order_release);
+  clutch_engaged_.store(false, std::memory_order_release);
+  clutch_offset_active_.store(false, std::memory_order_release);
+  clutch_pause_start_t_.store(-1.0, std::memory_order_release);
+  clutch_offset_.setZero();
+}
+
+bool TeleopCore::offsetWithinCap(const Vec6d& off) const {
+  for (int j = 0; j < 6; ++j)
+    if (std::abs(off[j]) > cfg_.clutch_max_offset_rad[j] + 1e-9) return false;
+  return true;
+}
+
 void TeleopCore::enterFault(int reason_code) {
   reason_code_ = reason_code;
+  resetClutch();
   state_.store(TELEOP_FAULT_HOLD, std::memory_order_release);
   align_active_.store(false, std::memory_order_release);
   q_target_ = q_cmd_;
@@ -1077,6 +1105,7 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
         ownership_wanted_.store(false, std::memory_order_release);
         arm_applied_.store(false, std::memory_order_release);
         state_.store(TELEOP_FAULT_HOLD, std::memory_order_release);
+        resetClutch();
         reason_code_ = 1;
         return;
       }
@@ -1091,6 +1120,7 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
       arm_applied_.store(true, std::memory_order_release);
       tracker_.reset(q_safe_, Vec6d::Zero(), Vec6d::Zero());
       resetFilters();
+      resetClutch();
       has_prev_unwrapped_ = false;
       active_target_source_ = 0;
       braking_to_hold_ = false;
@@ -1108,6 +1138,7 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
     state_.store(TELEOP_ALIGNING, std::memory_order_release);
     freeze_hold_ = false;
     resetFilters();
+    resetClutch();
     has_prev_unwrapped_ = false;
     active_target_source_ = 0;
     last_leader_ok_t_ = -1.0;
@@ -1138,11 +1169,15 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
   if (bits & CMD_FREEZE) {
     if (state() == TELEOP_ACTIVE || state() == TELEOP_ALIGNING) {
       freeze_hold_ = true;
+      resetClutch();
       begin_brake(TELEOP_ALIGNING, false);
     }
   }
   if (bits & CMD_DISARM) {
-    if (state() != TELEOP_DISARMED) begin_brake(-1, true);
+    if (state() != TELEOP_DISARMED) {
+      resetClutch();
+      begin_brake(-1, true);
+    }
   }
   if (bits & CMD_ESTOP) {
     if (!arm_applied_.load(std::memory_order_acquire) && meas_ok) {
@@ -1157,6 +1192,7 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
       tracker_.reset(qm, Vec6d::Zero(), Vec6d::Zero());
     }
     ownership_wanted_.store(true, std::memory_order_release);
+    resetClutch();
     begin_brake(TELEOP_ESTOP_HOLD, false);
     reason_code_ = 5;
   }
@@ -1164,7 +1200,8 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
     const bool on = precision_req_.load(std::memory_order_acquire);
     if (on && state() == TELEOP_ACTIVE && has_q_safe_ && has_last_q_map_) {
       precision_mode_.store(true, std::memory_order_release);
-      prec_leader_anchor_ = last_q_map_;
+      // Anchor on the clutched map (raw map + current clutch offset).
+      prec_leader_anchor_ = last_q_map_ + clutch_offset_;
       prec_follower_anchor_ = q_safe_;
       has_prec_anchor_ = true;
       axis_moving_.fill(false);
@@ -1176,6 +1213,102 @@ void TeleopCore::applyCommands(const double q_meas[6], bool meas_ok) {
       has_prev_q_target_ = false;
       last_qd_target_.setZero();
       if (one_euro_) one_euro_->reset();
+    }
+  }
+  if (bits & CMD_CLUTCH) {
+    const bool want = clutch_req_engaged_.load(std::memory_order_acquire);
+    if (want) {
+      // CLUTCH_BRAKE: keep recording through the soft-brake curve; the brake
+      // displacement (~0.18 rad) is real data required for later stitching.
+      if (state() == TELEOP_ACTIVE &&
+          !clutch_engaged_.load(std::memory_order_acquire) &&
+          !clutch_braking_.load(std::memory_order_acquire)) {
+        clutch_braking_.store(true, std::memory_order_release);
+        q_target_ = q_cmd_;
+        qd_target_.setZero();
+        braking_to_hold_ = true;
+        shutdown_pending_ = false;
+        has_q_safe_ = true;
+      }
+    } else if (clutch_braking_.load(std::memory_order_acquire)) {
+      // Released mid-brake: cancel the clutch when the current offset fits the
+      // per-axis caps (no pause hole); otherwise continue braking into HOLD.
+      const Vec6d cand_off = q_cmd_ - last_q_map_;
+      if (meas_ok && has_last_q_map_ && last_leader_sample_ok_ &&
+          offsetWithinCap(cand_off)) {
+        clutch_braking_.store(false, std::memory_order_release);
+        braking_to_hold_ = false;
+        clutch_offset_ = cand_off;
+        clutch_offset_active_.store(true, std::memory_order_release);
+        clutch_pause_start_t_.store(-1.0, std::memory_order_release);
+        if (precision_mode_.load(std::memory_order_acquire) && has_prec_anchor_) {
+          prec_leader_anchor_ = q_cmd_;
+          prec_follower_anchor_ = q_cmd_;
+        }
+        q_safe_ = q_cmd_;
+        q_target_ = q_cmd_;
+        qd_target_.setZero();
+        tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
+        if (one_euro_) one_euro_->reset();
+        has_prev_q_target_ = false;
+        last_qd_target_.setZero();
+        axis_moving_.fill(false);
+        axis_still_since_.fill(0.0);
+        last_active_t_ = -1.0;
+      }
+    } else if (clutch_engaged_.load(std::memory_order_acquire) &&
+               state() == TELEOP_ACTIVE) {
+      // Release from HOLD: re-anchor the 1:1 coupling with a stored offset so
+      // the follower resumes without any jump. Reject stays in CLUTCH_HOLD.
+      const Vec6d cand_off = q_cmd_ - last_q_map_;
+      if (meas_ok && has_last_q_map_ && last_leader_sample_ok_ &&
+          offsetWithinCap(cand_off)) {
+        clutch_offset_ = cand_off;
+        clutch_offset_active_.store(true, std::memory_order_release);
+        clutch_pause_start_t_.store(-1.0, std::memory_order_release);
+        clutch_engaged_.store(false, std::memory_order_release);
+        if (precision_mode_.load(std::memory_order_acquire) && has_prec_anchor_) {
+          prec_leader_anchor_ = q_cmd_;
+          prec_follower_anchor_ = q_cmd_;
+        }
+        if (one_euro_) one_euro_->reset();
+        has_prev_q_target_ = false;
+        last_qd_target_.setZero();
+        axis_moving_.fill(false);
+        axis_still_since_.fill(0.0);
+        q_safe_ = q_cmd_;
+        q_target_ = q_cmd_;
+        qd_target_.setZero();
+        tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
+        last_active_t_ = -1.0;
+      }
+    }
+  }
+  if (bits & CMD_RELATIVE_ENGAGE) {
+    // 20261209-01 T1: relative takeover from ALIGNING (V while not engaged).
+    // Skips the >=tol absolute re-align requirement: the leader resumes as a
+    // relative offset clamped by per-axis caps, fail-closed otherwise.
+    if (state() == TELEOP_ALIGNING &&
+        !align_active_.load(std::memory_order_acquire) && !freeze_hold_ &&
+        !braking_to_hold_ && meas_ok && has_last_q_map_ &&
+        last_leader_sample_ok_ &&
+        collision_guard_->checks() > 0 && !collision_guard_->hit()) {
+      const Vec6d cand_off = q_cmd_ - last_q_map_;
+      const uint32_t hardv =
+          gate_.checkViolations(q_cmd_, planner_, false) & TV_HARD_BITS;
+      if (hardv == 0 && offsetWithinCap(cand_off)) {
+        clutch_offset_ = cand_off;
+        clutch_offset_active_.store(true, std::memory_order_release);
+        clutch_pause_start_t_.store(-1.0, std::memory_order_release);
+        q_safe_ = q_cmd_;
+        q_target_ = q_cmd_;
+        qd_target_.setZero();
+        has_q_safe_ = true;
+        resetFilters();
+        last_active_t_ = -1.0;
+        state_.store(TELEOP_ACTIVE, std::memory_order_release);
+        last_recording_allowed_ = true;
+      }
     }
   }
 }
@@ -1220,12 +1353,14 @@ BridgeStepResult TeleopCore::processLeaderSample(
   }
 
   // Precision scaling happens before wall clamping and before denoising,
-  // exactly as TeleopSafetyBridge.update does.
-  Vec6d q_map_scaled = q_map;
+  // exactly as TeleopSafetyBridge.update does. The stored clutch offset (zero
+  // until first re-engage) is applied to the raw leader map first.
+  const Vec6d q_clutched = q_map + clutch_offset_;
+  Vec6d q_map_scaled = q_clutched;
   if (precision_mode_.load(std::memory_order_acquire) && st0 == TELEOP_ACTIVE &&
       has_prec_anchor_) {
     q_map_scaled = prec_follower_anchor_ +
-        cfg_.precision_scale * (q_map - prec_leader_anchor_);
+        cfg_.precision_scale * (q_clutched - prec_leader_anchor_);
   }
   Vec6d q_map_eff = q_map_scaled;
   const double margin = cfg_.safety.joint_margin_deg * kPi / 180.0;
@@ -1247,6 +1382,17 @@ BridgeStepResult TeleopCore::processLeaderSample(
     out.state = st0;
     out.q_cmd = q_safe_;
     out.align_err_deg = err_deg;
+    return out;
+  }
+
+  // CLUTCH_HOLD: the follower is frozen while the leader map keeps tracking
+  // above, so a release re-anchors with zero jump. Grip target stays locked.
+  if (clutch_engaged_.load(std::memory_order_acquire) && st0 == TELEOP_ACTIVE) {
+    out.state = TELEOP_ACTIVE;
+    out.q_cmd = q_safe_;
+    out.grip_rad = grip_safe_;
+    out.align_err_deg = err_deg;
+    out.recording_allowed = false;
     return out;
   }
 
@@ -1556,6 +1702,30 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
     last_recording_allowed_ = false;
     last_bridge_violations_ = 0;
     if (state() == TELEOP_ALIGNING) state_.store(TELEOP_ACTIVE, std::memory_order_release);
+  } else if (fresh_leader && (state() == TELEOP_ALIGNING || state() == TELEOP_ACTIVE) &&
+             (clutch_braking_.load(std::memory_order_acquire) ||
+              clutch_engaged_.load(std::memory_order_acquire))) {
+    // 20261209-01 T1: during clutch brake/hold the follower stays put, but the
+    // leader map + unwrap state keep tracking so a release can re-anchor with
+    // zero jump. Grip target stays latched at grip_safe_ (held-object safety).
+    last_leader_epoch_processed_ = ls.epoch;
+    last_leader_t_mono_processed_ = ls.t_mono;
+    active_target_source_ = 1;
+    try {
+      auto mapped = mapLeader(leader, true, nullptr);
+      last_q_map_ = mapped.first;
+      q_map_last_ = mapped.first;
+      has_last_q_map_ = true;
+      last_leader_ok_t_ = now;
+    } catch (...) {
+      enterFault(2);
+    }
+    out.state = state();
+    out.grip_rad = grip_safe_;
+    out.recording_allowed = clutch_braking_.load(std::memory_order_acquire)
+        ? last_recording_allowed_ : false;
+    out.align_err_deg = last_align_err_deg_;
+    out.violations = last_bridge_violations_;
   } else if (!braking_to_hold_ && fresh_leader && (state() == TELEOP_ALIGNING || state() == TELEOP_ACTIVE)) {
     last_leader_epoch_processed_ = ls.epoch;
     last_leader_t_mono_processed_ = ls.t_mono;
@@ -1594,9 +1764,11 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   const bool active_tracking =
       state() == TELEOP_ACTIVE ||
       (state() == TELEOP_ALIGNING && align_active_.load(std::memory_order_acquire));
-  if (braking_to_hold_ || (active_tracking && meas_ok)) {
-    if (!braking_to_hold_) collision_guard_->publishTargetProbe(q_target_);
-    if (!braking_to_hold_ && collision_guard_->checks() == 0) {
+  const bool clutch_frozen =
+      clutch_engaged_.load(std::memory_order_acquire) && state() == TELEOP_ACTIVE;
+  if (braking_to_hold_ || clutch_frozen || (active_tracking && meas_ok)) {
+    if (!braking_to_hold_ && !clutch_frozen) collision_guard_->publishTargetProbe(q_target_);
+    if (!braking_to_hold_ && !clutch_frozen && collision_guard_->checks() == 0) {
       // Collision bootstrap is fail-closed: hold the current command without
       // synthesizing feedback or pretending the first check has completed.
       q_target_ = q_cmd_;
@@ -1605,7 +1777,9 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
       last_recording_allowed_ = false;
       out.recording_allowed = false;
     } else {
-      const bool brake_mode = braking_to_hold_;
+      // 20261209-01: CLUTCH_HOLD keeps the tracker pinned at q_cmd_ — without
+      // this the stale pre-brake q_target_ drags the follower back ~0.18 rad.
+      const bool brake_mode = braking_to_hold_ || clutch_frozen;
       const bool col_hit = collision_guard_->hit();
       const bool target_col_ready = collision_guard_->targetChecks() > 0;
       const bool target_col_hit = target_col_ready && collision_guard_->targetHit();
@@ -1665,7 +1839,10 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
   }
 
   if (braking_to_hold_) {
-    out.recording_allowed = false;
+    // 20261209-01 T1: clutch brake keeps recording (the brake curve is real
+    // data needed for stitching); every other brake still pauses recording.
+    out.recording_allowed = clutch_braking_.load(std::memory_order_acquire)
+        ? last_recording_allowed_ : false;
     double max_qd = 0.0, max_qdd = 0.0;
     for (int i = 0; i < 6; ++i) {
       max_qd = std::max(max_qd, std::abs(qd_cmd_[i]));
@@ -1676,7 +1853,15 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
       has_q_safe_ = true;
       qdd_cmd_.setZero();
       tracker_.reset(q_cmd_, Vec6d::Zero(), Vec6d::Zero());
+      q_target_ = q_cmd_;
+      qd_target_.setZero();
       braking_to_hold_ = false;
+      if (clutch_braking_.exchange(false, std::memory_order_acq_rel)) {
+        clutch_engaged_.store(true, std::memory_order_release);
+        clutch_pause_start_t_.store(now, std::memory_order_release);
+        last_recording_allowed_ = false;
+        out.recording_allowed = false;
+      }
       if (shutdown_pending_) {
         shutdown_pending_ = false;
         freeze_hold_ = false;
@@ -1695,7 +1880,12 @@ BridgeStepResult TeleopCore::tick500Hz(double now, double dt,
 
   out.state = state();
   out.q_cmd = q_cmd_;
-  if (out.state != TELEOP_ACTIVE || braking_to_hold_) out.recording_allowed = false;
+  const bool clutch_hold = clutch_engaged_.load(std::memory_order_acquire);
+  if (out.state != TELEOP_ACTIVE ||
+      (braking_to_hold_ && !clutch_braking_.load(std::memory_order_acquire)) ||
+      clutch_hold) {
+    out.recording_allowed = false;
+  }
   if (!fresh_leader) out.grip_rad = grip_safe_;
   out.reason_code = reason_code_;
   publishState(out);
